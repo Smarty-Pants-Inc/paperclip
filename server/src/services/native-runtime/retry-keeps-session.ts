@@ -7,7 +7,9 @@ import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-c
 
 /** A stopped run that says its own session can never be loaded again. */
 const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
-  "native_session_cleanup_quarantined"]);
+  "native_session_cleanup_quarantined",
+  // A typed stale-backup refusal (the executor records it as a replay conflict): the saved session was refused, board reconciliation may still deliver it.
+  "native_event_replay_conflict"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -18,7 +20,8 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
 
 function keptSessionOnRetry(context: Record<string, unknown> | null) {
-  return typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true;
+  // A person's Retry that kept the session, or the system's continuation that did (its stamp): one resume per failed chain across both paths.
+  return (typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true) || context?.keptSessionContinuation === true;
 }
 
 /** A failed-turn continuation gets a new context, not its parent's Retry marker, and a continuation promoted from a
