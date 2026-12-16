@@ -9036,12 +9036,20 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
   } catch { return false; }
 }
 
-/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure', has no
- * warm transition, no pending terminal delivery and no pending provider cleanup, and every undelivered outbox item belongs to the finalized failed owner itself. Anything
- * else (an item of another run, an item with no readable run) keeps runner_not_settled. */
+/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure' and has no
+ * warm transition, and every undelivered thing in it belongs to the finalized failed owner itself or is a completed command's terminal result: an outbox item of the owner
+ * (anything else, or an item with no readable run, keeps runner_not_settled), a pending terminal delivery that is a well-formed command result (command id, a positive
+ * controller sequence, a command type, and the lifecycle the state itself holds: the result of a command that completed and was never acknowledged, never a turn in flight),
+ * and a pending provider cleanup only when it names the owner's run. None of it is replayed or adopted. */
 export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string): boolean {
   if (!["ready", "recoverable_failure"].includes(String(state.lifecycle))) return false;
-  if (state.warmTransition != null || state.pendingTerminalDelivery != null || state.pendingProviderCleanup != null) return false;
+  if (state.warmTransition != null) return false;
+  if (state.pendingTerminalDelivery != null) {
+    const pending = record(state.pendingTerminalDelivery);
+    if (typeof pending.commandId !== "string" || !pending.commandId || typeof pending.commandType !== "string" || !pending.commandType
+      || !Number.isSafeInteger(pending.controllerSeq) || Number(pending.controllerSeq) <= 0 || pending.lifecycle !== state.lifecycle) return false;
+  }
+  if (state.pendingProviderCleanup != null && record(state.pendingProviderCleanup).runId !== ownerRunId) return false;
   if (!Array.isArray(state.outbox)) return false;
   return state.outbox.every(item => {
     const envelope = record(record(item).envelope);

@@ -132,12 +132,19 @@ describe("the Runner state a product-stopped box leaves", () => {
     expect(lostBoxRunnerStateSettled(settled(), OWNER)).toBe(true);
     expect(lostBoxRunnerStateSettled(settled({ lifecycle: "recoverable_failure" }), OWNER)).toBe(true);
     expect(lostBoxRunnerStateSettled(settled({ outbox: [{ envelope: { runId: OWNER } }, { envelope: { payload: { runId: OWNER } } }] }), OWNER)).toBe(true);
+    // A completed command's result that was never acknowledged (the box was stopped before the acknowledgement), and a cleanup that names the owner itself.
+    expect(lostBoxRunnerStateSettled(settled({ pendingTerminalDelivery: { commandId: "c1", commandType: "runner.close", controllerSeq: 4, lifecycle: "ready" } }), OWNER)).toBe(true);
+    expect(lostBoxRunnerStateSettled(settled({ lifecycle: "recoverable_failure", pendingTerminalDelivery: { commandId: "c1", commandType: "runner.close", controllerSeq: 4, lifecycle: "recoverable_failure" } }), OWNER)).toBe(true);
+    expect(lostBoxRunnerStateSettled(settled({ pendingProviderCleanup: { commandId: "c2", runId: OWNER } }), OWNER)).toBe(true);
   });
   it.each([
     ["a running turn", { lifecycle: "running" }],
     ["a closed runner", { lifecycle: "closed" }],
-    ["a pending provider cleanup", { pendingProviderCleanup: { commandId: "c1" } }],
-    ["a pending terminal delivery", { pendingTerminalDelivery: { commandType: "runner.suspend" } }],
+    ["a pending provider cleanup that names no run", { pendingProviderCleanup: { commandId: "c1" } }],
+    ["a pending provider cleanup that names another run", { pendingProviderCleanup: { commandId: "c1", runId: "run-other" } }],
+    ["a pending terminal delivery with no command id", { pendingTerminalDelivery: { commandType: "runner.close", controllerSeq: 4, lifecycle: "ready" } }],
+    ["a pending terminal delivery with no controller sequence", { pendingTerminalDelivery: { commandId: "c1", commandType: "runner.close", lifecycle: "ready" } }],
+    ["a pending terminal delivery whose lifecycle is not the state's own", { pendingTerminalDelivery: { commandId: "c1", commandType: "runner.suspend", controllerSeq: 4, lifecycle: "suspended" } }],
     ["a warm transition in flight", { warmTransition: { id: "t1" } }],
     ["an outbox item of another run", { outbox: [{ envelope: { runId: "run-other" } }] }],
     ["an outbox item with no readable run", { outbox: [{ envelope: {} }] }],
