@@ -28,9 +28,11 @@ import {
   recordNativeLocalProcessStopInTransaction,
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 import {
   agents,
   environmentLeases,
@@ -136,6 +138,12 @@ export type NativeRestartRecoveryClaim =
       restartKind: NativeRestartKind;
       recoveryRequestId: string | null;
       portablePreparationLeaseId?: string;
+      /**
+       * True when durable evidence proves this pre-attach bootstrap is a follow-up carrying a
+       * settled predecessor session with no current-run Runner/provider work, so remote warm-owner
+       * recovery may restore the predecessor's projection and adopt or relaunch its warm Runner.
+       */
+      predecessorWarmFollowUp?: boolean;
       /** False when the prior controller suspended this run in a clean drain. */
       chargesProviderAttempt?: boolean;
     };
@@ -149,6 +157,119 @@ export type NativeRestartRecoveryDisposition =
       retryAt?: Date;
       transitionUnchanged?: boolean;
     };
+
+export const WARM_OWNER_RECHECK_MS = 5_000;
+const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
+export const PREDECESSOR_WARM_OWNER_DEFER_ROUTING = "predecessor_warm_owner_restart_only";
+
+export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs: number | null } | null {
+  const p = profile && typeof profile === "object" ? profile as Record<string, unknown> : null;
+  const execInput = p?.nativeExecutionInput && typeof p.nativeExecutionInput === "object"
+    ? p.nativeExecutionInput as Record<string, unknown>
+    : null;
+  const session = execInput?.session && typeof execInput.session === "object"
+    ? execInput.session as Record<string, unknown>
+    : null;
+  const policy = session?.lifecyclePolicy && typeof session.lifecyclePolicy === "object"
+    ? session.lifecyclePolicy as Record<string, unknown>
+    : null;
+  if (policy?.mode !== "warm") return null;
+  return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
+}
+
+export async function liveWarmSessionOwnerRetryAt(input: {
+  owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
+    | "controllerProcessStartedAt" | "updatedAt">;
+  finishedAt: Date | null;
+  idleTimeoutMs: number | null;
+  now?: Date;
+}): Promise<Date | null> {
+  const { owner } = input;
+  const now = input.now ?? new Date();
+  if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
+  const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
+  const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
+  if (closesBy <= now.getTime()) return null;
+  const proof = await proveOwnerGone({
+    kind: "local", scope: "native_warm_session", generation: null, host: null,
+    processSpace: owner.controllerHostHash, processSpaceUnrecorded: owner.controllerHostHash == null,
+    bootId: owner.controllerBootId, pid: owner.controllerPid,
+    processStartedAt: owner.controllerProcessStartedAt?.toISOString() ?? null,
+    touchedAt: owner.updatedAt.toISOString(),
+  }, { ...currentProcessProbe(), readOnly: true });
+  if (proof.verdict !== "alive") return null;
+  return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+}
+
+/**
+ * Resolve whether a settled predecessor warm owner of this session still has a live controller
+ * lease or process during controller overlap. Deferring before claiming avoids bumping
+ * `controllerGeneration` into a state where `recordNativeControllerRecoveryWait` rejects deferral.
+ * Process-liveness deferral applies ONLY when both B and settled predecessor A have persisted
+ * `warm` lifecycle policies (a released `per_turn` predecessor has no warm owner).
+ */
+export async function predecessorWarmOwnerRetryAt(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "createdAt" | "runnerProfileJson">,
+  providerSessionId: unknown,
+  now: Date,
+): Promise<Date | null> {
+  if (
+    !run.nativeIssueId
+    || !run.nativeSessionId
+    || typeof providerSessionId !== "string"
+    || !providerSessionId
+    || !persistedWarmLifecyclePolicy(run.runnerProfileJson)
+  ) {
+    return null;
+  }
+  const [prior] = await tx
+    .select({
+      run: {
+        finishedAt: heartbeatRuns.finishedAt,
+        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      },
+      owner: {
+        leaseOwner: nativeRunFinalizations.leaseOwner,
+        leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+        controllerBootId: nativeRunFinalizations.controllerBootId,
+        controllerPid: nativeRunFinalizations.controllerPid,
+        controllerHostHash: nativeRunFinalizations.controllerHostHash,
+        controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+        updatedAt: nativeRunFinalizations.updatedAt,
+      },
+    })
+    .from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.agentId, run.agentId),
+        eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
+        eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.status, "succeeded"),
+        ne(heartbeatRuns.id, run.id),
+        lt(heartbeatRuns.createdAt, run.createdAt),
+        isNotNull(heartbeatRuns.finishedAt),
+        sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
+    .limit(1);
+  if (!prior) return null;
+  if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > now) {
+    return prior.owner.leaseExpiresAt;
+  }
+  const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
+  if (!priorWarm) return null;
+  return liveWarmSessionOwnerRetryAt({
+    owner: prior.owner,
+    finishedAt: prior.run.finishedAt,
+    idleTimeoutMs: priorWarm.idleTimeoutMs,
+    now,
+  });
+}
 
 export function nextNativeProviderAttempt(
   currentAttempt: number,
@@ -1067,8 +1188,9 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
   return since;
 }
 
-async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, now: Date, reason: string) {
+/** `rootDb` is the root handle that wakes the run's workspace-busy waiters after commit. */
+async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, rootDb: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string) {
   const [updated] = await tx.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
     nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now,
     errorCode: "native_restart_recovery_blocked", error: reason, updatedAt: now,
@@ -1095,16 +1217,17 @@ async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">,
       )),
     ),
   )).returning();
+  if (updated && run.status === "running") wakeWorkspaceWaitersAfterCommit(rootDb, run.id);
   return updated ?? null;
 }
 
 /** Ends a run whose lapsed controller cannot be verified, like a blocked
  * restart recovery, and records a system-owned hold for the fallback. */
-async function endNamespaceUnverifiedRun(tx: Db, row: {
+async function endNamespaceUnverifiedRun(tx: Db, rootDb: Db, row: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect;
   issueAssigneeAgentId: string | null; issueStatus: string;
 }, now: Date, reason: string, event: ReturnType<typeof historyEntry>, recoveryRequestId: string | null) {
-  const updatedRun = await writeBlockedNativeRestartRun(tx, row.run, now, reason);
+  const updatedRun = await writeBlockedNativeRestartRun(tx, rootDb, row.run, now, reason);
   if (!updatedRun) return null;
   // Signal only the winning write, on this transaction before it commits.
   await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
@@ -1593,7 +1716,7 @@ export async function claimNativeRestartRecoveries(input: {
           : starts.length ? Math.min(...starts) : null;
         unverifiedWaitEndsAt = (waitingSince ?? now.getTime()) + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS;
         if (waitingSince !== null && now.getTime() - waitingSince >= NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) {
-          const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, now, takeover.reason, historyEntry({
+          const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, input.db, row, now, takeover.reason, historyEntry({
             now, restartKind: input.restartKind, controller, generation: row.coordinator.controllerGeneration,
             disposition: "blocked", reason: takeover.reason, requestId: input.recoveryRequestId ?? null,
             providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
@@ -2085,7 +2208,7 @@ export async function claimNativeRestartRecoveries(input: {
           recycledProviderPids: providerProcesses.recycledPids,
           stderrTail: row.run.stderrExcerpt,
         });
-        const updatedRun = await writeBlockedNativeRestartRun(tx, row.run, now, reason);
+        const updatedRun = await writeBlockedNativeRestartRun(tx, input.db, row.run, now, reason);
         // Discard any legacy takeover proof audit recorded earlier in this transaction.
         if (!updatedRun) throw blockedWriteMiss;
         await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
@@ -2184,6 +2307,66 @@ export async function claimNativeRestartRecoveries(input: {
         return { kind: "blocked", runId: row.run.id, reason } as const;
       }
 
+      const predecessorWarmFollowUp =
+        claimKind === "bootstrap_incomplete"
+        && persistedWarmLifecyclePolicy(row.run.runnerProfileJson) !== null
+        && !portablePreparation
+        && !pluginTask
+        && !durableAuthority
+        && stagedAttachment === null
+        && continuedSessionOnly
+        && inheritedCheckpointOnly
+        && !row.run.sessionIdAfter
+        && providerEvents.length === 0
+        && (
+          remoteFollowUpNeverAttached
+          || remoteRunnerNeverReceivedCommands
+          || remoteRunnerNeverLaunched
+          || (unclaimedBootstrap && unclaimedContinuedSessionCandidate)
+        )
+        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+
+      // Defer BEFORE claiming when the settled predecessor's warm owner controller is still alive
+      // during overlap: claiming would bump controllerGeneration and cause recordNativeControllerRecoveryWait
+      // to reject deferral with native_controller_recovery_wait_authority_changed.
+      if (predecessorWarmFollowUp) {
+        const warmOwnerRetryAt = await predecessorWarmOwnerRetryAt(
+          tx,
+          row.run,
+          checkpointRecord.providerSessionId,
+          now,
+        );
+        if (warmOwnerRetryAt) {
+          if (row.coordinator.phase === "retryable_failure") {
+            await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+            await tx
+              .update(nativeRunFinalizations)
+              .set({
+                nextAttemptAt: warmOwnerRetryAt,
+                // Persist restart-only routing so ordinary claimNativeSessionResumptions never
+                // races past this live-predecessor deferral at the deadline.
+                failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(nativeRunFinalizations.runId, row.run.id),
+                  eq(nativeRunFinalizations.companyId, row.run.companyId),
+                  eq(nativeRunFinalizations.attempt, row.coordinator.attempt),
+                  eq(nativeRunFinalizations.phase, row.coordinator.phase),
+                  isNull(nativeRunFinalizations.resultId),
+                ),
+              );
+          }
+          return {
+            kind: "awaiting_evidence",
+            runId: row.run.id,
+            reason: "predecessor_warm_owner_still_alive",
+            retryAt: warmOwnerRetryAt,
+          } as const;
+        }
+      }
+
       const providerAttempt = failedRemoteRetry
         ? nextNativeProviderAttempt(row.coordinator.attempt)
         : row.coordinator.attempt;
@@ -2239,6 +2422,9 @@ export async function claimNativeRestartRecoveries(input: {
                 ? "resuming_session"
                 : "bootstrap_incomplete",
           recoveryRequestId: input.recoveryRequestId ?? null,
+          ...(row.coordinator.failureDetail && "restartOnlyRouting" in row.coordinator.failureDetail
+            ? { failureDetail: sql`${nativeRunFinalizations.failureDetail} - 'restartOnlyRouting'` }
+            : {}),
           recoveryHistory: appendBoundedRecoveryHistory({
             ...event, progressWatermarkSeq, progressAttempt, noProgressRestarts: restartCredit.noProgressRestarts,
             interruptionStartedAt,
@@ -2365,6 +2551,7 @@ export async function claimNativeRestartRecoveries(input: {
         kind: claimKind,
         ...common,
         ...(claimKind === "bootstrap_incomplete" && portablePreparation && pluginTask ? { portablePreparationLeaseId: pluginTask.id } : {}),
+        ...(predecessorWarmFollowUp ? { predecessorWarmFollowUp: true as const } : {}),
       } satisfies NativeRestartRecoveryClaim;
     }).catch((error: unknown) => {
       if (error === blockedWriteMiss) return null;
@@ -2395,8 +2582,13 @@ export async function claimNativeRestartRecoveries(input: {
   return dispositions;
 }
 
-/** Waits this process resolves by itself (its own executor, a locked row). */
-const SELF_RESOLVING_WAITS = ["current_controller_preparing", "recovery_rows_busy"];
+/** Waits that resolve on their own bounded schedule (its own executor, a locked row, or a live
+ * warm predecessor whose wait is bounded by its lease or `finishedAt + idleTimeoutMs + close margin`). */
+const SELF_RESOLVING_WAITS = [
+  "current_controller_preparing",
+  "recovery_rows_busy",
+  "predecessor_warm_owner_still_alive",
+];
 /** Hard cap on any restart-recovery wait whose owner is not renewing a lease. */
 export const NATIVE_RESTART_EVIDENCE_HARD_CAP_MS = 10 * 60_000;
 
@@ -2449,7 +2641,7 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
       if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && decidedAt.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
       const reason = `restart_evidence_timeout:${disposition.reason}`.slice(0, 120);
       const controller = await currentNativeControllerIdentity();
-      const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
+      const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
         generation: row.coordinator.controllerGeneration, disposition: "blocked", reason, requestId: null,
         providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
         hasCheckpoint: false, hasProviderEvidence: false, stderrTail: row.run.stderrExcerpt }), null);

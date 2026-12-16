@@ -350,6 +350,7 @@ import {
 import {
   settleInterruptedNativeBootstrap,
   settleCancelledLegacyPreparation,
+  settleUnstartedCancelledLegacyRun,
 } from "./legacy-execution-recovery.js";
 import { resumePauseInterruptedWork, resumeTurnStoppedRun } from "./issue-tree-resume.js";
 import { resumeAgentPauseTurnStops } from "./agent-pause-resume.js";
@@ -581,7 +582,8 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
 import { environmentService } from "./environments.js";
@@ -845,6 +847,11 @@ export interface HeartbeatServiceOptions {
   runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /**
+   * Test seam at the executor's entry: after the queue committed its claim and
+   * before the executor first reads the run. Unset in production.
+   */
+  beforeRunAttempt?: (runId: string) => Promise<void>;
   /** Test seam immediately before the durable chat-control admission check. */
   beforeChatControlRecoveryCheck?: (input: {
     runId: string;
@@ -2058,11 +2065,30 @@ export function heartbeatService(
     },
   });
 
+  /** Record the never-dispatched proof for a cancelled legacy run nobody can still be preparing. */
+  async function settleUnstartedCancelledRun(run: typeof heartbeatRuns.$inferSelect,
+    owner: { bootId: string } | "lease_expired") {
+    const { settled } = await settleUnstartedCancelledLegacyRun(db, run, owner);
+    const settledIssueId = settled?.issueId ?? settled?.contextSnapshot?.issueId;
+    if (typeof settledIssueId === "string") {
+      await resumePauseInterruptedWork(db, { companyId: settled!.companyId, issueIds: [settledIssueId],
+        actor: { actorType: "system", actorId: "system" }, wakeup: enqueueWakeup,
+      }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
+    }
+  }
+
+  /** The claim's own executor proves nothing started: it never entered preparation. */
+  async function settleCancelledBeforeExecutorStart(run: typeof heartbeatRuns.$inferSelect) {
+    if (activeRunExecutions.has(run.id)) return;
+    await settleUnstartedCancelledRun(run, { bootId: legacyControllerBootId });
+  }
+
   async function executeRunAttempt(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void>; claim?: typeof heartbeatRuns.$inferSelect },
   ) {
+    await options.beforeRunAttempt?.(runId);
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
     if ((await getSchedulingSuppression()).suppressed) {
@@ -2089,7 +2115,15 @@ export function heartbeatService(
     let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
     let run = await getRun(runId);
     if (!run) return;
-    if (run.status !== "queued" && run.status !== "running") return;
+    if (run.status !== "queued" && run.status !== "running") {
+      // A Stop or Pause can land after the queue committed this boot's claim and
+      // before this executor first read the run. No teardown below will run, so
+      // record the same never-dispatched proof that teardown records.
+      // A failed write leaves the run to the lifecycle self-heal.
+      if (run.status === "cancelled") await settleCancelledBeforeExecutorStart(run)
+        .catch(error => logger.warn({ err: error, runId }, "Could not record the stop proof of a run cancelled before its executor started"));
+      return;
+    }
 
     if (run.status === "queued") {
       const claimed = await claimQueuedRun(run);
@@ -3597,7 +3631,7 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: runContextWithRedactionHistory(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -3725,7 +3759,7 @@ export function heartbeatService(
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
+            contextSnapshot: runContextWithRedactionHistory(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))
@@ -3795,6 +3829,8 @@ export function heartbeatService(
           message: "run started",
         }));
 
+        // The run's log redactor takes the tool values stored for the run before the log and its services start.
+        await registerStoredRunProtectedText(db, currentRun.companyId, currentRun.id);
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onSpanEvent, onDeferredSpanEvents } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
@@ -4220,6 +4256,9 @@ export function heartbeatService(
             .where(eq(nativeRunFinalizations.runId, run.id))
             .limit(1)
             .then((rows) => rows[0] ?? null);
+          // Masked again with the run's CURRENT registered values; a failed read drops the detail.
+          const failureDetail = coordinator?.failureDetail
+            ? await createRunSecretRedactionRegistry(db).redactForRun(run.companyId, run.id, coordinator.failureDetail).catch(() => null) : null;
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
@@ -4240,11 +4279,11 @@ export function heartbeatService(
               // event as well: a same-run retry reopens the log stream, so the
               // first attempt's stderr must not be the only explanation for
               // why a live warm runner was replaced.
-              failureDetail: coordinator?.failureDetail ?? null,
+              failureDetail,
             },
           }).catch(() => undefined);
           const failedAttachment = describeFailedAttachment(
-            (coordinator?.failureDetail as { message?: unknown } | null)?.message,
+            (failureDetail as { message?: unknown } | null)?.message,
           );
           if (failedAttachment) {
             await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: failedAttachment,
@@ -4280,7 +4319,9 @@ export function heartbeatService(
             eventType: "lifecycle",
             stream: "system",
             level: err.terminalFailure ? "error" : "warn",
-            message: err.terminalFailure
+            message: err.reasonCode === "run_secret_protection_failed"
+              ? "native result withheld: the run's registered secrets could not be read"
+              : err.terminalFailure
               ? err.reasonCode === "workspace_sync_out_failed"
                   ? "native result is durable; automatic workspace copy-back retries stopped and saved work is retained for export repair"
                   : "native result is durable, but the sandbox containing unexported workspace changes is unrecoverable"
@@ -4955,6 +4996,16 @@ export function heartbeatService(
           agentId: run.agentId, status: run.status, providerResourceDisposition: "destroy",
           ...(options.trigger ? { trigger: options.trigger } : {}) });
       }
+      // A run cancelled after its claim whose executor never unwound it (that
+      // executor returned early, or its boot is gone) is settled here once its
+      // claim's lease has expired and its owner is this boot or proven gone;
+      // nothing else would ever record its proof. A failed write leaves the run
+      // for the next pass, and the stop check below still holds it.
+      if (run.status === "cancelled" && run.runtimeMode === "legacy" && run.executionStage === "preparing"
+          && !activeRunExecutions.has(run.id)) {
+        await settleUnstartedCancelledRun(run, "lease_expired").catch(error => logger.warn({ err: error, runId: run.id },
+          "Could not record the stop proof of a cancelled run whose executor never unwound it"));
+      }
     }
     return blocker ?? agentExecutionStopBlocker(db, agentIds, options);
   }
@@ -5348,7 +5399,7 @@ export function heartbeatService(
      * cancelActiveForAgentInternal(agentId, reason, errorCode) with an explicit errorCode.
      */
     cancelActiveForAgent: (agentId: string, reason?: string) =>
-      cancelActiveForAgentInternal(agentId, reason, "agent_paused"),
+      runControl.stopActiveRunsForAgentPause(agentId, reason, "agent_paused"),
 
     cancelInvocationsForAgents: (agentIds: string[], reason: string) =>
       cancelInvocationsForAgentsInternal(agentIds, reason),

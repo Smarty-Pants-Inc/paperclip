@@ -101,6 +101,7 @@ import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { holdRunProtectedText, registerStoredRunProtectedText } from "../run-protected-text.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
@@ -115,6 +116,7 @@ import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { providerPackPathForEnvironment } from "../native-runtime/provider-pack-path.js";
+import { runOutputWithheld, WITHHELD_RUN_OUTPUT } from "./run-output.js";
 
 const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
 
@@ -266,7 +268,7 @@ export class NativeWorkspaceFinalizeScheduledError extends Error {
     readonly original: unknown,
     readonly terminalFailure: boolean,
     readonly reasonCode:
-      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable",
+      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable" | "run_secret_protection_failed",
   ) {
     super("Native workspace finalization recovery has been scheduled.");
     this.name = "NativeWorkspaceFinalizeScheduledError";
@@ -610,7 +612,25 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const releaseLiveNativeFinalization = nativeRuntimeResolution.kind === "native"
     ? reserveLiveNativeFinalization(db, { companyId: run.companyId, runId: run.id, issueId: issueRef?.id })
     : undefined;
+  // A tool can hand the agent a secret mid-run (for example a 1Password read);
+  // the gateway registers it for this run. Read the run's values again before
+  // its result, excerpts and errors are written.
+  // Without them the output is withheld, never written raw.
+  const addRunToolSecrets = async () => {
+    try {
+      identityRedactor.addSecretValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
+    } catch {
+      runOutputWithheld.add(identityRedactor);
+      throw new Error(WITHHELD_RUN_OUTPUT);
+    }
+  };
+  // This process executes the run until the finally below: only then does it keep the run's protected text.
+  const closeRunProtectedText = holdRunProtectedText(run.id);
   try {
+    // Values a tool returned to this run before now (during preparation, in another process, or in an earlier attempt),
+    // in the forms a live registration gives: the run's log redactor takes them now, and every later redactor of the
+    // run at attach, before anything is written or restored.
+    await registerStoredRunProtectedText(db, run.companyId, run.id);
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
         throw new Error("native_runtime_selection_not_persisted");
@@ -1046,6 +1066,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
     }
+    await addRunToolSecrets();
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)
         && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox") {
@@ -1170,7 +1191,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     } else {
       await completeWorkspace();
     }
-  } catch (adapterErr) {
+  } catch (thrown) {
+    // Control-only signals hand the run to another owner and publish nothing; keep them as they are.
+    // Any other error's text can hold the run's output: without the masks keep only the fixed one.
+    const controlOnly = [NativeCancellationPendingRecoveryError, NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError,
+      NativeControllerDetachedForRestartError, NativeControllerRecoveryWaitingError, NativeRunnerOwnershipUnverifiedError,
+      NativeStartupCleanupPendingError].some(type => thrown instanceof type);
+    const withheld = controlOnly ? null : await addRunToolSecrets().then(() => null, (error: unknown) => error);
+    const adapterErr = withheld ?? thrown;
     if (adapterErr instanceof NativeCancellationPendingRecoveryError) {
       // Durable cancellation is settled by the outer recovery handler;
       // it does not imply a failed workspace or a persisted run result.
@@ -1322,7 +1350,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     }
     // Settle only when the workspace finalization record itself succeeded. A
     // failed branch or plugin workspace check keeps the failure path.
-    if (adapterFinalizeOutcome !== "succeeded") { settleAcceptedResult = false; acceptedResult = null; }
+    if (adapterFinalizeOutcome !== "succeeded" || runOutputWithheld.has(identityRedactor)) { settleAcceptedResult = false; acceptedResult = null; }
     if (nativeRuntimeResolution.kind === "native") {
       const proposedResult = await db
         .select({ resultId: nativeRunFinalizations.resultId })
@@ -1330,6 +1358,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         .where(eq(nativeRunFinalizations.runId, run.id))
         .limit(1)
         .then((rows) => rows[0]?.resultId ?? null);
+      if (proposedResult && runOutputWithheld.has(identityRedactor)) {
+        // The run's secrets could not be read: fail its result for good, so recovery never publishes it.
+        const failure = await recordNativeFinalizationFailure({ db, runId: run.id,
+          error: new Error("native_run_secret_protection_failed"), projectRunStatus: true, permanent: true });
+        input.effects.onNativeWorkspaceFinalizeScheduled();
+        throw new NativeWorkspaceFinalizeScheduledError(adapterErr, failure.phase === "terminal_failure", "run_secret_protection_failed");
+      }
       if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || pluginWorkspacePlacementFailed ||
           (pluginWorkspaceFinalizationPlan?.kind === "finalize" && pluginWorkspaceFinalizationPlan.taskLease))) {
         const workspaceFailureMessage =
@@ -1400,6 +1435,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     }
     throw adapterErr;
   } finally {
+    closeRunProtectedText();
     // Never throws, so a failed cleanup below cannot keep the workers waiting.
     await releaseLiveNativeFinalization?.();
     try {

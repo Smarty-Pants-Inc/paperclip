@@ -150,7 +150,7 @@ export function ComposerRunSettingsPicker({
   );
   const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
   const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
-  const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
+  const { data: fetchedData, isPending: modelsPending, isError: modelsError, refetch: refreshModels } = useQuery({
     queryKey: agent && modelSupported
       ? [...queryKeys.agents.adapterModels(companyId, agent.adapterType, agent.defaultEnvironmentId ?? null, provider), poolId ?? null, nativeCatalog ?? null, acpxAgent ?? null]
       : ["agents", "composer-models", "none"],
@@ -158,16 +158,31 @@ export function ComposerRunSettingsPicker({
       environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
     }),
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
-    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && !connectionModels && (!nativeCatalog || requestNativeModels)),
+    // Pi still reads the server list for each model's pack levels when its connection names the models.
+    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!connectionModels || provider === "pi_rpc") && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
     if (requestNativeModels) void refreshModels();
   }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
+  const fetchedModels = fetchedData ?? [];
+  // Pi levels are unknown until discovery answers once; a failed discovery retries when the picker opens.
+  const piLevelsFailed = provider === "pi_rpc" && !modelOptionsOverride && modelsError && fetchedData === undefined;
+  useEffect(() => {
+    if (open && piLevelsFailed) void refreshModels();
+  }, [open, piLevelsFailed, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? connectionModels?.models ?? fetchedModels;
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
+  // undefined: not known yet (discovery pending or failed); null: the server lists no pinned catalog.
+  const piLevels = useMemo(() => {
+    const source = modelOptionsOverride ?? fetchedData;
+    if (provider !== "pi_rpc" || !source) return provider === "pi_rpc" ? undefined : null;
+    // An empty list is known (the model offers no level both protocols accept), not unknown.
+    const listed = source.filter(item => Array.isArray(item.levels));
+    return listed.length ? new Map(listed.map(item => [item.id, item.levels!])) : null;
+  }, [provider, modelOptionsOverride, fetchedData]);
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType, agent?.adapterConfig)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
@@ -181,16 +196,20 @@ export function ComposerRunSettingsPicker({
   const knownEffortModels = effortValidatedForModel
     ? [...catalogIds, model]
     : catalogIds;
-  const choices = composerEfforts(agent, model, knownEffortModels);
+  const choices = composerEfforts(agent, model, knownEffortModels, piLevels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const piLevel = agent?.adapterType === "pi_local" || provider === "pi_rpc";
   const defaultEffort = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType, agent?.adapterConfig, true).effort ?? (provider === "pi_rpc" ? "medium" : null);
   const effectiveEffort = piLevel ? selected.effort ?? defaultEffort : effort;
-  const effectiveEffortLabel = effectiveEffort ? EFFORT_LABELS[effectiveEffort] ?? effectiveEffort : "Default";
-  const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : piLevel ? `Default (${effectiveEffortLabel})` : "Default";
+  const levelName = (value: string) => EFFORT_LABELS[value] ?? value;
+  // A saved or inherited Pi level the model does not offer stays visible as such until the person replaces it.
+  const unsupportedEffort = provider === "pi_rpc" && choices.length && effectiveEffort && !choices.includes(effectiveEffort) ? effectiveEffort : null;
+  const unsupportedLabel = unsupportedEffort ? `${levelName(unsupportedEffort)}, not offered` : null;
+  const effectiveEffortLabel = unsupportedLabel ?? (effectiveEffort ? levelName(effectiveEffort) : "Default");
+  const effortLabel = unsupportedLabel ?? (effort ? levelName(effort) : piLevel ? `Default (${effectiveEffortLabel})` : "Default");
   const nextEffort = effort ?? defaultEffort;
-  const nextEffortLabel = nextEffort ? EFFORT_LABELS[nextEffort] ?? nextEffort : "Default";
+  const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
   const shortModelName = (modelName || "Default").split("/").pop() || "Default";
@@ -277,9 +296,12 @@ export function ComposerRunSettingsPicker({
   };
   const chooseModel = (value: string | null) => {
     const effortModel = value ?? configuredModel;
-    const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
+    const nextChoices = composerEfforts(agent, effortModel, knownEffortModels, piLevels);
     const preferred = selected.effort ?? (piLevel ? null : preferredEffort);
-    const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
+    // A Pi chat's level changes only by an explicit level pick or reset, never as a side effect of a model pick:
+    // a level the new model does not offer stays, is shown as not offered, and Send refuses it.
+    const keepLevel = provider === "pi_rpc" && preferred;
+    const next = { model: value, effort: preferred && (keepLevel || nextChoices.includes(preferred)) ? preferred : null, fast: false };
     if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
       const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
       pendingEffort.current = { scope: preferenceScope, settings: next };
@@ -356,9 +378,11 @@ export function ComposerRunSettingsPicker({
           <div className="composer-run-effort-marks" aria-hidden="true">
             {[null, ...choices].map((choice, index) => <span key={choice ?? "default"} data-selected={index <= effortIndex} />)}
           </div>
-          <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effort ? EFFORT_LABELS[effort] ?? effort : "Default"} aria-describedby="composer-run-effort-notes"
+          <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effort ? EFFORT_LABELS[effort] ?? effort : unsupportedLabel ?? "Default"} aria-describedby="composer-run-effort-notes"
             onChange={(event) => {
               const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
+              // The Default position never silently drops a saved level the model does not offer; Reset does.
+              if (nextEffort === null && unsupportedEffort && selected.effort === unsupportedEffort) return;
               rememberComposerEffort(companyId, nextEffort);
               saveSelection({ ...selected, effort: nextEffort }, model);
             }}
@@ -366,10 +390,14 @@ export function ComposerRunSettingsPicker({
         </div>
         <div data-testid="composer-run-effort-ends" className="flex justify-between text-xs text-muted-foreground"><span>Default</span><span>{EFFORT_LABELS[choices[choices.length - 1]!] ?? choices[choices.length - 1]}</span></div>
         <div id="composer-run-effort-notes" role="status" className="mt-3 text-xs text-muted-foreground">
-          <p><strong className="font-semibold text-foreground">{nextEffortLabel}</strong> applies to your next message.</p>
+          {unsupportedEffort ? <p data-testid="composer-run-effort-unsupported" className="text-destructive">This model does not offer {levelName(unsupportedEffort)}. Choose a level{changed ? " or reset to the agent default" : ""} before you send.</p>
+            : <p><strong className="font-semibold text-foreground">{nextEffortLabel}</strong> applies to your next message.</p>}
           <p>Earlier messages are unchanged.</p>
           {replyRunning ? <p>The current reply is unchanged.</p> : null}
         </div>
+      </div> : provider === "pi_rpc" ? <div role="status" data-testid="composer-run-effort-unknown" className="mt-3 flex items-center gap-2 px-1 text-xs text-muted-foreground">
+        <span className="min-w-0 flex-1">{piLevelsFailed ? "Couldn't load this model's reasoning levels." : piLevels === undefined ? "Loading reasoning levels…" : "This model is not in this chat's model catalog."}</span>
+        {piLevelsFailed ? <button type="button" onClick={() => void refreshModels()} className="rounded-md px-2 py-1 text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Retry</button> : null}
       </div> : null}
     </> : agent ? <div className="mt-3 rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="model-unavailable">{unavailableModelReason(agent)}</div> : null}
     {reasoning.supported ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">

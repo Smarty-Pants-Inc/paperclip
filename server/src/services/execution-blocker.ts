@@ -17,6 +17,7 @@ import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredic
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
+import { heldRecoveryStopAt } from "./held-recovery-stop-at.js";
 import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -547,6 +548,52 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
   return retryable;
 }
 
+/** An instruction to use Retry inside a clause: "press Retry", "then retry the task", "Retry to ...". */
+const RETRY_INSTRUCTION = /\b(?:press|use|click|choose|select|then)\s+retry\b|\bretry\s+to\b/i;
+const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/**
+ * Retry advice belongs only beside an offered Retry. Without one, each clause that advises Retry is removed, and the
+ * facts around it stay: what already happened ("Retry restored ..."), each outcome after a semicolon, and any other
+ * route ("Retry, or your next message, tries ..." keeps "Your next message tries ..."). A sentence with no Retry in it is
+ * kept word for word.
+ */
+function withoutRetryAdvice(text: string): string {
+  if (!/retry/i.test(text)) return text;
+  const source = text.split(EXECUTION_BLOCKER_PERSON_RETRY_ACTION).join(" ").replace(/\s+/g, " ").trim();
+  return source.split(/(?<=[.!?…])\s+/u).flatMap((sentence) => {
+    if (!/\bretry\b/i.test(sentence)) return [sentence];
+    return sentence.split(/(?<=;)\s*/u).map((part) => {
+      const clause = part.trim().replace(/;$/u, ".");
+      // What a Retry already did, or a fact about Retry itself, stays; so does a header such as "Retry-After".
+      if (/^retry(?:-|\s+\w+ed\b|\s+(?:is|was|isn't|wasn't)\b)/i.test(clause)) return clause;
+      const alternative = /^retry,?\s+or\s+(.+?)(?:,\s+(.+))?$/i.exec(clause);
+      if (alternative) return capitalized(alternative[2] ? `${alternative[1]} ${alternative[2]}` : alternative[1]);
+      if (/^retry\b/i.test(clause)) return "";
+      const instruction = RETRY_INSTRUCTION.exec(clause);
+      if (!instruction) return capitalized(clause);
+      const fact = clause.slice(0, instruction.index).replace(/(?:,?\s*\b(?:or|and|alternatively|then))?[,;\s]*$/iu, "").trim();
+      // A lone word left before the instruction ("You") is not a fact.
+      return /\s/u.test(fact) ? capitalized(/[.!?…]$/u.test(fact) ? fact : `${fact}.`) : "";
+    }).filter(Boolean);
+  }).join(" ");
+}
+
+const OVERDUE_RECOVERY_MESSAGE = "Still recovering saved work; this is taking longer than expected.";
+
+/** A stop time still ahead is shown; one already past is never shown as a promise: the recovery is named as overdue. */
+function recoveryStop(stopAt: number | null): { waitUntil: string } | { message: string; overdue: true } | Record<string, never> {
+  if (stopAt === null || !Number.isFinite(stopAt) || Math.abs(stopAt) > 8.64e15) return {};
+  return stopAt > Date.now() ? { waitUntil: new Date(stopAt).toISOString() } : { message: OVERDUE_RECOVERY_MESSAGE, overdue: true };
+}
+
+/** The saved-work recovery generation a retry window belongs to: a person's later request starts another. */
+function recoveryGeneration(evidence: Record<string, unknown>): { generationId: string } | Record<string, never> {
+  const recovery = evidence.systemRecovery;
+  const generationId = recovery && typeof recovery === "object" ? (recovery as Record<string, unknown>).generationId : undefined;
+  return typeof generationId === "string" && generationId ? { generationId } : {};
+}
+
 function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
@@ -568,12 +615,16 @@ function projectExecutionBlocker(input: {
       ? "Execution was cancelled; its source was not recorded."
       : run?.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run?.error);
   const retryOffered = canRetry && (!chatBinding || recoveredFailure) && heldRetryOffersRetry(heldRefusal);
-  const workspaceRecovery = workspaceRecoveryState?.status === "recovered"
+  const recoveryState = workspaceRecoveryState?.status === "recovered"
     ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
-    : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered };
+    : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
+      ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
+        ? { ...recoveryStop(heldRecoveryStopAt(action.evidence)), ...recoveryGeneration(action.evidence) } : {}) };
+  const workspaceRecovery = recoveryState && !recoveryState.canRetry && !retryOffered
+    ? { ...recoveryState, message: withoutRetryAdvice(recoveryState.message) } : recoveryState;
   let nextAction = action.status === "active" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
     ? EXECUTION_FINALIZATION_DEADLINE_MESSAGE : action.nextAction;
-  if (canRetry && heldRetryOffersRetry(heldRefusal) && !eligibleContinuation) nextAction += ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
+  if (retryOffered && !eligibleContinuation) nextAction += ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
   if (chatBinding && !restoreHold) {
     if (chatBinding.state === "endpoint_removed" || !chatBinding.endpointStatus || chatBinding.endpointStatus === "archived") {
       nextAction = "This chat connection was removed. Inspect the stopped run and create a new task to continue the work.";
@@ -594,11 +645,12 @@ function projectExecutionBlocker(input: {
   if (run?.resultJson?.externalWorkspaceInspection && !restoreHold) {
     nextAction = "Verify the Grok connection, then send a new message to continue. The stopped work will not be replayed.";
   }
+  const shownAction = workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
   return {
     recoveryActionId: action.id, runId, agentId: run?.agentId ?? null, cause: action.cause,
-    nextAction: workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction),
+    nextAction: retryOffered ? shownAction : withoutRetryAdvice(shownAction),
     ...(workspaceRecovery ? { workspaceRecovery } : {}),
-    runStatus: run?.status ?? null, runError: runError?.slice(0, 1024) ?? null,
+    runStatus: run?.status ?? null, runError: (runError && !retryOffered ? withoutRetryAdvice(runError) : runError)?.slice(0, 1024) ?? null,
     canContinue: eligibleContinuation && !chatBinding, canRetry: retryOffered,
     ...(restoreHold ? { workspaceRepairRequired, canRecordWorkspaceRepair: workspaceRepairRequired && hasRequiredWorkspaceRecovery(action.evidence) } : {}),
     savedMessageCount,
