@@ -1,0 +1,159 @@
+// Ours (fork-only): what Pi did not hear when its turn was lost (a steer it acknowledged but never took in
+// before a runner restore) is handed back at the run's end, and a reply does not settle a chat message Pi only
+// acknowledged. Real PostgreSQL; one suite so no new embedded-Postgres file stays under the test budget.
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, chatMessageLinks, companies, createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolConnections,
+} from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { conversationOwedInputs } from "../services/conversation-owed-input.js";
+import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
+import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { filterZombieCoalesceTarget } from "../services/heartbeat.js";
+import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
+import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!support.supported)("a Pi run's steers Pi did not hear", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("pi-steer-recovery-");
+    db = createDb(database.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+
+  const release = () => createWakeQueue(db, {
+    resolveResponsibleUserId: async () => "person", getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+    resolveSessionBeforeForWakeup: async () => null,
+    wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
+    recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+  }).releaseIssueExecution;
+  const heard = (f: { companyId: string; agentId: string; runId: string; steerId: string }) => db.insert(heartbeatRunEvents).values({
+    companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1, eventType: "item.started", stream: "system", level: "info",
+    sourceEventId: f.runId, createdAt: new Date(Date.now() - 1_000),
+    payload: { prpEvent: { eventType: "item.started", turnId: "turn-1", itemId: `turn-1:input:${f.steerId}`, sourceEventId: f.runId,
+      payload: { kind: "userMessage", content: [] } } } } as never);
+
+  /** A Pi run whose turn was lost on a runner restore; the server recorded B as unheard when the continuation began. */
+  async function lostTurn(status: "succeeded" | "failed", unheard = true) {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Lost turn", issuePrefix: `L${companyId.slice(0, 7)}`, defaultResponsibleUserId: userId });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Pi", adapterType: "paperclip_runner", status: "idle",
+      adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } });
+    const [issue] = await db.insert(issues).values({ companyId, title: "Task", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId }).returning();
+    const [steer] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorUserId: userId, authorType: "user",
+      body: "Also update the changelog", createdAt: new Date(Date.now() - 20_000), updatedAt: new Date(Date.now() - 20_000) }).returning();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issue!.id, issueId: issue!.id, runtimeMode: "native", scopeKind: "issue",
+      status, responsibleUserId: userId, startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(),
+      ...(status === "failed" ? { errorCode: "adapter_failed" } : {}),
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } }, contextSnapshot: { issueId: issue!.id },
+      resultJson: { queuedSteeringAcknowledgements: { [steer!.id]: { status: "acknowledged", queueId: randomUUID(), turnId: "turn-1",
+        acknowledgedAt: new Date(Date.now() - 15_000).toISOString(), afterEventSeq: 3 } }, ...(unheard ? { unheardSteersAtLoss: [steer!.id] } : {}) } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
+    return { companyId, agentId, issueId: issue!.id, runId, userId, steerId: steer!.id };
+  }
+  const wakes = (f: { companyId: string }) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+  const others = async (f: { companyId: string; runId: string }) =>
+    (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).filter(run => run.id !== f.runId);
+  const handBack = (f: { companyId: string; runId: string }) => requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
+
+  it("hands an unheard steer back as an ordinary wake when the continuation succeeded, and the release starts the run that delivers it", async () => {
+    const f = await lostTurn("succeeded");
+    await handBack(f);
+    const [wake] = await wakes(f);
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", idempotencyKey: `continuous-unanswered:${f.runId}` });
+    expect(wake!.payload).not.toHaveProperty("preDispatchInputOnly");
+    await release()({ companyId: f.companyId, runId: f.runId, now: new Date(), suppressImmediateRecovery: true });
+    expect((await others(f)).map(run => run.contextSnapshot)).toEqual([expect.objectContaining({ wakeCommentIds: [f.steerId] })]);
+  });
+
+  it("hands it back as the passive receipt the retry's first turn claims when the run failed", async () => {
+    const f = await lostTurn("failed");
+    await handBack(f);
+    const [wake] = await wakes(f);
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", idempotencyKey: `continuous-unanswered:${f.runId}` });
+    expect(wake!.payload).toMatchObject({ preDispatchInputOnly: true });
+    await handBack(f);
+    expect(await wakes(f)).toHaveLength(1);
+  });
+
+  it.each([
+    ["Pi heard it", async (f: Awaited<ReturnType<typeof lostTurn>>) => { await heard(f); }],
+    ["the person took it back with Stop", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
+      await db.update(heartbeatRuns).set({ resultJson: { unheardSteersAtLoss: [f.steerId], personStop: { returned: [f.steerId] } } }).where(eq(heartbeatRuns.id, f.runId)); }],
+    ["another person wrote it", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
+      await db.update(issueComments).set({ authorUserId: "someone-else" }).where(eq(issueComments.id, f.steerId)); }],
+    ["it came through a chat channel, whose inbound path owns its authority", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
+      const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "GitHub", type: "mcp_http" }).returning();
+      const [connection] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id,
+        uid: randomUUID(), name: "GitHub", transport: "rest_api" }).returning();
+      const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId: connection!.id, provider: "github",
+        publicId: randomUUID(), assignedAgentId: f.agentId, status: "active" }).returning();
+      const [conversation] = await db.insert(chatConversations).values({ companyId: f.companyId, endpointId: endpoint!.id, issueId: f.issueId,
+        externalConversationId: "org/repo", externalThreadId: "github:org/repo:1", externalLabel: "PR #1", state: "active" }).returning();
+      await db.insert(chatMessageLinks).values({ companyId: f.companyId, endpointId: endpoint!.id, conversationId: conversation!.id,
+        commentId: f.steerId, providerMessageId: "m1", direction: "inbound" }); }],
+  ])("hands nothing back when %s", async (_why, arrange) => {
+    const f = await lostTurn("succeeded");
+    await arrange(f);
+    await handBack(f);
+    expect(await wakes(f)).toEqual([]);
+  });
+
+  it("hands nothing back for a run that recorded no unheard steer (stock behaviour)", async () => {
+    const f = await lostTurn("succeeded", false);
+    await handBack(f);
+    expect(await wakes(f)).toEqual([]);
+  });
+
+  async function steeredAndAnswered(provider: "pi_rpc" | "codex") {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Owed input", issuePrefix: `P${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat", adapterType: "paperclip_runner", status: "idle" });
+    const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
+      conversationAgentId: agentId, conversationUserId: "person", conversationState: "active", conversationSessionGeneration: 1 }).returning();
+    const [first, steered] = await db.insert(issueComments).values([
+      { companyId, issueId: issue!.id, authorUserId: "person", authorType: "user", body: "First message",
+        createdAt: new Date("2026-08-22T15:00:00Z") },
+      { companyId, issueId: issue!.id, authorUserId: "person", authorType: "user", body: "Also do this",
+        createdAt: new Date("2026-08-22T15:02:00Z") },
+    ]).returning();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issue!.id, runtimeMode: "native",
+      scopeKind: "issue", status: "succeeded", startedAt: new Date("2026-08-22T15:01:00Z"), finishedAt: new Date("2026-08-22T15:05:00Z"),
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: provider } } },
+      contextSnapshot: { issueId: issue!.id, conversationSessionGeneration: 1, wakeCommentId: first!.id, wakeCommentIds: [first!.id] },
+      resultJson: { queuedSteeringAcknowledgements: { [steered!.id]: { status: "acknowledged", queueId: randomUUID(), turnId: "turn-1",
+        acknowledgedAt: "2026-08-22T15:02:30.000Z", afterEventSeq: 3 } } } });
+    await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorAgentId: agentId, authorType: "agent",
+      createdByRunId: runId, body: "Here is the answer", createdAt: new Date("2026-08-22T15:04:00Z") });
+    return { companyId, agentId, runId, issueId: issue!.id, steeredId: steered!.id };
+  }
+  const owed = async (f: { companyId: string; issueId: string }) =>
+    (await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId;
+
+  it("keeps the message owed after a reply when Pi never entered it", async () => {
+    const f = await steeredAndAnswered("pi_rpc");
+    expect(await owed(f)).toBe(f.steeredId);
+  });
+
+  it("settles it once the run has Pi's userMessage entry for it", async () => {
+    const f = await steeredAndAnswered("pi_rpc");
+    const sourceEventId = randomUUID();
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1,
+      eventType: "item.started", stream: "system", level: "info", sourceEventId,
+      payload: { prpEvent: { eventType: "item.started", turnId: "turn-1", itemId: `turn-1:input:${f.steeredId}`, sourceEventId,
+        payload: { kind: "userMessage", content: [] } } } } as any);
+    expect(await owed(f)).toBeUndefined();
+  });
+
+  it("is unchanged for another provider: its acknowledged steer is settled by the reply", async () => {
+    const f = await steeredAndAnswered("codex");
+    expect(await owed(f)).toBeUndefined();
+  });
+
+});
