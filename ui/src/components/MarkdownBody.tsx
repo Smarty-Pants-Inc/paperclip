@@ -20,7 +20,7 @@ import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
 import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
-import { Link, useCaseHref } from "@/lib/router";
+import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
@@ -31,16 +31,6 @@ import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
-import { remarkLinkCaseReferences } from "../lib/case-reference";
-
-const CASE_HREF_RE = /^\/cases\/([A-Z][A-Z0-9]*-C\d+)$/i;
-
-/** Recover the case identifier from a `/cases/PAP-C7` href produced by the plugin. */
-function caseIdentifierFromHref(href: string | undefined): string | null {
-  if (!href) return null;
-  const match = decodeURIComponent(href.trim()).match(CASE_HREF_RE);
-  return match ? match[1]!.toUpperCase() : null;
-}
 import {
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
@@ -125,11 +115,6 @@ interface MarkdownBodyProps {
    */
   invisibleConstructs?: boolean;
   linkIssueReferences?: boolean;
-  /**
-   * Linkify bare case identifiers (`PAP-C7`) to the case detail page. Off by
-   * default; enabled on surfaces behind the experimental Cases flag (PAP-12969).
-   */
-  linkCaseReferences?: boolean;
   /** Opt into Obsidian-style [[target]] / [[target|label]] wikilinks. */
   enableWikiLinks?: boolean;
   /** Base href used for wikilinks when no resolver is supplied. */
@@ -260,28 +245,6 @@ function MarkdownIssueLink({
         ) : null}
         {leadingText?.[1]}
       </span>{leadingText ? leadingText[2] : label[0]}{label.slice(1)}
-    </Link>
-  );
-}
-
-function MarkdownCaseLink({
-  identifier,
-  children,
-}: {
-  identifier: string;
-  children: ReactNode;
-}) {
-  // Cases resolve via the get-by-identifier route; navigate there on click.
-  // Kept boxless/underlined to match the issue mention treatment.
-  const caseHref = useCaseHref();
-  return (
-    <Link
-      to={caseHref(identifier)}
-      data-mention-kind="case"
-      className={cn("paperclip-markdown-case-ref", "font-normal underline")}
-      aria-label={`Case ${identifier}`}
-    >
-      {children}
     </Link>
   );
 }
@@ -802,7 +765,6 @@ function MarkdownBodyImpl({
   softBreaks = true,
   invisibleConstructs = true,
   linkIssueReferences = true,
-  linkCaseReferences = false,
   enableWikiLinks = false,
   wikiLinkRoot,
   resolveWikiLinkHref,
@@ -868,9 +830,6 @@ function MarkdownBodyImpl({
     if (linkIssueReferences) {
       plugins.push([remarkLinkIssueReferences, { knownPrefixes }]);
     }
-    if (linkCaseReferences) {
-      plugins.push([remarkLinkCaseReferences, { knownPrefixes }]);
-    }
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
@@ -878,7 +837,7 @@ function MarkdownBodyImpl({
       plugins.push(remarkNoInvisibleConstructs);
     }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks, invisibleConstructs]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks, invisibleConstructs]);
   const components = useMemo<Components>(() => {
     const map: Components = {
     p: ({ node: _node, style: paragraphStyle, children: paragraphChildren, ...paragraphProps }) => (
@@ -978,11 +937,6 @@ function MarkdownBodyImpl({
         );
       }
 
-      const caseIdentifier = linkCaseReferences ? caseIdentifierFromHref(href) : null;
-      if (caseIdentifier) {
-        return <MarkdownCaseLink identifier={caseIdentifier}>{linkChildren}</MarkdownCaseLink>;
-      }
-
       const parsed = href ? parseMentionChipHref(href) : null;
       if (parsed) {
         if (parsed.kind === "agent") {
@@ -1080,7 +1034,7 @@ function MarkdownBodyImpl({
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
+  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
 
   // A person's message that draws nothing visible shows its source text.
   // `blankSource` is the text whose rendering was measured as drawing nothing.

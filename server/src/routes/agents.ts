@@ -8053,7 +8053,7 @@ export function agentRoutes(
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
           sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
-      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const publications: ActivityPublication[] = [], left = sql`(${pendingOf} - ${claimId}::text)`;
+      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
@@ -8069,7 +8069,6 @@ export function agentRoutes(
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
-        publications.forEach(publishActivity);
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
           .catch(error => logger.warn({ error, runId }, "person Stop could not decide review-path recovery again")); };
       // Seam 0247: his messages still QUEUED behind this run (never delivered) go back to him with the Stop, beside 0237's.

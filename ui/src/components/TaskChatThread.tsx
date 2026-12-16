@@ -211,7 +211,6 @@ import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { localAutoSteerChoices } from "@/lib/local-comment-send";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
-import { CaseHandoffNotesProvider } from "@/components/task-chat/case-handoff-notes";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -6618,8 +6617,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatAnswerPlacementProvider>
   );
   const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>
-    <TaskRetryRevealContext.Provider value={historyRevealed}>
-      <CaseHandoffNotesProvider issueId={issueId}>{thread}</CaseHandoffNotesProvider>
-    </TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
+    <TaskRetryRevealContext.Provider value={historyRevealed}>{thread}</TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
   return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{scoped}</ToolDisplayContext.Provider> : scoped;
 }
