@@ -475,11 +475,12 @@ function RunnerTurnContent({
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
-  // A failed run read in compact form has no loaded work (its progress prose may remain): its work
-  // opens from the same disclosure as an answered run's.
+  // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
+  // work from the same disclosure as an answered run's.
   // Once the person opens it, the read work stays under this fold (the read settled: no message), so
   // that one click shows the work and the fold closes again, as an answered run's does.
-  const failedWorkDisclosure = terminal && failed && !personStopped && !carriesTaskCards && Boolean(workHistory?.label) &&
+  const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
+    !carriesTaskCards && Boolean(workHistory?.label) &&
     (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
   const workDisclosure = completedDisclosure || failedWorkDisclosure;
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
@@ -535,9 +536,17 @@ function RunnerTurnContent({
   // The compact disclosure can fetch omitted work, but that work must render
   // back through its authored slots, not as one block above the reply.
   if (compactWorkDisclosure && !historyDisclosurePhaseId) {
-    parts.push({ key: "inspect-work-history", content: <TaskChatRunnerTimeline
-      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
-      expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+    // Compactions split the folded work: each span opens the full history, and each divider is drawn
+    // where it happened, as in the full read.
+    const spans = workHistory?.spans?.length ? workHistory.spans : [{ label: workHistory?.label, divider: undefined }];
+    for (const [index, span] of spans.entries()) {
+      if (span.label) parts.push({ key: index ? `inspect-work-history:${index}` : "inspect-work-history", content: <TaskChatRunnerTimeline
+        key={`${turnId}:${index}`} turnId={index ? `${turnId}:span:${index}` : turnId} rows={[]} completed
+        history={workHistory && { ...workHistory, label: span.label }} renderChild={() => null}
+        expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+      if (span.divider) parts.push({ key: span.divider.id, authoredAtMs: taskChatAuthoredAt(span.divider), timeline: true,
+        content: renderRow(span.divider) });
+    }
   }
   // A failed run read in compact form keeps only its prose: all of it, in authored order, sits once
   // under the one disclosure that can read the run's full history.

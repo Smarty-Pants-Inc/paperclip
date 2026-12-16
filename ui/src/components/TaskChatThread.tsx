@@ -109,6 +109,7 @@ import {
   prependIssueBrief,
   providerActivityKey,
   settledCompactionMarkers,
+  compactionMarkerFromWorkMark,
   settledRunChildren,
   splitTranscriptAtAnchors,
   steeringDeliveryPoints,
@@ -3636,7 +3637,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A finished run that did work keeps that work openable after a reload, even when it failed
       // or has no answer: the compact read leaves its tool activity out.
       const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
-      const inspectableHistory = sourceIsPaperclipRunner && !sourceYielded &&
+      // A run that yielded to a card (it asked the person) without writing to the person still did its
+      // work; that work stays openable. A yielded run that wrote anything (an answer, or a sentence
+      // between its steps) keeps its own drawing: its words are never folded away.
+      const answerlessYield = sourceYielded && source.status === "succeeded" &&
+        !sourceYieldedResponse && !sourceHasPresentationComment &&
+        !entries.some(entry => entry.kind === "assistant" && entry.text.trim().length > 0);
+      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || answerlessYield && finishedWithWork) &&
         (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
@@ -4162,12 +4169,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const preview = compactReasoningByRun.get(source.id);
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
-        // A failed run's last segment offers its work even without an answer to carry it.
-        const failedWorkSegment = failed && !personStopped && segmentIndex === projectedSegments.length - 1;
-        const segmentWorkHistory = (savedReplySegment || finalResponse || failedWorkSegment) && workHistory ? {
+        // The run's compactions in this segment split its folded work, so a compact read draws each
+        // divider where it happened, as the full read does.
+        const segmentCompactions = (meta?.workPreview ?? []).flatMap(mark => mark.kind === "compaction" &&
+          Date.parse(mark.at) >= startMs && Date.parse(mark.at) < endMs ? [mark] : []);
+        const spanBounds = [startMs, ...segmentCompactions.map(mark => Date.parse(mark.at)), endMs];
+        // A failed run, or one that yielded to a card without an answer, has no answer to carry its
+        // work: its last segment offers the work on its own.
+        const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
+        const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
+        const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+          workHistory ? {
           ...workHistory,
+          ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
+          ...(segmentCompactions.length ? {
+            spans: spanBounds.slice(0, -1).map((start, index) => ({
+              label: compactWorkLabel(meta?.workPreview, start, spanBounds[index + 1]),
+              divider: segmentCompactions[index] && compactionMarkerFromWorkMark(segmentCompactions[index]!,
+                `${source.id}:compaction:preview:${segmentCompactions[index]!.eventSeq ?? index}`),
+            })),
+          } : {}),
         } : undefined;
         const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 && firstOfSlot(segmentIndex) &&
           !completedSegmentFinals[segmentIndex - 1] &&
@@ -4319,6 +4343,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
+    // A compaction divider is drawn once, in the turn where it happened: a run's turn that already
+    // draws it as one of its rows owns it, and the thread does not draw it a second time.
+    const turnDrawnCompactionIds = new Set([...runnerSegmentsById.values()].flatMap(segment =>
+      segment.items.flatMap(item => item.kind === "marker" && item.variant === "context_compacted" ? [item.id] : [])));
     // Dedupe by the rendered reply, not by a live/settling run's comment
     // ownership: that run may also have authored earlier replies and progress.
     // A segment owns every saved native answer it still draws, not just its
@@ -4334,7 +4362,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     const out = assembleThreadItems(
-      entriesWithFailures.filter((entry) => !responseIds.has(entry.id)),
+      entriesWithFailures.filter((entry) => !responseIds.has(entry.id) && !turnDrawnCompactionIds.has(entry.id)),
       turnsByAnchor,
       unanchored,
     );
