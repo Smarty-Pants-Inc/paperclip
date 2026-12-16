@@ -1905,9 +1905,12 @@ export function mergeCoalescedContextSnapshot(
   if (preservesExternalChatOrigin) {
     merged.source = existingSource;
   }
+  // A coalesced wake (a person's move-forward Retry carries the stock fresh request) never takes the session from a run that is the chain's one
+  // kept-session continuation, unless the person asked for a fresh start themselves.
+  const keptSessionWins = existing.keptSessionContinuation === true && !incoming.explicitStartFresh;
   if (
     existing.forceFreshSession === true ||
-    incoming.forceFreshSession === true
+    (incoming.forceFreshSession === true && !keptSessionWins)
   ) {
     merged.forceFreshSession = true;
   }
