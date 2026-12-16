@@ -168,6 +168,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #heldRestore: Promise<void> | null = null;
   #heldRestored = false;
   #digestKey: string | undefined;
+  /** Per running tool call (source instance and execution id), the last progress text of each field as received. */
+  readonly #toolProgress = new Map<string, Map<string, string>>();
   /** Per source instance, the last source event stored before this port: a re-delivered one keeps its stored row. */
   readonly #restoredThrough = new Map<string, number>();
   #redactedDeltaBytes = 0;
@@ -511,13 +513,16 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     )) throw new Error("native_deferred_observer_terminal_required");
     const terminalItem = /^item\.(completed|failed|cancelled)$/.test(event.eventType);
     const terminalTurn = /^(turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType);
+    // A running tool call's output, streamed as progress events, is held like an item's deltas (`#toolProgressPayload`).
+    const toolProgress = event.eventType === "tool.execution.progressed" && event.payload.schema === "paperclip.tool.execution.v1"
+      && typeof event.payload.executionId === "string";
     // Streamed output is always held per stream: known values and pattern-masked text (a name=value assignment, a token)
     // can be split across deltas, and only the joined text shows them.
     // The text a stream holds back is stored with each event, encrypted, so a port that replaces this one (a controller
     // restart) restores it and settles it once.
     let held: StoredSecretVersionMaterial | null = null;
     let sourceDigest: string | null = null;
-    if (event.eventType === "item.delta" || terminalItem || terminalTurn) {
+    if (event.eventType === "item.delta" || terminalItem || terminalTurn || toolProgress) {
       const key = `${event.sourceInstanceId}:${event.sourceEventId}`;
       // Awaited only until restored and only for a re-delivery, so a stream's deltas queue in order with no wait.
       if (!this.#heldRestored) await this.#restoreHeldOutput();
@@ -545,6 +550,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
         event = { ...event, payload: event.eventType === "item.delta"
           ? this.#identityRedactor.delta(stream, validated.event.payload, event.itemId)
+          : toolProgress ? this.#toolProgressPayload(event, validated.event.payload)
           : this.#identityRedactor.settleDeltas(
             terminalTurn ? (event.eventType.startsWith("session.") ? `${event.sourceInstanceId}:` : `${event.sourceInstanceId}:${event.turnId}:`) : stream,
             event.payload, terminalTurn,
@@ -564,9 +570,26 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         }
       }
     }
+    // A tool call's end carries its whole output, masked as one text: what its progress held is dropped. So is every
+    // tool call's at the turn's end.
+    if (event.eventType === "tool.execution.completed" && typeof event.payload.executionId === "string") {
+      const execution = `${event.sourceInstanceId}:tool:${event.payload.executionId}`;
+      this.#endToolProgress(execution);
+      // Its output is masked as its progress was (a name's assignment, a token), as one whole text.
+      if (event.payload.schema === "paperclip.tool.execution.v1" && typeof event.payload.output === "string") {
+        const key = `${execution}:completed`;
+        const output = this.#identityRedactor.chunk(key, event.payload.output, true) + this.#identityRedactor.finish(key);
+        event = { ...event, payload: { ...event.payload, output } };
+      }
+    } else if (terminalTurn) {
+      for (const execution of [...this.#toolProgress.keys()]) {
+        if (execution.startsWith(`${event.sourceInstanceId}:tool:`)) this.#endToolProgress(execution);
+      }
+    }
     // Every event the run stores carries the streams' held output as it stands after it (none: nothing is held), so a
     // new port restores exactly the state of the last stored event, a tool call or a status event included.
-    if (!(event.eventType === "item.delta" || terminalItem || terminalTurn)) held = this.#encryptHeldOutput();
+    if (!(event.eventType === "item.delta" || terminalItem || terminalTurn || toolProgress)) held = this.#encryptHeldOutput();
+    else if (event.eventType === "tool.execution.completed" || terminalTurn) held = this.#encryptHeldOutput();
     event = redactRunnerApiEvent(event);
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
@@ -934,6 +957,46 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       this.#identityRedactor.restoreHeldState(state);
     })().then(() => { this.#heldRestored = true; }, (error: unknown) => { this.#heldRestore = null; throw error; });
     return this.#heldRestore;
+  }
+
+  /**
+   * A running tool call's progress event with its output held like an item's deltas: the end of the text that could
+   * still grow into a secret (a registered value's start, a name's assignment, a token) is held until more arrives, so
+   * no event stores part of a value. Providers send a running tool's output either as all of it so far (each event
+   * starts with the last) or as the newest piece; the first is masked whole each time with its held end left out, the
+   * second is joined with what the last piece held. A progress text that is the start of the output (a cut copy of it)
+   * is the masked output's start.
+   */
+  #toolProgressPayload(event: PrpEvent, raw: Record<string, unknown>): Record<string, unknown> {
+    const execution = `${event.sourceInstanceId}:tool:${String(raw.executionId)}`;
+    let previous = this.#toolProgress.get(execution);
+    if (!previous) this.#toolProgress.set(execution, previous = new Map());
+    const payload: Record<string, unknown> = { ...event.payload };
+    const hold = (field: string, value: string) => {
+      const key = `${execution}:${field}`;
+      const last = previous.get(field);
+      // A cut output (its start dropped) is all of it so far too, and may start inside a value: its first word is left
+      // out.
+      const truncated = field === "output" && raw.outputTruncated === true;
+      const whole = truncated || last === undefined || (last.length > 0 && value.startsWith(last));
+      previous.set(field, value);
+      if (whole) this.#identityRedactor.finish(key);
+      return this.#identityRedactor.chunk(key, truncated ? value.replace(/^\S*/, "") : value, true);
+    };
+    if (typeof raw.output === "string") payload.output = hold("output", raw.output);
+    if (typeof raw.progress === "string") {
+      payload.progress = typeof raw.output === "string" && raw.progress.length > 0 && raw.output.startsWith(raw.progress)
+        ? (payload.output as string).slice(0, raw.progress.length) || null
+        : hold("progress", raw.progress);
+    }
+    return payload;
+  }
+
+  #endToolProgress(execution: string) {
+    const fields = this.#toolProgress.get(execution);
+    if (!fields) return;
+    for (const field of fields.keys()) this.#identityRedactor.finish(`${execution}:${field}`);
+    this.#toolProgress.delete(execution);
   }
 
   /** The stored event of a source event that was stored before this port, if this is one, and its source digest. */

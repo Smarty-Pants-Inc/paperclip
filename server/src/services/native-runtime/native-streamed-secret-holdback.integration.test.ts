@@ -39,7 +39,8 @@ suite("streamed output split across deltas", () => {
    * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again, as
    * it was or ("changed") with other text under the same id and sequence. */
   type Chunk = string | { text: string; messageId: string } | { tool: string }
-    | { restart: true; redeliverLast?: boolean | "changed" | "stored" } | { interrupt: true };
+    | { restart: true; redeliverLast?: boolean | "changed" | "stored" } | { interrupt: true }
+    | { toolOutput: string; execution: string; done?: boolean; truncated?: boolean };
   async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" | "none" = "item",
     protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -75,6 +76,12 @@ suite("streamed output split across deltas", () => {
         } else if (chunk.redeliverLast && last) await port.appendEvent(last);
       } else if ("interrupt" in chunk) {
         await port.appendEvent(last = { ...event(++seq, "turn.interrupted", {}), itemId: undefined });
+      } else if ("toolOutput" in chunk) {
+        // A running tool call's output as a progress event, or its end with all of its output.
+        await port.appendEvent({ ...event(++seq, chunk.done ? "tool.execution.completed" : "tool.execution.progressed", {
+          schema: "paperclip.tool.execution.v1", executionId: chunk.execution, transport: "process", operation: "execute",
+          name: "python3 slow.py", status: chunk.done ? "completed" : "running", output: chunk.toolOutput,
+          outputBytes: Buffer.byteLength(chunk.toolOutput), outputTruncated: chunk.truncated === true, outputDigest: null }), itemId: undefined });
       } else if ("tool" in chunk) {
         await port.appendEvent({ ...event(++seq, "tool.execution.started", { schema: "paperclip.tool.execution.v1",
           executionId: chunk.tool, transport: "process", operation: "execute", name: "rg status", status: "running", output: null,
@@ -424,5 +431,52 @@ suite("streamed output split across deltas", () => {
     const chunks = ["Building the pro", "ject now.\nAll 12 checks pass", "ed; see https://example.test/runs/42 for de", "tails and a long-wor", "d-at-the-end"];
     const read = await stream(chunks);
     expect(read.stored).toBe(chunks.join(""));
+  }, 60_000);
+
+  // A shell command prints secrets a few characters at a time while it runs. Providers send a running tool call's
+  // output as all of it so far (Pi) or as the newest piece (Codex); either way no progress event holds part of a value:
+  // a registered value, a name's assignment or a bearer token.
+  const TOOL_VALUE = `SYNTH${"Q7w2E9r4T1y6U3i8O5p0A7s2D9f4G1h6J3"}`; // 40 characters, registered
+  const TOOL_ASSIGNED = "SYNTHk9QwE2rT7yU4iO1";
+  const TOOL_BEARER = `eyJhbGciOiJIUzI1NiJ9.${"eyJzdWIiOiJTWU5USCJ9"}.SYNTHsig4Kq9Wm2Xv7Zb3Nc8`;
+  const toolText = `${TOOL_VALUE}\nexport API_TOKEN="${TOOL_ASSIGNED}"\nAuthorization: Bearer ${TOOL_BEARER}\ndone\n`;
+  it.each([
+    ["all of the output so far, one character more each time", (text: string) => Array.from({ length: text.length }, (_, index) => text.slice(0, index + 1))],
+    ["the newest 3 characters each time", (text: string) => Array.from({ length: Math.ceil(text.length / 3) }, (_, index) => text.slice(index * 3, index * 3 + 3))],
+  ] as const)("holds a running tool call's output sent as %s", async (_case, progress) => {
+    const read = await stream([
+      ...progress(toolText).map(toolOutput => ({ toolOutput, execution: "exec-slow" })),
+      { toolOutput: toolText, execution: "exec-slow", done: true },
+    ], [TOOL_VALUE]);
+    const outputs = read.rows.filter(row => row.eventType.startsWith("tool.execution."))
+      .map(row => (row.payload as { prpEvent: PrpEvent }).prpEvent);
+    expect(outputs).toHaveLength(progress(toolText).length + 1);
+    const copies = [
+      ...outputs.map(event => JSON.stringify(event.payload)),
+      ...outputs.map(event => JSON.stringify(redactEventPayload({ prpEvent: event } as unknown as Record<string, unknown>))),
+      ...outputs.map(event => redactCanonicalNativeRunLogChunk(formatNativeRunLogEvent(event),
+        { redactIdentity: <T>(value: T) => value, currentUser: { enabled: false } })),
+    ];
+    // Read as a reader of the events would: each event on its own, and the pieces joined in order.
+    const joined = outputs.slice(0, -1).map(event => String(event.payload.output ?? "")).join("");
+    for (const secret of [TOOL_VALUE, TOOL_ASSIGNED, TOOL_BEARER]) {
+      for (const copy of [...copies, joined]) {
+        for (let at = 0; at + 6 <= secret.length; at++) expect(copy).not.toContain(secret.slice(at, at + 6));
+      }
+    }
+    // The ordinary text still streams, and the end shows the whole output, masked.
+    const progressed = outputs.slice(0, -1).map(event => String(event.payload.output ?? ""));
+    expect(progressed.some(output => output.includes("done")) || joined.includes("done")).toBe(true);
+    expect(String(outputs.at(-1)!.payload.output)).toContain("export API_TOKEN=");
+  }, 120_000);
+
+  // A long output is sent cut to its end, so it can start inside a value: its first word is left out.
+  it("leaves out the first word of a running tool call's output sent cut to its end", async () => {
+    const cut = `${TOOL_VALUE.slice(12)}\nstill running\n`;
+    const read = await stream([{ toolOutput: cut, execution: "exec-long", truncated: true }, { toolOutput: "done\n", execution: "exec-long", done: true }],
+      [TOOL_VALUE]);
+    const progress = read.rows.find(row => row.eventType === "tool.execution.progressed")!;
+    const output = String((progress.payload as { prpEvent: PrpEvent }).prpEvent.payload.output);
+    expect(output).toBe("\nstill running\n");
   }, 60_000);
 });
