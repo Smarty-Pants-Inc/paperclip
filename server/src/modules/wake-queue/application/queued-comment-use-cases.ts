@@ -4,6 +4,7 @@ import {
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, ownWorkRunContextFromWakePayload, queuedCommentIdsFromRunContext } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
@@ -132,7 +133,7 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
 
 async function updateQueueRunCommentIdsGuarded(
   tx: QueuedCommentQueueTransaction,
-  input: { queueRun: QueuedCommentRunRow | null; ids: string[]; updatedAt: Date },
+  input: { queueRun: QueuedCommentRunRow | null; ids: string[]; updatedAt: Date; resetResponsibleUser?: boolean },
 ): Promise<QueuedCommentRunRow | null> {
   if (!input.queueRun) return null;
   const updated = await tx.updateQueueRunCommentIds({
@@ -140,6 +141,7 @@ async function updateQueueRunCommentIdsGuarded(
     contextSnapshot: input.queueRun.contextSnapshot,
     ids: input.ids,
     updatedAt: input.updatedAt,
+    resetResponsibleUser: input.resetResponsibleUser,
   });
   if (!updated) {
     throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
@@ -360,6 +362,20 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         if (!owns && !(input.actor.actorType === "user" && entry.canDiscard)) {
           throw new QueuedCommentMutationForbiddenError("Only the queued message author can discard it");
         }
+        // A message the live run lists is in that run's prompt: it is too late to discard it.
+        const liveRunIds = locked.state === "deferred" && !savedResponse && locked.activeRun
+          ? queuedCommentIdsFromRunContext(locked.activeRun.contextSnapshot) : [];
+        if (liveRunIds.includes(entry.comment.id)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The agent already received this message");
+        }
+        // A claim already activated the kept run's identity with this message on it, and a requeued run keeps that
+        // identity: the message stays rather than leave the run with the identity of a message that is gone.
+        const keepsRun = locked.queue.entries.some((candidate) => candidate.comment.id !== input.commentId)
+          || ownWorkRunContextFromWakePayload(locked.wake.payload) !== null;
+        if (keepsRun && locked.queueRun?.activeIdentityContextId
+          && queuedCommentIdsFromRunContext(locked.queueRun.contextSnapshot).includes(input.commentId)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The run already started with this message");
+        }
 
         let deleted: IssueComment;
         if (savedResponse) {
@@ -376,7 +392,9 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         }
 
         const remainingIds = locked.queue.entries.map((candidate) => candidate.comment.id).filter((id) => id !== input.commentId);
-        const queueBecomesEmpty = remainingIds.length === 0;
+        // A wake with work of its own (an assignment) keeps it and its run; only its messages go.
+        const ownWork = remainingIds.length === 0 ? ownWorkRunContextFromWakePayload(locked.wake.payload) : null;
+        const queueBecomesEmpty = remainingIds.length === 0 && !ownWork;
 
         let cancelledRun: { id: string } | null = null;
         let nextWake = locked.wake;
@@ -410,17 +428,26 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
             await tx.touchIssueUpdatedAt({ issueId: input.issue.id, updatedAt: input.now });
           }
         } else {
+          // A deferred wake starts its run later from its own context, so the assignment's reason goes back there too.
+          const wakeContext = locked.wake.payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
           nextWake = await tx.updateWakeQueuedCommentIds({
             wakeId: locked.wake.id,
-            payload: locked.wake.payload,
+            payload: ownWork ? { ...locked.wake.payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...wakeContext, ...ownWork } } : locked.wake.payload,
             ids: remainingIds,
             updatedAt: input.now,
           });
           nextQueueRun = await updateQueueRunCommentIdsGuarded(tx, {
-            queueRun: locked.queueRun,
+            queueRun: locked.queueRun && ownWork
+              ? { ...locked.queueRun, contextSnapshot: { ...locked.queueRun.contextSnapshot, ...ownWork } } : locked.queueRun,
             ids: remainingIds,
             updatedAt: input.now,
+            // A discarded message's author may have become the run's responsible user. The kept run
+            // resolves its identity again at claim, as if the message never came.
+            resetResponsibleUser: Boolean(ownWork),
           });
+          if (locked.queueRun) {
+            await tx.removeCommentFromRunReceipts?.({ queueRunId: locked.queueRun.id, commentId: input.commentId, updatedAt: input.now });
+          }
           await tx.touchIssueUpdatedAt({ issueId: input.issue.id, updatedAt: input.now });
         }
 

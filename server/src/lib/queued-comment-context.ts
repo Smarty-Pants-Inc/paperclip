@@ -31,6 +31,21 @@ export function queuedCommentIdsFromWakePayload(payloadValue: unknown): string[]
   return uniqueIds(context[WAKE_COMMENT_IDS_KEY]);
 }
 
+// A wake with work of its own (an assignment) keeps it when the messages queued onto it are discarded.
+const OWN_WORK_REASON = "issue_assigned";
+const OWN_WORK_RUN_CONTEXT_KEYS = ["wakeReason", "source", "wakeSource", "wakeTriggerDetail"] as const;
+
+/**
+ * The run context a wake with work of its own restores once its messages are gone, or null for a wake that
+ * exists for its messages. A wake a message merged into keeps the assignment only in `wakeReasons`.
+ */
+export function ownWorkRunContextFromWakePayload(payloadValue: unknown): Record<string, unknown> | null {
+  const context = parseObject(parseObject(payloadValue)[DEFERRED_WAKE_CONTEXT_KEY]);
+  if (context.wakeReason === OWN_WORK_REASON)
+    return Object.fromEntries(OWN_WORK_RUN_CONTEXT_KEYS.filter(key => key in context).map(key => [key, context[key]]));
+  return Array.isArray(context.wakeReasons) && context.wakeReasons.includes(OWN_WORK_REASON) ? { wakeReason: OWN_WORK_REASON } : null;
+}
+
 export function queuedCommentIdsFromRunContext(contextValue: unknown): string[] {
   return uniqueIds(parseObject(contextValue)[WAKE_COMMENT_IDS_KEY]);
 }

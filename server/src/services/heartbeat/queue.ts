@@ -1245,8 +1245,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const interactionDelivery = await recheckQueuedRunInteractions(db, run);
     if (interactionDelivery.run.status !== "queued") return null;
+    // A discard since the caller's read changed the run's messages and cleared their stored identity:
+    // resolve the identity from the current row, not the caller's copy.
+    const messagesChanged = queuedCommentIdsFromRunContext(interactionDelivery.run.contextSnapshot).join() !==
+      queuedCommentIdsFromRunContext(run.contextSnapshot).join();
     run = { ...run, contextSnapshot: interactionDelivery.run.contextSnapshot,
-      resultJson: interactionDelivery.run.resultJson, updatedAt: interactionDelivery.run.updatedAt };
+      resultJson: interactionDelivery.run.resultJson, updatedAt: interactionDelivery.run.updatedAt,
+      ...(messagesChanged ? { responsibleUserId: interactionDelivery.run.responsibleUserId } : {}) };
+    const readIdentity = { userId: interactionDelivery.run.responsibleUserId,
+      messageIds: queuedCommentIdsFromRunContext(interactionDelivery.run.contextSnapshot).join() };
     if (interactionDelivery.denied) {
       const cancelled = await cancelRunIfStillQueued(run.id, {
         finishedAt: new Date(), error: "Queued agent input is no longer permitted.",
@@ -1589,6 +1596,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         responsibleUserId: null,
       },
     });
+    // The identity above was resolved from the row read before the claim locks. A discard since then
+    // changed the run's messages or stored identity: this claim is stale and is retried.
+    const identityReadIsStale = (lockedRun: { contextSnapshot: unknown; responsibleUserId: string | null }) =>
+      lockedRun.responsibleUserId !== readIdentity.userId ||
+      queuedCommentIdsFromRunContext(lockedRun.contextSnapshot).join() !== readIdentity.messageIds;
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
@@ -1761,7 +1773,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wake.runId !== run.id ||
                 !lockedRun ||
                 lockedRun.status !== "queued" ||
-                lockedRun.wakeupRequestId !== wake.id
+                lockedRun.wakeupRequestId !== wake.id ||
+                identityReadIsStale(lockedRun)
               ) {
                 return { kind: "stale" as const, run: null };
               }
@@ -2087,7 +2100,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [lockedRun] = await claimTx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
-            if (!lockedRun || lockedRun.status !== "queued") return null;
+            if (!lockedRun || lockedRun.status !== "queued" || identityReadIsStale(lockedRun)) return null;
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
               await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
               await assertAgentRunSlotFree(claimTx, run);

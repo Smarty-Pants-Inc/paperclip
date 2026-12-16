@@ -23,6 +23,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
+import { ownWorkRunContextFromWakePayload, queuedCommentIdsFromRunContext } from "../../../lib/queued-comment-context.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
@@ -51,10 +52,18 @@ function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
   return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload: parseObject(row.payload) };
 }
 
-function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {
+function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">
+  & Partial<Pick<RunRow, "activeIdentityContextId">>): QueuedCommentRunRow {
   return { id: row.id, status: row.status, runtimeMode: row.runtimeMode,
     runtimeModeResolvedAt: row.runtimeModeResolvedAt, runnerProfileJson: row.runnerProfileJson,
-    contextSnapshot: parseObject(row.contextSnapshot) };
+    contextSnapshot: parseObject(row.contextSnapshot), activeIdentityContextId: row.activeIdentityContextId ?? null };
+}
+
+function withoutCommentId(value: unknown, commentId: string): Record<string, unknown> {
+  const next = { ...parseObject(value) };
+  if (Array.isArray(next.wakeCommentIds)) next.wakeCommentIds = next.wakeCommentIds.filter((id) => id !== commentId);
+  for (const key of ["wakeCommentId", "commentId"]) if (next[key] === commentId) delete next[key];
+  return next;
 }
 
 export type QueuedCommentQueuePostgresAdapterDeps = {
@@ -120,15 +129,29 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       return toWakeRow(row);
     },
 
-    async updateQueueRunCommentIds({ queueRunId, contextSnapshot, ids, updatedAt }) {
+    async updateQueueRunCommentIds({ queueRunId, contextSnapshot, ids, updatedAt, resetResponsibleUser }) {
       await notifyChatRunMilestones(tx, { companyId, issueId });
       const row = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withQueuedCommentIdsInRunContext(contextSnapshot, ids), updatedAt })
+        .set({ contextSnapshot: withQueuedCommentIdsInRunContext(contextSnapshot, ids), updatedAt,
+          ...(resetResponsibleUser ? { responsibleUserId: null } : {}) })
         .where(and(eq(heartbeatRuns.id, queueRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")))
         .returning()
         .then((rows) => rows[0] ?? null);
       return row ? toRunRow(row) : null;
+    },
+
+    async removeCommentFromRunReceipts({ queueRunId, commentId, updatedAt }) {
+      const receipts = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.runId, queueRunId), eq(agentWakeupRequests.status, "coalesced"))).for("update");
+      for (const receipt of receipts) {
+        const payload = parseObject(receipt.payload);
+        const next = withoutCommentId(payload, commentId);
+        if ("_paperclipWakeContext" in payload) next._paperclipWakeContext = withoutCommentId(payload._paperclipWakeContext, commentId);
+        if (JSON.stringify(next) === JSON.stringify(payload)) continue;
+        await tx.update(agentWakeupRequests).set({ payload: next, updatedAt })
+          .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, companyId)));
+      }
     },
 
     async deleteComment({ issueId, commentId }) {
@@ -332,7 +355,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           binding = locked ?? input.issue;
         } else if (!chat) await tx.select({ id: issues.id }).from(issues).where(issueScope).for("update");
 
-        const wakeRow = member?.wake ?? await tx
+        let wakeRow = member?.wake ?? await tx
           .select()
           .from(agentWakeupRequests)
           .where(
@@ -346,6 +369,17 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           .limit(1)
           .then((rows) => rows[0] ?? null);
 
+        // An assignment queued before its wake listed folded messages lists them now, under the wake and run locks.
+        if (!member && wakeRow?.status === "queued" && wakeRow.runId && !queuedCommentIdsFromWakePayload(wakeRow.payload).length
+          && ownWorkRunContextFromWakePayload(wakeRow.payload)) {
+          const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, wakeRow.runId),
+            eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.wakeupRequestId, wakeRow.id), eq(heartbeatRuns.status, "queued")))
+            .for("update").limit(1);
+          const ids = queuedCommentIdsFromRunContext(run?.contextSnapshot);
+          if (ids.length) wakeRow = (await tx.update(agentWakeupRequests).set({ updatedAt: new Date(),
+            payload: withQueuedCommentIdsInWakePayload(wakeRow.payload, ids, { preserveSource: true }) })
+            .where(eq(agentWakeupRequests.id, wakeRow.id)).returning())[0] ?? wakeRow;
+        }
         const wakePayload = parseObject(wakeRow?.payload);
         const lookup = decideQueuedCommentWakeLookup({
           wakePresent: wakeRow !== null,

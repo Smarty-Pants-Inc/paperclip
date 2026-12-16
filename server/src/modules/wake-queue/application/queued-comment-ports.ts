@@ -64,6 +64,8 @@ export type QueuedCommentRunRow = {
   runtimeModeResolvedAt?: Date | null;
   runnerProfileJson?: Record<string, unknown> | null;
   contextSnapshot: Record<string, unknown>;
+  /** Set once a claim activated the run's identity; a requeued run keeps it. */
+  activeIdentityContextId?: string | null;
 };
 
 /** The module's entry shape is the shared contract, so the compiler checks it directly; the route needs no cast. */
@@ -111,7 +113,11 @@ export interface QueuedCommentQueueTransaction {
     contextSnapshot: Record<string, unknown>;
     ids: string[];
     updatedAt: Date;
+    /** Clears the run's stored responsible user, so its claim resolves it again from the run's own work. */
+    resetResponsibleUser?: boolean;
   }): Promise<QueuedCommentRunRow | null>;
+  /** Removes a discarded message from the coalesced receipts recorded against the run, so no later check reads it. */
+  removeCommentFromRunReceipts?(input: { queueRunId: string; commentId: string; updatedAt: Date }): Promise<void>;
   /** Returns the full deleted comment row so the caller can echo it back as the delete route's response body. */
   deleteComment(input: {
     issueId: string;

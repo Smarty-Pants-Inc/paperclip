@@ -75,6 +75,7 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  ownWorkRunContextFromWakePayload,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
@@ -1271,12 +1272,16 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       const mergedConversationId = readWakeChatConversationId(input.mergedContextSnapshot);
       if (mergedConversationId && commentIds.length > 0 && (await otherConversationCommentIds(tx, {
         companyId: input.companyId, conversationId: mergedConversationId, commentIds })).length > 0) return null;
-      const synchronizeBatch = current.status === "queued" && commentIds.length > 0
-        && primary?.status === "queued" && queuedCommentIdsFromWakePayload(primary.payload).length > 0;
+      // A queued run's wake lists the messages folded into it, so they stay discardable until the run starts.
+      const synchronizeBatch = current.status === "queued" && commentIds.length > 0 && primary?.status === "queued"
+        && (queuedCommentIdsFromWakePayload(primary.payload).length > 0 || ownWorkRunContextFromWakePayload(primary.payload) !== null);
       if (current.status === "queued" && commentIds.length && current.wakeupRequestId &&
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
-            || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
+            || primary.payload?.issueId !== input.mergedContextSnapshot.issueId
+            // A claimed assignment wake that lists messages cannot list this one: it waits behind the run instead.
+            || (primary.status !== "queued" && queuedCommentIdsFromWakePayload(primary.payload).length > 0
+              && ownWorkRunContextFromWakePayload(primary.payload) !== null))) return null;
       await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
