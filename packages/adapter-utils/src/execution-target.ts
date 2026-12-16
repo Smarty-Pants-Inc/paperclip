@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { githubLauncherSource } from "./github-launcher.js";
 import { NO_ENV_DUMP_GUARD, NO_ENV_DUMP_GUARD_FILE } from "./no-env-dump-guard.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
@@ -2187,8 +2188,10 @@ async function tryInstallGitHubLauncherTemplates(input: {
 // tree), and renders the profile files with the PATH it reads in the same command.
 const MANAGED_PATH_SENTINEL = "\u0000PAPERCLIP_MANAGED_PATH\u0000";
 const githubLauncherBatchProgram = String.raw`
-const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
-const input=JSON.parse(fs.readFileSync(0,"utf8"));
+const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto"),zlib=require("node:zlib");
+// A token-free file set arrives gzipped in the first argument; any other set arrives on stdin.
+const packed=process.argv[1];
+const input=JSON.parse(packed===undefined?fs.readFileSync(0,"utf8"):zlib.gunzipSync(Buffer.from(packed,"base64")).toString("utf8"));
 const base=process.env.PAPERCLIP_LAUNCHER_BASE_PATH||"";
 if(!base||base.includes("\0")){process.stdout.write(JSON.stringify({path:null}));process.exit(0)}
 // The sentinel sits inside the template's own quotes: the escaped PATH text goes there.
@@ -2224,6 +2227,12 @@ let excluded=false;if(input.excludeRuntimeCwd)try{
 process.stdout.write(JSON.stringify({path:base,files,excluded}));
 `;
 
+// A launcher set with no private file is public program text and run paths. It travels in
+// the command itself when its packed form is at most this many base64 characters, so a
+// provider that stages command input (a staging command, an upload and a delete) has none.
+// The bound keeps the whole command inside a 64 KiB command-history record.
+const PUBLIC_LAUNCHER_ARGUMENT_MAX_CHARS = 48 * 1024;
+
 /** One command: read the box PATH and stage the launcher files rendered with it. */
 async function stageGitHubLaunchersWithRemotePath(input: {
   remote: AdapterCommandCapableExecutionTarget & { kind: "remote" };
@@ -2233,16 +2242,22 @@ async function stageGitHubLaunchersWithRemotePath(input: {
   onRuntimeGitExcluded?: () => void;
 }): Promise<string | null> {
   const templates = input.files(MANAGED_PATH_SENTINEL);
+  const entries = Object.entries(templates).map(([name, body]) => ({ name, body, executable: input.executable(name), private: input.isPrivate(name) }));
   const payload = JSON.stringify({
     directory: input.directory, ensureDirectories: [input.configDirectory], sentinel: MANAGED_PATH_SENTINEL,
     ...(input.onRuntimeGitExcluded ? { excludeRuntimeCwd: input.remote.remoteCwd } : {}),
-    files: Object.entries(templates).map(([name, body]) => ({ name, body, executable: input.executable(name), private: input.isPrivate(name) })),
+    files: entries,
   });
+  // A private file (a broker token) keeps stdin: command text is kept in the provider's command history.
+  const packed = entries.some(entry => entry.private) ? null : gzipSync(Buffer.from(payload, "utf8")).toString("base64");
+  const argument = packed !== null && packed.length <= PUBLIC_LAUNCHER_ARGUMENT_MAX_CHARS ? packed : null;
   // paperclip-launch-batch: the same shell reads and frames the box PATH as the separate probe did, before
   // anything is written, so login banners cannot become search paths and a failed read is reported as before.
   const result = await runSandboxBridgeControlCommand(adapterExecutionTargetCommandRunner(input.remote), {
-    command: "sh", args: ["-c", `printf '\\000%s\\000' "$PATH"; PAPERCLIP_LAUNCHER_BASE_PATH="$PATH" exec node -e ${shellQuote(githubLauncherBatchProgram)}`],
-    cwd: input.remote.remoteCwd, env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" }, stdin: payload, timeoutMs: 15_000, bypassSession: true,
+    command: "sh", args: ["-c", `printf '\\000%s\\000' "$PATH"; PAPERCLIP_LAUNCHER_BASE_PATH="$PATH" exec node -e ${shellQuote(githubLauncherBatchProgram)} "$@"`,
+      ...(argument === null ? [] : ["sh", argument])],
+    cwd: input.remote.remoteCwd, env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" }, ...(argument === null ? { stdin: payload } : {}),
+    timeoutMs: 15_000, bypassSession: true,
   });
   const frame = /\0([^\0]+)\0/.exec(result.stdout);
   if (result.timedOut || !frame) throw new Error("Could not resolve remote PATH for managed GitHub launchers");
