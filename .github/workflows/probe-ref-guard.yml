@@ -1,0 +1,66 @@
+name: Probe ref guard
+
+# One-off probe. It runs once, on the push that creates this branch, and touches only its own throwaway refs.
+on:
+  push:
+    branches:
+      - ci/probe-ref-guard
+
+permissions:
+  contents: write
+
+env:
+  BASE_SHA: 803f8d217a5d369e1ca583d2e9cb17f1f832c0dc
+  CREATED_REF: ci/probe-created-by-token
+  TARGET_REF: ci/probe-target
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Probe
+        run: |
+          result=ok
+          # Step a: create a ref through the REST API with the workflow token. A 403 here is the failure under test.
+          if out="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$CREATED_REF" -f sha="$BASE_SHA" 2>&1)"; then
+            echo "STEP a: REST create by the workflow token SUCCEEDED (not the expected 403)"; result=unexpected
+          else
+            echo "STEP a: REST create by the workflow token refused: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+          fi
+          # Step b: the target ref was created outside Actions at the base sha. Wait for it, up to 2.5 minutes.
+          found=""
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            found="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$TARGET_REF" --jq .object.sha 2>/dev/null || true)"
+            [ -z "$found" ] || break
+            sleep 15
+          done
+          if [ "$found" = "$BASE_SHA" ]; then echo "STEP b: target ref found at the base sha"; else echo "STEP b: target ref is '$found', expected the base sha"; result=unexpected; fi
+          # Step c: push a one-file commit that touches no workflow file onto the target, with a lease to the base sha.
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git checkout -q --detach "$BASE_SHA"
+          git config user.name "probe"
+          git config user.email "probe@users.noreply.github.com"
+          echo "probe" > probe-note.txt
+          git add probe-note.txt
+          git commit -q -m "probe: one file, no workflow file"
+          first="$(git rev-parse HEAD)"
+          if git push --porcelain --force-with-lease="refs/heads/$TARGET_REF:$BASE_SHA" origin "$first:refs/heads/$TARGET_REF"; then
+            echo "STEP c: leased push onto the target succeeded"
+          else
+            echo "STEP c: leased push onto the target was refused"; result=unexpected
+          fi
+          # Step d: a second push that still leases the base sha must be refused, because the target moved in step c.
+          echo "probe two" >> probe-note.txt
+          git commit -q -am "probe: second commit"
+          if git push --porcelain --force-with-lease="refs/heads/$TARGET_REF:$BASE_SHA" origin "HEAD:refs/heads/$TARGET_REF"; then
+            echo "STEP d: stale lease push SUCCEEDED (not expected)"; result=unexpected
+          else
+            echo "STEP d: stale lease push refused, as expected"
+          fi
+          echo "RESULT: $result"
