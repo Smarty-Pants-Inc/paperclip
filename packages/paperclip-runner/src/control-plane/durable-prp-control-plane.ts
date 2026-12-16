@@ -2430,7 +2430,8 @@ export function atomicPrivateWrite(path: string, contents: string): void {
  * scratch at the next read, so writers that replace the window or change its ends without a delta (load,
  * compaction, rotation, warm transition, clones, tests) need no hook. An in-place edit that keeps the length and
  * both ends (an interior id edit or swap) must be followed by save() or commit() before any read: those writes drop
- * the index and revoke its order proof (see ascendingWindowProofs), as command-journal compaction does today.
+ * the index and revoke its order proof (see ascendingWindowProofs), as command-journal compaction does today. A
+ * save() does so before it builds a pending event's candidate, so the event it adopts is indexed from a full pass.
  *
  * `#ids` counts the retained sourceEventIds. It may count more than the window holds, never fewer: a hit still
  * runs the exact scan, so a replayed id and a reused id are judged exactly as before.
@@ -2674,6 +2675,9 @@ class DurableCoreStore {
     try {
       const pending = this.#pendingEvent;
       const previousEvents = this.#state.committedEvents;
+      // Fork: a save that may follow an in-place edit of the window drops its index and its order proof first, so a
+      // pending event's candidate is built from a full pass of the edited window, never from the stale index.
+      if (!options?.eventsUnchanged) this.#dropEventIndex();
       const withEvent = pending && !pending.committed && pending.isCurrentOwner()
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
@@ -2690,8 +2694,6 @@ class DurableCoreStore {
       } else if (!options?.eventsUnchanged) {
         this.#eventsFullRebuild = true;
         this.#eventDeltas = [];
-        // Fork: a save that may follow an in-place edit of the window drops its index and its order proof.
-        this.#dropEventIndex();
       }
       this.revision += 1;
       this.onChange?.();
