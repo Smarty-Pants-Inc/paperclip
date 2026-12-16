@@ -174,9 +174,25 @@ suite("streamed output split across deltas", () => {
   }, 60_000);
 
   // Past the bound only the value is dropped: the rest of a long line (minified JSON or JavaScript) streams as usual.
+  // A word that only contains a hint is no sensitive name: its line is not held, so a long line streams unchanged.
   it.each([
-    ["an ordinary hint-word field", '{"tokenCount": 12, ', '{"tokenCount":***REDACTED***, '],
+    ['{"tokenCount": 12, '],
+    ["const keyboard={layout:1}, "],
+    ["Author: Sam Writer, "],
+  ])("streams a long line with %s unchanged", async (head) => {
+    const fields = Array.from({ length: 1_200 }, (_, index) => `"field${index}": "value${index}"`).join(", ");
+    const line = `${head}${fields}, "end": "kept"}\n`;
+    expect(line.length).toBeGreaterThan(17_000);
+    const pieces = Array.from({ length: Math.ceil(line.length / 4_000) }, (_, index) => line.slice(index * 4_000, (index + 1) * 4_000));
+    const read = await stream([...pieces, "Next.\n"]);
+    expect(read.stored).toBe(`${line}Next.\n`);
+  }, 60_000);
+
+  // A separate fault of the bound: past 16 KB only a sensitive name's value is dropped, and the rest of its line (minified
+  // JSON or JavaScript) streams as usual.
+  it.each([
     // The marker stands for the value and its opening quote.
+    ["an upper-case environment name", 'export API_TOKEN="SYNTHtok123456789", ', 'export API_TOKEN=***REDACTED***", '],
     ["a password field", '{"password": "hunterSYNTH2", ', '{"password":***REDACTED***", '],
   ])("keeps the rest of a line past the bound after %s", async (_case, head, masked) => {
     const fields = Array.from({ length: 1_200 }, (_, index) => `"field${index}": "value${index}"`).join(", ");

@@ -30,8 +30,8 @@ export interface RedactionOptions {
   preserveNotionUploadGrant?: boolean;
 }
 
-const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
-const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
+export const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
+export const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
 
 const SECRET_PAYLOAD_KEY_RE = new RegExp(`^(?:${SECRET_FIELD_NAME_PATTERN})(?:_plain|_ref)?$`, "i");
 // Authorization reasons are policy decision codes, not credentials. They must
@@ -1232,8 +1232,12 @@ export function redactAgentAdapterConfig(
 // never ends on the backslash of an escaped quote, so a serialized record keeps both delimiters and stays parseable.
 // A name starts after a non-word character, or right after an escaped line break or tab (\n, \r, \t in serialized
 // text: the next line of a multi-line command).
-const ENV_SECRET_ASSIGNMENT_RE =
-  /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'`;&|)\\]|\\+(?![\\"']))+))/g;
+/** An upper-case environment name holding a secret word: its `NAME=value` assignment is masked. */
+export const ENV_SECRET_NAME_SOURCE = String.raw`[A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}`;
+const ENV_SECRET_ASSIGNMENT_RE = new RegExp(
+  String.raw`(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(${ENV_SECRET_NAME_SOURCE}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'` + "`" + String.raw`;&|)\\]|\\+(?![\\"']))+))`,
+  "g",
+);
 // A value longer than this is masked whole without being classified as a public setting.
 const SECRET_ASSIGNMENT_CLASSIFY_MAX = 4096;
 

@@ -1,5 +1,6 @@
 import { COMMAND_SECRET_HINTS } from "@paperclipai/adapter-utils";
-import { REDACTED_EVENT_VALUE, redactSensitiveText } from "../redaction.js";
+import { ENV_SECRET_NAME_SOURCE, REDACTED_EVENT_VALUE, SECRET_FIELD_NAME_PATTERN, SECRET_FIELD_NAME_START,
+  redactSensitiveText } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
 
@@ -13,17 +14,22 @@ export const SHAPE_LINE_HOLD_MAX_CHARS = 16 * 1024;
 const SECRET_HINTS: readonly string[] = COMMAND_SECRET_HINTS.map(hint => hint.toLowerCase());
 /** The hints that begin a token ("sk-", "ghp_", "AKIA", "AIza"): the prefixes, and the four-letter cloud key prefixes. */
 const TOKEN_HINTS = SECRET_HINTS.filter(hint => /[-_]$/.test(hint) || /^(?:akia|asia|aiza)$/.test(hint));
-/** The hints that make a name sensitive ("api", "token", "secret", "private", ...). */
-const NAME_HINTS = SECRET_HINTS.filter(hint => /^[a-z]+$/.test(hint) && !TOKEN_HINTS.includes(hint));
 const escapeSource = (text: string) => text.replace(/[.*+?^\${}()|[\]\\-]/g, "\\$&");
-/** A sensitive name's assignment or header: the name, an optional closing quote, then ":" or "=". */
-const SENSITIVE_NAME_SOURCE = String.raw`[A-Za-z0-9_.-]*(?:${NAME_HINTS.map(escapeSource).join("|")})[A-Za-z0-9_.-]*\\?["']?\s*[:=]`;
-const SENSITIVE_NAME_RE = new RegExp(SENSITIVE_NAME_SOURCE, "i");
+/**
+ * A sensitive name's assignment or header, by the masker's own name rules (redaction.ts): a field or header name that
+ * ends in a secret word (`password`, `api_key`, `client_secret`, `Authorization`), whole, then an optional closing
+ * quote and ":" or "="; or an upper-case environment name holding a secret word (`AWS_SECRET_ACCESS_KEY=`). A word
+ * that only contains a hint (`keyboard`, `tokenCount`, `Author`) is not a sensitive name.
+ */
+const SENSITIVE_FIELD_SOURCE = String.raw`${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?![A-Za-z0-9_-])\\?["']?\s*[:=]`;
+const SENSITIVE_ENV_SOURCE = String.raw`(?<![A-Za-z0-9_])${ENV_SECRET_NAME_SOURCE}[ \t]*=`;
+const SENSITIVE_NAME_RES = [new RegExp(SENSITIVE_FIELD_SOURCE, "i"), new RegExp(SENSITIVE_ENV_SOURCE)];
 /**
  * A sensitive assignment whose quoted value is cut off: no closing quote before the end. The maskers need the closing
  * quote (`password="abc`, `{"api_key": "abc`), so a stopped stream's last line has its value masked here.
  */
-const UNTERMINATED_SENSITIVE_VALUE_RE = new RegExp(String.raw`(${SENSITIVE_NAME_SOURCE}\s*\\?["'])((?:(?!\\?["'])[^\r\n])+)$`, "i");
+const UNTERMINATED_SENSITIVE_VALUE_RES = [[SENSITIVE_FIELD_SOURCE, "i"], [SENSITIVE_ENV_SOURCE, ""]]
+  .map(([source, flags]) => new RegExp(String.raw`(${source}\s*\\?["'])((?:(?!\\?["'])[^\r\n])+)$`, flags));
 /** "Bearer" (one of the hints) and a credential still being written after it. */
 const SENSITIVE_BEARER_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])${escapeSource(SECRET_HINTS.find(hint => hint === "bearer")!)}[ \t]+\S*$`, "i");
 /**
@@ -44,7 +50,8 @@ const SENSITIVE_TOKEN_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])(?:${[
  * space after it yet: it runs to the next whitespace).
  */
 function sensitiveStart(line: string): { index: number; name: number; value: ValueDrop["phase"] } | null {
-  const name = SENSITIVE_NAME_RE.exec(line);
+  const name = SENSITIVE_NAME_RES.map(re => re.exec(line)).filter(match => match !== null)
+    .sort((left, right) => left.index - right.index)[0] ?? null;
   const token = SENSITIVE_TOKEN_RE.exec(line);
   const bearer = token ? null : SENSITIVE_BEARER_RE.exec(line);
   const credential = token ?? bearer;
@@ -432,8 +439,8 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       if (held && shaped && knownAt !== 0) {
         const text = knownAt === undefined ? held : held.slice(0, knownAt);
         const start = knownAt === undefined ? "" : held.slice(knownAt);
-        const masked = replaceValues(text, knownForms()).replace(UNTERMINATED_SENSITIVE_VALUE_RE, (_whole, head: string) =>
-          `${head}${REDACTED_EVENT_VALUE}`);
+        const masked = UNTERMINATED_SENSITIVE_VALUE_RES.reduce((result, re) => result.replace(re, (_whole, head: string) =>
+          `${head}${REDACTED_EVENT_VALUE}`), replaceValues(text, knownForms()));
         const released = shapeMask(stream, masked) + (start.length < 8 ? start : REDACTED_EVENT_VALUE);
         shapeContext.delete(stream);
         return released;
