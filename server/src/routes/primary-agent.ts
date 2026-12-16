@@ -1,12 +1,20 @@
 import { Router } from "express";
-import { agents, authUsers, companies, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { and, eq, isNotNull, ne } from "drizzle-orm";
 import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { primaryAgentService } from "../services/primary-agent.js";
-import { assertBoard, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+
+/** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
+function displayNameOrNull(name: string | null, email: string | null): string | null {
+  const trimmed = name?.trim() ?? "";
+  if (!trimmed || trimmed.includes("@")) return null;
+  if (email && trimmed.toLowerCase() === email.trim().toLowerCase()) return null;
+  return trimmed;
+}
 
 export function primaryAgentRoutes(db: Db) {
   const router = Router();
@@ -37,17 +45,22 @@ export function primaryAgentRoutes(db: Db) {
     }
     res.json(preference);
   });
-  // Other people's main Smarties, for the sidebar's read-only list. Only the agent and its owner's display
-  // name; an agent the actor may not read is left out, so the list never reveals more than the roster does.
+  // Other people's main agents, for the sidebar's read-only list: the agent and its owner's display name only.
+  // The owner must be an ACTIVE member of this company with a user record (a former member's preference outlives
+  // their membership), an email is never returned as a name, and an agent the actor may not read is left out.
+  // Same audience as the company user directory: assertCompanyAccess also refuses a restricted integration key.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
-    if (!hasCompanyAccess(req, companyId)) throw forbidden("User does not have access to this company");
+    assertCompanyAccess(req, companyId);
     const rows = await db.select({
-      userId: userCompanyPreferences.userId, userName: authUsers.name, agentId: agents.id, updatedAt: userCompanyPreferences.updatedAt,
+      userId: userCompanyPreferences.userId, userName: authUsers.name, userEmail: authUsers.email, agentId: agents.id,
     }).from(userCompanyPreferences)
       .innerJoin(agents, and(eq(agents.id, userCompanyPreferences.primaryAgentId), eq(agents.companyId, userCompanyPreferences.companyId)))
-      .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+      .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+        eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+        eq(companyMemberships.status, "active")))
+      .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
       .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
         ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? "")))
       .orderBy(agents.name);
@@ -55,7 +68,7 @@ export function primaryAgentRoutes(db: Db) {
     for (const row of rows) {
       const decision = await access.decide({ actor: req.actor, action: "agent:read",
         resource: { type: "agent", companyId, agentId: row.agentId } });
-      if (decision.allowed) visible.push({ userId: row.userId, userName: row.userName ?? null, agentId: row.agentId });
+      if (decision.allowed) visible.push({ userId: row.userId, userName: displayNameOrNull(row.userName, row.userEmail), agentId: row.agentId });
     }
     res.json(visible);
   });
