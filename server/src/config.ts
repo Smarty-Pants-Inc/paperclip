@@ -261,7 +261,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
     userInfoUrl: process.env.PAPERCLIP_AUTH_OIDC_USERINFO_URL,
     clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
-    allowedDomain: process.env.PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN?.trim().replace(/^@/, "") || undefined,
+    allowedDomain: process.env.PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN?.trim() || undefined,
   };
   const oidcFromEnv = authOidcConfigSchema.safeParse(oidcEnv);
   if (!oidcFromEnv.success && Object.values(oidcEnv).some(Boolean)) {

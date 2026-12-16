@@ -1,6 +1,7 @@
 import type { Request, RequestHandler } from "express";
 import type { IncomingHttpHeaders } from "node:http";
 import { betterAuth, type Auth, type BetterAuthOptions } from "better-auth";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth } from "better-auth/plugins";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { toNodeHandler } from "better-auth/node";
@@ -18,6 +19,9 @@ import {
   emailIsInDomain,
   isGoogleDiscoveryUrl,
   oidcClientSecret,
+  genericRefusalLocation,
+  providerTokensCleared,
+  readLocation,
   readVerifiedIdTokenClaims,
   refuseUserCreateFromProviderSignIn,
 } from "./oidc-domain.js";
@@ -310,7 +314,35 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
         issuer: { type: "string", required: false, input: false, returned: false },
       },
       ...(oidc ? { accountLinking: { enabled: true, requireLocalEmailVerified: !relaxLocalEmailVerification } } : {}),
+      // Belt and braces next to storing no provider token: anything of the kind that is stored is encrypted
+      // (better-auth oauth2/utils.mjs setTokenUtil). The ID token is not covered by it, hence the hooks below.
+      ...(oidc ? { encryptOAuthTokens: true } : {}),
     },
+    // The provider's own sign-in endpoints take an ID token in the request body and skip the authorization code, PKCE,
+    // state and nonce (better-auth api/routes/sign-in.mjs, account.mjs, core oauth2/verify-id-token.mjs:55). The plugin
+    // gives no way to switch that off for its providers (generic-oauth/index.mjs:295-299 does not pass
+    // `disableIdTokenSignIn` to the provider options that verify-id-token.mjs:71 reads), so it is refused here.
+    ...(oidc
+      ? {
+          hooks: {
+            before: createAuthMiddleware(async (ctx) => {
+              if ((ctx.path === "/sign-in/social" || ctx.path === "/link-social") && ctx.body && typeof ctx.body === "object" && "idToken" in ctx.body) {
+                throw new APIError("BAD_REQUEST", { message: "Sign in through the provider's own page" });
+              }
+            }),
+            // One generic refusal code in the address the person returns to: not which check refused them.
+            after: createAuthMiddleware(async (ctx) => {
+              if (!/^\/(oauth2\/)?callback\//.test(ctx.path)) return;
+              // A redirect the endpoint threw reaches here as an error object with a 302 status and a Location header.
+              const returned = ctx.context.returned as { statusCode?: number; headers?: unknown } | undefined;
+              if (!returned || returned.statusCode !== 302) return;
+              const location = readLocation(returned.headers);
+              const generic = location ? genericRefusalLocation(location) : null;
+              if (generic) throw ctx.redirect(generic);
+            }),
+          },
+        }
+      : {}),
     databaseHooks: {
       // An allowed domain makes this the organization's sign-in: it never creates a user, on any path.
       ...(oidc?.allowedDomain ? { user: { create: { before: refuseUserCreateFromProviderSignIn } } } : {}),
@@ -321,9 +353,25 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
               const user = await context?.context.internalAdapter.findUserById(account.userId);
               if (!relaxLocalEmailVerification && user?.emailVerified !== true) return false;
             }
-            return { data: { ...account, issuer: legacyAccountIssuerForCreate(account) } };
+            return {
+              data: {
+                ...account,
+                issuer: legacyAccountIssuerForCreate(account),
+                // The sign-in uses the provider's tokens once and never again: none is stored.
+                ...(oidc && account.providerId === oidc.providerId ? providerTokensCleared(account) : {}),
+              },
+            };
           },
         },
+        // A later sign-in refreshes the stored tokens: not for this provider either.
+        ...(oidc
+          ? {
+              update: {
+                before: async (account: { providerId?: string }) =>
+                  account.providerId === oidc.providerId ? { data: { ...account, ...providerTokensCleared(account) } } : undefined,
+              },
+            }
+          : {}),
       },
     },
     emailAndPassword: {
@@ -390,7 +438,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       ? async (tokens: { idToken?: string; accessToken?: string }): Promise<OidcUserInfo | null> => {
           const claims = readVerifiedIdTokenClaims(tokens.idToken);
           if (!claims || typeof claims.sub !== "string" || typeof claims.email !== "string") return null;
-          if (domainRefusal(claims, { allowedDomain, requireHostedDomainClaim })) return null;
+          if (domainRefusal(claims, { allowedDomain, requireHostedDomainClaim, clientId: oidc.clientId })) return null;
           const fromEndpoint = fetchUserInfoFromEndpoint ? await fetchUserInfoFromEndpoint(tokens) : null;
           if (fetchUserInfoFromEndpoint && (!fromEndpoint || fromEndpoint.email.toLowerCase() !== claims.email.toLowerCase())) return null;
           if (fromEndpoint && (!fromEndpoint.emailVerified || !emailIsInDomain(fromEndpoint.email, allowedDomain))) return null;
