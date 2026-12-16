@@ -262,6 +262,46 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context.forceFreshSession === true).toBe(!kept);
   }, 60_000);
 
+  // The RESTORED wake of a sealed system cancel (the owner's Restore) keeps the session through the restore rule; a person's Stop on the same run, and another person's
+  // owed message, do not. Real settlement and delivery; the run is the held run of one person.
+  async function sealedSystemCancel(options: { stop?: boolean } = {}) {
+    const f = await failedPiRun({ resultJson: undefined });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const checkpoint = (run!.runnerProfileJson as { sessionCheckpoint: Record<string, unknown> }).sessionCheckpoint;
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", error: "Native session cancelled",
+      resultJson: { cancellation: { source: "unknown", expected: false, initiator: { type: "system" }, reason: "Execution stopped without a recorded cancellation request: Native session cancelled", recordedAt: new Date().toISOString() },
+        ...(options.stop ? { personStop: { requestedAt: new Date().toISOString(), userId } } : {}) },
+      runnerProfileJson: { sessionCheckpoint: { ...checkpoint, terminal: { runTerminalState: "cancelled", turnTerminalState: "cancelled", reportedWorkDisposition: "needs_review" }, activeTurnId: null } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({ phase: "committed", failureCode: null, failureDetail: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+    return f;
+  }
+  // The owner's Restore of that held run: the resolved action with a pending continuation delivery (what deliverReconciledExecutions picks up).
+  async function restoredWakeOf(f: { issueId: string; runId: string }) {
+    // The run's own hold is what the owner's Restore resolves.
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", returnOwnerAgentId: agentId, resolvedAt: new Date(),
+      evidence: { ...hold!.evidence, executionReconciliation: { runId: f.runId, providerStopped: true, actionOutcome: "not_performed", outcomeEvidence: "The run's turn was sealed and nothing is running." },
+        continuationDelivery: "pending" } }).where(eq(issueRecoveryActions.id, hold!.id));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const next = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(next).toHaveLength(1);
+    return next[0]!.contextSnapshot as Record<string, unknown>;
+  }
+  it.each([
+    { shape: "a sealed system cancel", stop: false, kept: true },
+    { shape: "the same run after a person's Stop", stop: true, kept: false },
+  ])("the restored wake of $shape: the continuation keeps the session only without Stop evidence", async ({ stop, kept }) => {
+    const context = await restoredWakeOf(await sealedSystemCancel({ stop }));
+    expect(context[KEPT_SESSION_CONTINUATION_KEY] === true).toBe(kept);
+    expect(context.forceFreshSession === true).toBe(!kept);
+  }, 60_000);
+
   // Every lookup of a run is scoped by company: a run of ANOTHER company with the same session and task id strings inside the interval does not count.
   it("a refusal recorded by another company with the same session and task ids does not count", async () => {
     const f = await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation" });
