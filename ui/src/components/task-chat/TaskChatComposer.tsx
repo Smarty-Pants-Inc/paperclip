@@ -174,7 +174,9 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean;
+    /** The agent's own default for a plain Send while it works (Queue or Interrupt); absent keeps Steer as today. */
+    defaultMode?: Exclude<ChatSendMode, "steer">; };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -1092,7 +1094,8 @@ export function TaskChatComposer({
   const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
   const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
   const splitSend = Boolean(offerDelivery || offerReopen);
-  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.defaultMode === "interrupt" ? "Send now, stop this reply"
+    : offerDelivery?.waitsForReply || offerDelivery?.defaultMode === "queue" ? "Send, after this reply" : "Send";
   const SendControlGroup = splitSend ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
@@ -1349,7 +1352,11 @@ export function TaskChatComposer({
       ];
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
-      const deliveryMode = mode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
+      // A person's choice for this message wins; then the agent's default; then Steer where the reply takes it.
+      const deliveryMode = mode ?? offerDelivery?.defaultMode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
+      // Only a person's pick goes to the server; a plain Send lets the server apply the agent's default. Steer is
+      // sent only against a Queue or Interrupt default, where leaving it out would let the default win.
+      const posted = mode !== undefined && (mode !== "steer" || offerDelivery?.defaultMode !== undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
@@ -1357,7 +1364,7 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
-        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id } } : {}),
+        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id, posted } } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
@@ -1524,7 +1531,7 @@ export function TaskChatComposer({
     // Only Interrupt depends on the reply still being live. Keep the saved
     // payload and key; this choice affects delivery only if it hasn't saved yet.
     const chatDelivery: ChatSendDelivery | undefined = request.chatDelivery?.mode === "interrupt"
-      ? deliveryRun ? { mode: "interrupt", runId: deliveryRun.id } : undefined
+      ? deliveryRun ? { ...request.chatDelivery, runId: deliveryRun.id } : undefined
       : request.chatDelivery;
     let savedComment: IssueComment | void;
     try {
@@ -2023,6 +2030,7 @@ export function TaskChatComposer({
                 allowAssigneeChange={showAssignee && !conversationMode}
                 triggerLayout={phoneRow ? "stacked" : "inline"}
                 replyRunning={showStop}
+                steerUnavailable={deliveryRun?.waitsForReply === true}
                 renderAssigneeIdentity={(value, label, placement) => (
                   <AssigneeIdentityAvatar
                     assigneeValue={value}
