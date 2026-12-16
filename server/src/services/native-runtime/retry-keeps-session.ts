@@ -1,4 +1,4 @@
-import { and, eq, gt, isNotNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -24,9 +24,15 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
  * exit code is not process loss: Pi can exit on its own for a session or provider error. */
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
 
+/** The kept-session stamp counts only on a context that did not also ask for a fresh session: a run that starts fresh did not resume, so it spent nothing. One
+ * reading for every writer of the context (startup requeue, scheduled retries, saved-input promotion, any later path). */
+export function spentKeptStamp(context: Record<string, unknown> | null | undefined) {
+  return context?.keptSessionContinuation === true && context.forceFreshSession !== true;
+}
+
 function keptSessionOnRetry(context: Record<string, unknown> | null) {
   // A person's Retry that kept the session, or the system's continuation that did (its stamp): one resume per failed chain across both paths.
-  return (typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true) || context?.keptSessionContinuation === true;
+  return (typeof context?.taskRetryRequestId === "string" && context.forceFreshSession !== true) || spentKeptStamp(context);
 }
 
 /** A failed-turn continuation gets a new context, not its parent's Retry marker, and a continuation promoted from a
@@ -79,7 +85,7 @@ export async function continuationKeepsSession(tx: Db, input: { companyId: strin
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   if (!agent || !source) return false;
   const context = record(source.context);
-  if (context[KEPT_SESSION_CONTINUATION_KEY] === true || typeof context.workspaceReconstructionActionId === "string") return false;
+  if (spentKeptStamp(context) || typeof context.workspaceReconstructionActionId === "string") return false;
   return retryKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, adapterType: agent.adapterType,
     sourceRunId: input.sourceRunId });
 }
@@ -157,7 +163,10 @@ export async function retryKeepsSession(tx: Db, input: {
       eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
       ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
       gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt),
-      or(isNotNull(heartbeatRuns.sessionIdAfter), sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+      // A run in between VETOES when it made progress, or carries any refusal or cannot-continue code (with or without progress: an unstarted admission refusal
+      // is skipped by session selection like a workspace-busy cancellation, but it refused this session).
+      or(isNotNull(heartbeatRuns.sessionIdAfter), inArray(heartbeatRuns.errorCode, [...SESSION_CANNOT_CONTINUE_CODES]),
+        sql`${heartbeatRuns.resultJson}->'nativeExactResumeRefusal' is not null`, sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
         and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
     return progressed === undefined;
