@@ -357,6 +357,7 @@
     "server/src/__tests__/durable-directory.test.ts": 2573,
     "server/src/__tests__/effective-run-config-fingerprints.test.ts": 1880,
     "server/src/__tests__/email-channels.integration.test.ts": 40296,
+    "server/src/__tests__/email-registry-mask.fork.integration.test.ts": 8000,
     "server/src/__tests__/embedded-postgres-supervisor.test.ts": 602,
     "server/src/__tests__/env-file-policy.test.ts": 717,
     "server/src/__tests__/environment-acquisition-diagnostics.test.ts": 3623,

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { authUsers, chatActions, chatExternalPrincipals, chatPublications, companyMemberships, heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
+import { authUsers, chatExternalPrincipals, chatPublications, companyMemberships, heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { telegramChatSdkCallbackData } from "../../services/chat-interaction-publications.js";
 import { createRunSecretRedactionRegistry } from "../../services/run-secret-redaction.js";
@@ -18,13 +18,14 @@ describeEmbeddedPostgres("chat channels: a Telegram card answered by button, mas
   beforeAll(() => { db = h.db; });
   const { seedCompany, configuredTelegramEndpoint, deliverMessage, qualifySetupRoundTrip, readChatConversationsByEndpointId } = h;
 
-  it("edits the answered card with no registered value and keeps the selected option", async () => {
+  let chats = 0;
+  async function linkedTelegramChat() {
     const fixture = await seedCompany();
     const { callbacks, endpoint, service } = await configuredTelegramEndpoint(fixture);
-    const externalUserId = "771239901";
+    const externalUserId = String(771_239_900 + ++chats);
     const channel = makeThread({ channelId: externalUserId, id: `telegram:${externalUserId}`, isDM: true, name: "Answer DM" });
     await deliverMessage({ callbacks, endpointId: endpoint.id, provider: "telegram", thread: channel.thread,
-      message: makeMessage({ id: "tg-answer-mask-1", text: "Help me choose", userId: externalUserId }), trigger: "direct_message" });
+      message: makeMessage({ id: `tg-answer-mask-${externalUserId}`, text: "Help me choose", userId: externalUserId }), trigger: "direct_message" });
     await qualifySetupRoundTrip(service, endpoint.id);
     await service.test(endpoint.id);
     const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
@@ -39,11 +40,37 @@ describeEmbeddedPostgres("chat channels: a Telegram card answered by button, mas
     const intent = await service.createLinkIntent(endpoint.id, principal!.id, 1_800);
     await service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, linkedUserId);
 
-    // The agent's run read a secret (registered for the run), then asked a question that repeats it.
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "running",
       contextSnapshot: { issueId: conversation.issueId } });
     await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, VALUE);
+    const press = async (actionId: string, messageId: string) => callbacks.onAction!({
+      endpointId: endpoint.id, provider: "telegram" as const,
+      event: { actionId, adapter: {} as never, messageId, openModal: async () => undefined,
+        raw: { id: `callback-${randomUUID()}`, data: telegramChatSdkCallbackData(actionId),
+          from: { id: Number(externalUserId), first_name: "Answer User" } },
+        thread: channel.thread, threadId: channel.thread.id,
+        user: { userId: externalUserId, userName: "answer-user", fullName: "Answer User", isBot: false, isMe: false, isSystem: false },
+        value: undefined },
+    });
+    const published = async (interactionId: string, prefix: string) => {
+      await service.processPendingPublications(1_000);
+      let row: typeof chatPublications.$inferSelect | undefined;
+      await vi.waitFor(async () => {
+        row = (await db.select().from(chatPublications).where(eq(chatPublications.endpointId, endpoint.id)))
+          .find(candidate => candidate.payload.interactionId === interactionId && candidate.idempotencyKey.startsWith(prefix));
+        expect(row).toMatchObject({ state: "published", providerMessageId: expect.any(String) });
+      });
+      return row!;
+    };
+    const edits = (messageId: string) => ((service.runtime as unknown as FakeChatSdkRuntime).endpoints.get(endpoint.id)?.edits ?? [])
+      .filter(edit => edit.messageId === messageId);
+    return { fixture, conversation, runId, press, published, edits };
+  }
+
+  it("edits the answered card with no registered value and keeps the selected option", async () => {
+    const { fixture, conversation, runId, press, published, edits } = await linkedTelegramChat();
+    // The agent's run read a secret (registered for the run), then asked a question that repeats it.
     const interaction = await issueThreadInteractionService(db).create(
       { id: conversation.issueId, companyId: fixture.companyId },
       { kind: "ask_user_questions", continuationPolicy: "wake_assignee", title: "Pick a key", sourceRunId: runId,
@@ -53,48 +80,44 @@ describeEmbeddedPostgres("chat channels: a Telegram card answered by button, mas
       { agentId: fixture.assignedAgentId, runId },
     );
     expect(interaction.sourceRunId).toBe(runId);
-    await service.processPendingPublications(1_000);
-    let card: typeof chatPublications.$inferSelect | undefined;
-    await vi.waitFor(async () => {
-      card = (await db.select().from(chatPublications).where(eq(chatPublications.endpointId, endpoint.id)))
-        .find(row => row.payload.interactionId === interaction.id && row.idempotencyKey.startsWith("interaction:"));
-      expect(card).toMatchObject({ state: "published", providerMessageId: expect.any(String) });
-    });
-    expect(JSON.stringify(card!.payload)).not.toContain(VALUE);
-    const button = card!.payload.card?.actions?.find(action => action.type === "callback" && action.label === "Use ***REDACTED***");
+    const card = await published(interaction.id, "interaction:");
+    expect(JSON.stringify(card.payload)).not.toContain(VALUE);
+    const button = card.payload.card?.actions?.find(action => action.type === "callback" && action.label === "Use ***REDACTED***");
     if (!button || button.type !== "callback") throw new Error("the masked option's button was not projected");
-    const [token] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id),
-      eq(chatActions.providerActionId, button.actionId)));
-    expect(token).toBeDefined();
 
     // The person presses the button.
-    await callbacks.onAction!({
-      endpointId: endpoint.id, provider: "telegram" as const,
-      event: { actionId: button.actionId, adapter: {} as never, messageId: card!.providerMessageId!, openModal: async () => undefined,
-        raw: { id: `callback-${randomUUID()}`, data: telegramChatSdkCallbackData(button.actionId),
-          from: { id: Number(externalUserId), first_name: "Answer User" } },
-        thread: channel.thread, threadId: channel.thread.id,
-        user: { userId: externalUserId, userName: "answer-user", fullName: "Answer User", isBot: false, isMe: false, isSystem: false },
-        value: undefined },
-    });
+    await press(button.actionId, card.providerMessageId!);
     const [answered] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id));
     expect(answered).toMatchObject({ status: "answered", result: { answers: [{ questionId: "key", optionIds: ["new"] }] } });
 
     // The answered card, as stored and as the provider's edited message.
-    await service.processPendingPublications(1_000);
-    let resolution: typeof chatPublications.$inferSelect | undefined;
-    await vi.waitFor(async () => {
-      [resolution] = await db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, endpoint.id),
-        eq(chatPublications.idempotencyKey, `interaction-resolution:${interaction.id}:${endpoint.id}`)));
-      expect(resolution?.state).toBe("published");
-    });
-    expect(resolution!.payload.interactionId).toBe(interaction.id);
-    expect(JSON.stringify(resolution!.payload)).not.toContain(VALUE);
-    expect(resolution!.payload.card?.body).toBe("Answered: Use ***REDACTED***.");
-    const edits = (service.runtime as unknown as FakeChatSdkRuntime).endpoints.get(endpoint.id)?.edits ?? [];
-    const edited = edits.filter(edit => edit.messageId === card!.providerMessageId);
+    const resolution = await published(interaction.id, "interaction-resolution:");
+    expect(JSON.stringify(resolution.payload)).not.toContain(VALUE);
+    expect(resolution.payload.card?.body).toBe("Answered: Use ***REDACTED***.");
+    const edited = edits(card.providerMessageId!);
     expect(edited.length).toBeGreaterThan(0);
     for (const edit of edited) expect(edit.text).not.toContain(VALUE);
     expect(edited.at(-1)!.text).toContain("***REDACTED***");
+  }, 60_000);
+
+  // A confirmation pressed in the chat is settled by its resolution card, which repeats the agent's title.
+  it("edits a confirmation accepted by button with no registered value", async () => {
+    const { fixture, conversation, runId, press, published, edits } = await linkedTelegramChat();
+    const interaction = await issueThreadInteractionService(db).create(
+      { id: conversation.issueId, companyId: fixture.companyId },
+      { kind: "request_confirmation", continuationPolicy: "wake_assignee", title: `Rotate ${VALUE}?`, sourceRunId: runId,
+        payload: { version: 1, prompt: `Rotate ${VALUE} now?` } },
+      { agentId: fixture.assignedAgentId, runId },
+    );
+    const card = await published(interaction.id, "interaction:");
+    expect(JSON.stringify(card.payload)).not.toContain(VALUE);
+    const accept = card.payload.card?.actions?.find(action => action.type === "callback" && action.label === "Accept");
+    if (!accept || accept.type !== "callback") throw new Error("the Accept button was not projected");
+    await press(accept.actionId, card.providerMessageId!);
+    const [accepted] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction.id));
+    expect(accepted?.status).toBe("accepted");
+    const resolution = await published(interaction.id, "interaction-resolution:");
+    expect(JSON.stringify(resolution.payload)).not.toContain(VALUE);
+    for (const edit of edits(card.providerMessageId!)) expect(edit.text).not.toContain(VALUE);
   }, 60_000);
 });

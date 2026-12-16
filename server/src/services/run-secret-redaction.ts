@@ -449,6 +449,18 @@ export function maskOutboundDisplayText<T>(value: T, values: string[] | null, ke
     [entryKey, maskOutboundDisplayText(entry, values, entryKey)])) as T;
 }
 
+/**
+ * An interaction with those values masked in its own display text (its title, and the prompts, labels and descriptions
+ * of its payload), so a card built from it, which cuts long titles and labels, never cuts a value in two. Ids and its
+ * result are kept. Unchanged when the values could not be read: the card built from it is withheld.
+ */
+export function maskInteractionDisplayText<T extends { title?: string | null; payload: unknown }>(interaction: T,
+  values: string[] | null): T {
+  if (!values) return interaction;
+  return { ...interaction, ...(typeof interaction.title === "string" ? { title: redactRegisteredSecretValues(interaction.title, values) } : {}),
+    payload: maskOutboundDisplayText(interaction.payload, values) };
+}
+
 /** Outbound text with those values masked, or withheld whole when they could not be read. */
 export function maskOutboundText(text: string, values: string[] | null): string {
   return values ? redactRegisteredSecretValues(text, values) : OUTBOUND_TEXT_WITHHELD;

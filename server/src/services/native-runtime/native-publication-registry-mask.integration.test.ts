@@ -383,6 +383,27 @@ suite("publication of a run's text, masked by the run's registry", () => {
     expect(published.endsWith("I will continue in a fresh session.")).toBe(true);
   }, 120_000);
 
+  // The agent posted its final answer itself before the run ended. The stored comment is masked and the answer as written
+  // is not, so they are compared in one form: the server's reply reuses the agent's comment and posts nothing twice.
+  it("posts a final answer the agent already posted once", async () => {
+    const summary = `Uploaded the photo with ${REGISTERED}. I will continue in a fresh session.`;
+    const fixture = await seedWaitTurn(summary, "same_agent");
+    await issueService(db).addComment(fixture.issueId, summary, { agentId: fixture.agentId, runId: fixture.runId },
+      { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON });
+    const [accepted] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, fixture.runId));
+    const [bound] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const canonicalSha256 = `sha256:${nativeSha256({ result: accepted!.resultJson.result, terminal: accepted!.resultJson.terminal,
+      turnId: accepted!.turnId })}`;
+    await db.update(nativeRunResults).set({ canonicalSha256, serverFingerprint: `sha256:${nativeSha256({ runId: fixture.runId,
+      completionContractSha256: bound!.completionContractSha256, canonicalSha256 })}` }).where(eq(nativeRunResults.id, accepted!.id));
+    await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
+    await recoverCommittedNativeChatResponse(db, { companyId: fixture.companyId, issueId: fixture.issueId, runId: fixture.runId });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, fixture.runId));
+    expect(comments.filter(comment => comment.body.includes("Uploaded the photo"))).toHaveLength(1);
+    for (const comment of comments) expect(copiesByHash(comment.body, REGISTERED)).toBe(0);
+  }, 120_000);
+
   // A comment the agent writes itself (report_progress, the API) is stored, and published where its reason allows.
   it("stores and publishes an agent's own comment with no registered value", async () => {
     const fixture = await seedWaitTurn("Uploaded the photo. I will continue in a fresh session.", "same_agent");
