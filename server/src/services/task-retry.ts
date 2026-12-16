@@ -387,7 +387,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
+    // A click on the scheduled run itself coalesces into it. Stop commits its fence before it settles the run.
+    const stoppingScheduled = latest?.status === "scheduled_retry" && ["startupCancellation", "cancellation", "executionCancellation"]
+      .some(key => Object.hasOwn(latest.resultJson ?? {}, key));
+    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
