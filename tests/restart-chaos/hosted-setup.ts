@@ -154,7 +154,14 @@ export interface CleanupReport {
 
 export const TERMINATE_WAIT_MS = 120_000;
 
-const RETAINED_AGENT_CODES = ["agent_cost_history_retained", "agent_run_history_retained"];
+const RETAINED_AGENT_CODES = new Set(["agent_cost_history_retained", "agent_run_history_retained"]);
+
+/** A 409 whose body names exactly one of the two retention codes (the error text carries the body after the status). */
+function refusedAsRetained(error: unknown): boolean {
+  if (!(error instanceof ChaosApiError) || error.status !== 409) return false;
+  const body = /returned 409: ([\s\S]*)$/.exec(error.message)?.[1];
+  try { const code = (JSON.parse(body ?? "") as { code?: unknown } | null)?.code; return typeof code === "string" && RETAINED_AGENT_CODES.has(code); } catch { return false; }
+}
 
 /** True when the agent was deleted; false when the server refused to purge it because its cost or run history is kept. */
 async function removeAgent(api: SetupApi, agentId: string, pollMs: number): Promise<boolean> {
@@ -175,7 +182,7 @@ async function removeAgent(api: SetupApi, agentId: string, pollMs: number): Prom
     return true;
   } catch (error) {
     // Only the two retention refusals leave the agent kept terminated; any other failure is an error.
-    if (!(error instanceof ChaosApiError && error.status === 409 && RETAINED_AGENT_CODES.some(code => error.message.includes(code)))) throw error;
+    if (!refusedAsRetained(error)) throw error;
     return false;
   }
 }
