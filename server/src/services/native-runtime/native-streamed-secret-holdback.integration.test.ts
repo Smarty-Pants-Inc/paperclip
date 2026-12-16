@@ -1,0 +1,443 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { registerRunProtectedText } from "../run-protected-text.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
+import { formatNativeRunLogEvent } from "./native-run-log-export.js";
+import { redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
+import { redactEventPayload, redactSensitiveText } from "../../redaction.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const suite = support.supported ? describe : describe.skip;
+
+// Streamed output reaches the server as item.delta events. A secret the pattern masker finds only by its name and value
+// together, or as a whole token, can be split across two deltas; each piece alone matches nothing. The port holds the
+// end of each delta back until the next one or the item's end, and masks the joined text.
+suite("streamed output split across deltas", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), contractId = randomUUID();
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("native-streamed-holdback-");
+    db = createDb(temporary.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Stream", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Stream", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA,
+      policyVersion: "stream", risk: "low", completionAuthority: "agent_claim_policy", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "stream", criteria: [] }, canonicalSha256: "stream", createdByActorType: "system", createdByActorId: "test" });
+  }, 60_000);
+  afterAll(async () => { await temporary?.cleanup(); });
+
+  /** Streams `chunks` as one item's deltas through the real port, then completes the item; reads back what is stored,
+   * what the events route serves and what the run log writes. */
+  /** A chunk is a delta's text, a delta of a provider message on the shared item, a tool call starting, or a controller
+   * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again, as
+   * it was or ("changed") with other text under the same id and sequence. */
+  type Chunk = string | { text: string; messageId: string } | { tool: string }
+    | { restart: true; redeliverLast?: boolean | "changed" | "stored"; legacy?: boolean } | { interrupt: true };
+  async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" | "none" = "item",
+    protectedTexts: string[] = [], runnerTail?: string) {
+    const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+      nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId, completionContractSha256: "stream",
+      contextSnapshot: { issueId } });
+    const openPort = async () => {
+      const opened = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
+        completionContractSha256: "stream", sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `stream-${runId}` }, { secrets });
+      await opened.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+      return opened;
+    };
+    let port = await openPort();
+    let last: PrpEvent | undefined;
+    // Text the run was given that its output must not repeat: reaches the port's live redactor.
+    registerRunProtectedText(runId, protectedTexts);
+    const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
+      schema: "paperclip.prp.event.v1", sourceEventId: `${runId}:${seq}`, sourceSeq: seq, sourceInstanceId: runnerId, sourceKind: "runner",
+      runId, normalizedSessionId: sessionId, turnId: "turn-1", itemId: "item-1", eventType, schemaVersion: 1, priority: 1,
+      emittedAt: new Date().toISOString(), payload });
+    let seq = 0;
+    for (const chunk of chunks) {
+      if (typeof chunk === "string") {
+        await port.appendEvent(last = event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
+      } else if ("restart" in chunk) {
+        // Rows stored before source digests: the same rows without them.
+        if (chunk.legacy) await db.execute(sql`update heartbeat_run_events set payload = payload - 'paperclipSourceDigest' where run_id = ${runId}`);
+        port = await openPort();
+        if (chunk.redeliverLast === "stored" && last) {
+          // A recovery re-appends the stored event as the port's replay returns it.
+          const replayed = await port.replayEvents({ runId, sourceInstanceId: runnerId, afterSourceSeq: 0, limit: 100 });
+          await port.appendEvent(replayed.events.find(stored => stored.sourceEventId === last!.sourceEventId)!);
+        } else if (chunk.redeliverLast === "changed" && last) {
+          await port.appendEvent({ ...last, payload: { ...last.payload, text: "Rewritten text." } });
+        } else if (chunk.redeliverLast && last) await port.appendEvent(last);
+      } else if ("interrupt" in chunk) {
+        await port.appendEvent(last = { ...event(++seq, "turn.interrupted", {}), itemId: undefined });
+      } else if ("tool" in chunk) {
+        await port.appendEvent({ ...event(++seq, "tool.execution.started", { schema: "paperclip.tool.execution.v1",
+          executionId: chunk.tool, transport: "process", operation: "execute", name: "rg status", status: "running", output: null,
+          outputBytes: 0, outputTruncated: false, outputDigest: null }), itemId: undefined });
+      } else {
+        await port.appendEvent(event(++seq, "item.delta", { itemId: "item-1", kind: "agentMessage", channel: "unknown", text: chunk.text,
+          update: { kind: "agentMessage", channel: "progress", providerItemId: chunk.messageId, text: chunk.text, delta: chunk.text } }));
+      }
+    }
+    // The runner's own held end of the item, as it settles it (an outputTails entry on the terminal event).
+    const tails = runnerTail === undefined ? {}
+      : { outputTails: [{ itemId: "item-1", payload: { itemId: "item-1", kind: "commandExecution", text: runnerTail } }] };
+    if (end === "none") {
+      // The turn ended in the chunks.
+    } else if (end === "item") await port.appendEvent(event(++seq, "item.completed", { itemId: "item-1", kind: "commandExecution",
+      item: { id: "item-1", type: "commandExecution", status: "completed" }, ...tails }));
+    else await port.appendEvent({ ...event(++seq, end === "interrupted" ? "turn.interrupted" : "turn.cancelled", {}), itemId: undefined });
+    const rows = (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId)))
+      .sort((left, right) => Number(left.seq) - Number(right.seq));
+    const prp = (payload: unknown) => (payload as { prpEvent?: { payload?: Record<string, unknown> } }).prpEvent?.payload ?? {};
+    // Held ends of the stream, released as outputTails, come before the event's own text, as the transcript shows them.
+    const tailsOf = (payload: Record<string, unknown>) => Array.isArray(payload.outputTails)
+      ? payload.outputTails.map(tail => tail as { payload?: { text?: unknown; providerItemId?: unknown } }) : [];
+    const streamed = (payload: Record<string, unknown>) => [
+      ...tailsOf(payload).map(tail => String(tail.payload?.text ?? "")),
+      typeof payload.text === "string" ? payload.text : "",
+    ].join("");
+    // The text of each provider message, in stored order: its deltas and its own released tails.
+    const messages = new Map<string, string>();
+    for (const row of rows) {
+      const payload = prp(row.payload);
+      for (const tail of tailsOf(payload)) {
+        const id = String(tail.payload?.providerItemId ?? "");
+        messages.set(id, (messages.get(id) ?? "") + String(tail.payload?.text ?? ""));
+      }
+      if (row.eventType !== "item.delta" || typeof payload.text !== "string") continue;
+      const id = String((payload.update as { providerItemId?: unknown } | undefined)?.providerItemId ?? "");
+      messages.set(id, (messages.get(id) ?? "") + payload.text);
+    }
+    const replay = await port.replayEvents({ runId, sourceInstanceId: runnerId, afterSourceSeq: 0, limit: 100 });
+    return {
+      messages,
+      rows,
+      replayed: replay.events.map(replayed => streamed(replayed.payload as Record<string, unknown>)).join(""),
+      tails: rows.flatMap(row => tailsOf(prp(row.payload))),
+      // Every stored event still reads back as a valid protocol event (a replay reads them).
+      valid: rows.every(row => validatePrpEvent((row.payload as { prpEvent: unknown }).prpEvent).ok),
+      stored: rows.map(row => streamed(prp(row.payload))).join(""),
+      served: rows.map(row => streamed(prp(redactEventPayload(row.payload as Record<string, unknown>)))).join(""),
+      logged: rows.map(row => redactCanonicalNativeRunLogChunk(
+        formatNativeRunLogEvent((row.payload as { prpEvent: PrpEvent }).prpEvent),
+        { redactIdentity: <T>(value: T) => value, currentUser: { enabled: false } })).join(""),
+    };
+  }
+  const splitAt = (text: string, offset: number) => [text.slice(0, offset), text.slice(offset)];
+
+  const VALUE = `SYNTH${"7Q2W9E3R5T7Y1U3I5O7P9A2S4D6F"}`; // 33 characters, as in the reported run
+  const assignment = `export AWS_SECRET_ACCESS_KEY="${VALUE}"\nnext step\n`;
+  it.each([
+    ["inside the name", assignment.indexOf("SECRET") + 3],
+    ["after the equals sign", assignment.indexOf("=") + 1],
+    ["after the opening quote", assignment.indexOf("\"") + 1],
+    ["inside the value (9 characters in)", assignment.indexOf(VALUE) + 9],
+    ["before the closing quote", assignment.indexOf(VALUE) + VALUE.length],
+  ])("masks a secret assignment split %s", async (_case, offset) => {
+    const read = await stream(splitAt(assignment, offset));
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain(VALUE.slice(0, 9));
+      expect(copy).not.toContain(VALUE.slice(9));
+    }
+    expect(read.stored).toContain("next step");
+  }, 60_000);
+
+  it.each([
+    ["a bearer token", "curl -H 'Authorization: Bearer SYNTHrRa7H6YK4i9GEQVOlBDiXz' https://example.test\n", "SYNTHrRa7H6YK4i9GEQVOlBDiXz"],
+    ["a GitHub token", "token ghp_Ab3dE5gH7jK9mN1pQ3rS5tV7wX9yZ1bC3dE5 set\n", "ghp_Ab3dE5gH7jK9mN1pQ3rS5tV7wX9yZ1bC3dE5"],
+  ])("masks %s split in the middle", async (_case, line, token) => {
+    const read = await stream(splitAt(line, line.indexOf(token) + 9));
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain(token.slice(9));
+  }, 60_000);
+
+  it("keeps a registered value masked when it is split", async () => {
+    const registered = "synthetic-registered-tool-value-3k9z";
+    const line = `value ${registered} used\n`;
+    const read = await stream(splitAt(line, line.indexOf(registered) + 10), [registered]);
+    expect(read.stored).not.toContain(registered.slice(10));
+    expect(read.stored).not.toContain(registered.slice(0, 10));
+  }, 60_000);
+
+  // A registered value with an underscore is also a name-like run, held for the pattern masker: when it is the item's
+  // last word, its release at the end (the item's, or a stopped turn's) masks it as a known value too.
+  it.each(["item", "interrupted", "cancelled"] as const)("masks a registered value held as the last word when the %s ends", async (end) => {
+    const registered = "SYNTH_reg_value_9z8y4q";
+    const read = await stream(["Done; the value was ", registered], [registered], end);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain(registered);
+    expect(read.stored).toBe("Done; the value was ***REDACTED***");
+  }, 60_000);
+
+  // A token is held at its prefix, also after a backtick or bracket, and the prefixes are the maskers' shared list.
+  it.each([
+    ["a Google API key", "key `AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12` here\n", "AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12", 14],
+    ["a bracketed Google API key, inside its prefix,", "key (AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12) here\n", "AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12", 2],
+    ["a backticked OpenAI key", "use `sk-proj-SYNTHabcdefghijklmnop1234` now\n", "sk-proj-SYNTHabcdefghijklmnop1234", 9],
+    ["a backticked AWS key id", "use `AKIASYNTH1234567ABCD` now\n", "AKIASYNTH1234567ABCD", 6],
+  ])("masks %s split mid-token", async (_case, line, token, offset) => {
+    const read = await stream(splitAt(line, line.indexOf(token) + offset));
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain(token.slice(0, offset));
+      expect(copy).not.toContain(token.slice(offset));
+    }
+    // As the whole line is masked.
+    expect(read.stored).toBe(redactSensitiveText(line));
+  }, 60_000);
+
+  // A long single-line value (a key file's private_key) is longer than one held run: its line is held to its end.
+  it("masks a 2 KB private_key line split across deltas", async () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(40);
+    const line = `{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\\n${body}\\n-----END PRIVATE KEY-----\\n", "client_email": "bot@example.test"}\n`;
+    expect(line.length).toBeGreaterThan(2_000);
+    const chunks = [line.slice(0, 60), line.slice(60, 700), line.slice(700, 1_500), line.slice(1_500)];
+    const read = await stream([...chunks, "Done.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("MIIEvQIBADAN");
+      expect(copy).not.toContain(body.slice(700, 760));
+    }
+    expect(read.stored).toBe('{"type": "service_account", "private_key": "***REDACTED***", "client_email": "bot@example.test"}\nDone.\n');
+  }, 60_000);
+
+  // Ordinary text before the start of a known value is text: only the known start follows the known-value rule (kept
+  // under 8 characters, else marked).
+  it.each(["item", "cancelled"] as const)("keeps ordinary text held before a known value's start when the %s ends", async (end) => {
+    const registered = "status-token-9f8e7d6c";
+    const short = await stream(["Run finished. See check_status"], [registered], end);
+    expect(short.stored).toBe("Run finished. See check_status");
+    const long = await stream(["Run finished. See check_status-tok"], [registered], end);
+    expect(long.stored).toBe("Run finished. See check_***REDACTED***");
+  }, 60_000);
+
+  // A sensitive value longer than the hold's bound fails closed: the name is kept, the value marked, and the rest of
+  // its line masked as it arrives; the next line is streamed as usual.
+  it("marks a sensitive value longer than the hold's bound", async () => {
+    const jwt = `eyJhbGciOiJIUzI1NiJ9.${"eyJzdWIiOiJTWU5USCJ9".repeat(1_000)}.SIGsynthABCDEFGHIJKLMNOP`;
+    const line = `Authorization: Bearer ${jwt} trailing\n`;
+    const read = await stream([line.slice(0, 30), line.slice(30, 9_000), line.slice(9_000, 18_000), line.slice(18_000), "Next line.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("eyJzdWIiOiJTWU5USCJ9");
+      expect(copy).not.toContain("SIGsynth");
+    }
+    expect(read.stored).toBe("Authorization:***REDACTED*** trailing\nNext line.\n");
+  }, 60_000);
+
+  // Past the bound only the value is dropped: the rest of a long line (minified JSON or JavaScript) streams as usual.
+  // A word that only contains a hint is no sensitive name: its line is not held, so a long line streams unchanged.
+  it.each([
+    ['{"tokenCount": 12, '],
+    ["const keyboard={layout:1}, "],
+    ["Author: Sam Writer, "],
+  ])("streams a long line with %s unchanged", async (head) => {
+    const fields = Array.from({ length: 1_200 }, (_, index) => `"field${index}": "value${index}"`).join(", ");
+    const line = `${head}${fields}, "end": "kept"}\n`;
+    expect(line.length).toBeGreaterThan(17_000);
+    const pieces = Array.from({ length: Math.ceil(line.length / 4_000) }, (_, index) => line.slice(index * 4_000, (index + 1) * 4_000));
+    const read = await stream([...pieces, "Next.\n"]);
+    expect(read.stored).toBe(`${line}Next.\n`);
+  }, 60_000);
+
+  // A separate fault of the bound: past 16 KB only a sensitive name's value is dropped, and the rest of its line (minified
+  // JSON or JavaScript) streams as usual.
+  it.each([
+    // The marker stands for the value and its opening quote.
+    ["an upper-case environment name", 'export API_TOKEN="SYNTHtok123456789", ', 'export API_TOKEN=***REDACTED***", '],
+    ["a password field", '{"password": "hunterSYNTH2", ', '{"password":***REDACTED***", '],
+  ])("keeps the rest of a line past the bound after %s", async (_case, head, masked) => {
+    const fields = Array.from({ length: 1_200 }, (_, index) => `"field${index}": "value${index}"`).join(", ");
+    const line = `${head}${fields}, "end": "kept"}\n`;
+    expect(line.length).toBeGreaterThan(17_000);
+    const pieces = Array.from({ length: Math.ceil(line.length / 4_000) }, (_, index) => line.slice(index * 4_000, (index + 1) * 4_000));
+    const read = await stream([...pieces, "Next.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("hunterSYNTH2");
+    expect(read.stored).toBe(`${masked}${fields}, "end": "kept"}\nNext.\n`);
+  }, 60_000);
+
+  // An escaped value (a JSON string inside a JSON string) past the bound ends at its escaped closing quote. A delta that ends
+  // right after that quote's backslash leaves the quote to the next delta: the value still ends there, and the rest of the
+  // line is kept.
+  it.each([
+    ["the escaped closing quote", '\\"'],
+    ["an escape inside the value", '\\\\'],
+  ])("keeps the rest of a line past the bound when a delta ends after the backslash of %s", async (_case, escape) => {
+    const value = `${"x".repeat(16_400)}${escape === '\\"' ? "" : `${escape}y`}`;
+    const line = `{"config": "{\\"password\\": \\"${value}\\"}", "status": "kept", "next": "also kept"}\n`;
+    const backslash = line.indexOf('\\"}"');
+    const cut = escape === '\\"' ? backslash + 1 : line.indexOf(escape) + 1;
+    const read = await stream([line.slice(0, 8_000), line.slice(8_000, cut), line.slice(cut), "Next.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("x".repeat(64));
+    expect(read.stored).toBe('{"config": "{\\"password\\":***REDACTED***\\"}", "status": "kept", "next": "also kept"}\nNext.\n');
+  }, 60_000);
+
+  // Past the bound the value is dropped up to a delimiter. A registered value the drop stops inside (at its space) is
+  // dropped to its end: no part of it is emitted, as the known-value hold never emits one.
+  it.each([
+    ["split inside the value", (line: string) => [line.slice(0, 16_000), line.slice(16_000, 16_420), line.slice(16_420, 16_440), line.slice(16_440)]],
+    ["split before the value", (line: string) => [line.slice(0, 16_000), line.slice(16_000, 16_405), line.slice(16_405, 16_430), line.slice(16_430)]],
+  ] as const)("drops a registered value the bound's drop stops inside, %s", async (_case, split) => {
+    const registered = "synthetic registered tail-SYNTH-9f3k";
+    const line = `password=${"x".repeat(16_400)}${registered} and done\n`;
+    // The stream has already emitted text, as a long-running item has.
+    const read = await stream(["Starting.\n", ...split(line), "Next.\n"], [registered]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("tail-SYNTH-9f3k");
+      expect(copy).not.toContain("registered tail");
+    }
+    expect(read.stored).toBe("Starting.\npassword=***REDACTED*** and done\nNext.\n");
+  }, 60_000);
+
+  // A drop that stopped where a known value could go on holds the following text only while it matches the value; text
+  // that differs streams as usual.
+  it("keeps the text after a dropped value that only began like a registered value", async () => {
+    const registered = "synthetic registered tail-SYNTH-9f3k";
+    const line = `password=${"x".repeat(16_400)}synthetic `;
+    const read = await stream(["Starting.\n", line.slice(0, 16_000), line.slice(16_000), "done.\nNext line.\n"], [registered]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      // The run log writes each event as a JSON line, its line breaks escaped.
+      expect(copy.replaceAll("\\n", "\n")).toContain(" done.\nNext line.\n");
+      expect(copy).not.toContain("x".repeat(64));
+    }
+    expect(read.stored).toBe("Starting.\npassword=***REDACTED*** done.\nNext line.\n");
+  }, 60_000);
+
+  // One streamed item can carry several provider messages. A message's held last word stays in its own message: it is
+  // released when the next message starts, as that message's tail, also across a tool call.
+  it.each([
+    ["next to each other", false],
+    ["separated by a tool call", true],
+  ] as const)("keeps a held word in its own message when the messages are %s", async (_case, tool) => {
+    const read = await stream([
+      { text: "Checked ", messageId: "msg_a" }, { text: "check_status.", messageId: "msg_a" },
+      ...(tool ? [{ tool: "exec-1" }] : []),
+      { text: "Moving on.", messageId: "msg_b" },
+    ]);
+    expect([...read.messages]).toEqual([["msg_a", "Checked check_status."], ["msg_b", "Moving on."]]);
+    // The tail names its message's channel as the deltas did (on the update), so a reader keeps it in the same message.
+    expect(read.tails).toEqual([expect.objectContaining({ payload: expect.objectContaining({ channel: "unknown", providerItemId: "msg_a",
+      update: { kind: "agentMessage", channel: "progress", providerItemId: "msg_a" } }) })]);
+    expect(read.valid).toBe(true);
+  }, 60_000);
+
+  // The held end lives in the port's memory until it settles. It is also stored with the event, encrypted, so a new port
+  // (a controller restart) restores it and settles it once: on an interrupted turn, and when the runner delivers its last
+  // event again to the new port.
+  it.each([
+    ["the turn is then interrupted", false, false],
+    ["the runner delivers the last event again, then the turn is interrupted", true, false],
+    // The last stored event before the restart is a tool call: it carries the held output as it stands.
+    ["a tool call started before it, then the turn is interrupted", false, true],
+  ] as const)("keeps a held word across a controller restart when %s", async (_case, redeliverLast, tool) => {
+    const read = await stream(["Checked check_status.", ...(tool ? [{ tool: "exec-1" }] : []), { restart: true, redeliverLast }], [],
+      "interrupted");
+    for (const copy of [read.stored, read.replayed, read.served]) expect(copy).toBe("Checked check_status.");
+    expect(read.logged.match(/check_status/g)).toHaveLength(1);
+    // At rest the held word is only in its encrypted form, and served copies never carry that form.
+    const delta = read.rows.find(row => row.eventType === "item.delta")!;
+    expect(JSON.stringify(delta.payload)).not.toContain("check_status");
+    expect(delta.payload).toHaveProperty("paperclipHeldOutput.scheme", "local_encrypted_v1");
+    expect(JSON.stringify(redactEventPayload(delta.payload as Record<string, unknown>))).not.toContain("paperclipHeldOutput");
+    // Its source digest (which tells a repeated delivery from a changed one) is stored, and never served.
+    expect(typeof (delta.payload as Record<string, unknown>).paperclipSourceDigest).toBe("string");
+    expect(JSON.stringify(redactEventPayload(delta.payload as Record<string, unknown>))).not.toContain("paperclipSourceDigest");
+  }, 60_000);
+
+  // A turn interrupted with a held word stores it as the event's tail. After a restart, a recovery that re-appends that
+  // stored event (as the replay returns it, tail included) is the same event: accepted, and the word is not doubled.
+  it("accepts a stored terminal event appended again by a recovery after a restart", async () => {
+    const read = await stream(["Checked check_status.", { interrupt: true }, { restart: true, redeliverLast: "stored" }], [], "none");
+    expect(read.tails).toHaveLength(1);
+    for (const copy of [read.stored, read.replayed, read.served]) expect(copy).toBe("Checked check_status.");
+  }, 60_000);
+
+  // After a restart, an event delivered again under the same id and sequence with other text is a conflict, as it is
+  // without a restart; the stored row is not taken for it. The same delivery repeated succeeds (above).
+  // A row stored before source digests (a controller upgraded mid-run): a changed delivery is compared with the row
+  // by the store's canonical hash, and is a conflict.
+  it("refuses a changed event delivered again after a restart onto a row stored before source digests", async () => {
+    await expect(stream(["Checked check_status.", { restart: true, redeliverLast: "changed", legacy: true }], [], "interrupted"))
+      .rejects.toThrow(/conflict/);
+  }, 60_000);
+
+  // The same delivery onto such a row (its text masked the same on its own) is still the duplicate it was before.
+  it("accepts the same event delivered again after a restart onto a row stored before source digests", async () => {
+    const read = await stream(["Checked the build.\n", { restart: true, redeliverLast: true, legacy: true }], [], "interrupted");
+    expect(read.stored).toBe("Checked the build.\n");
+  }, 60_000);
+
+  it("refuses a changed event delivered again after a controller restart", async () => {
+    await expect(stream(["Checked check_status.", { restart: true, redeliverLast: "changed" }], [], "interrupted"))
+      .rejects.toThrow("native_event_source_payload_conflict");
+  }, 60_000);
+
+  // The server's held end comes from text it received before the runner's own held end of the same item.
+  it("puts the server's held end before the runner's own tail", async () => {
+    const read = await stream(["Checked the config_value"], [], "item", [], " and the runner's end");
+    expect(read.stored).toBe("Checked the config_value and the runner's end");
+  }, 60_000);
+
+  // A short secret inside a long minified JSON line (one run of non-space characters) is held from its name.
+  it("masks a short secret split inside a long minified JSON line", async () => {
+    const json = `{${Array.from({ length: 60 }, (_, index) => `"field${index}":"value${index}"`).join(",")},"password":"hunterSYNTH2",`
+      + `${Array.from({ length: 30 }, (_, index) => `"x${index}":${index}`).join(",")}}\n`;
+    expect(json.length).toBeGreaterThan(1_000);
+    const read = await stream(splitAt(json, json.indexOf("hunter") + 3));
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("hun");
+      expect(copy).not.toContain("terSYNTH2");
+    }
+    expect(read.stored).toBe(redactSensitiveText(json));
+  }, 60_000);
+
+  // A stream stopped inside a quoted value of a sensitive name: the maskers need the closing quote, so the cut value
+  // is masked at release.
+  it.each([
+    ["item", "Setting password=\"abcSYNTH12345"],
+    ["interrupted", "Setting api_key='abcSYNTH12345"],
+    ["cancelled", 'Config {"password": "abcSYNTH12345'],
+  ] as const)("masks a cut-off quoted value when the %s ends", async (end, text) => {
+    const read = await stream([text.slice(0, -6), text.slice(-6)], [], end);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("abcSYNTH");
+    expect(read.stored.endsWith("***REDACTED***")).toBe(true);
+  }, 60_000);
+
+  // A hold never starts inside a known value: a sensitive name inside a registered connection string, or a held last
+  // word of a protected text, would leave the rest of the value held raw and no longer matched whole.
+  it("masks a registered connection string whose inner name would start a hold", async () => {
+    const registered = "DefaultEndpointsProtocol=https;AccountName=synthacct;AccountKey=SYNTHa1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXyZ==;EndpointSuffix=core.windows.net";
+    const read = await stream([`Using ${registered} for`, " the blob store\n"], [registered]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("SYNTHa1B2c3D4e5F6g7H8i9J0k");
+      expect(copy).not.toContain("EndpointSuffix");
+    }
+    expect(read.stored).toBe("Using ***REDACTED*** for the blob store\n");
+  }, 60_000);
+
+  it("masks a protected text whose last word would be held", async () => {
+    const finding = "Reviewer finding: rotate the vault_key";
+    const read = await stream([`Noted. ${finding}`, " before release\n"], [], "item", [finding]);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("vault_key");
+    expect(read.stored).toBe("Noted. ***REDACTED*** before release\n");
+  }, 60_000);
+
+  // A stop or pause mid-stream ends the turn: the held end is released, masked, so the part-written answer stays whole.
+  it.each(["interrupted", "cancelled"] as const)("releases the held end, masked, when the turn is %s mid-stream", async (end) => {
+    const chunks = ["Partial answer so far: export AWS_SECRET_ACCESS_KEY=\"SYNTH7Q2W", "9E3R5T7Y1U3I5O7P9A2S4D6F\" and then the wor"];
+    const read = await stream(chunks, [], end);
+    expect(read.stored).not.toContain("SYNTH7Q2W");
+    expect(read.stored).not.toContain("9E3R5T7Y1U3I5O7P9A2S4D6F");
+    expect(read.stored.startsWith("Partial answer so far: export AWS_SECRET_ACCESS_KEY=")).toBe(true);
+    expect(read.stored.endsWith(" and then the wor")).toBe(true);
+  }, 60_000);
+
+  it("streams ordinary output unchanged when joined, including a word split at the item's end", async () => {
+    const chunks = ["Building the pro", "ject now.\nAll 12 checks pass", "ed; see https://example.test/runs/42 for de", "tails and a long-wor", "d-at-the-end"];
+    const read = await stream(chunks);
+    expect(read.stored).toBe(chunks.join(""));
+  }, 60_000);
+});
