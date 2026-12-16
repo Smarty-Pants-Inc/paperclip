@@ -1424,6 +1424,8 @@ type IssueDetailChatTabProps = {
   chatViewer: AgentChatViewer;
   onboardingAnalyticsUserId?: string;
   composerPause?: TaskComposerPause | null;
+  /** The pause state is not known yet: hold the composer, not the conversation. */
+  composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
   composerDisabledReason: string | null;
   composerHint: string | null;
@@ -1582,6 +1584,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   chatViewer,
   onboardingAnalyticsUserId,
   composerPause,
+  composerPausePending = false,
   composerAvailability,
   composerDisabledReason,
   composerHint,
@@ -3244,7 +3247,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
+            showComposer={!composerPausePending && !conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
             composerDisabledReason={conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason}
             composerHint={composerHint}
             onVote={onVote}
@@ -4617,7 +4620,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: treeControlState, error: treeControlStateError } = useQuery({
     queryKey: ["issues", "tree-control-state", issueId ?? "pending"],
     queryFn: () => issuesApi.getTreeControlState(issueId!),
-    enabled: !!issueId && postPaintReady,
+    // Not deferred to post-paint: the composer waits for the pause state
+    // (composerPausePending below), so this read starts with the page.
+    enabled: !!issueId,
   });
   const { data: activeRootPauseHolds = [] } = useQuery({
     queryKey: [
@@ -9955,10 +9960,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   initialMetadataPending={
                     interactionsLoading ||
                     attachmentsLoading ||
-                    workProductsLoading ||
-                    // Whether the task is paused decides between the composer and "Task is paused."; the
-                    // first frame waits for that answer (or its error) instead of drawing the composer first.
-                    (!!issueId && treeControlState === undefined && !treeControlStateError)
+                    workProductsLoading
                   }
                   initialHistoryError={
                     (historyExpanded ? commentsError : recentComments.isError || linkedComment.isError) ||
@@ -10054,6 +10056,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   chatViewer={chatViewer}
                   onboardingAnalyticsUserId={conversation && session?.browserAnalytics && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
+                  // Whether the task is paused decides between the composer and "Task is paused."; the
+                  // composer waits for that answer (or its error) instead of drawing first. Only the
+                  // composer waits: a preloaded conversation still draws on its first frame.
+                  composerPausePending={!!issueId && treeControlState === undefined && !treeControlStateError}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
