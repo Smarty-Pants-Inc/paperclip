@@ -228,4 +228,72 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
       terminal: { runTerminalState: "failed" },
     });
   });
+
+  // The Pi driver prompts ONLY the continuation's `events` text (plus its own run
+  // context); it ignores other fields. Mirrors the served Pi driver's extraction:
+  // a paperclip.native-continuation.v1 message is prompted as `events`.
+  function piDriverPromptedText(messageText: string): string {
+    const value = JSON.parse(messageText) as { schema?: unknown; events?: unknown };
+    expect(value.schema).toBe("paperclip.native-continuation.v1");
+    expect(typeof value.events).toBe("string");
+    return value.events as string;
+  }
+
+  // A person's steer that Pi accepted but never wrote to history before the loss
+  // is owed to Pi in the continuation, in order and exactly once.
+  it("delivers unread steered messages to Pi inside the prompted continuation text, in order, once", async () => {
+    const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
+    const steers = [
+      { id: "comment-b", text: "B: also update the changelog" },
+      { id: "comment-c", text: "C: and skip the flaky test" },
+    ];
+    const interrupted: PersistedNativeSession = {
+      backendKind: "runner", driverKind: "pi_rpc", sessionId: "thread-recovery", identity,
+      providerSessionId: "provider-recovery", cursor: "0", activeTurnId: null, semanticResult: null,
+      pendingRuntimeRequests: [], lineage: [],
+      terminalTurns: [{ turnId: "turn-recovery", fingerprint: JSON.stringify({ terminalState: "failed", error: failure, result: null }) }],
+    };
+    let turnStarts = 0;
+    const startTurn = vi.fn<NativeSession["startTurn"]>(async () => ({
+      turnId: ++turnStarts === 1 ? "turn-recovery" : "turn-continuation",
+    }));
+    const session: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
+      async *events() {
+        yield { ...runnerEvent(1, "turn.failed", { status: "failed", error: failure }), turnId: "turn-recovery" };
+        if (startTurn.mock.calls.length < 2) return;
+        yield { ...runnerEvent(2, "turn.completed", { status: "completed" }), turnId: "turn-continuation" };
+      },
+      startTurn,
+      async result() { return startTurn.mock.calls.length > 1 ? { result, terminal, turnId: "turn-continuation" } : null; },
+      async snapshot() { return startTurn.mock.calls.length ? structuredClone(interrupted) : { ...structuredClone(interrupted), terminalTurns: [] }; },
+      async close() {},
+    };
+    const backend: NativeSessionBackend = {
+      async descriptor() { return { kind: "runner", name: "pi-restore", version: "1", capabilities: await session.capabilities() }; },
+      async openSession() { return session; },
+      async recoverSession() { throw new Error("a fresh execution opens its own session"); },
+    };
+    const port: ControlPlanePort = {
+      async openRun() {},
+      async checkpointSession() {},
+      async appendEvent(event: PrpEvent) { return { cursor: 1, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+      async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+      async completeRun() {},
+    };
+    const getUnreadSteeredMessages = vi.fn(async () => structuredClone(steers));
+    await expect(executeNativeSession({
+      input, backend, controlPlane: port, getUnreadSteeredMessages,
+      runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+    })).resolves.toMatchObject({ turnId: "turn-continuation" });
+    expect(startTurn).toHaveBeenCalledTimes(2);
+    const submitted = startTurn.mock.calls[1]![0] as Parameters<NativeSession["startTurn"]>[0];
+    const prompted = piDriverPromptedText(submitted.message.text);
+    const b = prompted.indexOf(steers[0]!.text), c = prompted.indexOf(steers[1]!.text);
+    expect(b).toBeGreaterThanOrEqual(0);
+    expect(c).toBeGreaterThan(b);
+    // Exactly once in the whole message: not repeated in a field another driver could also read.
+    for (const steer of steers) expect(submitted.message.text.split(steer.text)).toHaveLength(2);
+  });
 });
