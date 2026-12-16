@@ -10,6 +10,7 @@ import { eq } from "drizzle-orm";
 import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { recordUnheardSteers } from "../services/native-runtime/unread-steered-messages.js";
+import { steerAcknowledgedByEarlierRunCommentIds } from "../services/queued-comment-delivery.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { filterZombieCoalesceTarget } from "../services/heartbeat.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
@@ -114,6 +115,15 @@ describe.skipIf(!support.supported)("a Pi run's steers Pi did not hear", () => {
     const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     expect((run!.result as { unheardSteersAtLoss: string[] }).unheardSteersAtLoss.sort()).toEqual([f.steerId, other].sort());
     expect(run!.result).toHaveProperty(["queuedSteeringAcknowledgements", f.steerId, "status"], "acknowledged");
+  });
+
+  it("flags a redelivered steer as possibly applied only when it was recorded unheard, and not for its own run", async () => {
+    const f = await lostTurn("succeeded");
+    const acknowledgedOnly = await lostTurn("succeeded", false);
+    const scope = (g: typeof f, currentRunId: string) => ({ companyId: g.companyId, issueId: g.issueId, agentId: g.agentId, commentIds: [g.steerId], currentRunId });
+    expect([...await steerAcknowledgedByEarlierRunCommentIds(db, scope(f, randomUUID()))]).toEqual([f.steerId]);
+    expect([...await steerAcknowledgedByEarlierRunCommentIds(db, scope(f, f.runId))]).toEqual([]);
+    expect([...await steerAcknowledgedByEarlierRunCommentIds(db, scope(acknowledgedOnly, randomUUID()))]).toEqual([]);
   });
 
   it("hands nothing back for a run that recorded no unheard steer (stock behaviour)", async () => {
