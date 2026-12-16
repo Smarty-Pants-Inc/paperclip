@@ -1,6 +1,6 @@
 {
-  "id": "854fa2c8-1885-4ac5-810c-4eb4659fd312",
-  "prevId": "f7e867c5-d56e-4a0d-b864-41c18f505e02",
+  "id": "ad1b7804-6399-432f-9c80-5f916210740a",
+  "prevId": "7bd3a8bc-7e05-45f8-b76b-d5692211364b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1637,6 +1637,34 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"action\" in ('project.created', 'company.skill_created')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_agent_issue_idx": {
+          "name": "activity_log_company_agent_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "entity_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -4431,28 +4459,6 @@
           "isUnique": true,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'connection-intent:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "agent_wakeup_requests_github_review_return_uq": {
-          "name": "agent_wakeup_requests_github_review_return_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'github-review-return:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -12469,13 +12475,6 @@
           "notNull": true,
           "default": "'{}'::jsonb"
         },
-        "authority_revision": {
-          "name": "authority_revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16199,12 +16198,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "publication_sequence": {
-          "name": "publication_sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
         "publication_receipts": {
           "name": "publication_receipts",
           "type": "jsonb",
@@ -16322,40 +16315,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_github_reviews_publication_sequence_uq": {
-          "name": "chat_github_reviews_publication_sequence_uq",
-          "columns": [
-            {
-              "expression": "endpoint_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "repository_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "pull_number",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "publication_sequence",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_github_reviews\".\"publication_sequence\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -42506,6 +42465,34 @@
           "method": "btree",
           "with": {}
         },
+        "issue_comments_company_agent_author_idx": {
+          "name": "issue_comments_company_agent_author_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "author_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_comments\".\"author_agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "issue_comments_company_issue_human_author_idx": {
           "name": "issue_comments_company_issue_human_author_idx",
           "columns": [
@@ -47152,12 +47139,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "registration_provenance": {
-          "name": "registration_provenance",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -47273,28 +47254,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_work_products_company_pr_url_hash_idx": {
-          "name": "issue_work_products_company_pr_url_hash_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "hashtextextended(\"url\", 0)",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issue_work_products\".\"type\" = 'pull_request' AND \"issue_work_products\".\"url\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -48893,6 +48852,34 @@
           "method": "btree",
           "with": {}
         },
+        "issues_company_agent_creator_idx": {
+          "name": "issues_company_agent_creator_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_by_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"created_by_agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "issues_company_project_non_conv_idx": {
           "name": "issues_company_project_non_conv_idx",
           "columns": [
@@ -49484,6 +49471,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "label_key": {
+          "name": "label_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "label_value": {
+          "name": "label_value",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "color": {
           "name": "color",

@@ -350,6 +350,8 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { publishLiveEvent } from "../services/live-events.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "../services/heartbeat-run-status-payload.js";
 import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -7939,6 +7941,7 @@ export function agentRoutes(
       if (crossProcessWorkEnabled()) {
         // One transaction admits against the current run and claim, not the route's initial status.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
+        if (admitted.kind === "turn" || admitted.kind === "hold") await announceStop();
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
         if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
@@ -7949,7 +7952,7 @@ export function agentRoutes(
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, withoutRunLogBookkeeping(current), getActorInfo(req).actorId));
         return;
       }
-      await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      await claim(); await announceStop(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
@@ -8025,6 +8028,13 @@ export function agentRoutes(
     }
     async function settleStartupStop() {
       return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+    }
+    // The press is first written on the run's row. Tell other screens to read the live run now: they
+    // draw the turn as stopped from that read, not only from the run history read at the run's end.
+    async function announceStop() {
+      const run = await heartbeat.getRun(runId).catch(() => null);
+      if (run?.status !== "running" || !run.resultJson?.personStop) return;
+      publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.status", payload: buildHeartbeatRunStatusLiveEventPayload(run) });
     }
     function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
       return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;

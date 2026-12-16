@@ -512,38 +512,6 @@ export async function githubBotRepositoryClient(
   };
 }
 
-/**
- * A client for the release step's effects, bound to the minting authority it
- * was built under. A rejected cached token is dropped, but the request is not
- * sent again on a new token: the caller returns to its reconcile, which
- * asserts its whole write predicate before any new intent. `revision()` reads
- * the current authority so an intent can be committed against it.
- */
-export async function githubReleaseEffectClient(
-  db: Db,
-  companyId: string,
-  endpointId: string,
-  repositoryId: string,
-  fetchImpl = fetch,
-) {
-  const issued = await githubBotRepositoryTokenFor(db, companyId, endpointId, repositoryId, fetchImpl);
-  const bound = (await githubBotRepositoryAuthority(db, companyId, endpointId)).revision;
-  return {
-    authorityRevision: bound,
-    currentAuthorityRevision: async () =>
-      (await githubBotRepositoryAuthority(db, companyId, endpointId)).revision,
-    request: async <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) => {
-      try {
-        return await githubBotRequest<T>(fetchImpl, issued.token, path, options);
-      } catch (error) {
-        if (githubUnauthorized(error) && repositoryTokens.get(issued.key)?.token === issued.token)
-          repositoryTokens.delete(issued.key);
-        throw error;
-      }
-    },
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Review-return read. A separate, narrower path than publication: a
 // read-only token for one repository, minted for one read and never cached or

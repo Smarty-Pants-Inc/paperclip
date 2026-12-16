@@ -528,6 +528,15 @@ export function projectExecution(
       return set("failed", "Execution contained");
     }
     const deliveredRunId = text(recoveryAction.evidence.continuationRunId);
+    // A person's Stop whose retained files were settled asks for no continuation (the fallback records
+    // not_requested): nothing is queued, and the person's message continues the task. Show that route. The hold
+    // records it (stopRoute): the run row this projection loads does not carry the Stop.
+    if (!deliveredRunId && recoveryAction.evidence.continuationDelivery === "not_requested"
+      && recoveryAction.evidence.retainedSourceFallback && recoveryAction.evidence.stopRoute === "message") {
+      projection.cause = null;
+      projection.nextAction = recoveryAction.nextAction;
+      return set("recovery_needed", "Stopped");
+    }
     projection.successorRunId = deliveredRunId;
     projection.cause = null;
     projection.nextAction = deliveredRunId
