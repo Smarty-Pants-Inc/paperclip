@@ -169,7 +169,7 @@ export function summaryLines(result: RampResult): string[] {
   if (result.cleanup) {
     const c = result.cleanup;
     lines.push(`Cleanup in ${seconds(c.durationMs)}: ${c.runsCancelled} runs cancelled, ${c.tasksArchived} tasks archived, ${c.agentsDeleted} agents deleted`
-      + ` (${c.agentsKeptForCostHistory} kept terminated for cost history, ${c.agentsStillTerminating.length} still terminating),`
+      + ` (${c.agentsKeptForCostHistory} kept terminated for cost or run history, ${c.agentsStillTerminating.length} still terminating),`
       + ` sandbox leases still active: ${c.activeSandboxLeases ?? "not readable"} (${c.sandboxLeasesReleasedDuringWait} released while the cleanup waited), errors: ${c.errors.length}.`);
     for (const error of c.errors) lines.push(`- ${error}`);
   }
