@@ -144,8 +144,11 @@ export function CodexLocalConfigFields({
       ? (values!.adapterSchemaValues?.[key] ?? fallback)
       : eff("adapterConfig", key, config[key] ?? fallback);
   const piThinkingKey = runnerProvider === "pi_rpc" ? "piRpcThinkingLevel" : "piThinkingLevel";
-  const piEffort = runnerSchemaValue("modelReasoningEffort", runnerSchemaValue("reasoningEffort", runnerSchemaValue("effort", runnerProvider === "pi_rpc" ? "medium" : "low")));
-  const piThinkingLevel = String(runnerSchemaValue(piThinkingKey, runnerProvider === "pi_rpc" ? piEffort === "auto" ? "medium" : piEffort === "none" ? "off" : piEffort : "low"));
+  // Fork (57a812b9, df2fec67): a native Pi level is an explicit choice, so an unchosen
+  // level shows the required placeholder instead of a Medium that was never saved.
+  const piEffort = runnerSchemaValue("modelReasoningEffort", runnerSchemaValue("reasoningEffort", runnerSchemaValue("effort", runnerProvider === "pi_rpc" ? "" : "low")));
+  const savedPiThinkingLevel = String(runnerSchemaValue(piThinkingKey, runnerProvider === "pi_rpc" ? piEffort === "none" ? "off" : piEffort ?? "" : "low"));
+  const piThinkingLevel = runnerProvider === "pi_rpc" && ["", "auto"].includes(savedPiThinkingLevel.trim()) ? "" : savedPiThinkingLevel;
   const piThinkingLevels = runnerProvider === "pi_rpc" ? ["off", "minimal", "low", "medium", "high", "xhigh", "max"] : ["off", "low", "high", "max"];
   const updateRunnerSchemaValue = (key: string, value: unknown): void => {
     if (isCreate) {
@@ -396,9 +399,11 @@ export function CodexLocalConfigFields({
       )}
       {runnerManaged && (runnerProvider === "pi_rpc" || runnerProvider === "acpx" && runnerSchemaValue("acpxAgent", "claude") === "pi") && (
         <Field configSection="adapter" label="Pi thinking level" hint="The runner verifies this exact level before each session can prompt. Changing it starts a new session.">
-          <select className={inputClass} aria-label="Pi thinking level" value={piThinkingLevel}
+          <select className={inputClass} aria-label="Pi thinking level" value={piThinkingLevel} required={runnerProvider === "pi_rpc"}
             onChange={(event) => updateRunnerSchemaValue(piThinkingKey, event.target.value)}>
-            {!piThinkingLevels.includes(piThinkingLevel) && <option value={piThinkingLevel} disabled>Unsupported saved thinking level: {piThinkingLevel}</option>}
+            {runnerProvider === "pi_rpc" && !piThinkingLevel
+              ? <option value="" disabled>Select level (required)</option>
+              : !piThinkingLevels.includes(piThinkingLevel) && <option value={piThinkingLevel} disabled>Unsupported saved thinking level: {piThinkingLevel}</option>}
             {piThinkingLevels.map(level => <option key={level} value={level}>{level === "xhigh" ? "Extra High" : level[0]!.toUpperCase() + level.slice(1)}</option>)}
           </select>
         </Field>

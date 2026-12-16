@@ -2,7 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, costEvents, createDb, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import {
+  agents, chatEndpoints, companies, costEvents, createDb, heartbeatRunEvents, heartbeatRuns, toolApplications, toolConnections, type Db,
+} from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -114,6 +116,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await deletion).toMatchObject({ status: 409, details: { code: "company_run_history_retained" } });
     expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toHaveLength(1);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toHaveLength(1);
+  });
+
+  // The refusal comes before anything else, the retirement of the company's Photon endpoints included. With an endpoint and no
+  // retirement owner registered, the Photon step would answer `photon_retirement_pending`: the run-history refusal must win.
+  it("refuses before the company's Photon endpoints are touched", async () => {
+    const f = await company(true);
+    const [app] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Photon", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: f.companyId, applicationId: app!.id, uid: randomUUID(), name: "Photon", transport: "chat_sdk", connectionPurpose: "channel",
+    }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({
+      companyId: f.companyId, connectionId: connection!.id, provider: "imessage-photon", publicId: randomUUID(), assignedAgentId: f.agentId,
+    }).returning();
+    await expect(deleteCompany(db, f.companyId)).rejects.toMatchObject({ status: 409, details: { code: "company_run_history_retained" } });
+    expect(await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint!.id))).toEqual([endpoint]);
+    expect(await db.select().from(toolConnections).where(eq(toolConnections.id, connection!.id))).toHaveLength(1);
   });
 
   it("still deletes a company that never ran", async () => {

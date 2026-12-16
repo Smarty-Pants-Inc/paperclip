@@ -4058,7 +4058,7 @@ export const questionSetSchema = {
       ],
       "properties": {
         "enabled": {
-          "const": true
+          "type": "boolean"
         },
         "label": {
           "type": "string",
@@ -4944,8 +4944,7 @@ export const resultSchema = {
             "retry",
             "delegated_issue",
             "response_wake",
-            "monitor",
-            "case_handoff"
+            "monitor"
           ]
         },
         "summary": {
@@ -4955,31 +4954,8 @@ export const resultSchema = {
         "idempotencyKey": {
           "type": "string",
           "minLength": 1
-        },
-        "handoffId": {
-          "type": "string",
-          "minLength": 1
         }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "const": "case_handoff"
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "required": [
-              "handoffId"
-            ]
-          }
-        }
-      ],
       "additionalProperties": true
     }
   },

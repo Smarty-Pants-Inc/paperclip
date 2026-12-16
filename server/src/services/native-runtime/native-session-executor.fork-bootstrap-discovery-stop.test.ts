@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 
@@ -228,6 +229,10 @@ const assignedEnvironment = {
   PAPERCLIP_NATIVE_MCP_TOKEN: "private-stop-token",
 };
 
+// Upstream's warm attach (#25490) rebinds a rotated assigned-MCP token and skips rediscovery for a follow-up on the same
+// assigned gateway, so a follow-up that must wait in the discovery queue names a different assigned MCP server.
+const followUpEnvironment = { ...assignedEnvironment, PAPERCLIP_NATIVE_MCP_NAME: "paperclip-assigned-followup" };
+
 /** Start a run whose bootstrap listing holds the last queue place. */
 async function queuedBootstrap(current: NativeExecutionInputV1, persistence: ReturnType<typeof runDb>,
   extra: Record<string, unknown> = {}) {
@@ -335,7 +340,7 @@ describe("local lease loss of a reused warm session waiting for a tool-discovery
       return originalRenewal(input);
     });
     const persistence = runDb(followUp);
-    const { saturated, listing, running } = await queuedBootstrap(followUp, persistence);
+    const { saturated, listing, running } = await queuedBootstrap(followUp, persistence, { runnerEnvironment: followUpEnvironment });
     try {
       expect(lost).toBeDefined();
       expect(idleWarmNativeSessionOwners().map(owner => owner.normalizedSessionId)).not.toContain(warm.session.normalizedSessionId);
@@ -370,6 +375,10 @@ describe("local lease loss of a reused warm session waiting for a tool-discovery
 describe("a context-bearing backend construction that outlives its startup", () => {
   it("does not join a saturated discovery queue after startup end, and releases its initialization reservation", async () => {
     // A warm Codex follow-up: its startup gets an execution context and builds its backend inside the context's wait.
+    // It names a different assigned MCP server, so upstream's warm-attach fast path (#25490) does not take it: it
+    // constructs a backend. Its wake read is pre-resolved before construction, so the construction is held at its
+    // host-process policy read instead (local Codex; production reads instance settings there), which it makes after
+    // reading its startup's discovery signal and taking the initialization reservation, and before discovery.
     const first = execution("late-construction-first");
     const warm = {
       ...first,
@@ -396,25 +405,27 @@ describe("a context-bearing backend construction that outlives its startup", () 
     const persistence = runDb(followUp);
     const listing = { started: 0, input: undefined as undefined | { signal?: AbortSignal } };
     registerAssignedMcpGateway(persistence.db, schedulingGateway(input => { listing.input = input; }, () => { listing.started += 1; }));
-    // Hold the construction's pre-discovery wake read (the one made while it holds the initialization reservation).
+    // Hold the construction's pre-discovery host-process policy read (made while it holds the initialization reservation).
     let reachedRead!: () => void;
     const atRead = new Promise<void>(resolve => { reachedRead = resolve; });
     let releaseRead!: () => void;
     const readHeld = new Promise<void>(resolve => { releaseRead = resolve; });
     let held = false;
-    captured.wakeRead = async runId => {
-      if (runId !== followUp.binding.runId || held || !nativeSessionScopeInitializing(followUp)) return;
-      held = true;
-      reachedRead();
-      await readHeld;
-    };
+    const restoreRestriction = setHostProcessRestriction(async () => {
+      if (!held && nativeSessionScopeInitializing(followUp)) {
+        held = true;
+        reachedRead();
+        await readHeld;
+      }
+      return false;
+    });
     let running: Promise<{ value?: unknown; error?: unknown }> | undefined;
     try {
       await vi.waitFor(() => expect(saturated.started()).toBe(2));
       expect(await queueIsFull()).toBe(true);
       running = executePaperclipNativeSession({
         db: persistence.db, execution: followUp, runnerInstanceId: "runner-late-construction", useRunnerd: true,
-        runnerEnvironment: assignedEnvironment,
+        runnerEnvironment: followUpEnvironment,
       } as Parameters<typeof executePaperclipNativeSession>[0]).then(value => ({ value }), error => ({ error }));
       await Promise.race([atRead, running.then(outcome => {
         throw new Error(`run ended before its backend construction: ${String(outcome.error)}`);
@@ -440,6 +451,7 @@ describe("a context-bearing backend construction that outlives its startup", () 
       expect(await queueIsFull()).toBe(true);
       expect(saturated.started()).toBe(2);
     } finally {
+      restoreRestriction();
       releaseRead();
       saturated.release();
       await Promise.allSettled(saturated.blockers);
