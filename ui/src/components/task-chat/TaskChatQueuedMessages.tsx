@@ -207,10 +207,13 @@ export function resolveQueuedMessageSender(params: {
  */
 export function queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }: {
   queue: Pick<IssueQueuedCommentQueue, "protocol" | "steeringDisposition" | "executionWait">;
-  entry: Pick<IssueQueuedCommentEntry, "automaticHold" | "steeringPending"> & { comment: { chatDeliveryIntent?: { mode?: string | null } | null } };
+  entry: Pick<IssueQueuedCommentEntry, "automaticHold" | "steeringPending"> & {
+    comment: { chatDeliveryIntent?: { mode?: string | null } | null; chatDeliveryPreview?: string };
+  };
   joinsLiveReply?: boolean;
 }): boolean {
-  const mode = entry.comment.chatDeliveryIntent?.mode;
+  // The saved intent, or for a send still in flight the delivery it asked for.
+  const mode = entry.comment.chatDeliveryIntent?.mode ?? entry.comment.chatDeliveryPreview;
   return Boolean(joinsLiveReply) && queue.protocol === "paperclip_runner_v1" && queue.steeringDisposition !== "unsupported" &&
     !queue.executionWait && !entry.automaticHold && !entry.steeringPending && (!mode || mode === "steer");
 }

@@ -5066,9 +5066,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !tailEnded && !stopPending && !stoppingReply && !queueAgentStarting && !queuedMessageAutoSteerDelayMs &&
     nativeRuns.some(run => run.id === liveRun.id) &&
     (props.chatSteeringDisposition === "available" || (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)));
-  const queuedLabelFor = useCallback((item: TaskChatMessageItem) =>
-    steersIntoLiveReply(item.id) || (item.optimistic === "pending" && plainSendSteersIntoLiveReply)
-      ? "Sending into this reply" : undefined, [steersIntoLiveReply, plainSendSteersIntoLiveReply]);
+  // The words follow the delivery the send asked for: a Queue or Interrupt pick keeps its usual words.
+  const queuedLabelFor = useCallback((item: TaskChatMessageItem) => {
+    const requested = commentsById.get(item.id)?.chatDeliveryPreview;
+    if (requested === "queue" || requested === "interrupt") return undefined;
+    return steersIntoLiveReply(item.id) || (item.optimistic === "pending" && plainSendSteersIntoLiveReply)
+      ? "Sending into this reply" : undefined;
+  }, [commentsById, steersIntoLiveReply, plainSendSteersIntoLiveReply]);
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
