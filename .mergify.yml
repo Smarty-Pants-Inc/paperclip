@@ -184,7 +184,7 @@ queue_rules:
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      - *det_direct
     merge_conditions: []
 priority_rules:
   - name: revert
