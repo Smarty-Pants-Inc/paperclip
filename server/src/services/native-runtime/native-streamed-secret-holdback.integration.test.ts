@@ -599,8 +599,46 @@ suite("streamed output split across deltas", () => {
     ["a report heading", "---- report ----\nok\n", false],
     ["a public certificate", "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n", false],
     ["a report heading cut at its end by the runner", `---- report ----\n${"ok\n".repeat(10)}…[truncated]`, true],
+    ["a report heading at the start of an output cut at its start", `---- report ----\n${"ok\n".repeat(10)}`, true],
+    ["a public certificate at the start of an output cut at its start", "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n", true],
   ] as const)("keeps %s unchanged at a tool call's end with a managed identity", async (_case, output, truncated) => {
     const read = await stream([{ toolOutput: output, execution: "exec-pem", done: true, truncated }], [], "none", [], undefined, identityPem);
     expect(completedOutput(read)).toBe(output);
+  }, 60_000);
+
+  // A registered value at the start of a long output, cut by two steps that keep different ends and lose the cut's
+  // mark: its rest at the start of what is kept is masked, whatever the mark says.
+  const cutValue = "alpha bravocharlie";
+  const longOutput = `${cutValue}\n${"line of ordinary output\n".repeat(2_800)}`.slice(0, 65_542);
+  const composed = (): Array<[string, { eventType: string; payload: Record<string, unknown> }]> => {
+    // OpenCode keeps the end (64 KiB); its proxy forwards the first 16 KiB of that as an item, which the Codex
+    // normalizer reads as uncut (opencode-proxy-events.ts).
+    const opencode = (canonicalProviderEventsFromOpenCodePart({ type: "tool", id: "part-2", callID: "exec-oc2", tool: "bash",
+      state: { status: "completed", output: longOutput } }) as Array<{ eventType: string; payload: Record<string, unknown> }>)
+      .find(event => event.eventType === "tool.execution.completed")!;
+    const forwarded = (canonicalProviderEventsFromCodex("item/completed", { itemId: "exec-oc2", item: { id: "exec-oc2",
+      type: "commandExecution", output: String(opencode.payload.output).slice(0, 16_384), status: "completed" } }) as
+      Array<{ eventType: string; payload: Record<string, unknown> }>).find(event => event.eventType === "tool.execution.completed")!;
+    // The ACP sidecar keeps the end; the Rust runner keeps the first 4,096 bytes of that and adds its mark.
+    const tail = longOutput.slice(-65_536);
+    const rust = { eventType: "tool.execution.completed", payload: { schema: "paperclip.tool.execution.v1", executionId: "exec-acp2",
+      transport: "builtin", operation: "execute", name: "Terminal", status: "completed", output: `${tail.slice(0, 4_096)}…[truncated]`,
+      outputBytes: 65_536, outputTruncated: true, outputDigest: null } };
+    return [["OpenCode through its proxy", forwarded], ["ACP through the Rust runner", rust]];
+  };
+  it.each(composed())("masks a registered value's rest at the start of a long output cut by %s", async (_case, provider) => {
+    expect(String(provider.payload.output).startsWith("bravocharlie")).toBe(true);
+    const read = await stream([{ provider }], [cutValue], "none");
+    const output = completedOutput(read);
+    expect(output.startsWith("***REDACTED***\nline of ordinary output\n")).toBe(true);
+    for (const copy of copies(toolEvents(read))) expect(copy).not.toContain("bravocharlie");
+  }, 60_000);
+
+  // A sensitive line past the hold's bound (the output's last line, with no line break): its value is dropped, and the
+  // ordinary text after it is kept as written, also when it looks like the end of a registered value.
+  it("keeps the text after a sensitive value on a long line at a tool call's end exactly", async () => {
+    const rest = ` done ${"x".repeat(17_000)}`;
+    const read = await stream([{ toolOutput: `API_TOKEN=xyz${rest}`, execution: "exec-long", done: true }], ["alpha done"], "none");
+    expect(completedOutput(read)).toBe(`API_TOKEN=***REDACTED***${rest}`);
   }, 60_000);
 });
