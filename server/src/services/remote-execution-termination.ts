@@ -47,13 +47,6 @@ export function hasRemoteTerminationReceipt(lease: ReceiptLease): boolean {
     ["released", "expired", "failed"].includes(lease.status) && hasBoundRemoteStopReceipt(lease));
 }
 
-/** The lease is released and its cleanup did not fail (or it was retained after a
- * successful cleanup). The agent stop gate reads a lease this way. */
-export function environmentLeaseReleased(lease: { releasedAt: unknown; status: string; cleanupStatus: string | null }): boolean {
-  return Boolean(lease.releasedAt || (lease.status === "retained" && lease.cleanupStatus === "success"))
-    && lease.status !== "pending_cleanup" && lease.cleanupStatus !== "failed";
-}
-
 /** Release or destroy of this lease has started: plugin release and destroy
  * record their cleanup method first, and task settlement, startup cleanup and
  * interrupted-creation cleanup mark the task retiring. The provider can then be

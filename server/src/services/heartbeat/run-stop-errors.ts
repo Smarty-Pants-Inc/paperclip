@@ -6,7 +6,7 @@ import { BOUNDED_LOG_FIELDS, boundedErrorFields } from "../../lib/bounded-log.js
 
 /** Why a run did not take its Stop. Only these words, never an error's own text,
  * reach a caller or an activity record. */
-export type RunStopFailureReason = "pending" | "turn_deferred" | "ownership_unverified" | "unconfirmed" | "failed";
+export type RunStopFailureReason = "pending" | "ownership_unverified" | "failed";
 export type RunStopFailure = { runId: string; agentId: string; reason: RunStopFailureReason; code?: string; error: unknown };
 /** Work after a Stop that is not any run's Stop: cleanup after a run already
  * ended, starting the agent's next run, reading its runs, cancelling its wakes. */
@@ -19,16 +19,12 @@ export const httpErrorCode = (error: unknown) => {
 
 const REASON_WORDS: Record<RunStopFailureReason, string> = {
   pending: "Stop recorded; its owning controller has not acknowledged it yet",
-  turn_deferred: "its turn handling was deferred; the Stop is not confirmed",
   ownership_unverified: "its runner ownership could not be verified",
-  unconfirmed: "its termination was not confirmed",
   failed: "Stop failed",
 };
 
 /** An agent stop reached every selected run, but some runs did not take their
- * Stop, or work after the Stop failed. `unsettled` are runs not confirmed
- * stopped when this answers (a live turn handed to the run's controller, another
- * controller's legacy execution): they are named with the rest, but do not set the status. Its message and details carry only run
+ * Stop, or work after the Stop failed. Its message and details carry only run
  * ids, typed reasons and stages; the errors themselves stay only on `cause`,
  * which the server log never reads: it logs the bounded fields below. When every run failure shares one 4xx status and code (each run's
  * 409 native_stop_pending, say), the error keeps them, so callers classify it as
@@ -41,11 +37,11 @@ export class RunsNotStoppedError extends HttpError {
   /** Each failure's class name and code, by run or stage: what the server log keeps of it. */
   private readonly causes: ({ runId?: string; agentId?: string; stage?: string } & ReturnType<typeof boundedErrorFields>)[];
 
-  constructor(failures: RunStopFailure[], cleanupFailures: StopCleanupFailure[] = [], unsettled: RunStopFailure[] = []) {
+  constructor(failures: RunStopFailure[], cleanupFailures: StopCleanupFailure[] = []) {
     const first = failures[0]?.error;
     const shared = !cleanupFailures.length && first instanceof HttpError && first.status < 500 && httpErrorCode(first) !== undefined
       && failures.every(({ error }) => error instanceof HttpError && error.status === first.status && httpErrorCode(error) === httpErrorCode(first));
-    const named = [...failures, ...unsettled];
+    const named = failures;
     const runIds = named.map(failure => failure.runId);
     const code = shared ? httpErrorCode(first)!
       : failures.length || cleanupFailures.some(failure => failure.stage === "select_runs") ? "runs_not_stopped" : "stop_cleanup_failed";

@@ -5399,7 +5399,7 @@ export function heartbeatService(
      * cancelActiveForAgentInternal(agentId, reason, errorCode) with an explicit errorCode.
      */
     cancelActiveForAgent: (agentId: string, reason?: string) =>
-      runControl.stopActiveRunsForAgentPause(agentId, reason, "agent_paused"),
+      cancelActiveForAgentInternal(agentId, reason, "agent_paused"),
 
     cancelInvocationsForAgents: (agentIds: string[], reason: string) =>
       cancelInvocationsForAgentsInternal(agentIds, reason),

@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, companies, costEvents, createDb, environmentLeases, heartbeatRunEvents,
+import { activityLog, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, companies, costEvents, createDb,
   heartbeatRuns, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -12,7 +12,6 @@ import { errorHandler } from "../middleware/error-handler.js";
 import pino from "pino";
 import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { adapterExecutionControls, createAdapterExecutionControl, registerAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { NATIVE_STOP_ACK_WAIT_MS, notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
 import { listPendingBudgetCancellationScopes, pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
 import { markBudgetCancelledWorkForResume } from "../services/budget-resume-continuation.js";
@@ -89,7 +88,6 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.paused")));
   const stopOf = (details: unknown) => (details as { stop?: { state?: string; runIds?: string[]; runs?: { runId: string; reason: string }[]; cleanup?: unknown[] } } | null)?.stop;
   const sorted = (ids: readonly string[]) => [...ids].sort();
-  const CLAIMS_AN_END = /\bended\b|will (?:be )?stop|stops it|ends? them/i;
 
   let refusals = 0;
   /** PostgreSQL itself refuses one row's update: a fault no code path can tell from a real one. */
@@ -284,88 +282,6 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(JSON.stringify(pause.body)).not.toContain("wake store unavailable");
   }, 90_000);
 
-  it("a run that ended without a provider termination receipt is reported as not stopped, not as stopped with failed cleanup", async () => {
-    const companyId = await newCompany();
-    const { agentId, runIds: [unconfirmedRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
-    // This process's adapter owns the run. On Stop it ends the run as cancelled, but
-    // its remote teardown failed, so it records no termination receipt: the Stop
-    // stays "requested", as run completion leaves it.
-    const control = createAdapterExecutionControl();
-    control.controller.signal.addEventListener("abort", () => {
-      void db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
-        .where(eq(heartbeatRuns.id, unconfirmedRunId!)).then(() => control.finish());
-    });
-    await registerAdapterExecutionControl(unconfirmedRunId!, control);
-    try {
-      const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-
-      expect(await runStatus(liveRunId!)).toBe("cancelled");
-      const [ended] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, unconfirmedRunId!));
-      expect(ended).toMatchObject({ status: "cancelled", result: { executionCancellation: { state: "requested" } } });
-      const paused = await pausedRecords(companyId, agentId);
-      expect(paused).toHaveLength(1);
-      expect(stopOf(paused[0]!.details)).toMatchObject({ state: "not_completed", runIds: [unconfirmedRunId],
-        runs: [{ runId: unconfirmedRunId, reason: "unconfirmed" }] });
-      expect(stopOf(paused[0]!.details)?.cleanup).toBeUndefined();
-      expect(pause.status).toBe(409);
-      expect(pause.body).toMatchObject({ code: "provider_stop_unconfirmed" });
-      expect(pause.body.error).toContain(unconfirmedRunId);
-      expect(pause.body.error).toContain("its termination was not confirmed");
-      expect(pause.body.error).not.toMatch(CLAIMS_AN_END);
-    } finally {
-      adapterExecutionControls.delete(unconfirmedRunId!);
-    }
-  }, 90_000);
-
-  it("a Pause names a run inside a live Pi turn whose turn handling it defers, beside another pending run, and answers 200", async () => {
-    // This is an api process: it only reads that a turn is active, and sends no interrupt.
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
-    const companyId = await newCompany();
-    const { agentId, runIds: [turnRunId, pendingRunId, liveRunId] } = await agentWithRuns(companyId, ["pending", "pending", "live"]);
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } })
-      .where(eq(heartbeatRuns.id, turnRunId!));
-    await db.insert(heartbeatRunEvents).values({ companyId, runId: turnRunId!, agentId, seq: 1, eventType: "turn.started",
-      payload: { prpEvent: { turnId: "turn-1" } } });
-
-    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-
-    expect(await runStatus(liveRunId!)).toBe("cancelled");
-    // The run is still live when the Pause answers.
-    expect(await runStatus(turnRunId!)).toBe("running");
-    const named = sorted([`${turnRunId}:turn_deferred`, `${pendingRunId}:pending`]);
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    const stop = stopOf(paused[0]!.details)!;
-    expect(stop.state).toBe("stop_pending");
-    expect(sorted(stop.runIds!)).toEqual(sorted([turnRunId!, pendingRunId!]));
-    expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`))).toEqual(named);
-    expect(pause.status).toBe(200);
-  }, 90_000);
-
-  it("a Pause names a live run another controller executes as unconfirmed, beside an unacknowledged native run, and answers 200", async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    const companyId = await newCompany();
-    const { agentId, runIds: [foreignRunId, liveRunId, pendingRunId] } = await agentWithRuns(companyId, ["live", "live", "pending"]);
-    // A legacy execution another controller runs: this process has no handle on it and gets no receipt.
-    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", controllerBootId: randomUUID(),
-      controllerLeaseExpiresAt: new Date(Date.now() + 60_000), processPid: 4242, processStartedAt: new Date() })
-      .where(eq(heartbeatRuns.id, foreignRunId!));
-
-    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-
-    expect(await runStatus(liveRunId!)).toBe("cancelled");
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    const stop = stopOf(paused[0]!.details)!;
-    expect(stop.state).toBe("stop_pending");
-    expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`)))
-      .toEqual(sorted([`${foreignRunId}:unconfirmed`, `${pendingRunId}:pending`]));
-    expect(stop.runs!.find(run => run.runId === foreignRunId)).toMatchObject({ code: "legacy_stop_unconfirmed" });
-    expect(pause.status).toBe(200);
-  }, 90_000);
-
   it("an unexpected failure is answered and recorded without its raw message", async () => {
     const companyId = await newCompany();
     const { agentId, runIds: [brokenRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
@@ -425,75 +341,20 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(JSON.parse(requestLine!).err.causes).toEqual([{ runId: brokenRunId, agentId, errorClass: "DrizzleQueryError", errorCode: "P0001" }]);
   }, 90_000);
 
-  /** A remote sandbox lease held by a run, as its controller records it. */
-  async function remoteLease(companyId: string, runId: string, values: Partial<typeof environmentLeases.$inferInsert> = {}) {
-    const leaseId = randomUUID();
-    await db.insert(environmentLeases).values({ id: leaseId, companyId, heartbeatRunId: runId, provider: "plugin:sandbox-fixture:tasks",
-      providerLeaseId: `task-${leaseId.slice(0, 8)}`, status: "active", ...values });
-    return leaseId;
-  }
-
-  /** The owning controller takes the run's Stop once its intent is recorded and, when
-   * it saw the provider stop, binds the provider's termination receipt to the lease. */
-  async function ownerAcknowledges(companyId: string, runId: string, receiptLeaseId?: string) {
+  /** The owning controller takes the run's Stop once its intent is recorded. */
+  async function ownerAcknowledges(runId: string) {
     for (let i = 0; i < 200; i++) {
       const [row] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       if ((row?.result as { nativeCancellation?: { intentId?: string } } | null)?.nativeCancellation?.intentId) break;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     await db.transaction(async tx => {
-      if (receiptLeaseId) {
-        const [lease] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, receiptLeaseId));
-        await tx.update(environmentLeases).set({ metadata: { remoteExecutionTermination: { schema: "paperclip.remote-termination.v1",
-          companyId, runId, leaseId: lease!.id, provider: lease!.provider, providerLeaseId: lease!.providerLeaseId, state: "stopped",
-          confirmedAt: new Date().toISOString() } } }).where(eq(environmentLeases.id, receiptLeaseId));
-      }
       await notifyNativeCancellation(tx, runId);
       await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{nativeCancellation}',
         ${heartbeatRuns.resultJson}->'nativeCancellation' || ${JSON.stringify({ dispatchState: "acknowledged", dispatched: true,
           acknowledgementAuditId: randomUUID() })}::jsonb)` }).where(eq(heartbeatRuns.id, runId));
     });
   }
-
-  it("a Pause names a native run whose owner took the Stop but left no termination receipt as unconfirmed, and not the run whose receipt is on its lease", async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    const companyId = await newCompany();
-    const { agentId, runIds: [noReceiptRunId, receiptRunId] } = await agentWithRuns(companyId, ["pending", "pending"]);
-    const noReceiptLeaseId = await remoteLease(companyId, noReceiptRunId!);
-    const receiptLeaseId = await remoteLease(companyId, receiptRunId!);
-
-    const owners = Promise.all([ownerAcknowledges(companyId, noReceiptRunId!), ownerAcknowledges(companyId, receiptRunId!, receiptLeaseId)]);
-    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-    await owners;
-
-    // Both owners took their Stop, so both rows are cancelled; only one lease carries the provider's receipt.
-    expect(await runStatus(noReceiptRunId!)).toBe("cancelled");
-    expect(await runStatus(receiptRunId!)).toBe("cancelled");
-    const [lease] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata }).from(environmentLeases)
-      .where(eq(environmentLeases.id, noReceiptLeaseId));
-    expect(lease?.metadata?.remoteExecutionTermination).toBeUndefined();
-    const named = [{ runId: noReceiptRunId, reason: "unconfirmed", code: "termination_unconfirmed" }];
-    expect(pause.status).toBe(200);
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [noReceiptRunId], runs: named });
-  }, 90_000);
-
-  it("a Pause names an ordinary run whose lease cleanup failed as unconfirmed, and not a stopped run that holds no lease", async () => {
-    const companyId = await newCompany();
-    const { agentId, runIds: [leaseRunId, plainRunId] } = await agentWithRuns(companyId, ["live", "live"]);
-    await remoteLease(companyId, leaseRunId!, { status: "pending_cleanup", cleanupStatus: "failed", failureReason: "provider release failed" });
-
-    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-
-    expect(await runStatus(leaseRunId!)).toBe("cancelled");
-    expect(await runStatus(plainRunId!)).toBe("cancelled");
-    const named = [{ runId: leaseRunId, reason: "unconfirmed", code: "termination_unconfirmed" }];
-    expect(pause.status).toBe(200);
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [leaseRunId], runs: named });
-  }, 90_000);
 
   // One owner acknowledges at once, its sibling stays silent, so the sweep finishes the acknowledged
   // run only after the shared wait. A project budget Stop commits in that window, before its own
@@ -522,7 +383,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     let budgetFencedAt = 0;
     const budgetStop = (async () => {
-      await ownerAcknowledges(companyId, acknowledging);
+      await ownerAcknowledges(acknowledging);
       // The real budget fence, committed while the sweep still waits on the silent run.
       await expect(heartbeatService(db).cancelBudgetScopeWork(scope)).rejects.toThrow("Budget cancellation delivery remains pending");
       budgetFencedAt = Date.now();
@@ -595,7 +456,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(budgetCancellation).toMatchObject({ reason: "Cancelled due to budget pause" });
 
     // Then the agent is paused. The budgeted run's owner takes the Stop; its sibling stays silent.
-    const owner = ownerAcknowledges(companyId, budgeted);
+    const owner = ownerAcknowledges(budgeted);
     const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
     await owner;
 
@@ -621,7 +482,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     // and the second attempt's terminal write fails in PostgreSQL with no code of its own.
     await failUpdatesOf("heartbeat_runs", runId!, "run store unavailable", "new.status = 'cancelled'");
 
-    const owner = ownerAcknowledges(companyId, runId!);
+    const owner = ownerAcknowledges(runId!);
     const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
     await owner;
 

@@ -6410,13 +6410,8 @@ export function agentRoutes(
     // The pause is committed. A run that cannot take its Stop does not undo it:
     // the pause is still recorded, naming the runs that did not stop.
     let stopError: unknown = null;
-    let report: { unsettled?: unknown } | undefined;
-    try { report = await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
-    // Runs not confirmed stopped when this answered (a live turn handed to its
-    // controller, another controller's legacy execution): the pause names them.
-    const unsettled = Array.isArray(report?.unsettled) ? report.unsettled as RunsNotStoppedError["runs"] : [];
-    const stop = stopError ? agentStopOutcome(stopError)
-      : unsettled.length ? { state: "stop_pending", runIds: unsettled.map(run => run.runId), runs: unsettled } : null;
+    try { await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
+    const stop = stopError ? agentStopOutcome(stopError) : null;
     const stopPending = stop?.state === "stop_pending";
 
     await logActivity(db, {
@@ -6635,9 +6630,6 @@ export function agentRoutes(
         agentIds: cancellation.agentIds,
         runsCancelled: cancellation.runsCancelled,
         wakeupsCancelled: cancellation.wakeupsCancelled,
-        // Runs not confirmed stopped when this answered.
-        ...(cancellation.unsettled?.length ? { state: "stop_pending",
-          runIds: cancellation.unsettled.map(run => run.runId), runs: cancellation.unsettled } : {}),
       },
     };
     // A manager's record committed with the retirement; it now gets the stop's
