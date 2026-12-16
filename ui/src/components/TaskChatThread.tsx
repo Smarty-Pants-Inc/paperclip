@@ -2384,8 +2384,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const readMs = deliveryPointsByRun.get(run.id)?.opening?.atMs;
       // The first input is the stable opening position. A run can be admitted
       // before a later comment joins its starting input; admission is too early.
-      // Older packs retain their original placement, never an ACK boundary.
-      const atMs = readMs && Number.isFinite(readMs) ? readMs : toMs(meta?.createdAt ?? run.createdAt);
+      // With no read point, a run opens at its start, as Paperclip places a turn (never an ACK boundary).
+      const atMs = readMs && Number.isFinite(readMs) ? readMs : toMs(meta?.startedAt ?? meta?.createdAt ?? run.createdAt);
       inputs.set(run.id, {
         atMs,
         placementMs: atMs,
@@ -2399,19 +2399,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       inputs.get(comment.consumedByRunId)?.questionIds.add(comment.id);
     }
     // A retained session's first read (or admission) can predate this request.
-    // Bound only opening placement by every loaded starting input's drawn position (its send time,
-    // or for a queued follow-up this run consumed, its run's start, where the chat draws it), so the
-    // run's turn never sorts above the message that opened it; keep the read clock and all later
-    // session-read splits unchanged.
+    // Bound only opening placement by every loaded starting input's send time;
+    // keep the read clock and all later session-read splits unchanged.
     for (const input of inputs.values()) for (const id of input.questionIds) {
       const comment = commentsById.get(id);
-      if (!comment || comment.deletedAt) continue;
-      const drawnAt = conversationMode && comment.followUpRequested && comment.consumedByRunId &&
-        !comment.steeredIntoRunId && comment.conversationAnchorAt ? comment.conversationAnchorAt : comment.createdAt;
-      input.placementMs = Math.max(input.placementMs, toMs(drawnAt));
+      if (comment && !comment.deletedAt) input.placementMs = Math.max(input.placementMs, toMs(comment.createdAt));
     }
     return inputs;
-  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById, conversationMode]);
+  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById]);
 
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
