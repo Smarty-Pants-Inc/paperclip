@@ -162,6 +162,8 @@ export interface WakeQueueTransaction {
   }): Promise<{
     activePauseHold: boolean;
     treeHoldInteractionWake: boolean;
+    /** A person's own message already waiting when the active pause started: kept until the release. */
+    heldUntilRelease?: boolean;
     holdId: string | null;
     rootIssueId: string | null;
     mode: string | null;

@@ -47,7 +47,7 @@ export type FreshIssueRunStore<Run> = {
     receiptScope: { kind: "all" } | { kind: "exact"; wakeId: string } | null;
     checkExecutionBlocker: boolean;
     conversationResetCommentId?: string | null;
-  }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
+  }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[]; pauseHeldWakeIds?: string[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
   notifyRunMilestones(issueId: string): Promise<void>;
   insertQueuedRun(seed: QueuedRunSeed): Promise<Run>;
@@ -144,7 +144,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       : undefined;
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
-    const { handoffAgentId, candidates } = await readCandidates();
+    const { handoffAgentId, candidates, pauseHeldWakeIds } = await readCandidates();
+    // Rechecked under the task's admission lock: a pause that committed after admission's first check holds the
+    // saved receipt this admission reconsiders. Nothing is admitted without it; it waits for the release.
+    if (executionWaitRequestId && pauseHeldWakeIds?.includes(executionWaitRequestId)) return undefined;
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));

@@ -366,7 +366,8 @@ async function runReleaseDrain(
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
-      pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake },
+      pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake,
+        heldUntilRelease: pauseHold.heldUntilRelease === true },
     });
 
     if (wakeOutcome.kind === "fail_not_invokable") {
@@ -374,7 +375,8 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (wakeOutcome.kind === "defer_agent_pause") {
+    // A paused agent, or a person's message the pause holds until its release: the wake stays deferred.
+    if (wakeOutcome.kind === "defer_agent_pause" || wakeOutcome.kind === "keep_pause_hold") {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }
@@ -544,6 +546,12 @@ async function promoteDeferredWake(
   delete promotedPayload["queuedCommentInterrupt"];
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
+  // A wake deferred during a pause can carry that pause's interaction marks; promoted after the release, it is
+  // ordinary work again.
+  if (!pauseHold.activePauseHold) {
+    delete promotedContextSeed.treeHoldInteraction;
+    delete promotedContextSeed.activeTreeHold;
+  }
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {

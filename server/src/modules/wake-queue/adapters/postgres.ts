@@ -45,6 +45,7 @@ import {
   issueComments,
   issueRecoveryActions,
   issueRelations,
+  issueTreeHolds,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -61,7 +62,10 @@ import { isExternalChatWaitAuthorizationContention } from "../../../services/nat
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
+import {
+  activeHoldModesCovering, classifyIssueTreeControlInteractionWake, isVerifiedIssueTreeControlInteractionWake, issueTreeControlService,
+  pauseHeldWakeIds,
+} from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
@@ -392,6 +396,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // received would deliver them twice and can reopen finished work.
       const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId: wakeAgentId,
         commentIds: liveAndUnauthored });
+      // A message the restart of a run a pause interrupted already carries (in its wake ids or its carried
+      // questions) belongs to that restart while it is queued or running: one owner per comment, never two runs.
+      if (!retainDeliveredCommentBindings && liveAndUnauthored.length > 0) {
+        const restarts = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, wakeAgentId),
+          inArray(heartbeatRuns.status, ["queued", "running"]), ne(heartbeatRuns.id, finishingRunId),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+          sql`${heartbeatRuns.contextSnapshot} ? 'interruptedRunId'`));
+        for (const restart of restarts) {
+          const context = parseObject(restart.contextSnapshot);
+          for (const key of ["wakeCommentIds", "carriedQuestionCommentIds"]) {
+            const ids = context[key];
+            if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string" && liveAndUnauthored.includes(id)) delivered.add(id);
+          }
+        }
+      }
       const liveNonSelfCommentIds = retainDeliveredCommentBindings
         ? liveAndUnauthored
         : liveAndUnauthored.filter(commentId => !delivered.has(commentId));
@@ -460,6 +480,16 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
+      // A comment wake a pause kept is rechecked here, under the task's lock: a cancel that started after the
+      // pause sweep (including one inside the paused tree) cancels it instead of letting it run.
+      const verifiedInput = { companyId, issueId, agentId: wakeAgentId, contextSnapshot: deferredContextSeed,
+        requestedByActorType, requestedByActorId };
+      if ((await activeHoldModesCovering(tx, companyId, [issueId])).get(issueId)?.has("cancel")
+        && await isVerifiedIssueTreeControlInteractionWake(tx, verifiedInput)) {
+        return { activePauseHold: true, treeHoldInteractionWake: false, heldUntilRelease: false,
+          holdId: activePauseHold?.holdId ?? null, rootIssueId: activePauseHold?.rootIssueId ?? null, mode: "cancel",
+          reason: activePauseHold?.reason ?? null, releasePolicy: null };
+      }
       if (!activePauseHold) {
         return {
           activePauseHold: false,
@@ -471,7 +501,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           releasePolicy: null,
         };
       }
-      const treeHoldInteractionWake = await isVerifiedIssueTreeControlInteractionWake(tx, {
+      const interaction = await classifyIssueTreeControlInteractionWake(tx, {
         companyId,
         issueId,
         agentId: wakeAgentId,
@@ -481,7 +511,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       });
       return {
         activePauseHold: true,
-        treeHoldInteractionWake,
+        treeHoldInteractionWake: interaction === "interaction",
+        heldUntilRelease: interaction === "held",
         holdId: activePauseHold.holdId,
         rootIssueId: activePauseHold.rootIssueId,
         mode: activePauseHold.mode,
@@ -1169,7 +1200,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
       { companyId, agentId, issueId, chatConversationId, durableActor },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
-      const row = await tx
+      const rows = await tx
         .select()
         .from(agentWakeupRequests)
         .where(
@@ -1212,9 +1243,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
               : []),
           ),
         )
-        .orderBy(...wakeDispatchOrder)
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
+        .orderBy(...wakeDispatchOrder);
+      // A person's message a subtree pause holds is never a merge target: a wake that arrives during the pause (an
+      // agent's comment) waits or runs on its own instead of joining the held message until the release.
+      const held = await pauseHeldWakeIds(tx, companyId, issueId, rows);
+      const row = rows.find((candidate) => !held.has(candidate.id));
       if (!row) return null;
       const payload = parseObject(row.payload);
       return {
@@ -1888,12 +1921,15 @@ export function createFreshIssueRunStore(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, issueId)),
       )) : [];
-      const candidates = receiptScope
+      const rows = receiptScope
         ? await tx.select({
             id: agentWakeupRequests.id,
+            agentId: agentWakeupRequests.agentId,
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
+            requestedByActorType: agentWakeupRequests.requestedByActorType,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
           }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.companyId, companyId),
             inArray(agentWakeupRequests.agentId, handoff ? [agentId, handoff.agentId] : [agentId]),
@@ -1902,12 +1938,17 @@ export function createFreshIssueRunStore(
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
           )).orderBy(...wakeDispatchOrder)
         : [];
+      // A run admitted during a pause (an agent's comment) never takes a person's message that the pause holds
+      // until its release.
+      const held = await pauseHeldWakeIds(tx, companyId, issueId, rows);
+      const candidates = rows.filter(row => !held.has(row.id));
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates,
+        ...(held.size > 0 ? { pauseHeldWakeIds: [...held] } : {}) };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);

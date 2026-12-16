@@ -858,6 +858,8 @@ export interface HeartbeatServiceOptions {
     issueId: string;
     stage: "claim" | "dispatch";
   }) => Promise<void>;
+  /** Test seam after a wake's first gate checks, immediately before issue admission takes the task's lock. */
+  beforeIssueWakeAdmission?: (input: { issueId: string; executionWaitRequestId?: string }) => Promise<void>;
   pluginWorkerManager?: PluginWorkerManager;
   environmentRuntime?: HeartbeatEnvironmentRuntime;
   runtimeEnv?: Record<string, string | undefined>;

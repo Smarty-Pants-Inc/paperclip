@@ -13,6 +13,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
+import { pauseHeldWakeIds } from "../issue-tree-control.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 /** Remote provider-pack checks that fail before the executor launches a runner (native-session-executor.ts
@@ -127,7 +128,10 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         context.conversationSessionGeneration != null && context.conversationSessionGeneration !== issue.conversationSessionGeneration)) return null;
   await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
-  const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
+  // A person's message a subtree pause holds stays parked until the release; a run the pause lets through never takes it.
+  const receipts = await pendingParkedReceipts(tx, issue, run);
+  const held = await pauseHeldWakeIds(tx as unknown as Db, run.companyId, issue.id, receipts);
+  const parked = [...new Set(receipts.filter(wake => !held.has(wake.id)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
     .filter(isUuidLike);
   const copiedTake = parseObject(context.parkedInputTaken);
   const recorded = (key: string) => Array.isArray(copiedTake[key])

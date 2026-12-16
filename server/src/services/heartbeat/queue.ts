@@ -25,7 +25,7 @@ import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
-import { deferredWorkIntentWait } from "../work-intent-outbox.js";
+import { deferredWorkIntentWait, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
@@ -205,7 +205,10 @@ import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
   ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  activeHoldModesCovering,
+  classifyIssueTreeControlInteractionWake,
   isVerifiedIssueTreeControlInteractionWake,
+  pauseHeldWakeIds,
   pauseSuppressionResult,
 } from "../issue-tree-control.js";
 import {
@@ -273,7 +276,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
     "resolveSessionBeforeForWakeup" | "hasResolvablePriorSessionWorkspaceForWake">,
   Pick<HeartbeatRecoveryDependencies, "setRunStatusFromLive"> {
   sweepPendingCleanupLeases: ReturnType<typeof createHeartbeatRecovery>["sweepPendingCleanupLeases"];
-  options: Pick<HeartbeatServiceOptions, "beforeChatControlRecoveryCheck">;
+  options: Pick<HeartbeatServiceOptions, "beforeChatControlRecoveryCheck" | "beforeIssueWakeAdmission">;
   issuesSvc: Pick<ReturnType<typeof issueService>, "getDependencyReadiness" | "listDependencyReadiness" | "updateForCompany">;
   treeControlSvc: Pick<ReturnType<typeof issueTreeControlService>, "getActivePauseHoldGate">;
   budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">;
@@ -1466,14 +1469,41 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           wakeupRequestId: run.wakeupRequestId,
           contextSnapshot: context,
         }));
-      if (activePauseHold && !treeHoldInteractionWake) {
+      // A queued run for a person's message that was already waiting when the pause started is not started
+      // during the pause either: it is refused like any other, and its messages are saved again for the release.
+      const [requester] = treeHoldInteractionWake && run.wakeupRequestId ? await db.select({
+        type: agentWakeupRequests.requestedByActorType, id: agentWakeupRequests.requestedByActorId,
+      }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, run.wakeupRequestId)) : [];
+      const heldPersonMessage = Boolean(requester && await classifyIssueTreeControlInteractionWake(db, {
+        companyId: run.companyId, issueId, agentId: run.agentId, contextSnapshot: context,
+        requestedByActorType: requester.type, requestedByActorId: requester.id,
+      }) === "held");
+      if (activePauseHold && (!treeHoldInteractionWake || heldPersonMessage)) {
         const refuse = async () => {
+          const [chat] = heldPersonMessage && run.wakeupRequestId ? await db.select({ agentId: issues.conversationAgentId })
+            .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))) : [];
           // Record the covering hold so its release re-dispatches this work once.
           await cancelRunInternal(
             run.id,
             "Cancelled because issue is held by an active subtree pause hold",
             { errorCode: ISSUE_PAUSED_ERROR_CODE, resultJson: pauseSuppressionResult(activePauseHold) },
           );
+          const heldWait = deferredWorkIntentWait("issue_tree_hold_active", "This task is paused. Your message is saved.",
+            { holdId: activePauseHold.holdId });
+          if (chat?.agentId) {
+            // A chat message keeps its own outbox key, session and place in order: the refused run's wake waits
+            // again, held, and the release sends it once (a chat task has no generic saved-message receipt).
+            const [own] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, run.wakeupRequestId!));
+            await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null,
+              error: null, updatedAt: new Date(), payload: withQueuedCommentIdsInWakePayload({ ...parseObject(own?.payload),
+                issueId, [DEFERRED_WAKE_CONTEXT_KEY]: context, executionWait: heldWait }, queuedCommentIdsFromRunContext(context)) })
+              .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId!), eq(agentWakeupRequests.runId, run.id)));
+          } else if (heldPersonMessage) await saveUndeliveredUserComments(db, {
+            companyId: run.companyId, issueId, agentId: run.agentId, commentIds: queuedCommentIdsFromRunContext(context),
+            allowedStatuses: ["todo", "in_progress", "in_review", "blocked"], requestedByActorId: requester!.id,
+            executionWait: heldWait,
+          });
           await logActivity(db, {
             companyId: run.companyId,
             actorType: "system",
@@ -2378,8 +2408,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // receipt's reason, so it never retries in a loop here.
         // A message the reconciler saved after its wake was lost waits on no
         // hold, so the same explicit wake sends it.
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
-        sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
+        // A person's message a subtree pause held (issue_tree_hold_active) is sent the same way once the last
+        // pause on its task is released; while one still covers it, admission leaves the receipt as it is.
+        sql`(${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')
+          or (${agentWakeupRequests.payload}->'executionWait'->>'trigger' = 'tree_hold_released'
+            and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'issue_tree_hold_active'
+            and coalesce(${agentWakeupRequests.reason}, '') <> 'task_retry'))`,
+        sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost', 'issue_tree_hold_active') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`(${issues.conversationAgentId} is null or ${issues.conversationUserId} = ${agentWakeupRequests.requestedByActorId} or coalesce(${agentWakeupRequests.payload}->>'mutation', '') <> 'annotation_reaction')`,
         sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
@@ -2409,6 +2444,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const commentIds = queuedCommentIdsFromWakePayload(receipt.payload);
         const delivered = await deliveredQueuedCommentIds(db, { companyId: wake.companyId, issueId: issueKeyId,
           agentId: wake.agentId, commentIds: commentIds.filter(isUuidLike) });
+        // A message a subtree pause held that a person's Stop returned to the composer since is theirs to send
+        // again; the held receipt never sends it.
+        if (parseObject(receipt.payload?.executionWait).reason === "issue_tree_hold_active" && commentIds.length > 0) {
+          const returned = await db.select({ ids: sql<unknown>`${heartbeatRuns.resultJson}#>'{personStop,returned}'` })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, wake.companyId),
+              sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueKeyId}`,
+              sql`${heartbeatRuns.resultJson}#>'{personStop,returned}' ?| ${sql.param(commentIds)}::text[]`));
+          for (const row of returned) if (Array.isArray(row.ids)) for (const id of row.ids) if (typeof id === "string") delivered.add(id);
+        }
         if (delivered.size === 0) continue;
         const remaining = commentIds.filter(commentId => !delivered.has(commentId));
         const now = new Date();
@@ -2463,6 +2507,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
+      // Likewise a task under a subtree pause: its saved messages wait for the Resume, and no Retry notice is posted.
+      if (await treeControlSvc.getActivePauseHoldGate(hinted.companyId, issueId)) continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
       if (!pick) continue;
       const { wake, predatesStop } = pick;
@@ -3764,14 +3810,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const savedIssueId = issueId!;
       const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
       await db.transaction(async tx => {
-        await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
-        await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+        const [locked] = await tx.select({ status: issues.status }).from(issues)
+          .where(and(eq(issues.id, savedIssueId), eq(issues.companyId, agent.companyId))).for("update");
+        // Under the task's lock: a cancel whose sweep ran before this late save cancels the message here, as the
+        // sweep would have. It is settled, never left waiting for a Restore and Resume to send it.
+        const cancelled = refusal === "issue_tree_hold_active" && (locked?.status === "cancelled" ||
+          Boolean((await activeHoldModesCovering(tx, agent.companyId, [savedIssueId])).get(savedIssueId)?.has("cancel")));
+        const now = new Date();
+        if (!cancelled) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
         await tx.insert(agentWakeupRequests).values({
+          ...(cancelled ? { status: "cancelled", finishedAt: now, error: "Cancelled because a subtree cancel operation was applied" }
+            : { status: "deferred_issue_execution" }),
           companyId: agent.companyId, agentId, source, triggerDetail, reason,
           payload: withQueuedCommentIdsInWakePayload({
             ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
           }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
-          status: "deferred_issue_execution",
           requestedByActorType: opts.requestedByActorType ?? null,
           requestedByActorId: opts.requestedByActorId ?? null,
           idempotencyKey: opts.idempotencyKey ?? null,
@@ -4086,8 +4139,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
       );
       if (activePauseHold) {
-        const treeHoldInteractionWake =
-          await isVerifiedIssueTreeControlInteractionWake(db, {
+        const interaction =
+          await classifyIssueTreeControlInteractionWake(db, {
             companyId: agent.companyId,
             issueId,
             agentId,
@@ -4095,8 +4148,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             requestedByActorType: opts.requestedByActorType,
             requestedByActorId: opts.requestedByActorId,
           });
+        // A person's message that was already waiting when this pause started waits for the release, never
+        // dropped. A saved receipt keeps the wait it had, so the pass that reconsidered it sends it once the
+        // pause is released. A wake that reaches admission during the pause (its comment was accepted just
+        // before) is saved as a receipt that the last release sends once.
+        if (interaction === "held") {
+          if (executionWaitRequestId) return null;
+          if (!caseRequest && !durableRequest && wakeCommentId && isUuidLike(issueId)) {
+            await saveDeferredMessage("issue_tree_hold_active", "This task is paused.", { holdId: activePauseHold.holdId });
+            return null;
+          }
+        }
 
-        if (!treeHoldInteractionWake) {
+        if (interaction !== "interaction") {
           const wait = await writeSkippedRequest("issue_tree_hold_active", {}, {
             holdId: activePauseHold.holdId,
           });
@@ -4162,6 +4226,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
 
+      await options.beforeIssueWakeAdmission?.({ issueId, executionWaitRequestId });
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
@@ -4192,6 +4257,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
             }
+            // Rechecked under the task's lock, before the busy and fresh paths: a pause that committed after the first
+            // check holds this saved receipt. It is neither coalesced into a run nor admitted; it waits as it is.
+            if ((await pauseHeldWakeIds(tx as unknown as Db, agent.companyId, issueId, [pending])).has(pending.id))
+              return { kind: "deferred" as const };
             incomingRequestedAt = pending.requestedAt;
             if (opts.taskRetryRequestId && durableRequest?.failedRunRetry) {
               if (pending.id !== durableRequest.id || pending.payload?.taskRetryRequestId !== opts.taskRetryRequestId)
