@@ -3,10 +3,13 @@ name: image-build
 # Builds the production image for the pull request's merge commit and starts it,
 # so the `image-build` check says the image builds and the server comes up on that
 # exact commit. No push, no registry credentials, no secrets, no cloud access.
+# It runs only when a pull request is marked ready, which happens after the exact
+# head's review, so it never builds unreviewed code. A head pushed after that goes
+# back to draft and is built again on its next ready.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [ready_for_review]
     branches: [fix-line]
   workflow_dispatch:
     inputs:
