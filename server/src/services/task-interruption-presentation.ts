@@ -537,8 +537,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
     return { ...base, state: "working", canRetry: false };
   }
-  if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now
-      && !(input.question && input.freshContinuation.backoff))
+  if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now)
     return { ...base, state: "retry_scheduled", nextRetryAt: new Date(input.freshContinuation.nextCheckAt).toISOString(), canRetry: false,
       ...(input.freshContinuation.backoff ? { retryScheduledReason: "hourly_backoff" } : {}) };
   if (input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
