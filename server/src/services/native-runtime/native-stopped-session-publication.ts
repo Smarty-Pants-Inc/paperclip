@@ -17,7 +17,7 @@ function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function settledSnapshot(run: Run): { sessionId: string; displayId: string } | null {
+export function settledSnapshot(run: Run): { sessionId: string; displayId: string } | null {
   const snapshot = record(run.runnerProfileJson?.sessionCheckpoint), identity = record(snapshot.identity);
   const displayId = snapshot.providerSessionId ?? snapshot.sessionId;
   if (identity.companyId !== run.companyId || identity.agentId !== run.agentId || identity.issueId !== run.nativeIssueId
