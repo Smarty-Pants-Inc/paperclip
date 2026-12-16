@@ -227,6 +227,79 @@ pub(crate) fn apply_configured_environment(
     Ok(())
 }
 
+/// Ours: the shortest secret output form the server masks
+/// (MIN_SECRET_OUTPUT_VALUE_LENGTH in agent-identity-redaction.ts).
+const MIN_SECRET_OUTPUT_VALUE_LENGTH: usize = 8;
+
+/// Ours: the output forms of the configured secret values this launch passes
+/// to its child (the names in the secret-name marker that the projection
+/// carries), as the server's `secretOutputForms` builds them: each value, its
+/// trimmed form and, for a multi-line value, each trimmed line that is not a
+/// PEM boundary, when at least 8 characters after trimming; each also in its
+/// JSON-escaped form; longest first. Memory only: never persisted.
+pub(crate) fn configured_secret_output_forms(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let parse = |key: &str| {
+        lookup(key)
+            .filter(|raw| raw.len() <= 20_000)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    };
+    let names = parse(MARKER);
+    let mut secrets: Vec<String> = Vec::new();
+    for name in parse(SECRET_MARKER) {
+        if !names.contains(&name) {
+            continue;
+        }
+        if let Some(value) = lookup(&name).filter(|value| !value.is_empty()) {
+            if !secrets.contains(&value) {
+                secrets.push(value);
+            }
+        }
+    }
+    let utf16_length = |text: &str| text.encode_utf16().count();
+    let mut forms: Vec<String> = Vec::new();
+    for value in &secrets {
+        let lines: Vec<&str> = if value.contains(['\r', '\n']) {
+            value
+                .split("\r\n")
+                .flat_map(|part| part.split(['\r', '\n']))
+                .map(str::trim)
+                .filter(|line| !line.starts_with("-----"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for form in [value.as_str(), value.trim()].into_iter().chain(lines) {
+            if utf16_length(form.trim()) < MIN_SECRET_OUTPUT_VALUE_LENGTH {
+                continue;
+            }
+            let quoted = serde_json::to_string(form).unwrap_or_default();
+            let escaped = quoted
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .unwrap_or(form)
+                .to_owned();
+            for candidate in [form.to_owned(), escaped] {
+                if !forms.contains(&candidate) {
+                    forms.push(candidate);
+                }
+            }
+        }
+    }
+    forms.sort_by_key(|form| std::cmp::Reverse(utf16_length(form)));
+    forms
+}
+
+/// Ours: replace every configured secret output form in `text` (longest
+/// first), before any pattern redaction can split one of them.
+pub(crate) fn mask_configured_secret_values(text: &str, forms: &[String]) -> String {
+    forms.iter().fold(text.to_owned(), |text, form| {
+        text.replace(form.as_str(), "[REDACTED]")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

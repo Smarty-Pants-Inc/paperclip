@@ -992,6 +992,9 @@ pub struct SupervisedProcess {
     /// Ours: whether a turn has started on this process, so the next turn
     /// starts a fresh stderr record.
     stderr_turn_started: Cell<bool>,
+    /// Ours: the configured secret values passed to this child, in the forms
+    /// the server masks. Memory only.
+    configured_secret_forms: Vec<String>,
     process_group_id: u32,
     shutdown_grace: Duration,
     finished: bool,
@@ -1252,6 +1255,9 @@ impl SupervisedProcess {
             stdout_failed: Cell::new(false),
             recent_stderr: RefCell::new(VecDeque::new()),
             stderr_turn_started: Cell::new(false),
+            configured_secret_forms: crate::configured_environment::configured_secret_output_forms(
+                |key| std::env::var(key).ok(),
+            ),
             process_group_id,
             shutdown_grace,
             finished: false,
@@ -1354,13 +1360,18 @@ impl SupervisedProcess {
     }
 
     /// Diagnostic only: keep the last 40 stderr lines, each at most 512 bytes.
-    /// Ours: a line is never cut. It is redacted whole and kept whole, so a
-    /// later exact-value mask (such as the server's, for configured secrets)
-    /// still sees every value complete. A line still over 512 bytes after
-    /// redaction is replaced by a marker that carries only its length. The
+    /// Ours: a line is never cut. The configured secret values passed to this
+    /// child are masked on the original line first, so no pattern can split
+    /// one; then the line is redacted whole and kept whole. A line still over
+    /// 512 bytes is replaced by a marker that carries only its length. The
     /// queued line itself is not changed.
     fn keep_recent_stderr(&self, line: &str) {
-        let redacted = redact_text(line);
+        let redacted = redact_text(
+            &crate::configured_environment::mask_configured_secret_values(
+                line,
+                &self.configured_secret_forms,
+            ),
+        );
         let kept = if redacted.len() <= RECENT_STDERR_LINE_BYTES {
             redacted
         } else {
@@ -1373,10 +1384,10 @@ impl SupervisedProcess {
         recent.push_back(kept);
     }
 
-    /// Diagnostic only. Ours: call before each explicit turn starts. A later
-    /// explicit turn of the same run starts the stderr record empty; lines read
-    /// before a run's first turn (process startup, or a warm attachment) stay
-    /// with that turn.
+    /// Diagnostic only. Ours: call before each explicit turn starts, a prompt
+    /// or a compaction. A later explicit turn of the same run starts the stderr
+    /// record empty; lines read before a run's first turn (process startup, or
+    /// a warm attachment) stay with that turn.
     pub(crate) fn begin_turn_stderr_record(&self) {
         if self.stderr_turn_started.replace(true) {
             self.recent_stderr.borrow_mut().clear();
