@@ -35,7 +35,7 @@ async function geometry(page: Page, safe = 34) {
   const inbox = nav(page).getByRole("link", { name: "Inbox, 104 items need attention", exact: true });
   await expect(inbox).toContainText("99+");
   const tabBox = (await inbox.boundingBox())!;
-  const badgeBox = (await inbox.locator(".mobile-tab-badge").boundingBox())!;
+  const badgeBox = (await inbox.locator('[data-slot="mobile-nav-badge"]').boundingBox())!;
   expect(Math.abs(badgeBox.y - tabBox.y)).toBeLessThanOrEqual(1);
   expect(Math.abs(badgeBox.x - (tabBox.x + tabBox.width / 2 + 2))).toBeLessThanOrEqual(1);
 }

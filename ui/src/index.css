@@ -994,11 +994,6 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --mobile-nav-glass: color-mix(in srgb, var(--background) 80%, transparent);
   --mobile-nav-filter: blur(20px) saturate(1.35);
   --mobile-nav-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent), 0 4px 18px oklch(0 0 0 / 13%);
-  --mobile-badge-font: 9px;
-  --mobile-badge-line: 12px;
-  --mobile-badge-padding: 3px;
-  --mobile-badge-width: 16px;
-  --mobile-badge-radius: 8px;
 }
 .dark { --mobile-nav-glass: color-mix(in srgb, var(--muted) 82%, transparent); }
 @media (max-width: 767px) {
@@ -1031,16 +1026,6 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
     line-height: var(--mobile-tab-line);
   }
   .mobile-tab-active { background: var(--mobile-tab-active); }
-  .mobile-tab-badge {
-    font-size: var(--mobile-badge-font);
-    line-height: var(--mobile-badge-line);
-    padding: 0 var(--mobile-badge-padding);
-    min-width: var(--mobile-badge-width);
-    border-radius: var(--mobile-badge-radius);
-    background: var(--foreground);
-    color: var(--background);
-    text-align: center;
-  }
   .mobile-bottom-nav[data-visible="false"] {
     transform: translateY(calc(100% + var(--mobile-nav-bottom)));
     transition-duration: var(--motion-mobile-nav-exit);
