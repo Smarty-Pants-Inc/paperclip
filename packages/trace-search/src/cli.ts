@@ -11,7 +11,10 @@
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *     every line is counted by disposition; exit 5 (complete: false) if a line was not measured
  *     because it was malformed or would be refused by the ingest.
- *   A search or eval query over 1,024 characters or 512 tokens is refused (trace_search_query_too_long), not shortened.
+ *   A search or eval query over 1,024 characters or 512 tokens is refused (trace_search_query_too_long), and a
+ *   bm25 or hybrid query with a word over 255 bytes is refused (trace_search_query_word_too_long), never shortened.
+ *   search and eval mark a result incomplete when fewer than top-k hits were shown while the index had more.
+ *   A value flag takes the next argument as it is, or --flag=value; a missing value or an unknown flag is refused.
  *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
  *
  * PAPERCLIP_TRACE_SEARCH_BUCKET names the vector bucket (required). AWS credentials
@@ -33,17 +36,34 @@ import { isPassageKey, isUuid, metadataLogicalBytes, parsePassageLine, passageKe
 import { loadProductSecretToolCatalog } from "./secret-tools.js";
 import { provisionTraceSearch } from "./provision.js";
 import { credentialMatches } from "./credential-check.js";
-import { queryHash, searchTraces, type SearchMode } from "./search.js";
+import { queryHash, searchTraces, searchTracesCounted, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
+
+/** Flags that take no value. Every other flag takes one: the next argument verbatim, or --name=value. */
+const SWITCHES = new Set(["execute", "create-bucket", "json"]);
+const VALUE_FLAGS = new Set(["company", "query", "mode", "top-k", "threads", "batch-bytes", "session-prefix", "queries", "passages"]);
 
 function flags(argv: string[]) {
   const values = new Map<string, string[]>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (!arg.startsWith("--")) continue;
-    const next = argv[i + 1];
-    const value = next !== undefined && !next.startsWith("--") ? (i++, next) : "true";
-    values.set(arg.slice(2), [...(values.get(arg.slice(2)) ?? []), value]);
+    const eq = arg.indexOf("=");
+    const name = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
+    let value: string;
+    if (SWITCHES.has(name)) {
+      if (eq > 2) throw new Error(`trace_search_usage: --${name} takes no value`);
+      value = "true";
+    } else if (VALUE_FLAGS.has(name)) {
+      // A value is taken as it is, even one that starts with "--"; a missing one is refused, never read as "true".
+      const next = eq > 2 ? arg.slice(eq + 1) : argv[++i];
+      if (next === undefined) throw new Error(`trace_search_usage: --${name} needs a value`);
+      value = next;
+    } else {
+      // The flag is not echoed: it could be a mistyped value.
+      throw new Error("trace_search_usage: unknown flag (see the file header)");
+    }
+    values.set(name, [...(values.get(name) ?? []), value]);
   }
   return { one: (name: string) => values.get(name)?.at(-1), all: (name: string) => values.get(name) ?? [], has: (name: string) => values.has(name) };
 }
@@ -129,9 +149,10 @@ async function main() {
     const mode = (f.one("mode") ?? "hybrid") as SearchMode;
     if (!["hybrid", "bm25", "vector"].includes(mode)) throw new Error("trace_search_mode_invalid");
     const started = performance.now();
-    const hits = await searchTraces({ companyId: company, query, mode, topK: topKFlag(f.one("top-k"), 5) },
+    const { hits, incomplete } = await searchTracesCounted({ companyId: company, query, mode, topK: topKFlag(f.one("top-k"), 5) },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
-    print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits });
+    // incomplete: fewer hits than asked were shown while the index had more; it says nothing of what was withheld.
+    print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits, ...(incomplete ? { incomplete: true } : {}) });
     return;
   }
   if (command === "eval") {
@@ -162,17 +183,20 @@ async function main() {
       const modes: Record<string, unknown> = {};
       for (const mode of ["bm25", "vector", "hybrid"] as const) {
         const started = performance.now();
-        let hits;
-        try { hits = await searchTraces({ companyId: company, query: query.query, mode, topK }, deps); }
+        let hits, incomplete;
+        try { ({ hits, incomplete } = await searchTracesCounted({ companyId: company, query: query.query, mode, topK }, deps)); }
         catch (error) {
           // A query that carries a credential is never sent; the row says so, by hash only.
           if (error instanceof Error && error.message === "trace_search_query_refused") { modes[mode] = { refused: true }; continue; }
           // A query over the budget is never shortened: this mode did not search it.
           if (error instanceof Error && error.message === "trace_search_query_too_long") { modes[mode] = { refused: true, reason: "query_too_long" }; continue; }
+          if (error instanceof Error && error.message === "trace_search_query_word_too_long") { modes[mode] = { refused: true, reason: "query_word_too_long" }; continue; }
           throw error;
         }
         const rank = hits.findIndex(hit => expected.includes(hit.key));
-        modes[mode] = { rank: rank < 0 ? "miss" : rank + 1, top3: hits.slice(0, 3).map(hit => hit.key), ms: Math.round(performance.now() - started) };
+        // Not found among fewer than K shown hits while the index had more: not a measured miss (the served tool reads on).
+        modes[mode] = { rank: rank >= 0 ? rank + 1 : incomplete ? "incomplete" : "miss", ...(incomplete ? { incomplete: true } : {}),
+          top3: hits.slice(0, 3).map(hit => hit.key), ms: Math.round(performance.now() - started) };
       }
       rows.push({ n: Number.isInteger(query.n) ? query.n : `sha256:${queryHash(String(query.n))}`,
         kind: shown(query.kind, value => /^[A-Za-z0-9 ,.()'-]{1,80}$/.test(value)), query_sha256: queryHash(query.query),

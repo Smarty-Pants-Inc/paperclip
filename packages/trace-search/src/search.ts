@@ -95,6 +95,19 @@ function withinCharBudget(query: string): string {
   return query;
 }
 
+/**
+ * Full-text search skips any word over 255 bytes, in the index and in the query, at Unicode word boundaries
+ * (s3-vectors-ingesting-full-text-data.html, Considerations; s3-vectors-configuring-full-text-search.html, standard
+ * analyzer; read 2026-12-16). Such a query would search without that word, so it is refused instead.
+ */
+const MAX_TEXT_WORD_BYTES = 255;
+const words = new Intl.Segmenter(undefined, { granularity: "word" });
+function withinWordBudget(query: string): void {
+  for (const { segment, isWordLike } of words.segment(query)) {
+    if (isWordLike && Buffer.byteLength(segment) > MAX_TEXT_WORD_BYTES) throw new Error("trace_search_query_word_too_long");
+  }
+}
+
 /** The QueryVectors input for one search; the query vector is supplied for vector and hybrid modes. */
 export function queryInput(request: SearchRequest, queryVector: Float32Array | null, bucket: string,
   maxTopK: number = LIMITS.maxTopK): QueryVectorsCommandInput {
@@ -157,10 +170,15 @@ export async function searchTraces(request: SearchRequest, deps: SearchDeps): Pr
   return (await searchTracesCounted(request, deps)).hits;
 }
 
-/** searchTraces, with the number of hits withheld by the output check. */
-export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult> {
-  const { hits, withheld } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
-  return { hits, withheld };
+/**
+ * searchTraces, with the number of hits withheld by the output check, and whether the hits are short of the
+ * request's top K while the index still has candidates: the served tool reads on there, one page cannot, so a
+ * missing passage is then not a measured miss.
+ */
+export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult & { incomplete: boolean }> {
+  const { hits, withheld, next } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
+  const topK = Math.min(Math.max(Math.trunc(request.topK ?? 10), 1), LIMITS.maxTopK);
+  return { hits, withheld, incomplete: hits.length < topK && next !== null };
 }
 
 /**
@@ -177,6 +195,7 @@ export async function searchTracesPage(request: SearchRequest, deps: SearchDeps,
   if (credentialMatches(request.query).length) throw new Error("trace_search_query_refused");
   // Both sides must search the same, whole query: over either budget it is refused, never cut.
   withinCharBudget(request.query);
+  if (mode !== "vector") withinWordBudget(request.query);
   let queryVector: Float32Array | null = continuation ? continuation.queryVector : null;
   if (!continuation && mode !== "bm25") {
     if (!deps.embedder) throw new Error("trace_search_embedder_required");

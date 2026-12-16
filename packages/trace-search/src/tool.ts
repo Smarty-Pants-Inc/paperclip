@@ -9,6 +9,11 @@ import { LIMITS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
 
 export const SEARCH_TRACES = "search_traces";
 
+/** What the agent is told when its query is over a budget: it was refused whole, never shortened. */
+export const QUERY_TOO_LONG_NOTE = "The query is over 1,024 characters or 512 tokens, so it was not searched. Shorten it.";
+export const QUERY_WORD_TOO_LONG_NOTE = "The query has a word over 255 bytes, which full-text search skips, so it was not searched. "
+  + "Search for part of it, or filter by run_id.";
+
 /** Agent-facing definition, in the native tool authority's {name, description, inputSchema} shape. */
 export const SEARCH_TRACES_DEFINITION = {
   name: SEARCH_TRACES,
@@ -17,8 +22,8 @@ export const SEARCH_TRACES_DEFINITION = {
     + "names, full commit hashes); a prefix of an identifier does not match. Each result is a passage with its run_id "
     + "and a link to the run. Passages that carry a credential, or a secret value of 8 or more characters registered "
     + "in this company, are not shown; a shorter registered value is masked only in its own run's passages. A query "
-    + "over 1,024 characters or 512 tokens is refused, not shortened. An empty or short result is not proof that "
-    + "nothing matching exists.",
+    + "over 1,024 characters or 512 tokens, or with a word over 255 bytes, is refused, not shortened. An empty or "
+    + "short result is not proof that nothing matching exists.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -110,7 +115,10 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
       return { mode: args.mode, results: [], note: "The query looks like it contains a credential, so it was not searched." };
     }
     if (error instanceof Error && error.message === "trace_search_query_too_long") {
-      return { mode: args.mode, results: [], note: "The query is over 512 tokens, so it was not searched. Shorten it." };
+      return { mode: args.mode, results: [], note: QUERY_TOO_LONG_NOTE };
+    }
+    if (error instanceof Error && error.message === "trace_search_query_word_too_long") {
+      return { mode: args.mode, results: [], note: QUERY_WORD_TOO_LONG_NOTE };
     }
     throw error;
   }
