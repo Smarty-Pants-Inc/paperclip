@@ -747,6 +747,7 @@ interface RunLiveStatusPatch {
   lastEventAt?: string | null;
   startupStage?: RunStartupStage | null;
   startupSessionResumed?: boolean;
+  personStopRequestedAt?: string;
 }
 
 function hasPatchKey<K extends keyof RunLiveStatusPatch>(
@@ -783,6 +784,9 @@ function applyRunLiveStatusPatch<T extends ActiveRunForIssue | LiveRunForIssue>(
       : {}),
     ...(hasPatchKey(patch, "startupSessionResumed")
       ? { startupSessionResumed: patch.startupSessionResumed }
+      : {}),
+    ...(hasPatchKey(patch, "personStopRequestedAt")
+      ? { personStopRequestedAt: patch.personStopRequestedAt }
       : {}),
   };
 }
@@ -830,6 +834,14 @@ function readRunLiveStatusPatchFromPayload(
       ? stage as RunStartupStage
       : null;
     patch.startupSessionResumed = payload.sessionResumed === true;
+    return patch;
+  }
+
+  // A person's Stop is announced with its press time; set it on the cached row before any re-read.
+  if (eventType === "heartbeat.run.status") {
+    const pressed = readString(payload.personStopRequestedAt);
+    if (!pressed) return null;
+    patch.personStopRequestedAt = pressed;
     return patch;
   }
 
