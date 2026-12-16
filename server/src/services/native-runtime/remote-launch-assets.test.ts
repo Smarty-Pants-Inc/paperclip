@@ -457,7 +457,8 @@ describe("sandbox launch batch", () => {
         }
       },
     };
-    f.input.runner.syncIn = vi.fn(async () => {});
+    // Present only to mark a provider sync-in target; the batch path never calls it.
+    f.input.runner.syncIn = vi.fn() as unknown as NonNullable<typeof f.input.runner.syncIn>;
     f.input.stageLaunchBatch = batch => stageRemoteLaunchBatch({ runner: shell, ...batch });
     const staged = vi.fn(f.input.stageDirectory);
     f.input.stageDirectory = staged;
