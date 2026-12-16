@@ -393,6 +393,16 @@ const API_NOUNS: Record<string, [singular: string, plural: string]> = {
   "ai-connections": ["AI connection", "AI connections"],
 };
 
+function isRedactedApiCall(record: Record<string, unknown>): record is Record<string, unknown> & { operationId: string } {
+  return record.apiPayloadRedacted === true && typeof record.operationId === "string" && record.data === "***REDACTED***";
+}
+
+/** A redacted Paperclip API call's raw operation: its identity for retry matching, never shown. */
+function redactedApiCallIdentity(input: unknown): string | undefined {
+  return input && typeof input === "object" && !Array.isArray(input) && isRedactedApiCall(input as Record<string, unknown>)
+    ? `api\u0000${(input as { operationId: string }).operationId}` : undefined;
+}
+
 /**
  * A Paperclip API call reaches the page only as its redacted receipt: the operation, a redaction marker and a
  * digest (the server's runner-api-log-redaction). Its fields are not words for a person, so the row names the
@@ -400,7 +410,7 @@ const API_NOUNS: Record<string, [singular: string, plural: string]> = {
  * outside that small vocabulary reads "Calling the Paperclip API". Any other input returns undefined here.
  */
 function redactedApiCallTarget(record: Record<string, unknown>): string | undefined {
-  if (record.apiPayloadRedacted !== true || typeof record.operationId !== "string" || record.data !== "***REDACTED***") return undefined;
+  if (!isRedactedApiCall(record)) return undefined;
   const fallback = "Calling the Paperclip API";
   const match = /^(GET|POST|PUT|PATCH|DELETE) \/api\/([a-z0-9{}\/_-]+)$/i.exec(record.operationId.trim());
   const verb = match ? API_VERBS[match[1]!.toUpperCase()] : undefined;
@@ -409,7 +419,7 @@ function redactedApiCallTarget(record: Record<string, unknown>): string | undefi
   const words: string[] = [];
   for (const [index, segment] of segments.entries()) {
     if (segment.startsWith("{")) continue;
-    const noun = API_NOUNS[segment];
+    const noun = Object.hasOwn(API_NOUNS, segment) ? API_NOUNS[segment] : undefined;
     if (!noun) return fallback;
     const last = !segments.slice(index + 1).some(next => !next.startsWith("{"));
     const item = segments[index + 1]?.startsWith("{") || (last && verb === "Creating");
@@ -417,7 +427,8 @@ function redactedApiCallTarget(record: Record<string, unknown>): string | undefi
   }
   if (!words.length) return fallback;
   const lastIsItem = segments.at(-1)!.startsWith("{") || verb === "Creating";
-  return `${verb} ${lastIsItem ? "a " : ""}${words.join(" ")}`;
+  const phrase = words.join(" ");
+  return `${verb} ${lastIsItem ? (/^[aeiou]/i.test(phrase) ? "an " : "a ") : ""}${phrase}`;
 }
 
 /**
@@ -1141,6 +1152,7 @@ export function transcriptToTaskChatItems(
             name: toolDisplayName(entry.name),
             rawName: entry.name ?? undefined,
             target: summarizeToolInput(entry.input),
+            ...(redactedApiCallIdentity(entry.input) ? { retryIdentity: redactedApiCallIdentity(entry.input) } : {}),
             ...(toolInputTaskRef(entry.input) ? { taskRefId: toolInputTaskRef(entry.input) } : {}),
             ...(wrappedAppToolName(entry.name, entry.input) ? { appToolName: wrappedAppToolName(entry.name, entry.input) } : {}),
             status: "in_progress",
@@ -1811,7 +1823,7 @@ function retryKey(item: TaskChatItem): string | null {
     const subject = target?.trim();
     return name && subject && !subject.endsWith("…") ? `${name.toLowerCase()}\u0000${subject}` : null;
   };
-  if (item.kind === "tool") return item.blockedReason ? null : key(item.rawName ?? item.name, item.target);
+  if (item.kind === "tool") return item.blockedReason ? null : key(item.rawName ?? item.name, item.retryIdentity ?? item.target);
   if (item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution") {
     return key(providerItemDetail(item, "Name"), providerItemDetail(item, "Subject") ?? providerItemDetail(item, "Target"));
   }
