@@ -10,6 +10,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { authAccounts, authSessions, authUsers, createDb } from "@paperclipai/db";
+import { loadConfig } from "../config.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createBetterAuthHandler, createBetterAuthInstance } from "../auth/better-auth.js";
 import { googleOidcFromEnv } from "../auth/oidc-domain.js";
@@ -40,6 +41,8 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
   let closedApp!: express.Express; // password sign-up closed: the organization's setup
   let openApp!: express.Express; // password sign-up open
   let offApp!: express.Express; // no provider configured
+  let kiteApp!: express.Express; // another allowed domain, one with a letter that has a non-ASCII look-alike
+  let tokenRequests: string[] = [];
   const signingKey = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const otherKey = generateKeyPairSync("ec", { namedCurve: "P-256" });
   let nextClaims: Record<string, unknown> = {};
@@ -70,7 +73,8 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
   beforeAll(async () => {
     setEnv("BETTER_AUTH_SECRET", "better-auth-secret-for-oidc-domain-tests");
     setEnv("PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "false");
-    setEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", undefined);
+    // A stray OIDC secret next to the Google settings: the Google secret must still be the one sent to Google.
+    setEnv("PAPERCLIP_AUTH_OIDC_CLIENT_SECRET", "stray-oidc-secret");
     setEnv("PAPERCLIP_AUTH_GOOGLE_CLIENT_ID", "client-id");
     setEnv("PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET", "client-secret");
     setEnv("PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN", DOMAIN);
@@ -93,6 +97,7 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
         return Response.json({ keys: [{ ...signingKey.publicKey.export({ format: "jwk" }), kid: KID, alg: "ES256", use: "sig" }] });
       }
       if (url === "https://oauth2.googleapis.com/token") {
+        tokenRequests.push(String(init?.body ?? ""));
         return Response.json({
           access_token: "access-token", token_type: "Bearer", expires_in: 3600,
           id_token: signedIdToken(signWith, nextClaims),
@@ -106,9 +111,11 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     closedApp = mount(baseConfig({ authDisableSignUp: true, authOidc: google }));
     openApp = mount(baseConfig({ authDisableSignUp: false, authOidc: google }));
     offApp = mount(baseConfig({ authDisableSignUp: true, authOidc: undefined }));
+    kiteApp = mount(baseConfig({ authDisableSignUp: true, authOidc: { ...google!, allowedDomain: "kite.test" } }));
   }, 60_000);
 
   afterEach(() => {
+    tokenRequests = [];
     nextClaims = {};
     signWith = signingKey.privateKey;
   });
@@ -134,7 +141,7 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     expect(start.status).toBe(200);
     const url = new URL(start.body.url as string);
     expect(url.hostname).toBe("accounts.google.com");
-    expect(url.searchParams.get("hd")).toBe(DOMAIN);
+    expect(url.searchParams.get("hd")).toBe(app === kiteApp ? "kite.test" : DOMAIN);
     nextClaims = { nonce: url.searchParams.get("nonce"), ...claims };
     const cookies = ([] as string[]).concat(start.headers["set-cookie"] ?? []).map((cookie) => cookie.split(";")[0]!);
     const callback = await request(app).get(`/api/auth/callback/google?code=abc&state=${url.searchParams.get("state")}`)
@@ -146,6 +153,12 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     };
   }
 
+  /** The address the refused person returns to names one generic code, not which check refused them. */
+  const expectGenericRefusal = (result: { location: string }) => {
+    expect(result.location).toContain("sso=refused");
+    expect(new URL(result.location, ORIGIN).searchParams.get("error")).toBe("refused");
+    expect(result.location).not.toMatch(/signup|not_linked|user_info|link_account|description/i);
+  };
   const userCount = async () => (await db.select().from(authUsers)).length;
   const googleAccounts = async () => (await db.select().from(authAccounts)).filter((account) => account.providerId === "google");
   const valid = (email: string, sub: string, extra: Record<string, unknown> = {}) =>
@@ -160,16 +173,23 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     expect(await userCount()).toBe(before);
     expect(await googleAccounts()).toHaveLength(1);
     expect((await db.select().from(authSessions)).length).toBeGreaterThan(0);
+    // Nothing of what Google sent is kept: not the ID token, not the access token, not a refresh token.
+    expect((await googleAccounts())[0]).toMatchObject({ idToken: null, accessToken: null, refreshToken: null });
+    // The client secret sent to Google is the Google one, not the stray OIDC one.
+    expect(tokenRequests.join("\n")).toContain("client_secret=client-secret");
+    expect(tokenRequests.join("\n")).not.toContain("stray-oidc-secret");
     const again = await viaGoogle(closedApp, valid(`alice@${DOMAIN}`, "g-alice"));
     expect(again.signedIn).toBe(true);
     expect(await googleAccounts()).toHaveLength(1);
+    // The second sign-in refreshes the account: still nothing kept.
+    expect((await googleAccounts())[0]).toMatchObject({ idToken: null, accessToken: null, refreshToken: null });
   });
 
   it("refuses an unknown email in the allowed domain and creates no user", async () => {
     const before = await userCount();
     const result = await viaGoogle(closedApp, valid(`newcomer@${DOMAIN}`, "g-new"));
     expect(result.signedIn).toBe(false);
-    expect(result.location).toContain("sso=refused");
+    expectGenericRefusal(result);
     expect(await userCount()).toBe(before);
     expect((await db.select().from(authUsers)).some((row) => row.email === `newcomer@${DOMAIN}`)).toBe(false);
   });
@@ -221,6 +241,7 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     const accounts = (await googleAccounts()).length;
     const result = await viaGoogle(openApp, valid(`grace@${DOMAIN}`, "g-grace"));
     expect(result.signedIn).toBe(false);
+    expectGenericRefusal(result);
     expect(await googleAccounts()).toHaveLength(accounts);
   });
 
@@ -228,6 +249,53 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     await user(`heidi@${DOMAIN}`, true);
     const result = await viaGoogle(openApp, valid(`heidi@${DOMAIN}`, "g-heidi"));
     expect(result.signedIn).toBe(true);
+  });
+
+  // The provider's own sign-in endpoints take an ID token in the body and skip the code, PKCE, state and nonce: a captured token
+  // would sign in for its whole hour. Both are refused before anything is read from the token.
+  it("refuses a valid signed ID token posted directly, to sign in or to link, and mints no session", async () => {
+    await user(`ivan@${DOMAIN}`, false);
+    const sessions = (await db.select().from(authSessions)).length;
+    const token = signedIdToken(signingKey.privateKey, valid(`ivan@${DOMAIN}`, "g-ivan"));
+    const direct = await request(closedApp).post("/api/auth/sign-in/social").set("origin", ORIGIN)
+      .send({ provider: "google", idToken: { token } });
+    expect(direct.status).toBe(400);
+    expect(([] as string[]).concat(direct.headers["set-cookie"] ?? []).some((cookie) => cookie.includes("session_token="))).toBe(false);
+    const link = await request(closedApp).post("/api/auth/link-social").set("origin", ORIGIN)
+      .send({ provider: "google", idToken: { token } });
+    expect(link.status).toBe(400);
+    expect(await db.select().from(authSessions)).toHaveLength(sessions);
+    expect((await googleAccounts()).some((account) => account.accountId === "g-ivan")).toBe(false);
+  });
+
+  it("checks the authorized party: another client's token, and several audiences without one, are refused", async () => {
+    await user(`judy@${DOMAIN}`, false);
+    const accounts = (await googleAccounts()).length;
+    const foreign = await viaGoogle(closedApp, valid(`judy@${DOMAIN}`, "g-judy", { aud: ["client-id", "other-client"], azp: "other-client" }));
+    expect(foreign.signedIn).toBe(false);
+    const unnamed = await viaGoogle(closedApp, valid(`judy@${DOMAIN}`, "g-judy", { aud: ["client-id", "other-client"] }));
+    expect(unnamed.signedIn).toBe(false);
+    expect(await googleAccounts()).toHaveLength(accounts);
+    const named = await viaGoogle(closedApp, valid(`judy@${DOMAIN}`, "g-judy", { aud: ["client-id", "other-client"], azp: "client-id" }));
+    expect(named.signedIn).toBe(true);
+  });
+
+  // JavaScript lower-cases the Kelvin sign to a plain k, so an email at "<Kelvin>ite.test" would be read as the user bob@kite.test.
+  it("does not read a non-ASCII look-alike of the allowed domain as the domain", async () => {
+    await user("bob@kite.test", false);
+    const accounts = (await googleAccounts()).length;
+    const result = await viaGoogle(kiteApp, { sub: "g-bob", email: "bob@\u212Aite.test", email_verified: true, hd: "kite.test" });
+    expect(result.signedIn).toBe(false);
+    expect(await googleAccounts()).toHaveLength(accounts);
+  });
+
+  it("stops the start for a domain that is not one plain domain, instead of turning the sign-in off", () => {
+    for (const bad of ["@acme.test", "@", "*", "acme.test,other.test"]) {
+      setEnv("PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN", bad);
+      expect(() => loadConfig(null as never)).toThrow(/ALLOWED_DOMAIN/);
+    }
+    setEnv("PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN", DOMAIN);
+    expect(loadConfig(null as never).authOidc).toMatchObject({ providerId: "google", allowedDomain: DOMAIN });
   });
 
   it("is off with no provider configured: no Google sign-in is offered", async () => {

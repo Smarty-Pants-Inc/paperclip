@@ -24,7 +24,7 @@ export function isGoogleDiscoveryUrl(discoveryUrl: string): boolean {
 export function googleOidcFromEnv(env: NodeJS.ProcessEnv = process.env): AuthOidcConfig | null {
   const clientId = env.PAPERCLIP_AUTH_GOOGLE_CLIENT_ID?.trim();
   const clientSecret = env.PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET?.trim();
-  const allowedDomain = env.PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN?.trim().replace(/^@/, "");
+  const allowedDomain = env.PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN?.trim();
   if (!clientId || !clientSecret || !allowedDomain) return null;
   const parsed = authOidcConfigSchema.safeParse({
     providerId: "google",
@@ -33,28 +33,38 @@ export function googleOidcFromEnv(env: NodeJS.ProcessEnv = process.env): AuthOid
     clientId,
     allowedDomain,
   });
-  return parsed.success ? parsed.data : null;
+  // All three are set, so this is meant to be on: a domain that is not one plain domain (an "@", a wildcard, a list) stops
+  // the start instead of turning the sign-in off without a word.
+  if (!parsed.success) {
+    throw new Error("Invalid PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN: use one plain domain, for example example.com");
+  }
+  return parsed.data;
 }
 
 /** The client secret of the active provider: its own setting, or Google's when the provider came from the Google settings. */
 export function oidcClientSecret(oidc: AuthOidcConfig, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const own = env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET;
-  if (own) return own;
+  // When the provider is the one the Google settings describe, its secret is the Google one: a stray
+  // PAPERCLIP_AUTH_OIDC_CLIENT_SECRET must not replace it.
   const google = googleOidcFromEnv(env);
-  if (google && oidc.providerId === google.providerId && oidc.clientId === google.clientId) {
+  if (google && JSON.stringify(google) === JSON.stringify(oidc)) {
     return env.PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET?.trim() || undefined;
   }
-  return undefined;
+  return env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET || undefined;
 }
 
 export function emailIsInDomain(email: unknown, domain: string): boolean {
   if (typeof email !== "string") return false;
   const at = email.lastIndexOf("@");
   if (at <= 0 || email.indexOf("@") !== at) return false;
-  return email.slice(at + 1).toLowerCase() === domain;
+  const emailDomain = email.slice(at + 1);
+  // ASCII only, before lower-casing: a few non-ASCII letters lower-case to ASCII ones (the Kelvin sign to "k").
+  if (!/^[\x21-\x7e]+$/.test(emailDomain)) return false;
+  return emailDomain.toLowerCase() === domain;
 }
 
-export type IdTokenClaims = { sub?: unknown; email?: unknown; email_verified?: unknown; hd?: unknown; name?: unknown; picture?: unknown };
+export type IdTokenClaims = {
+  sub?: unknown; email?: unknown; email_verified?: unknown; hd?: unknown; name?: unknown; picture?: unknown; aud?: unknown; azp?: unknown;
+};
 
 /**
  * The claims of an ID token the plugin has already verified (signature, issuer, audience, nonce): the plugin verifies
@@ -76,8 +86,12 @@ export function readVerifiedIdTokenClaims(idToken: string | undefined): IdTokenC
 /** Why a sign-in is refused, or null when the claims are those of a verified person of the allowed domain. */
 export function domainRefusal(
   claims: IdTokenClaims,
-  rules: { allowedDomain: string; requireHostedDomainClaim: boolean },
+  rules: { allowedDomain: string; requireHostedDomainClaim: boolean; clientId: string },
 ): string | null {
+  // OpenID Connect Core 3.1.3.7: the token was issued to this client. With several audiences the authorized party must
+  // be named and be this client; when it is named it must be this client either way.
+  const multipleAudiences = Array.isArray(claims.aud) && claims.aud.length > 1;
+  if (claims.azp !== undefined ? claims.azp !== rules.clientId : multipleAudiences) return "authorized_party_mismatch";
   const verified = claims.email_verified === true || claims.email_verified === "true";
   if (!verified) return "email_not_verified";
   if (!emailIsInDomain(claims.email, rules.allowedDomain)) return "email_outside_domain";
@@ -95,4 +109,42 @@ const SIGN_IN_PATH_RE = /^\/(callback\/|oauth2\/callback\/|sign-in\/social$|sign
  */
 export async function refuseUserCreateFromProviderSignIn(_user: unknown, context?: { path?: string } | null): Promise<false | void> {
   if (context?.path && SIGN_IN_PATH_RE.test(context.path)) return false;
+}
+
+/** The `Location` of a redirect the library threw, whether its headers are a `Headers` or a plain record. */
+export function readLocation(headers: unknown): string | null {
+  if (!headers || typeof headers !== "object") return null;
+  if (typeof (headers as Headers).get === "function") return (headers as Headers).get("location");
+  const record = headers as Record<string, unknown>;
+  const value = record.location ?? record.Location;
+  return typeof value === "string" ? value : null;
+}
+
+/**
+ * The address a refused person returns to, with one generic error code in place of the library's own (sign-up closed, account
+ * not linked, no user info...), which would tell them what exists here. Null when the address carries no error.
+ */
+export function genericRefusalLocation(location: string): string | null {
+  const absolute = /^[a-z][a-z0-9+.-]*:/i.test(location);
+  let url: URL;
+  try {
+    url = new URL(location, "http://refusal.invalid");
+  } catch {
+    return null;
+  }
+  if (!url.searchParams.has("error")) return null;
+  url.searchParams.set("error", "refused");
+  url.searchParams.delete("error_description");
+  return absolute ? url.toString() : `${url.pathname}${url.search}${url.hash}`;
+}
+
+const PROVIDER_TOKEN_FIELDS = ["accessToken", "refreshToken", "idToken", "accessTokenExpiresAt", "refreshTokenExpiresAt"] as const;
+
+/** The fields of an account write that hold what the provider sent, set to null where they hold anything. */
+export function providerTokensCleared(account: object): Record<string, null> {
+  const cleared: Record<string, null> = {};
+  for (const field of PROVIDER_TOKEN_FIELDS) {
+    if ((account as Record<string, unknown>)[field] != null) cleared[field] = null;
+  }
+  return cleared;
 }
