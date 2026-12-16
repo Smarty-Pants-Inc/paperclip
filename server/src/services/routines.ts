@@ -38,6 +38,8 @@ import {
   routineTriggers,
   routineWebhookTestReceipts,
   userWorkspacePreferences,
+  dedicatedDbConnectionStats,
+  withDedicatedDbConnection,
 } from "@paperclipai/db";
 import type {
   CreateRoutine,
@@ -1900,7 +1902,11 @@ export function routineService(
     const idempotentRunId = input.routineIdempotency && input.idempotencyKey
       ? routineScopedRunId(input.routine.id, input.source, input.idempotencyKey) : null;
     let reusedExistingRun = false;
-    const run = await db.transaction(async (tx) => {
+    // The routine row lock is held while issue creation and the wakeup await other
+    // connections. Take the lock on a dedicated connection: fires of one routine
+    // that wait on it then never occupy the main pool, so the holder's own pool
+    // work can always proceed. A handle without a dedicated pool keeps one transaction.
+    const dispatchInTransaction = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
@@ -2175,7 +2181,10 @@ export function routineService(
         }, txDb);
         return failed ?? createdRun;
       }
-    });
+    };
+    const run = dedicatedDbConnectionStats(db)
+      ? await withDedicatedDbConnection(db, (lockDb) => lockDb.transaction(dispatchInTransaction))
+      : await db.transaction(dispatchInTransaction);
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
