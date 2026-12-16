@@ -55,6 +55,8 @@ import {
   buildNativeRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
+  findNativeSessionResumeRunForKeep,
+  withLostBoxEvidence,
   isUnusedNativeSessionBootstrap,
   isUnusedLegacyNativeRetryReplacement,
   materializeNativeInteractionResponses,
@@ -562,8 +564,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             .limit(1)
             .then((rows) => rows.length > 0))
         : false;
+    // The keep rule's own stamp: only a run that carries it gets the extended selection, the lost-box and provider-ended evidence and the builder's shared refusal list.
+    // Every other run is selected and judged exactly as before.
+    const keptSession = context.keptSessionContinuation === true && context.forceFreshSession !== true;
     const compatibleLegacyRetrySource =
-      !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
+      // A stamped run takes its session only from the saved task session that preparation approved: a legacy retry source must not undo a preparation reset.
+      !keptSession && !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
         replacement: run,
         source: legacyRetrySource,
         hasProviderEvents: nativeBootstrapHasProviderEvidence,
@@ -585,14 +591,19 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         run,
         nativeBootstrapHasProviderEvidence,
       )
-        ? await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+        ? await measureRunPhase("runtime_selection.resume", async () => {
+          const selection = {
             companyId: agent.companyId,
             agentId: agent.id,
             issueId: issueRef.id,
             normalizedSessionId: requestedNativeSessionId,
             currentRunId: run.id,
             beforeCreatedAt: run.createdAt,
-          }))
+          };
+          return keptSession
+            ? withLostBoxEvidence(db, await findNativeSessionResumeRunForKeep(db, selection), run.createdAt, { keptSession })
+            : findNativeSessionResumeRun(db, selection);
+        })
         : null;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
@@ -1006,6 +1017,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         requireSameSession: keptSessionBlockerContinuation,
+        keptSession,
         buildExecution,
       });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
@@ -1034,6 +1046,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
           requireSameSession: keptSessionBlockerContinuation,
+          keptSession,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;

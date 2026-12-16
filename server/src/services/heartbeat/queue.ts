@@ -4590,7 +4590,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.requestedByActorId !== "execution-recovery" ||
               opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
-              enrichedContextSnapshot.forceFreshSession !== true ||
+              // The delivery asks for a fresh session, or is the chain's one kept-session continuation (continuationKeepsSession).
+              (enrichedContextSnapshot.forceFreshSession !== true && enrichedContextSnapshot.keptSessionContinuation !== true) ||
               payload?.issueId !== issue.id ||
               payload?.recoveryActionId !== actionId ||
               issue.assigneeAgentId !== agentId ||
@@ -4788,8 +4789,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
-          if (continuationToDeliver)
-            Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
+          if (continuationToDeliver) {
+            const keepsSession = await (await import("../native-runtime/retry-keeps-session.js")).continuationKeepsSession(tx as unknown as Db,
+              { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: continuationToDeliver.sourceRunId,
+                // A person's wake delivers it: the session is kept only for the person the held run was responsible to; another person's move-forward starts new, as before.
+                ...(opts.requestedByActorType === "user" ? { releasedByPerson: opts.requestedByActorId ?? "" } : {}) });
+            Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot, keepsSession));
+            // The keep wins over the stock fresh request a person's move-forward Retry carries (task Retry always asks fresh). A fresh session the CALLER asked
+            // for (a Board wake or Retry that sets it itself, as the Retry cleanup below also honours) is not withdrawn.
+            if (keepsSession && opts.contextSnapshot?.forceFreshSession !== true)
+              delete enrichedContextSnapshot.forceFreshSession;
+            // A run that starts fresh because the caller asked is not a kept continuation: it must not spend the chain's one resume.
+            if (enrichedContextSnapshot.forceFreshSession === true) delete enrichedContextSnapshot.keptSessionContinuation;
+          }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {

@@ -16,6 +16,8 @@ export function freshSessionRetryContext(predecessor: Record<string, unknown> | 
   const chatCommentIds = boundExternalChatProvider(context.source) ? extractWakeCommentIds(context) : [];
   const carried = extractWakeCommentIds({ wakeCommentIds: context.carriedQuestionCommentIds }).filter(id => chatCommentIds.includes(id));
   for (const key of CONSUMED_WAKE_INPUT_KEYS) delete context[key];
+  // A successor does not inherit its predecessor's kept-session stamp: it spends the chain's one resume only if it keeps the session itself.
+  delete context.keptSessionContinuation;
   if (chatCommentIds.length === 0) return context;
   for (const key of DISPATCH_ATTESTATION_KEYS) delete context[key];
   return {

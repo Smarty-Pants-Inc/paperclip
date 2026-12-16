@@ -5,13 +5,14 @@ import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
-  heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
+  environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import type {
   NativeExecutionInput,
   PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import { hasBoundRemoteStopReceipt } from "../remote-execution-termination.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -131,6 +132,82 @@ export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
 export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompatible";
 /** The provider ended this run's session with a failed terminal. */
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
+
+/** A stopped run that says its own session can never be loaded again: ONE list for the selector (such a run is a barrier, never skipped), the builder (it refuses to
+ * resume such a run) and the keep rule (retry-keeps-session.ts). */
+export const SESSION_CANNOT_CONTINUE_CODES: ReadonlySet<string> = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
+  "native_session_cleanup_quarantined",
+  // A typed stale-backup refusal (the executor records it as a replay conflict): the saved session was refused, board reconciliation may still deliver it.
+  "native_event_replay_conflict",
+  // A typed refusal of the exact resume (NATIVE_CHECKPOINT_RESUME_REFUSED): the saved session was refused.
+  "native_checkpoint_resume_refused",
+  // A typed admission refusal (account binding mismatch, session state unavailable): the saved session was refused by the runner.
+  "runner_task_admission_rejected",
+  // A typed session.open rejection that requires action (authentication, permission, invalid request): the provider refused to start a session; it needs a fresh one.
+  "native_provider_startup_rejected",
+  // The provider closed the session: the executor classifies it as needing a fresh one (native-session-executor.ts NATIVE_PROVIDER_SESSION_CLOSED).
+  "native_provider_session_closed"]);
+
+/** POSITIVE evidence that a provider-terminal run lost its box, not its session. All TYPED, none read from text:
+ *  - the failure's own provider code (failureDetail.originalFailureCode, saved by the executor from the error) is `notification_transport_failed`: the notification stream
+ *    broke under the run, the PROVIDER never reported its session ended (a provider-reported end carries the provider's own code);
+ *  - the coordinator's recoveryMode is `exact_checkpoint_resume` (the executor's own verdict that the saved checkpoint is exactly resumable);
+ *  - every remote lease of the run carries the bound stop receipt Paperclip wrote (`hasBoundRemoteStopReceipt`) confirmed no later than the follow-up's creation (the lease
+ *    STATUS column lags the receipt and is not read; the receipt has no stop reason and may follow the failure by seconds, so its order against the failure is not used);
+ *  - a Pi provider session was established (the exact-resume verdict above already excludes a recorded failed run terminal);
+ *  - no provider-ended evidence on the run (nativeRunProviderEnded).
+ * ONE predicate: the builder (rebindNativeSessionCheckpoint) and the keep rule both call it, on a run read through `withLostBoxEvidence`. Known gap: a follow-up created
+ * BEFORE the receipt lands starts a new session. */
+export const NATIVE_TRANSPORT_LOSS_CODE = "notification_transport_failed";
+export function nativeRunLostItsBox(run: { errorCode?: string | null; lostBoxEvidence?: boolean; runnerProfileJson: unknown }): boolean {
+  if (run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED || run.lostBoxEvidence !== true) return false;
+  const checkpoint = record(record(run.runnerProfileJson).sessionCheckpoint);
+  // No failed run terminal is read here: the coordinator's exact_checkpoint_resume verdict above is the executor's own computation and already requires that
+  // (native-session-executor.ts nativeProviderRecoveryEvidence), so the stored terminal state is never re-read by this predicate.
+  return checkpoint.driverKind === "pi_rpc" && typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0;
+}
+
+/** PROVIDER-ENDED evidence on a run, whatever its outer failure code: the provider exited (a harness diagnostic naming provider_process_exited / provider_exited) or reported
+ * its session failed with a cause of its own (a session.failed that is not the facade's own notification_transport_failed: the Codex-compatible facade emits that event itself
+ * when the stream breaks, and it is the lost box's own event, not the provider's). A run with this evidence is not kept, however the failure later surfaced
+ * (a transport loss, a runner exit) and whatever stop receipt teardown wrote. */
+export async function nativeRunProviderEnded(db: Pick<Db, "select">, run: { id: string; companyId: string }): Promise<boolean> {
+  const [ended] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id), or(
+      and(eq(heartbeatRunEvents.eventType, "session.failed"), sql`${heartbeatRunEvents.payload}::text !~ 'notification_transport_failed'`),
+      and(eq(heartbeatRunEvents.eventType, "harness.diagnostic"), sql`${heartbeatRunEvents.payload}::text ~ 'provider_(process_)?exited'`)))).limit(1);
+  return Boolean(ended);
+}
+
+/** The selector's read is narrow (a pinned projection), so the one run the builder will judge gets its extra evidence read here, for that run only: provider-ended evidence
+ * (any failure code) and, for a provider-terminal run, the lost-box evidence. Only a run that carries the keep rule's own stamp is shown it (the rule already said yes: Pi,
+ * no chat unless a person's own release, every veto passed): ordinary selection never reuses a provider-terminal run and reads nothing here. */
+export async function withLostBoxEvidence<T extends { id: string; companyId: string; errorCode?: string | null }>(db: Pick<Db, "select">, run: T | null,
+  followUpCreatedAt: Date, options: { keptSession: boolean }): Promise<(T & { lostBoxEvidence?: boolean; providerEnded?: boolean }) | null> {
+  if (!run || !options.keptSession) return run;
+  const providerEnded = await nativeRunProviderEnded(db, run);
+  if (providerEnded || run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED) return { ...run, providerEnded, lostBoxEvidence: false };
+  const [coordinator] = await db.select({ originalFailureCode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'originalFailureCode'`,
+    recoveryMode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'recoveryMode'` }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  if (coordinator?.originalFailureCode !== NATIVE_TRANSPORT_LOSS_CODE || coordinator.recoveryMode !== "exact_checkpoint_resume") return { ...run, providerEnded, lostBoxEvidence: false };
+  const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
+  const remote = leases.filter(lease => lease.provider !== "local");
+  const confirmed = (lease: typeof leases[number]) => {
+    const at = Date.parse(String(record(record(lease.metadata).remoteExecutionTermination).confirmedAt));
+    return hasBoundRemoteStopReceipt(lease) && Number.isFinite(at) && at <= followUpCreatedAt.getTime();
+  };
+  return { ...run, providerEnded, lostBoxEvidence: remote.length > 0 && remote.every(confirmed) };
+}
+
+/** The builder's own run-level refusals, as one question (rebindNativeSessionCheckpoint answers it with the same tests, in the same order): a provider session that
+ * cannot be restored, an unsettled call, a failed provider terminal that did not lose its box, or provider state that was never saved. The keep rule asks it of the run
+ * whose checkpoint a resume would load. */
+export function nativeRunBlocksResume(run: { errorCode?: string | null; lostBoxEvidence?: boolean; providerEnded?: boolean; runnerProfileJson: unknown }): boolean {
+  return run.providerEnded === true || run.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE || run.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
+    || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !nativeRunLostItsBox(run)
+    || isNativeProviderStateUnsaved(run.runnerProfileJson);
+}
 /**
  * `runnerProfileJson` key on a run whose result was accepted but whose
  * provider state backup was not saved. Its per-turn sandbox is released after
@@ -307,9 +384,13 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Search strictly older than this run (by created_at, id), as the keep rule asks for the run before a stopped follow-up. */
+  olderThanRunId?: string;
 };
 
 const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
+/** Unstarted follow-ups skipped on the way to their source. */
+const NATIVE_RESUME_SKIP_LIMIT = 256;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
@@ -343,6 +424,45 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   return inherited ? selected : barrier;
 }
 
+export async function findNativeSessionResumeRunForKeep(db: Db, input: NativeSessionResumeSelection) {
+  if (!isNativeSessionId(input.normalizedSessionId)) {
+    // TEST build only (tracker 4605).
+    try {
+      warnNativeCheckpointNotAccepted("resume_session_id_valid", input.currentRunId, input.normalizedSessionId, true, false);
+    } catch { /* measuring only */ }
+    return null;
+  }
+  const barrier = await selectNativeSessionResumeBarrierForKeep(db, input, input.olderThanRunId ?? null);
+  // A failed follow-up may have started a process/controller without a turn.
+  // Select its inherited source only when every skipped run has no own
+  // checkpoint, result or provider progress and inherited that exact session.
+  // The search goes on strictly older than the last skipped run, so a long run of such
+  // follow-ups does not hide the source behind them (the 32-run window is taken anew from each skipped run).
+  const skipped: NonNullable<typeof barrier>[] = [];
+  let selected = barrier;
+  while (selected && skipped.length < NATIVE_RESUME_SKIP_LIMIT &&
+      await isUnstartedInheritedFollowUpForKeep(db, input, selected)) {
+    skipped.push(selected);
+    selected = await selectNativeSessionResumeBarrierForKeep(db, input, selected.id);
+  }
+  // A search that ran out of its bound is not a proof that the source was found: a keep declines (ordinary selection, O2's function above, returns the newest barrier).
+  if (selected && skipped.length >= NATIVE_RESUME_SKIP_LIMIT && await isUnstartedInheritedFollowUpForKeep(db, input, selected)) return null;
+  if (!skipped.length) return selected;
+  // Nothing selectable behind the skipped follow-ups, but a barrier may still lie there (a refusal without a checkpoint, a run the projection filters out): the search stops
+  // there and starts a new session; it never falls back to the newest follower's rebindable copy of the session the barrier refused.
+  if (selected === null && !input.includeProgressBarrier
+      && await selectNativeSessionResumeBarrierForKeep(db, { ...input, includeProgressBarrier: true }, skipped[skipped.length - 1]!.id) !== null) return null;
+  const source = record(selected?.runnerProfileJson.sessionCheckpoint);
+  const inherited = selected !== null && typeof source.sessionId === "string" && skipped.every(run => {
+    const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
+    return INHERITED_CHECKPOINT_SOURCE_FIELDS.every(field => checkpoint[field] === source[field]) &&
+      // A staged follower may inherit a non-null committed cursor. It is not
+      // new progress, but it must still be the exact source cursor.
+      (checkpoint.cursor == null || isDeepStrictEqual(checkpoint.cursor, source.cursor));
+  });
+  return inherited ? selected : barrier;
+}
+
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
@@ -361,6 +481,25 @@ async function isUnstartedInheritedFollowUp(
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
       run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED ||
+      record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
+      identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
+      checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  return nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true });
+}
+
+/** Ordinary inherited followers can start a process/controller without a turn. */
+async function isUnstartedInheritedFollowUpForKeep(
+  db: Db,
+  input: NativeSessionResumeSelection,
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null;
+    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
+): Promise<boolean> {
+  const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
+  const identity = record(checkpoint.identity);
+  if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
+      run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED ||
+      // A run that ended its session's use is a barrier, never skipped: ordinary selection, controller recovery and the keep rule all stop at it.
+      SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "") ||
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
@@ -496,6 +635,122 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
     )))
+    .orderBy(desc(candidates.createdAt), desc(candidates.id))
+    .limit(1));
+  const [run] = await db.with(candidates, barrier)
+    .select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      runnerInstanceId: heartbeatRuns.runnerInstanceId,
+      nativeSessionId: heartbeatRuns.nativeSessionId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode,
+      createdAt: heartbeatRuns.createdAt,
+      processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId,
+      processStartedAt: heartbeatRuns.processStartedAt,
+      runnerProfileJson: sql<{
+        nativeToolContractFingerprint: unknown;
+        nativeExecutionInput: unknown;
+        sessionCheckpoint: unknown;
+        nativeControllerRecovery: unknown;
+        nativeProviderStateUnsaved?: unknown;
+      }>`jsonb_build_object(
+        'nativeToolContractFingerprint', ${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint',
+        'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
+        'sessionCheckpoint', ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint',
+        'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
+        '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
+      )`,
+      contextSnapshot: sql<{
+        paperclipWake: unknown;
+        paperclipIssue: unknown;
+      }>`jsonb_build_object(
+        'paperclipWake', ${heartbeatRuns.contextSnapshot}->'paperclipWake',
+        'paperclipIssue', case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'paperclipIssue') = 'object'
+          then (select coalesce(jsonb_object_agg(brief.key, brief.value), '{}'::jsonb)
+            from jsonb_each(${heartbeatRuns.contextSnapshot}->'paperclipIssue') as brief
+            where brief.key in ('id', 'title', 'description')) else ${heartbeatRuns.contextSnapshot}->'paperclipIssue' end
+      )`,
+    })
+    .from(heartbeatRuns)
+    .innerJoin(barrier, eq(heartbeatRuns.id, barrier.id))
+    .where(and(
+      ...(input.includeProgressBarrier ? [] : [
+        eq(barrier.runtimeMode, "native"),
+        inArray(barrier.status, terminalStatuses),
+        eq(barrier.hasCheckpoint, true),
+        sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
+      ]),
+      sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,
+      sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,
+      sql`${heartbeatRuns.nativeIssueId}::text = ${input.issueId}`,
+      sql`${heartbeatRuns.nativeSessionId}::text = ${input.normalizedSessionId}`,
+    ));
+  // TEST build only (tracker 4605): the unchanged query cannot distinguish a
+  // refused newest-progress barrier from an empty search; found stays unknown.
+  try {
+    if (!run) {
+      warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown");
+    }
+  } catch { /* measuring only */ }
+  return run ?? null;
+}
+
+/** The newest barrier among the window of the 32 newest runs of the session, strictly older than `olderThanRunId` when given. The cursor is a run row compared by
+ * (created_at, id) in SQL (never a JS Date), so a search that skips runs goes on past them. */
+async function selectNativeSessionResumeBarrierForKeep(db: Db, input: NativeSessionResumeSelection, olderThanRunId: string | null) {
+  const candidates = db.$with("native_resume_candidates").as(db
+    .select({
+      id: heartbeatRuns.id,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode,
+      sessionIdAfter: heartbeatRuns.sessionIdAfter,
+      createdAt: heartbeatRuns.createdAt,
+      processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId,
+      processStartedAt: heartbeatRuns.processStartedAt,
+      hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.nativeIssueId, input.issueId),
+        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+        olderThanRunId ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${olderThanRunId}::uuid and hr.company_id = ${input.companyId}::uuid)` : undefined,
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
+  const terminalStatuses = [...LEGACY_RETRY_SOURCE_TERMINAL_STATUSES];
+  const barrier = db.$with("native_resume_barrier").as(db
+    .select()
+    .from(candidates)
+    .where(or(
+      ne(candidates.runtimeMode, "native"),
+      not(inArray(candidates.status, terminalStatuses)),
+      candidates.hasCheckpoint,
+      eq(candidates.errorCode, NATIVE_PROVIDER_TERMINAL_FAILED),
+      // A run that ended the session's use is a barrier even without a checkpoint: selection stops there (and starts a new session) instead of reaching an older owner.
+      inArray(candidates.errorCode, [...SESSION_CANNOT_CONTINUE_CODES]),
+      isNotNull(candidates.sessionIdAfter),
+      isNotNull(candidates.processPid),
+      isNotNull(candidates.processGroupId),
+      isNotNull(candidates.processStartedAt),
+      exists(db.select({ runId: heartbeatRunEvents.runId })
+        .from(heartbeatRunEvents)
+        .where(and(
+          eq(heartbeatRunEvents.runId, candidates.id),
+          inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
+        ))),
+    ))
     .orderBy(desc(candidates.createdAt), desc(candidates.id))
     .limit(1));
   const [run] = await db.with(candidates, barrier)
@@ -752,6 +1007,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  /** This run carries the keep stamp: see rebindNativeSessionCheckpoint. */
+  keptSession?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -783,6 +1040,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
         requireSameSession: input.requireSameSession,
+        keptSession: input.keptSession,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -798,6 +1056,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
         requireSameSession: input.requireSameSession,
+        keptSession: input.keptSession,
       })
     : null;
   if (checkpoint)
@@ -909,6 +1168,9 @@ export function rebindNativeSessionCheckpoint(input: {
     agentId: string;
     nativeSessionId: string | null;
     errorCode?: string | null;
+    /** The lost-box and provider-ended evidence (withLostBoxEvidence), read only for a run that carries the keep stamp. */
+    lostBoxEvidence?: boolean;
+    providerEnded?: boolean;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -924,6 +1186,8 @@ export function rebindNativeSessionCheckpoint(input: {
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  /** This run carries the keep stamp (the rule said yes): only then are the shared refusal list, provider-ended evidence and the lost-box exception applied. Else O2's own tests. */
+  keptSession?: boolean;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
@@ -954,7 +1218,14 @@ export function rebindNativeSessionCheckpoint(input: {
   }
   // A failed provider terminal remains the progress barrier, but its session
   // is unusable. The builder starts fresh in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) {
+  // A run that carries the keep stamp also refuses: provider-ended evidence under any failure code, and every run that ended its session's use (the one shared list: a refused
+  // resume, a refused admission, a rejected startup, a closed session, a quarantine). Any other run is judged by O2's own tests only.
+  if (input.keptSession === true && (input.previousRun.providerEnded === true || SESSION_CANNOT_CONTINUE_CODES.has(input.previousRun.errorCode ?? ""))) {
+    try { warnRefusal("session_cannot_continue", false, true); } catch { /* measuring only */ }
+    return null;
+  }
+  // ... unless the stamped run's source lost its BOX (positive evidence, nativeRunLostItsBox): its provider session is intact.
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !(input.keptSession === true && nativeRunLostItsBox(input.previousRun))) {
     try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }
     return null;
   }
