@@ -19,6 +19,11 @@ export type LaunchBatchAsset = { sourcePath: string; targetPath: string; mode: n
  * bytes already match is kept, as the separate presence check kept it.
  */
 export const LAUNCH_BATCH_MAX_ARCHIVE_BYTES = 16 * 1024;
+/**
+ * The script is one `sh -c` argument; Linux refuses a single argument over 128 KiB
+ * (MAX_ARG_STRLEN) however small the archive on stdin is. Stay well under it.
+ */
+export const LAUNCH_BATCH_MAX_SCRIPT_CHARS = 64 * 1024;
 
 const sameContent = `const fs=require("node:fs"),p=require("node:path");function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b,{throwIfNoEntry:false});if(!y||y.isSymbolicLink())return false;if(x.isDirectory()){if(!y.isDirectory())return false;const n=fs.readdirSync(a).sort(),m=fs.readdirSync(b).sort();return n.length===m.length&&n.every((v,i)=>v===m[i]&&same(p.join(a,v),p.join(b,v)));}return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
 
@@ -37,8 +42,10 @@ function validTarget(target: string) {
 
 /**
  * Stages `directories` and `files` in one command. Returns null (nothing sent) when
- * the batch is over the size bound or empty, so the caller keeps its usual path;
- * otherwise the number of directories that were already present.
+ * the batch is empty, over the archive or script size bound, or a source path does
+ * not exist, so the caller keeps its usual path and that path reports a missing
+ * source as it did before this batch; otherwise the number of directories that were
+ * already present. Any other failure to prepare the batch is thrown.
  */
 export async function stageRemoteLaunchBatch(input: {
   runner: CommandManagedRuntimeRunner;
@@ -55,7 +62,12 @@ export async function stageRemoteLaunchBatch(input: {
     const archivePath = join(bundleDir, "batch.tar.gz");
     // Controller-owned index names are the only members; sources were checked by their callers.
     for (const [index, entry] of entries.entries()) {
-      const source = await stat(entry.sourcePath);
+      // A missing source is the one case the separate syncs already handle as before.
+      const source = await stat(entry.sourcePath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!source) return null;
       if (entry.kind === "directory" ? !source.isDirectory() : !source.isFile()) throw new Error("runner_remote_launch_batch_source_invalid");
       await symlink(resolve(entry.sourcePath), join(bundleDir, String(index)));
     }
@@ -83,6 +95,7 @@ export async function stageRemoteLaunchBatch(input: {
     // paperclip-launch-batch: one staging command for small launch files.
     const script = `set -u; umask 077; unset TAR_OPTIONS; archive=$(mktemp) || exit 1; trap 'rm -f -- "$archive"' EXIT; ` +
       `base64 -d > "$archive" || exit 1; ` + steps.join("");
+    if (script.length > LAUNCH_BATCH_MAX_SCRIPT_CHARS) return null;
     const result = await input.runner.execute({ command: "sh", args: ["-c", script],
       stdin: bytes.toString("base64"), bypassSession: true, timeoutMs: 30_000 });
     if (result.exitCode !== 0 || result.timedOut) throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
