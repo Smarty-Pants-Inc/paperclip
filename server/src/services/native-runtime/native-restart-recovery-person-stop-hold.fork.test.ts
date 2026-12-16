@@ -51,7 +51,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       controllerGeneration: 1, nextAttemptAt: new Date(Date.now() - 60_000), recoveryState: "resuming_session", failureCode: "native_session_interrupted",
       failureDetail: { recoveryMode: "exact_checkpoint_resume", checkpointExists: true, providerSessionEstablished: true, providerEventsExist: false },
       // The controller that held the run died: the shape the lane would resume.
-      leaseOwner: "dead-controller", leaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: "dead-controller-boot",
+      leaseOwner: "dead-controller", leaseExpiresAt: new Date(Date.now() + 60_000),
       controllerHostHash: (await currentControllerProcess()).hostHash, controllerPid: 2_000_000_002,
       controllerProcessStartedAt: new Date("2026-09-04T10:00:00.000Z") });
     return { issueId, runId };
