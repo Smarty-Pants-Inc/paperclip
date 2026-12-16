@@ -5162,8 +5162,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusLineStageWords = statusLineStage === "starting_environment" && !statusLineNamesComputerStart
     ? null : runStartupStageLabel(statusLineStage, Boolean(statusLineRun && "startupSessionResumed" in statusLineRun && statusLineRun.startupSessionResumed === true));
   const statusLineHeldWords = useHeldLabel(statusLineStageWords);
+  // A held 'Waking up' the reuse made untrue gives way to the line's usual words, not to the next step at once: that
+  // step still waits its show delay.
   const statusLineStartupWords = statusLineHeldWords === RUN_STARTUP_STAGE_LABELS.starting_environment && !statusLineNamesComputerStart
-    ? statusLineStageWords : statusLineHeldWords;
+    ? null : statusLineHeldWords;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
@@ -5184,7 +5186,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       items: statusLineItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
-      startupLabel: statusLineBeforeTurn ? statusLineStartupWords : null,
+      // A run sent back to the queue names no step, not even one still held for reading.
+      startupLabel: statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
     })}
   /> : null;
 
