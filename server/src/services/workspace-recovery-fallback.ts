@@ -31,6 +31,8 @@ import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_S
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { readRunCancellation } from "./run-cancellation.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -295,6 +297,20 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** A Stop a person (or an agent acting on the task) asked for is never undone by an automatic continuation; only a
+ * person's next message resumes the task. Read as the fresh-continuation fallback reads it
+ * (fresh-continuation-fallback.ts, "stopped_on_request"). */
+function stoppedOnRequest(run: typeof heartbeatRuns.$inferSelect): boolean {
+  if (run.status !== "cancelled") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || run.resultJson?.operatorInterrupted === true || hasRecordedUserStopRequest(run) || isAcknowledgedNativeStop(run);
+}
+
+/** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
+const STOPPED_RUN_MESSAGE_ROUTE =
+  "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
+
 /** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
 const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
@@ -356,10 +372,15 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
     // with no continuation, and the task keeps its block; a person's message continues it.
     const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
-    const dispatchable = !supersededReview && (issue.status !== "blocked" || ownsBlock);
+    // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
+    const stopped = stoppedOnRequest(run);
+    const heldForPerson = supersededReview || stopped;
+    const dispatchable = !heldForPerson && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
-    const continues = supersededReview
+    const continues = stopped
+      ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
+      : supersededReview
       ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
       : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
@@ -379,15 +400,15 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock && !supersededReview) {
+    if (ownsBlock && !heldForPerson) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
     }
     // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
     // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
     // route); a newer status decision keeps its own block and route.
-    if (ownsBlock && supersededReview && issue.status === "blocked") {
-      await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
+    if (ownsBlock && heldForPerson && issue.status === "blocked") {
+      await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: stopped ? STOPPED_RUN_MESSAGE_ROUTE : SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
         .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);

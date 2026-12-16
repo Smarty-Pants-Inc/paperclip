@@ -31,7 +31,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     await database?.cleanup();
   });
 
-  async function seed(ownerBoot: "fenced" | "live") {
+  async function seed(ownerBoot: "fenced" | "live", source: "failed" | "user_stop" = "failed", issueStatus: "blocked" | "todo" = "blocked") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), earlierRunId = randomUUID();
     const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), actionId = randomUUID();
     const providerLeaseId = `bx_${runId.slice(0, 8)}`, bootId = `boot-${randomUUID()}`;
@@ -41,8 +41,8 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       defaultResponsibleUserId: "responsible-user" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", adapterType: "paperclip_runner", status: "idle",
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Review the change", status: "blocked", assigneeAgentId: agentId,
-      blockedTransitionAt: finishedAt });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review the change", status: issueStatus, assigneeAgentId: agentId,
+      ...(issueStatus === "blocked" ? { blockedTransitionAt: finishedAt } : {}) });
     const [environment] = await db.insert(environments).values({ name: `env-${runId}`, driver: "sandbox" }).returning();
     // The last committed save, written by an earlier run.
     await db.insert(heartbeatRuns).values({ id: earlierRunId, companyId, agentId, issueId, nativeIssueId: issueId, status: "succeeded",
@@ -61,7 +61,15 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
     // The source run: native, failed, its remote workspace still `prepared`. Its finalization owner was a
     // controller boot in a container that is gone.
-    const sourceStatus = { status: "failed" as const, errorCode: "native_provider_overloaded" };
+    // A person's Stop is recorded as the board's Stop route records it: the run is cancelled with no error code, by
+    // a user, with the native stop acknowledged.
+    const sourceStatus = source === "user_stop"
+      ? { status: "cancelled" as const, errorCode: null,
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user",
+          cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board-user" },
+            reason: "Cancelled by a user", recordedAt: finishedAt.toISOString() },
+          executionCancellation: { state: "acknowledged" }, nativeCancellation: { dispatchState: "acknowledged" } } }
+      : { status: "failed" as const, errorCode: "native_provider_overloaded" };
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, ...sourceStatus,
       runtimeMode: "native", contextSnapshot: { issueId },
       createdAt: new Date(finishedAt.getTime() - 600_000), startedAt: new Date(finishedAt.getTime() - 590_000), finishedAt,
@@ -86,7 +94,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     await db.insert(issueRecoveryActions).values({ id: actionId, companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${runId}`, status: "resolved", outcome: "blocked",
       ownerType: "system", nextAction: "Recovering saved work…", resolvedAt: finishedAt, createdAt: finishedAt,
-      evidence: { runId, originalFailureCode: sourceStatus.errorCode, workspaceRestoreFailure: "restore_failed",
+      evidence: { runId, originalFailureCode: sourceStatus.errorCode ?? undefined, workspaceRestoreFailure: "restore_failed",
         workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] },
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown",
           recordedAt: finishedAt.toISOString() },
@@ -115,6 +123,34 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
     expect(task!.status, "the task continues from the last save").toBe("todo");
   }, 60_000);
+
+  it("control: a failed run's dead-owner hold still asks for an automatic continuation", async () => {
+    const f = await seed("fenced");
+    expect(await settle(f)).toBe(true);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    expect(hold!.evidence.continuationDelivery).toBe("pending");
+  }, 60_000);
+
+  it.each(["blocked", "todo"] as const)(
+    "a person's Stop is settled without an automatic continuation, on a %s task; the person's message continues it", async issueStatus => {
+      const f = await seed("fenced", "user_stop", issueStatus);
+      const settled = await settle(f);
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      console.info("user stop", JSON.stringify({ issueStatus, settled, status: hold!.status, outcome: hold!.outcome,
+        continuationDelivery: hold!.evidence.continuationDelivery, task: task!.status, descriptor: task!.unblockDescriptor }));
+      // The files are settled and the hold is over, as for any dead owner...
+      expect(settled).toBe(true);
+      expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
+      // ...but nothing asks for a wake: the Stop is the person's, and only the person's next message resumes the task.
+      expect(hold!.evidence.continuationDelivery, "no automatic continuation after a Stop").toBe("not_requested");
+      if (issueStatus === "blocked") {
+        expect(task!.status, "the block stays; it is not turned into work to start").toBe("blocked");
+        expect(task!.unblockDescriptor, "the task names the person's route").toMatchObject({ owner: "board" });
+      } else {
+        expect(task!.status).toBe("todo");
+      }
+    }, 60_000);
 
   it("guard: an owner boot whose lease is still live keeps the hold waiting", async () => {
     const f = await seed("live");
