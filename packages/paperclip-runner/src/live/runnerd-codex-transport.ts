@@ -1909,6 +1909,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    */
   onStartupStep?(step: RunnerdStartupStep): void;
   onDiagnostic?: (message: string) => void;
+  /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
+  onRunnerReplaced?: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void;
   onEvidence?: (evidence: Readonly<CapabilityRunnerdProcessEvidence>) => void;
   /** Persist process ownership immediately after spawn, before waiting for
    * provider bootstrap or activating a deferred PRP registration. */
@@ -10131,6 +10133,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     )
       return;
     this.#runnerRecoveryInProgress = true;
+    const replaced = { code: this.#evidence.runnerExitCode, signal: this.#evidence.runnerSignal };
     const graceMs = graceOverrideMs ?? this.options.runnerReconnectGraceMs ?? 0;
     const deadline = Date.now() + graceMs;
     const delays = [250, 500, 1_000, 2_000, 5_000] as const;
@@ -10213,6 +10216,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#diagnostic("runner process restored its durable PRP session");
           this.#lastRunnerRestoreAt = Date.now();
           this.#watchRunner(recoveredHandle);
+          // Reported only once the replacement is watched; a reporting failure never touches recovery.
+          try { this.options.onRunnerReplaced?.(replaced); } catch {}
           return;
         }
         if (recoveredHandle.isExitConfirmed?.() === false) {
