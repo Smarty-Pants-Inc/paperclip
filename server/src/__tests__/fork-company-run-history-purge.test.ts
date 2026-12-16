@@ -1,8 +1,8 @@
 // test-budget:allow-standalone-db: fork-only caught RED; the upstream company-deletion suite must stay unchanged
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, companies, costEvents, createDb, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
@@ -44,6 +44,76 @@ const support = await getEmbeddedPostgresTestSupport();
       .toMatchObject([{ status: "idle" }]);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId!))).toHaveLength(1);
     expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId!))).not.toHaveLength(0);
+  });
+
+  // A run committed while the agents are still being terminated (the deletion waits on the agent the writer holds, after
+  // its first check) is found by the check inside the deletion's own transaction. Waiting is detected from the database.
+  it("refuses and keeps a run that is committed while the agents are being terminated", async () => {
+    const f = await company(false, true);
+    const runId = randomUUID();
+    let release!: () => void;
+    const committed = new Promise<void>(resolve => { release = resolve; });
+    const writer = db.transaction(async tx => {
+      await tx.execute(sql`select id from agents where company_id = ${f.companyId} for update`);
+      await tx.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "queued" });
+      await committed;
+    });
+    // Let the writer take its lock before the deletion starts.
+    for (;;) {
+      const [held] = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks l join pg_class c on c.oid = l.relation
+        where c.relname = 'agents' and l.mode = 'RowShareLock' and l.granted and l.pid <> pg_backend_pid()`);
+      if (held && held.n > 0) break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const deletion = deleteCompany(db, f.companyId).then(() => null, (error: unknown) => error);
+    for (;;) {
+      const [waiting] = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+        where wait_event_type = 'Lock' and datname = current_database()`);
+      if (waiting && waiting.n > 0) break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    release();
+    await writer;
+    expect(await deletion).toMatchObject({ status: 409, details: { code: "company_run_history_retained" } });
+    expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toHaveLength(1);
+  });
+
+  // The deletion's own transaction must never sweep a run that appeared after both checks. A writer holds a cost event of
+  // the company (the deletion removes those before its sweeps, so it waits there), creates a run and commits only then.
+  it("refuses and keeps a run that is committed after the checks and before the sweeps, instead of erasing it", async () => {
+    const f = await company(false, true);
+    // The writer's run names an agent of another company, so that insert does not lock the agents being terminated.
+    const other = await company(false, true);
+    const [event] = await db.insert(costEvents).values({ companyId: f.companyId, agentId: f.agentId, usageKind: "decision", provider: "anthropic",
+      model: "claude", costCents: 1, occurredAt: new Date() }).returning();
+    const runId = randomUUID();
+    let release!: () => void;
+    const committed = new Promise<void>(resolve => { release = resolve; });
+    const writer = db.transaction(async tx => {
+      await tx.execute(sql`select id from cost_events where id = ${event!.id} for update`);
+      await tx.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: other.agentId, status: "queued" });
+      await committed;
+    });
+    for (;;) {
+      const [held] = await db.execute<{ n: number }>(sql`select count(*)::int as n from heartbeat_runs where id = ${runId}`);
+      const [locked] = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks l join pg_class c on c.oid = l.relation
+        where c.relname = 'cost_events' and l.mode = 'RowShareLock' and l.granted and l.pid <> pg_backend_pid()`);
+      if (held && locked && locked.n > 0) break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const deletion = deleteCompany(db, f.companyId).then(() => null, (error: unknown) => error);
+    for (;;) {
+      const [waiting] = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+        where wait_event_type = 'Lock' and datname = current_database()`);
+      if (waiting && waiting.n > 0) break;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    release();
+    await writer;
+    expect(await deletion).toMatchObject({ status: 409, details: { code: "company_run_history_retained" } });
+    expect(await db.select().from(companies).where(eq(companies.id, f.companyId))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toHaveLength(1);
   });
 
   it("still deletes a company that never ran", async () => {

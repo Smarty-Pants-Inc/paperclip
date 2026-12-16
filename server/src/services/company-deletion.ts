@@ -91,11 +91,15 @@ async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string
 }
 
 /** The company's runs and their events are the record of what its agents did. Never erase them with the company. */
-async function refuseWhileRunHistoryRetained(db: Pick<Db, "select">, companyId: string) {
-  const [retained] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).limit(1);
-  if (retained) throw conflict("Saved run history requires this company record. Leave or pause the company instead of deleting it.", {
+function runHistoryRetained() {
+  return conflict("Saved run history requires this company record. Leave or pause the company instead of deleting it.", {
     code: "company_run_history_retained",
   });
+}
+
+async function refuseWhileRunHistoryRetained(db: Pick<Db, "select">, companyId: string) {
+  const [retained] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).limit(1);
+  if (retained) throw runHistoryRetained();
 }
 
 export async function deleteCompany(db: Db, id: string) {
@@ -152,11 +156,11 @@ export async function deleteCompany(db: Db, id: string) {
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.companyId, id));
 
-        await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, id));
-        if (companyRunIds.length > 0) {
-          await tx
-            .delete(heartbeatRunEvents)
-            .where(inArray(heartbeatRunEvents.runId, companyRunIds.map((run) => run.id)));
+        // Fail closed: a run or event that appeared after the checks is never swept. Throwing here rolls back every
+        // delete of this transaction, so nothing of the company is lost.
+        if (companyRunIds.length > 0) throw runHistoryRetained();
+        if ((await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, id)).returning({ id: heartbeatRunEvents.id })).length > 0) {
+          throw runHistoryRetained();
         }
         await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, id));
         await tx.delete(activityLog).where(eq(activityLog.companyId, id));
@@ -169,7 +173,9 @@ export async function deleteCompany(db: Db, id: string) {
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: id });
         await executionAdmissionCompanyDeletion.deleteCompanyData(tx, id);
         await lockRunsAndSweepLateActivity(tx, id);
-        await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id));
+        if ((await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id)).returning({ id: heartbeatRuns.id })).length > 0) {
+          throw runHistoryRetained();
+        }
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));
         await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.companyId, id));

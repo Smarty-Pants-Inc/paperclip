@@ -70,6 +70,8 @@ export function Companies() {
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => companiesApi.remove(id),
+    // A company that has saved run history is kept: the server refuses, and the person is told why.
+    meta: { errorToast: true },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.stats });
@@ -321,6 +323,11 @@ export function Companies() {
                     </Button>
                   </div>
                 </div>
+              )}
+              {isConfirmingDelete && deleteMutation.isError && deleteMutation.variables === company.id && (
+                <p role="alert" className="mt-2 text-sm text-destructive">
+                  {deleteMutation.error instanceof Error ? deleteMutation.error.message : "The organization could not be deleted."}
+                </p>
               )}
             </Card>
           );
