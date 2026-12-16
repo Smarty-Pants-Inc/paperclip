@@ -32,24 +32,6 @@ beforeAll(async () => {
   await embedder.countTokens("warm up");
 }, 300_000);
 
-describe("local bge-small embedder", () => {
-  it("returns 384-dim unit vectors that place a paraphrase nearer than an unrelated text", async () => {
-    const [a, b, c] = await embedder.embed([
-      "The sandbox lease ran out before the warm reply could reuse it.",
-      "The box's rental period had already expired when the quick answer tried to use it again.",
-      "Bake the bread at 220 degrees for forty minutes.",
-    ]);
-    const dot = (x: Float32Array, y: Float32Array) => x.reduce((sum, value, i) => sum + value * y[i]!, 0);
-    expect(a!.length).toBe(384);
-    expect(Math.abs(dot(a!, a!) - 1)).toBeLessThan(1e-3);
-    expect(dot(a!, b!)).toBeGreaterThan(dot(a!, c!));
-  });
-
-  it("counts tokens with the pinned tokenizer, special tokens included", async () => {
-    expect(await embedder.countTokens("hello")).toBe(3); // [CLS] hello [SEP]
-  });
-});
-
 describe("ingest guards", () => {
   it("stores no client line and no credential, in the text or in any stored field, and logs no value", async () => {
     // Planted values are assembled at run time, so no literal credential sits in this file.

@@ -201,7 +201,7 @@ export async function searchTracesPage(request: SearchRequest, deps: SearchDeps,
   if (!continuation && mode !== "bm25") {
     if (!deps.embedder) throw new Error("trace_search_embedder_required");
     // The model reads at most maxTokens tokens, special tokens included; it would drop the rest.
-    if (await deps.embedder.countTokens(request.query) > deps.embedder.maxTokens) throw new Error("trace_search_query_too_long");
+    if (await deps.embedder.countTokens(request.query) > deps.embedder.maxTokens) throw new Error("trace_search_query_too_many_tokens");
     [queryVector] = await deps.embedder.embed([request.query]);
   }
   const input = queryInput(request, queryVector, deps.bucket ?? traceSearchBucket(), maxTopK);

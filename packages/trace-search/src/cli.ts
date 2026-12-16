@@ -14,8 +14,9 @@
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *     every line is counted by disposition; exit 5 (complete: false) if a line was not measured
  *     because it was malformed or would be refused by the ingest.
- *   A search or eval query over 1,024 characters or 512 tokens is refused (trace_search_query_too_long), and a
- *   bm25 or hybrid query with a word over 255 bytes is refused (trace_search_query_word_too_long), never shortened.
+ *   A query over 1,024 characters is refused in every mode (trace_search_query_too_long); a hybrid or vector query
+ *   over 512 tokens is refused (trace_search_query_too_many_tokens; bm25 has no token limit); a bm25 or hybrid
+ *   query with a word over 255 bytes is refused (trace_search_query_word_too_long). A query is never shortened.
  *   search and eval mark a result incomplete when a hit was withheld, the index has more candidates, or the result
  *   filled top-k; eval then reports a passage it did not find as "incomplete", not as a miss. Counts only, never
  *   what was withheld.
@@ -195,6 +196,7 @@ async function main() {
           if (error instanceof Error && error.message === "trace_search_query_refused") { modes[mode] = { refused: true }; continue; }
           // A query over the budget is never shortened: this mode did not search it.
           if (error instanceof Error && error.message === "trace_search_query_too_long") { modes[mode] = { refused: true, reason: "query_too_long" }; continue; }
+          if (error instanceof Error && error.message === "trace_search_query_too_many_tokens") { modes[mode] = { refused: true, reason: "query_too_many_tokens" }; continue; }
           if (error instanceof Error && error.message === "trace_search_query_word_too_long") { modes[mode] = { refused: true, reason: "query_word_too_long" }; continue; }
           throw error;
         }
@@ -231,7 +233,7 @@ async function main() {
               runId: pair.before.run_id, ...args }, deps);
             return { keys: hits.map(hit => hit.key), incomplete };
           } catch (error) {
-            if (error instanceof Error && /^trace_search_query_(refused|too_long|word_too_long)$/.test(error.message)) return null;
+            if (error instanceof Error && /^trace_search_query_(refused|too_long|too_many_tokens|word_too_long)$/.test(error.message)) return null;
             throw error;
           }
         };
@@ -248,9 +250,11 @@ async function main() {
           if (filtered.incomplete) return { excluded: "inconclusive", reason: "filtered_result_incomplete" };
           return { excluded: "yes", top3: filtered.keys.slice(0, 3) };
         };
+        // A passage the cutoff keeps is present: true when shown, false only when a complete result does not show it.
         const kept = async (cutoff: { since?: string; until?: string }, passage: { id: string; text: string }) => {
           const result = await probe(cutoff, passage.text);
-          return result ? result.keys.includes(passage.id) : null;
+          if (!result) return "inconclusive";
+          return result.keys.includes(passage.id) ? true : result.incomplete ? "inconclusive" : false;
         };
         window = { run_id: pair.before.run_id, before: pair.before.id, after: pair.after.id, cut: pair.cut,
           since: { afterPresent: await kept({ since: pair.cut }, pair.after), before: await exclusion({ since: pair.cut }, pair.before) },
