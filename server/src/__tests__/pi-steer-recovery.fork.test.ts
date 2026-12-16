@@ -9,6 +9,7 @@ import { agents, agentWakeupRequests, authUsers, chatConversations, chatEndpoint
 import { eq } from "drizzle-orm";
 import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
+import { recordUnheardSteers } from "../services/native-runtime/unread-steered-messages.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { filterZombieCoalesceTarget } from "../services/heartbeat.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
@@ -103,6 +104,16 @@ describe.skipIf(!support.supported)("a Pi run's steers Pi did not hear", () => {
     await arrange(f);
     await handBack(f);
     expect(await wakes(f)).toEqual([]);
+  });
+
+  it("records the unheard ids on the run result once each, keeping its other receipts", async () => {
+    const f = await lostTurn("succeeded", false);
+    const other = randomUUID();
+    await recordUnheardSteers(db, { companyId: f.companyId, runId: f.runId }, [f.steerId]);
+    await recordUnheardSteers(db, { companyId: f.companyId, runId: f.runId }, [other, f.steerId]);
+    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect((run!.result as { unheardSteersAtLoss: string[] }).unheardSteersAtLoss.sort()).toEqual([f.steerId, other].sort());
+    expect(run!.result).toHaveProperty(["queuedSteeringAcknowledgements", f.steerId, "status"], "acknowledged");
   });
 
   it("hands nothing back for a run that recorded no unheard steer (stock behaviour)", async () => {
