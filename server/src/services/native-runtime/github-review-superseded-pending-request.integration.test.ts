@@ -242,24 +242,26 @@ for await (const line of createInterface({input:process.stdin})) {
     return { successors, wake, holds };
   }
 
-  it("admits the newest head's request, not an older saved one, when the superseded run's cleanup ends", async () => {
+  it("admits the saved requests in their saved order when the superseded run's cleanup ends", async () => {
     const f = await runningReviewWithNewerHead();
     const { successors, wake, holds } = await stopForNewerHead(f);
-    // Exactly one successor, for the newest head's saved request.
-    expect(successors.map(run => run.wakeupRequestId)).toEqual([f.wake.id]);
+    // Paperclip's own order: exactly one successor, for the oldest saved request
+    // (the older push). The review service refuses an older head when that run
+    // calls it, which costs one run.
+    expect(successors.map(run => run.wakeupRequestId)).toEqual([f.first.id]);
     // The superseded run's hold is settled by it and the task is not blocked.
     expect((await holds()).filter(row => ["active", "escalated"].includes(row.status))).toEqual([]);
     expect((await f.task()).status).not.toBe("blocked");
-    // The older push's request is not dropped or run ahead of it: it keeps its receipt.
-    expect(wake(f.first.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    // When the newest head's run ends (here before it starts, without a person),
-    // the older request is not left silently deferred: it runs after it, or is
-    // closed with a recorded reason.
+    // The newest head's request is not dropped: it keeps its receipt.
+    expect(wake(f.wake.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    // When the older head's run ends (here before it starts, without a person),
+    // the newest head's request is not left silently deferred: it runs after it,
+    // or is closed with a recorded reason.
     await heartbeat.cancelRun(successors[0]!.id);
-    const older = await waitFor(async () => (await db.select().from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.id, f.first.id)))[0]!, row => row.status !== "deferred_issue_execution" || row.runId !== null,
-      "the older request stayed deferred after the newest head's run ended");
-    expect(older.runId !== null || (["cancelled", "skipped", "failed"].includes(older.status) && Boolean(older.error))).toBe(true);
+    const newest = await waitFor(async () => (await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, f.wake.id)))[0]!, row => row.status !== "deferred_issue_execution" || row.runId !== null,
+      "the newest head's request stayed deferred after the older head's run ended");
+    expect(newest.runId !== null || (["cancelled", "skipped", "failed"].includes(newest.status) && Boolean(newest.error))).toBe(true);
   }, 200_000);
 
   it("control: with only the newest head's request saved, it is admitted when the cleanup ends", async () => {
@@ -272,7 +274,7 @@ for await (const line of createInterface({input:process.stdin})) {
     expect((await holds()).filter(row => ["active", "escalated"].includes(row.status))).toEqual([]);
   }, 200_000);
 
-  it("keeps a person's board comment saved behind the same hold, and runs no older head first", async () => {
+  it("keeps a person's board comment saved behind the same hold, in saved order", async () => {
     const f = await runningReviewWithNewerHead();
     let note = "";
     const { successors, wake } = await stopForNewerHead(f, async () => {
@@ -286,13 +288,13 @@ for await (const line of createInterface({input:process.stdin})) {
     });
     const saved = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.assignedAgentId)))
       .filter(row => queuedCommentIdsFromWakePayload(row.payload).includes(note) || row.payload?.commentId === note);
-    // One successor, never for the older head; the newest head's request and the
-    // person's comment are each either that successor's or still saved.
+    // One successor, for the oldest saved request (Paperclip's order); the newest
+    // head's request and the person's comment are each either that successor's or
+    // still saved.
     expect(successors).toHaveLength(1);
-    expect(successors[0]!.wakeupRequestId).not.toBe(f.first.id);
-    expect(wake(f.first.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(successors[0]!.wakeupRequestId).toBe(f.first.id);
+    expect(wake(f.wake.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
     const taken = successors[0]!.wakeupRequestId;
-    expect(taken === f.wake.id || wake(f.wake.id).status === "deferred_issue_execution").toBe(true);
     expect(saved.some(row => row.id === taken || (row.status === "deferred_issue_execution" && !row.runId)
       || row.runId === successors[0]!.id)).toBe(true);
   }, 200_000);
