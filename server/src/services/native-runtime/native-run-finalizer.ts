@@ -140,6 +140,11 @@ import {
 } from "./native-runner-ownership.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { redactNativeResultText } from "../../redaction.js";
+import { isTransientDbConnectionError } from "../../database-retry.js";
+import { transientDatabaseFailure } from "../environment-provider-unavailable-error.js";
+import { WITHHELD_RUN_OUTPUT } from "../heartbeat/run-output.js";
+import { createRunOutputSecretStore, RunSecretMaterialUnreadableError } from "../run-secret-redaction.js";
+import { withoutFreeText } from "../tool-access/connections/content-cleaning.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -483,6 +488,43 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
 }
 
 const NATIVE_FINALIZATION_RETRY_LIMIT = 3;
+const NATIVE_RUN_SECRET_PROTECTION_FAILED = "native_run_secret_protection_failed";
+/** The run's registered secrets could not be read for a reason that does not prove them unprotectable: retried, never permanent. */
+const NATIVE_RUN_SECRETS_UNAVAILABLE = "native_run_secrets_unavailable";
+/** Set on a stored result whose free text was replaced because the run's secrets could not be read. */
+export const NATIVE_RESULT_WITHHELD_MARKER = "outputWithheldAt";
+
+/**
+ * Read the run's registered secret values. The read is idempotent: a transient database fault (a dropped connection, SQLSTATE
+ * 08xxx, 53xxx, 57P01-57P03, 55P03, 40001, 40P01, 57014) is repeated, up to three attempts. Any other failure is thrown as it is.
+ */
+async function readRegisteredSecrets(db: Db, run: { companyId: string; id: string }) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id);
+    } catch (error) {
+      if (attempt >= 2 || !(transientDatabaseFailure(error) || isTransientDbConnectionError(error))) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+}
+
+/**
+ * The accepted result is stored before settlement reads the run's secrets again, so a run whose secrets cannot be read
+ * still holds its raw output there. Replace the stored result's free text in the transaction that fails the run; keep its
+ * structure, its digest and its row (the finalization row and the replay check name it).
+ */
+async function withholdStoredNativeResult(tx: Db, run: { id: string; companyId: string }, resultId: string | null) {
+  if (!resultId) return;
+  const [row] = await tx.select({ id: nativeRunResults.id, resultJson: nativeRunResults.resultJson }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.id, resultId), eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id)))
+    .for("update").limit(1);
+  if (!row || NATIVE_RESULT_WITHHELD_MARKER in record(row.resultJson)) return;
+  const withheld = withoutFreeText(row.resultJson, "", WITHHELD_RUN_OUTPUT) as Record<string, unknown>;
+  await tx.update(nativeRunResults)
+    .set({ resultJson: { ...withheld, [NATIVE_RESULT_WITHHELD_MARKER]: new Date().toISOString() } })
+    .where(eq(nativeRunResults.id, row.id));
+}
 /**
  * Contention while applying a saved, accepted, provider-succeeded result is
  * transient. When its quick retries run out, the finalizer waits these longer
@@ -722,8 +764,12 @@ async function recordRetryableFailure(input: {
     if (projectsTerminalStatus) await notifyInstructionCollection(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyCancelledWorkspacePreservation(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
+    // The stored result held the raw output from before settlement: withhold it with the failure, or neither.
+    if (input.failureCode === NATIVE_RUN_SECRET_PROTECTION_FAILED) {
+      await withholdStoredNativeResult(tx as unknown as Db, input.run, input.coordinator.resultId);
+    }
     // A withheld result never reads as done: the run fails and the task stays blocked for a person.
-    const withheld = failureCode === "native_run_secret_protection_failed";
+    const withheld = failureCode === NATIVE_RUN_SECRET_PROTECTION_FAILED;
     const terminalRunStatus = input.failureScope === "workspace" || withheld ? "failed" : exhaustedRunStatus;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
@@ -1620,7 +1666,12 @@ export async function finalizeNativeRun(input: {
   db: Db;
   runId: string;
   workspaceFinalizeStatus: "succeeded" | "failed";
-
+  /**
+   * The live heartbeat read the run's registered secret values in this process before it settled, and withholds the
+   * result when it cannot. Say so, and the read is not made again: a second read that failed would fail the run for
+   * good while that heartbeat goes on. A caller that did not read them (recovery) leaves it unset.
+   */
+  registeredSecretsRead?: boolean;
   onlyWhenDue?: boolean;
   /** Reconciliation owns terminal run projection; the live heartbeat does it afterward. */
   projectRunStatus?: boolean;
@@ -1755,6 +1806,25 @@ export async function finalizeNativeRun(input: {
   }
   const acceptedOutcome = readNativeAcceptedOutcome(envelope);
   const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;
+  // A run recovered by another process has no in-process withheld flag: read its registered secrets here, so a result is
+  // never committed unread, and fail it the same way (for good, with its stored text withheld) when they cannot be read.
+  // The read is idempotent: a dropped connection is retried. Only a confirmed failure of the stored material (it cannot be
+  // decrypted) is definitive. Any other failure (a query refused, too many connections, a key file that did not open) says
+  // nothing about the material: the result stays closed (nothing is committed or posted) and this finalization is retried
+  // later, with a fixed reason, never failed for good: that would replace a person's answer for a fault that may pass.
+  let secretsUnreadable = NATIVE_RESULT_WITHHELD_MARKER in envelope;
+  if (!secretsUnreadable && !input.registeredSecretsRead) {
+    try {
+      await readRegisteredSecrets(input.db, run);
+    } catch (error) {
+      if (!(error instanceof RunSecretMaterialUnreadableError)) throw new Error(NATIVE_RUN_SECRETS_UNAVAILABLE);
+      secretsUnreadable = true;
+    }
+  }
+  if (secretsUnreadable) {
+    return recordNativeFinalizationFailure({ db: input.db, runId: input.runId, error: new Error(NATIVE_RUN_SECRET_PROTECTION_FAILED),
+      projectRunStatus: input.projectRunStatus, permanent: true });
+  }
 
   const readyForAssessment = await input.db
     .update(nativeRunFinalizations)

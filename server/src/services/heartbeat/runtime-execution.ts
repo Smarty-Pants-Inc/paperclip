@@ -616,10 +616,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   // the gateway registers it for this run. Read the run's values again before
   // its result, excerpts and errors are written.
   // Without them the output is withheld, never written raw.
+  let registeredSecretsRead = false; // the last read above succeeded: finalizeNativeRun need not read them again
   const addRunToolSecrets = async () => {
     try {
       identityRedactor.addSecretValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
+      registeredSecretsRead = true;
     } catch {
+      registeredSecretsRead = false;
       runOutputWithheld.add(identityRedactor);
       throw new Error(WITHHELD_RUN_OUTPUT);
     }
@@ -1158,6 +1161,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               runId: run.id,
               workspaceFinalizeStatus,
+              registeredSecretsRead,
               preserveProviderAttempt: Boolean(nativeWorkspaceSync || remoteWorkspaceAuthority),
             }));
             await dispatchPendingNativeStatusWakeups({
@@ -1404,7 +1408,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           .catch(() => undefined);
         try {
           await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
-            db, runId: run.id, workspaceFinalizeStatus: "succeeded",
+            db, runId: run.id, workspaceFinalizeStatus: "succeeded", registeredSecretsRead,
           }));
           await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
         } catch (finalizeErr) {
@@ -1421,6 +1425,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             db,
             runId: run.id,
             workspaceFinalizeStatus: "failed",
+            registeredSecretsRead,
           }));
           await dispatchPendingNativeStatusWakeups({
             companyId: run.companyId,

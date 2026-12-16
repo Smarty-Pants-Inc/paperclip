@@ -73,7 +73,7 @@ import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-co
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -227,7 +227,7 @@ export interface FailHeartbeatRunSetupInput {
  * The run's response is chosen from its accepted result as written, as recovery chooses it: the run's stored copy is
  * masked, with its summary bounded to the protocol's limit. The reply resolver masks only the text it posts.
  */
-async function withAcceptedNativeResult(
+export async function withAcceptedNativeResult(
   db: Db,
   run: { id: string; companyId: string },
   resultJson: Record<string, unknown> | null | undefined,
@@ -237,7 +237,9 @@ async function withAcceptedNativeResult(
     .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
       eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId),
       eq(nativeRunResults.schemaStatus, "accepted")))
-    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+    // A withheld result never supplies the response, whatever its run's own copy carries.
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+      or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, "native_run_secret_protection_failed")))).limit(1);
   const result = parseObject(accepted?.resultJson).result;
   return result && typeof result === "object" ? { ...resultJson, nativeResult: result } : resultJson;
 }
