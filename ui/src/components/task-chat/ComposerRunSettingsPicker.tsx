@@ -212,7 +212,7 @@ export function ComposerRunSettingsPicker({
   const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
-  const shortModelName = (modelName || "Default").split("/").pop() || "Default";
+  const shortModelName = modelName && modelName !== model ? modelName : (modelName || "Default").split("/").pop() || "Default";
   const stacked = triggerLayout === "stacked";
   const fastAvailable = composerFastAvailable(agent, model);
   const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
@@ -330,7 +330,7 @@ export function ComposerRunSettingsPicker({
   </button></Trigger>;
   const modelTrigger = <button ref={allowAssigneeChange ? undefined : triggerRef} type="button" disabled={disabled} aria-label="Select model and effort" aria-haspopup="dialog" aria-expanded={open && view !== "agents"} onClick={() => { setView("settings"); if (allowAssigneeChange) setOpen(true); }}
     className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
-    <span data-testid="task-chat-composer-model-label" className="min-w-0 truncate text-foreground/70">{open && !piLevel ? "Select model" : modelName || "Default"}</span>
+    <span data-testid="task-chat-composer-model-label" className="min-w-0 truncate text-foreground/70">{open && !piLevel ? "Select model" : shortModelName}</span>
     {piLevel || (!open && effort) ? <span className={cn("shrink-0", !piLevel && "hidden sm:inline")} title={piLevel ? `Reasoning level: ${effectiveEffortLabel} (${selected.effort ? "chat override" : "agent default"})` : undefined}>{piLevel ? `· ${effectiveEffortLabel}` : effortLabel}</span> : null}
     <ChevronDown className="size-3 shrink-0" aria-hidden />
   </button>;
