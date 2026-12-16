@@ -9,7 +9,6 @@ import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readabl
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
-import { SEARCH_TRACES, callSearchTraces, traceSearchDefinition } from "./trace-search-tool.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { createCostEventInTransaction } from "../costs.js";
@@ -219,7 +218,7 @@ const RECOVERABLE_READ_OPERATIONS = new Set([
   ...SKILL_LIBRARY_SCHEMAS.keys(),
   ...Object.keys(TASK_ATTACHMENT_SCHEMAS),
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, LIST_CHAT_ATTACHMENTS_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
-  READ_TOOL_RESULT, "connections_search", SEARCH_TRACES,
+  READ_TOOL_RESULT, "connections_search",
 ]);
 // Writes whose effect and idempotency receipt commit in one transaction, with
 // no outside effect before commit, and whose effect is compare-and-swap on the
@@ -540,8 +539,6 @@ export class PaperclipRunnerToolAuthority {
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
-    const traceSearchTool = traceSearchDefinition(this.binding.companyId);
-    if (traceSearchTool) definitions.push(traceSearchTool);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
     definitions.push(REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION);
@@ -892,7 +889,6 @@ export class PaperclipRunnerToolAuthority {
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
-    if (call.tool === SEARCH_TRACES) return this.#searchTraces(call.arguments);
     if (call.tool === READ_TOOL_RESULT) {
       await this.#boundContext({ tool: call.tool });
       return this.#readToolResult(call.arguments);
@@ -1651,16 +1647,6 @@ export class PaperclipRunnerToolAuthority {
       await audit("unconfirmed").catch(() => undefined);
       throw error;
     }
-  }
-
-  /**
-   * The company is the run's own binding, rechecked against the running run; the agent cannot name one.
-   * Hits are kept only from runs this run's actor (its agent and the person it acts for) may read.
-   */
-  async #searchTraces(input: unknown) {
-    const { run } = await this.#boundContext({ tool: SEARCH_TRACES });
-    if (!this.definitions().some(definition => definition.name === SEARCH_TRACES)) throw forbidden("Tool is not available to this run");
-    return callSearchTraces(this.db, this.binding, this.#privacyActor(run), input);
   }
 
   #imageGenerationAdvertised(workMode: string) {
