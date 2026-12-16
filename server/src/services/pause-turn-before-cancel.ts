@@ -3,7 +3,7 @@ import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, hea
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
-import { isPersonOwnWakeSql } from "./person-own-wake.js";
+import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
@@ -134,8 +134,9 @@ async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Pr
 /**
  * The wake's agent is stopping for an ordinary company pause: the cause saved when the pause
  * started is the company hold alone, with no budget reason, and no other hold has been added
- * since (a resume that already lifted it leaves none). A budget or archive pause, a termination and
- * a person's Stop keep upstream's cancellation; a manual Pause saves messages under its own condition.
+ * since (a resume that already lifted it leaves none). Any other temporary pause saves a person's
+ * messages under its own condition; an archive pause, a termination and a person's Stop keep upstream's
+ * cancellation.
  */
 const ordinaryCompanyPauseSql = sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId}
   and ${agents.companyId} = ${agentWakeupRequests.companyId} and ${agents.lifecycleState} = 'pausing'
@@ -144,62 +145,84 @@ const ordinaryCompanyPauseSql = sql`exists (select 1 from ${agents} where ${agen
   and coalesce(${agents.lifecycleHolds}, '[]'::jsonb) <@ '["company_paused"]'::jsonb)`;
 
 /**
- * The wake's agent is stopping for a person's manual Pause alone, the same pause
- * `deferManualPauseForAcceptedResult` and `isManualOnlyPauseStop` (governance-pause-stop.ts) name.
+ * The wake's agent is stopping for any other temporary pause: a person's manual Pause (alone or with
+ * other holds), a budget hold, a company paused for its budget. An archived company never resumes,
+ * so its stop keeps upstream's cancellation.
  */
-const manualOnlyPauseSql = sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId}
+const otherTemporaryPauseSql = sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId}
   and ${agents.companyId} = ${agentWakeupRequests.companyId} and ${agents.lifecycleState} = 'pausing'
-  and ${agents.lifecycleOperation}->'pauseCause'->'holds' = '["manual"]'::jsonb
-  and ${agents.lifecycleOperation}->'pauseCause'->>'companyPauseReason' is null
-  and coalesce(${agents.lifecycleHolds}, '[]'::jsonb) <@ '["manual"]'::jsonb)`;
+  and not (coalesce(${agents.lifecycleOperation}->'pauseCause'->'holds', '[]'::jsonb) ? 'company_archived')
+  and not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) ? 'company_archived'))
+  and not ${ordinaryCompanyPauseSql}`;
 
-/** A person's own comment, saved without a run, that names its comment and the context its admission replays. */
-const personSavedCommentSql = and(
-  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-  isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
-    requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
-    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }),
+/** A person's own wake still waiting for the agent: queued, or saved, with no run. */
+const personWaitingWakeSql = and(
+  inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
+  // The same "a person's message" the pausing keep uses (pausing-new-messages.ts).
+  personMessageWakeRequestSql,
+)!;
+
+/** A person's own comment, without a run, that names its comment and the context its admission replays. */
+const personCommentSql = (waiting: SQL) => and(waiting,
   // A chat's inbound receipt resumes through its own live authorization; an Interrupt's queue through its own resume.
   sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
   sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
   sql`jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object'`,
   sql`coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null`,
 )!;
+const personSavedCommentSql = personCommentSql(and(eq(agentWakeupRequests.status, "deferred_issue_execution"), personWaitingWakeSql)!);
+/** The same comment while it is still queued, or already saved. */
+const personWaitingCommentSql = personCommentSql(personWaitingWakeSql);
 
 /**
- * An ordinary company pause and a person's manual Pause are temporary, and an accepted message is
+ * A person's chat receipt, or an Interrupt's queue, still waiting when any temporary pause stops the
+ * agent. Each resumes through its own path (the chat's live authorization, the Interrupt's own resume),
+ * whose admission still refuses a paused agent, so the pause's stop keeps it as it is.
+ */
+export const keptPersonPauseMessageSql = sql`(${personWaitingWakeSql} and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql})
+  and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+    or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))`;
+
+/**
+ * A pause of any cause but an archived company is temporary, and an accepted message is
  * not a terminal outcome (work-intent-outbox.ts). A person's comment saved behind the run this pause
  * stops, or behind a hold of its own, can lose its release to the pause: the release drain never
  * promotes work behind an acknowledged pause stop, and a hold's one release that fires while the
  * agent is paused is refused without a receipt. A manual Pause pressed as the message is sent, before
  * the run's first turn, otherwise cancels it here: the message never reached the run, so the run's
- * own input save does not carry it. In the stop's transaction the comment gets the receipt a message
+ * own input save does not carry it. A message still queued when the pause stops the agent, under any
+ * temporary cause, is the same accepted work. In the stop's transaction the comment gets the receipt a message
  * refused by the paused company (or paused agent) gets, in place: same wake, actor and comments, with
  * the wait it had kept as `heldWait`. The stop keeps it, and the lifted pause admits it once through
  * normal admission (heartbeat/queue.ts, the pause-lifted pass), which applies any hold still in force.
  */
 export async function savePauseMessages(tx: Db, agentIds: string[]) {
   if (agentIds.length === 0) return 0;
-  const owedBy = (pause: SQL) => and(inArray(agentWakeupRequests.agentId, agentIds), personSavedCommentSql, pause,
+  const owedBy = (pause: SQL) => and(inArray(agentWakeupRequests.agentId, agentIds), personWaitingCommentSql, pause,
     sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
     // The lifted pause sends only the task assignee's saved messages.
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
-    .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(manualOnlyPauseSql)))
+    .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))
     .orderBy(asc(agentWakeupRequests.id)).for("update");
-  if (rows.length === 0) return 0;
+  // Its own path resumes a person's chat receipt or Interrupt queue; a queued one is saved as it is.
+  const ownPath = await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", updatedAt: new Date() })
+    .where(and(inArray(agentWakeupRequests.agentId, agentIds), eq(agentWakeupRequests.status, "queued"), keptPersonPauseMessageSql))
+    .returning({ id: agentWakeupRequests.id });
+  if (rows.length === 0) return ownPath.length;
   for (const companyId of new Set(rows.map(row => row.companyId))) await notifyDeferredExecutionWork(tx, { companyId });
   const waits = [
     { pause: ordinaryCompanyPauseSql, wait: deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.",
       { status: "paused", savedAtPauseStop: true }) },
-    { pause: manualOnlyPauseSql, wait: deferredWorkIntentWait("agent.not_invokable",
+    { pause: otherTemporaryPauseSql, wait: deferredWorkIntentWait("agent.not_invokable",
       "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) },
   ];
   let saved = 0;
   for (const { pause, wait } of waits) {
     saved += (await tx.update(agentWakeupRequests).set({
+      status: "deferred_issue_execution",
       payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('executionWait', ${JSON.stringify(wait)}::jsonb
         || case when ${agentWakeupRequests.payload} ? 'executionWait'
           then jsonb_build_object('heldWait', ${agentWakeupRequests.payload}->'executionWait') else '{}'::jsonb end)`, updatedAt: new Date(),

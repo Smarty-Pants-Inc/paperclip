@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
-import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactNativeResultText } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
+import { secretOutputForms } from "./agent-identity-redaction.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 
 /**
@@ -58,11 +59,41 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
   });
 }
 
+// A value is stored JSON-string-escaped in NDJSON logs and events, up to three times (a tool result's JSON text inside
+// a native event inside an NDJSON record), and a multi-line value (an SSH key) can be read line by line: redact those
+// forms too (secretOutputForms: escaped, and lines of 8+ characters), each escaped up to twice more, longest first.
+const valueForms = new WeakMap<string[], string[]>();
+const escaped = (form: string) => JSON.stringify(form).slice(1, -1);
+/** Every form of the values that redaction masks: each value, secretOutputForms (trimmed, each line of 8+ characters,
+ * escaped), each escaped up to twice more; longest first. */
+export function redactionForms(values: string[]) {
+  let forms = valueForms.get(values);
+  if (!forms) valueForms.set(values, forms = [...new Set([...values, ...secretOutputForms(values)]
+    .flatMap(form => [form, escaped(form), escaped(escaped(form))]))].sort((a, b) => b.length - a.length));
+  return forms;
+}
+
+/** A string cut out of a longer text (a run-log byte range, a streamed delta) can begin or end inside a value, or lie
+ * inside one: mask an edge, or the whole string, that is 8+ characters of a form (the floor for a registered value).
+ * Edges are found on the text as read, before whole forms are replaced. */
 function redactText(input: string, values: string[]) {
-  return values.reduce(
-    (result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
-    input,
-  );
+  const forms = redactionForms(values);
+  if (!input || forms.length === 0) return input; // Nothing to mask: an empty or unregistered string stays as it is.
+  if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
+  let head = 0, tail = input.length;
+  for (const form of forms) {
+    if (form.length <= 8) continue;
+    const end = input.slice(-(form.length - 1)), lead = form.slice(0, 8);
+    for (let at = end.indexOf(lead); at >= 0; at = end.indexOf(lead, at + 1))
+      if (form.startsWith(end.slice(at))) { tail = Math.min(tail, input.length - end.length + at); break; }
+    const start = input.slice(0, form.length - 1), last = form.slice(-8);
+    for (let at = start.lastIndexOf(last); at >= 0; at = at > 0 ? start.lastIndexOf(last, at - 1) : -1)
+      if (form.endsWith(start.slice(0, at + 8))) { head = Math.max(head, at + 8); break; }
+  }
+  if (head >= tail) return REDACTED_EVENT_VALUE;
+  const middle = forms.reduce((result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
+    input.slice(head, tail));
+  return (head ? REDACTED_EVENT_VALUE : "") + middle + (tail < input.length ? REDACTED_EVENT_VALUE : "");
 }
 
 export function redactRegisteredSecretValues<T>(input: T, values: string[], credentialConnectionName: string | null = null): T {
@@ -111,7 +142,7 @@ async function scrubRunTaskTitles(
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[]) {
+async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[], scrubTitles = true) {
   const provider = getSecretProvider("local_encrypted");
   const fingerprints = new Map(values.filter(Boolean).map((value) =>
     [createHash("sha256").update(value).digest("hex"), value] as const));
@@ -146,13 +177,24 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
   });
   // Also on a repeat registration, so a retry after a failed scrub still cleans.
   const target = scrubTarget as { contextSnapshot: unknown; issueId: string | null } | null;
-  if (key === REGISTRY_KEY && target) await scrubRunTaskTitles(db, companyId, target, [...fingerprints.values()]);
+  if (key === REGISTRY_KEY && target && scrubTitles) await scrubRunTaskTitles(db, companyId, target, [...fingerprints.values()]);
 }
 
 export function withRunRedactionHistory<T extends Record<string, unknown>>(next: T, current: unknown): T {
   const locked = asRecord(current) ?? {};
   const preserved = [REGISTRY_KEY, OUTPUT_SECRET_KEY].filter((key) => Array.isArray(locked[key]));
   return preserved.length === 0 ? next : { ...next, ...Object.fromEntries(preserved.map((key) => [key, locked[key]])) };
+}
+
+/**
+ * `next` as the run's whole context, for a write that replaces it from an earlier read. Both encrypted arrays come from
+ * the row as the update finds it (the update waits for a registration that holds the row), so a value registered since
+ * the read is kept.
+ */
+export function runContextWithRedactionHistory(next: Record<string, unknown>): SQL<Record<string, unknown>> {
+  const keep = (key: string) => sql`case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) = 'array'
+    then jsonb_build_object(${sql.raw(`'${key}'`)}, ${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) else '{}'::jsonb end`;
+  return sql<Record<string, unknown>>`(${JSON.stringify(next)}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)})`;
 }
 
 export function createRunOutputSecretStore(db: Db) {
@@ -175,6 +217,22 @@ export type PreloadedRunRedactionRow = {
   credentialConnectionName?: string | null;
 };
 
+/**
+ * A run row's runner profile keeps the native session checkpoint as the runner sent it: it is the runner's recovery
+ * record, compared exactly on restart. Its result, terminal-turn fingerprints and wait result can repeat a command
+ * line, so every read that serves a run masks that checkpoint's text as the run's result_json copy is masked, after
+ * the registered values are redacted, so a pattern mask never splits a registered value first.
+ */
+export function withServedSessionCheckpoint<T>(value: T): T {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const profile = (value as { runnerProfileJson?: unknown }).runnerProfileJson;
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return value;
+  const checkpoint = (profile as { sessionCheckpoint?: unknown }).sessionCheckpoint;
+  if (checkpoint === undefined || checkpoint === null) return value;
+  const masked = redactNativeResultText(checkpoint);
+  return masked === checkpoint ? value : { ...value, runnerProfileJson: { ...profile, sessionCheckpoint: masked } };
+}
+
 export function createRunSecretRedactionRegistry(db: Db) {
   const provider = getSecretProvider("local_encrypted");
 
@@ -188,6 +246,14 @@ export function createRunSecretRedactionRegistry(db: Db) {
       })),
     );
     return values.sort((left, right) => right.length - left.length);
+  }
+
+  async function registeredRunValues(companyId: string, runId: string) {
+    const rows = await db.select({ contextSnapshot: registrySnapshot })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    const [toolValues, outputValues] = await Promise.all([valuesForRuns(rows), createRunOutputSecretStore(db).valuesForRun(companyId, runId)]);
+    return [...new Set([...toolValues, ...outputValues])].sort((left, right) => right.length - left.length);
   }
 
   async function valuesForRun(companyId: string, runId: string, viewerUserId: string | null) {
@@ -282,7 +348,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     })));
     return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
       const disclosure = valuesByRun.get(run.id);
-      return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
+      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null));
     });
   }
 
@@ -293,6 +359,9 @@ export function createRunSecretRedactionRegistry(db: Db) {
     redactionValuesForIssue: (companyId: string, issueId: string) => valuesForIssue(companyId, issueId),
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
+    /** A value a tool returned to the run: stored encrypted on the run only, never written into a task row. */
+    registerToolValues: (companyId: string, runId: string, values: readonly string[]) =>
+      registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, values, false),
     prepareRedactorForRuns,
     redactForRuns: async <T extends { id: string }>(
       companyId: string,
@@ -306,13 +375,23 @@ export function createRunSecretRedactionRegistry(db: Db) {
       const redact = await prepareRedactorForRuns(companyId, runs.map((run) => run.id), viewerUserId, options);
       return redact(runs);
     },
+    /** Masks the run's registered values only. It reads nothing of the run but its registry (no result or connection
+     * data), so it fits a write path that only needs the values (tool argument summaries). */
+    /** Masks the values registered for the run in both registries: tool values and output secrets (its environment
+     * secrets among them). */
+    registeredValuesRedactorForRun: async (companyId: string, runId: string) => {
+      const values = await registeredRunValues(companyId, runId);
+      return <T>(value: T): T => redactRegisteredSecretValues(value, values);
+    },
+    /** The values registered for the run in both registries, longest first. */
+    registeredRunValues: (companyId: string, runId: string) => registeredRunValues(companyId, runId),
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return <T>(value: T): T => redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);
+      return <T>(value: T): T => withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForRun: async <T>(companyId: string, runId: string, value: T, viewerUserId: string | null = null): Promise<T> => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);
+      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),

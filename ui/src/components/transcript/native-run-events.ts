@@ -958,6 +958,12 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let latestContextUsedTokens: number | null = null;
   let awaitingPostCompaction: Record<string, unknown> | null = null;
   const seenCompactions = new Set<string>();
+  // A provider can report one compaction twice in its turn: as the compaction item, and as the
+  // thread's notice (whose id is the thread and turn). Within a turn, an item and a notice
+  // count as one compaction; the later receipt only adds token sizes the first lacked.
+  const unpairedCompactions = new Map<string, { notice: Record<string, unknown>[]; item: Record<string, unknown>[] }>();
+  // Which of a compaction's token sizes its receipts stated; an estimate fills only what none stated.
+  const statedCompactionSizes = new WeakMap<Record<string, unknown>, { pre: boolean; post: boolean }>();
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
   let lastAssistantDeltaIndex = -1;
@@ -1042,14 +1048,39 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "context.compacted" && payload.schema === "paperclip.context.compacted.v1") {
       // A reused provider id is not a replay of the same durable event.
       const providerEventId = canonicalRunnerEventId(envelope, ts);
-      const key = JSON.stringify([payload.compactionId, providerEventId]);
+      const compactionTurnId = text(envelope.turnId)?.trim();
+      const receipt = compactionTurnId && text(payload.compactionId)?.endsWith(`:${compactionTurnId}`) ? "notice" : "item";
+      // Within a turn, a compaction item's id names one compaction, so any repeat of it is a replay;
+      // a thread notice reuses its id for each compaction in its turn, so only a repeat of the same
+      // receipt is. A receipt without a turn keeps its existing rule.
+      const key = compactionTurnId && receipt === "item" && text(payload.compactionId)
+        ? JSON.stringify([payload.compactionId])
+        : JSON.stringify([payload.compactionId, providerEventId]);
       if (seenCompactions.has(key)) continue;
       seenCompactions.add(key);
+      const unpaired = compactionTurnId
+        ? unpairedCompactions.get(compactionTurnId) ?? unpairedCompactions.set(compactionTurnId, { notice: [], item: [] }).get(compactionTurnId)!
+        : undefined;
+      const partner = unpaired?.[receipt === "notice" ? "item" : "notice"].shift();
+      if (partner) {
+        const stated = statedCompactionSizes.get(partner);
+        const preTokens = finiteCount(payload.preTokens);
+        const postTokens = finiteCount(payload.postTokens);
+        if (stated && !stated.pre && preTokens !== null) { partner.preTokens = preTokens; stated.pre = true; }
+        if (stated && !stated.post && postTokens !== null) {
+          partner.postTokens = postTokens;
+          stated.post = true;
+          if (awaitingPostCompaction === partner) awaitingPostCompaction = null;
+        }
+        continue;
+      }
       const compaction: Record<string, unknown> = {
         ...payload,
         preTokens: finiteCount(payload.preTokens) ?? latestContextUsedTokens,
         postTokens: finiteCount(payload.postTokens),
       };
+      statedCompactionSizes.set(compaction, { pre: finiteCount(payload.preTokens) !== null, post: compaction.postTokens !== null });
+      unpaired?.[receipt].push(compaction);
       if (compaction.postTokens === null) awaitingPostCompaction = compaction;
       append({
         kind: "provider_activity",
