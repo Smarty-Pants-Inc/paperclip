@@ -277,6 +277,21 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(await runStatus(liveRunId!)).toBe("cancelled");
   }, 90_000);
 
+  it.each(["plain", "trailing slash and company query"])("Live Runs Stop keeps a sibling's failed Stop private (%s)", async (form) => {
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const companyId = await newCompany();
+    const { runIds: [selected, sibling] } = await agentWithRuns(companyId, ["live", "live"], "terminated");
+    const marker = `PRIVATE-MARKER-${randomUUID()}`;
+    await db.update(heartbeatRuns).set({ resultJson: { summary: marker } }).where(eq(heartbeatRuns.id, sibling!));
+    await failUpdatesOf("heartbeat_runs", sibling!, `refused ${marker}`);
+
+    // Cancelling the selected run starts dispatch, which stops the terminated agent's remaining runs.
+    const suffix = form === "plain" ? "" : `/?companyId=${companyId}`;
+    await expectPrivateStopFailure(companyId, `/api/heartbeat-runs/${selected}/cancel${suffix}`, { marker });
+    expect(await runStatus(selected!)).toBe("cancelled");
+    expect(await runStatus(sibling!)).toBe("running");
+  }, 90_000);
+
   it("a failed read of the agent's runs keeps database text out of the Pause log and answer", async () => {
     const companyId = await newCompany();
     const { agentId, runIds: [runId] } = await agentWithRuns(companyId, ["live"]);
@@ -306,7 +321,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       app.use("/api", agentRoutes(database)); app.use(errorHandler);
       const response = await request(app).post(path);
       expect(response.status).toBe(500);
-      expect(lines.some(line => line.includes(`${path} 500`))).toBe(true);
+      expect(lines.some(line => line.includes(`${path.split("?")[0]} 500`))).toBe(true);
       for (const [label, value] of Object.entries(privateValues)) {
         expect(response.text).not.toContain(value);
         expect.soft(lines.some(line => line.includes(value)), `request log contains ${label}`).toBe(false);
