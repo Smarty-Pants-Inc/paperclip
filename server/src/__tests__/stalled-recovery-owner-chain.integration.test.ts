@@ -1,0 +1,134 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents,
+  agentWakeupRequests,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  heartbeatRuns,
+  issueRecoveryActions,
+  issues,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
+import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const suite = support.supported ? describe : describe.skip;
+
+/**
+ * When saved-work recovery gives up, the writer stores the board's hold as
+ * resolved with outcome blocked and the task stays blocked. The stall sweep
+ * wakes the agents waiting on that task (its parent, the tasks it blocks), but a
+ * task nobody waits on wakes nobody. Such a task should go to an agent in the
+ * company's own recovery-owner order (the assignee's managers first), on a
+ * recovery task that agent holds, never to the stuck assignee, and never to a
+ * person's own chat assistant.
+ */
+suite("a spent saved-work recovery that nobody waits on", () => {
+  const PERSON = "owner-chain-person";
+  let db!: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-stalled-owner-chain-");
+    db = createDb(temporary.connectionString);
+    await db.insert(authUsers).values({ id: PERSON, name: "Person", email: "person@owner-chain.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() });
+  }, 60_000);
+
+  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
+
+  let seq = 0;
+  /** A company whose worker reports up the given chain of agents (nearest manager first). */
+  async function company(chain: string[]) {
+    seq += 1;
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: `Owner chain ${seq}`, issuePrefix: `OC${seq}`,
+      requireBoardApprovalForNewAgents: false });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: PERSON,
+      status: "active", membershipRole: "owner" });
+    const ids = Object.fromEntries(["worker", ...chain].map((name) => [name, randomUUID()]));
+    const order = ["worker", ...chain];
+    // Insert from the top so each agent's manager exists first.
+    for (const name of [...order].reverse()) {
+      const index = order.indexOf(name);
+      await db.insert(agents).values({ id: ids[name]!, companyId, name, role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+        reportsTo: index + 1 < order.length ? ids[order[index + 1]!]! : null });
+    }
+    return { companyId, ids };
+  }
+
+  /** The worker's run failed and its saved files could not be restored; the real writer records the spent hold. */
+  async function spentRecovery(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert> = {}) {
+    const issueId = randomUUID(), runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Ship the report", status: "blocked",
+      assigneeAgentId: workerId, createdByUserId: PERSON, statusVersion: 3, ...task });
+    const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId,
+      invocationSource: "assignment", issueId, status: "running", runtimeMode: "legacy",
+      startedAt: new Date(Date.now() - 60_000), nextEventSeq: 1, contextSnapshot: { issueId } }).returning();
+    await terminalizeLegacyExecution({ db, run: run!, status: "failed",
+      patch: { finishedAt: new Date(), errorCode: "adapter_failed", resultJson: { workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] } } } });
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
+    return { issueId, holdId: hold!.id };
+  }
+
+  async function sweep(companyId: string) {
+    const heartbeat = heartbeatService(db);
+    await wakeWaitersOfStalledIssues(db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
+  }
+
+  const wakesFor = async (agentId: string) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+  /** The open tasks an agent holds that point at the stalled task (a recovery task under it). */
+  const recoveryTasksFor = async (agentId: string, stalledIssueId: string) =>
+    (await db.select().from(issues).where(eq(issues.assigneeAgentId, agentId)))
+      .filter((issue) => issue.parentId === stalledIssueId && !["done", "cancelled"].includes(issue.status));
+
+  it("control: a stalled child wakes its parent's agent", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const parentId = randomUUID();
+    await db.insert(issues).values({ id: parentId, companyId, title: "Quarterly report", status: "in_progress",
+      assigneeAgentId: ids.lead!, createdByUserId: PERSON });
+    const spent = await spentRecovery(companyId, ids.worker!, { parentId });
+    await sweep(companyId);
+    const wakes = await wakesFor(ids.lead!);
+    expect(wakes.map((wake) => [wake.reason, (wake.payload as Record<string, unknown> | null)?.issueId]))
+      .toContainEqual(["issue_blocker_stalled", parentId]);
+    expect(spent.issueId).toBeTruthy();
+  }, 60_000);
+
+  it("a stalled task nobody waits on goes to the assignee's manager, on a recovery task the manager holds", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+
+    const wakes = await wakesFor(ids.lead!);
+    expect(wakes.length, "the lead is woken").toBeGreaterThan(0);
+    const tasks = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(tasks, "a recovery task under the stalled task, held by the lead").toHaveLength(1);
+    expect(wakes.map((wake) => (wake.payload as Record<string, unknown> | null)?.issueId)).toContain(tasks[0]!.id);
+    // The stuck assignee is not the one asked to recover it.
+    expect(await recoveryTasksFor(ids.worker!, spent.issueId)).toEqual([]);
+  }, 60_000);
+
+  it("the fallback goes past a person's own chat assistant in the chain", async () => {
+    const { companyId, ids } = await company(["assistant", "lead"]);
+    // The assistant is the agent of an open chat owned by a person.
+    await db.insert(issues).values({ companyId, title: "Chat with my assistant", status: "in_progress",
+      assigneeAgentId: ids.assistant!, conversationAgentId: ids.assistant!, conversationUserId: PERSON, conversationState: "active",
+      createdByUserId: PERSON });
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.assistant!, spent.issueId)).toEqual([]);
+    expect(await wakesFor(ids.assistant!), "the person's assistant is not woken").toEqual([]);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "the next agent in the chain gets it").toHaveLength(1);
+  }, 60_000);
+});
