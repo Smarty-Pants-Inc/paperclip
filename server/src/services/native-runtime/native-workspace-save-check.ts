@@ -174,10 +174,7 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     default:
       return null;
   }
-  const paths = !repoPath ? "" : file ? " The repository's path is relative to the workspace root."
-    : " Paths here are relative to the workspace root.";
   return `Paperclip saves this workspace when your turn ends, and the save would refuse it as it is now (${check.refusal}). `
-    + `${repair}${paths} Then check that your work is still in place and submit the same report again in this turn. `
-    + "If you cannot repair it, report it with paperclip_block. "
+    + `${repair} Then check that your work is still in place and submit the same report again in this turn. `
     + "Unrepaired, the save is refused after your turn and the task waits on the board.";
 }
