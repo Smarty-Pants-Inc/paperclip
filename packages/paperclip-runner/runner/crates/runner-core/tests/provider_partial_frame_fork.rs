@@ -313,6 +313,69 @@ fn a_complete_final_frame_without_a_newline_is_still_read() {
     }));
 }
 
+/// A provider that opens normally, then sends a malformed line about a second
+/// after every launch (the first and each restore), and keeps running.
+const MALFORMED_AFTER_EVERY_LAUNCH: &str =
+    "( sleep 1; printf 'this is not json\\n' ) & \"$0\" \"$@\"";
+
+#[test]
+fn a_provider_that_keeps_sending_unusable_frames_is_restored_a_bounded_number_of_times() {
+    // Each unusable frame is restored like a lost process, but only until the
+    // bound: the third in a row without a completed turn fails the session as an
+    // ordinary provider exit, instead of restarting the provider forever.
+    let directory = temporary_directory("repeated");
+    let config =
+        scripted_provider_config(&directory, MALFORMED_AFTER_EVERY_LAUNCH, &["--hold-turn"]);
+    let mut harness = Harness::start_with(directory, config, json!({}), false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let batch = harness
+            .executor
+            .poll_events()
+            .expect("an unusable provider frame must not fail the runner");
+        harness.executor.acknowledge_events(batch.len()).unwrap();
+        harness.events.extend(batch);
+        let exits = harness
+            .events
+            .iter()
+            .filter(|event| is_exit_diagnostic(event))
+            .count();
+        let failed = harness
+            .events
+            .iter()
+            .any(|event| event.event_type == "session.failed");
+        if failed || exits > 3 || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let exits: Vec<&PolledEvent> = harness
+        .events
+        .iter()
+        .filter(|event| is_exit_diagnostic(event))
+        .collect();
+    assert_eq!(
+        exits.len(),
+        3,
+        "three unusable frames in a row, then no more restores; events: {:?}",
+        harness.summary()
+    );
+    assert!(exits
+        .iter()
+        .all(|event| event.payload["unusableStdoutFrame"]["kind"] == "malformed"));
+    let failed = harness
+        .events
+        .iter()
+        .find(|event| event.event_type == "session.failed")
+        .unwrap_or_else(|| {
+            panic!(
+                "the session fails at the bound; events: {:?}",
+                harness.summary()
+            )
+        });
+    assert_eq!(failed.payload["code"], "provider_exited");
+}
+
 fn task_context_tool_set() -> AuthorizedToolSet {
     let operations = vec![AuthorizedTool {
         operation_id: "get_task_context".to_owned(),
