@@ -17,6 +17,9 @@ fn sensitive_text_masks_values_but_not_camel_case_names_in_prose() {
         ("MyToken 'AbC'", "AbC"),
         ("GitHubToken ya29.a0AfB_byC", "ya29.a0AfB_byC"),
         ("DbPassword hunter2", "hunter2"),
+        ("DbPassword Hunter", "Hunter"),
+        ("AdminPassword Summer", "Summer"),
+        ("ClientSecret QWERTYUIOPASDFGH", "QWERTYUIOPASDFGH"),
         ("AdminPassword Summer2026!", "Summer2026!"),
         (
             "AdminPassword Correct.Horse!Battery",

@@ -2784,10 +2784,11 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
         // After a CamelCase name only an unquoted word of lowercase ASCII letters stays
         // visible ("1Password write actions", "MyToken budget"). Anything else masks: a
         // quoted value, or one with a digit, an uppercase letter or a symbol, at any length.
+        // `bytes` is lowercased, so the letter case is read from `input`.
         let camel_case_value = is_camel_case_field
             && (candidate_quote.is_some()
                 || (candidate_end > candidate_start
-                    && !bytes[candidate_start..candidate_end]
+                    && !input.as_bytes()[candidate_start..candidate_end]
                         .iter()
                         .all(|value| value.is_ascii_lowercase())));
         let has_whitespace_separator = separator > whitespace_start
