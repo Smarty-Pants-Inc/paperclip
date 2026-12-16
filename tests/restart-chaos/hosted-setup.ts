@@ -154,12 +154,22 @@ export interface CleanupReport {
 
 export const TERMINATE_WAIT_MS = 120_000;
 
-async function removeAgent(api: SetupApi, agentId: string, pollMs: number): Promise<void> {
+const RETAINED_AGENT_CODES = new Set(["agent_cost_history_retained", "agent_run_history_retained"]);
+
+/** A 409 whose body names exactly one of the two retention codes (the error text carries the body after the status). */
+function refusedAsRetained(error: unknown): boolean {
+  if (!(error instanceof ChaosApiError) || error.status !== 409) return false;
+  const body = /returned 409: ([\s\S]*)$/.exec(error.message)?.[1];
+  try { const code = (JSON.parse(body ?? "") as { code?: unknown } | null)?.code; return typeof code === "string" && RETAINED_AGENT_CODES.has(code); } catch { return false; }
+}
+
+/** True when the agent was deleted; false when the server refused to purge it because its cost or run history is kept. */
+async function removeAgent(api: SetupApi, agentId: string, pollMs: number): Promise<boolean> {
   const current = await api.get<Json>(`/api/agents/${agentId}`).catch(error => {
     if (error instanceof ChaosApiError && error.status === 404) return null;
     throw error;
   });
-  if (current === null) return;
+  if (current === null) return true;
   if (current.status !== "terminated") await api.post(`/api/agents/${agentId}/terminate`);
   for (const until = Date.now() + TERMINATE_WAIT_MS; ;) {
     const agent = await api.get<Json>(`/api/agents/${agentId}`);
@@ -169,8 +179,11 @@ async function removeAgent(api: SetupApi, agentId: string, pollMs: number): Prom
   }
   try {
     await api.delete(`/api/agents/${agentId}`, { allowNotFound: true });
+    return true;
   } catch (error) {
-    if (!(error instanceof ChaosApiError && error.status === 409 && error.message.includes("agent_cost_history_retained"))) throw error;
+    // Only the two retention refusals leave the agent kept terminated; any other failure is an error.
+    if (!refusedAsRetained(error)) throw error;
+    return false;
   }
 }
 
@@ -202,7 +215,8 @@ export async function cleanupHosted(input: { api: SetupApi; label: string; compa
     }
   }
   for (const agent of ours) {
-    if (await attempt(`remove agent ${agent.id}`, () => removeAgent(api, String(agent.id), input.terminatePollMs ?? 2_000))) report.agentsRemoved += 1;
+    let removed = false;
+    if (await attempt(`remove agent ${agent.id}`, async () => { removed = await removeAgent(api, String(agent.id), input.terminatePollMs ?? 2_000); }) && removed) report.agentsRemoved += 1;
   }
   const secrets = (await read("read secrets", `/api/companies/${companyId}/secrets`))
     .filter(secret => String(secret.name).startsWith(`restart-chaos ${label} `));

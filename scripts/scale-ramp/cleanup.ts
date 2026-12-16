@@ -172,7 +172,9 @@ export async function cleanupRun(input: CleanupInput): Promise<CleanupReport> {
       await api.delete(`/api/agents/${agentId}`);
       report.agentsDeleted += 1;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && error.message.includes("agent_cost_history_retained")) report.agentsKeptForCostHistory += 1;
+      // Cost history or saved run history keeps the agent terminated; it is not deleted and not an error.
+      if (error instanceof ApiError && error.status === 409 &&
+          (error.message.includes("agent_cost_history_retained") || error.message.includes("agent_run_history_retained"))) report.agentsKeptForCostHistory += 1;
       else report.errors.push(`delete agent ${agentId}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300));
     }
   });
