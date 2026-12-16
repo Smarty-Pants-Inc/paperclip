@@ -26,6 +26,7 @@ import {
   costEvents,
 } from "@paperclipai/db";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { COMPANY_DELETING_STATUS } from "./company-deletion-fence.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -330,6 +331,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        // Nothing lifts the status of a company that is being deleted (see deleteCompany).
+        if (data.status !== undefined && existing.status === COMPANY_DELETING_STATUS) throw conflict("This organization is being deleted.", { code: "company_deleting" });
         if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
           throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
         }
@@ -515,6 +518,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .for("no key update")
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        if (existing.status === COMPANY_DELETING_STATUS) throw conflict("This organization is being deleted.", { code: "company_deleting" });
 
         const wasAlreadyArchived = existing.status === "archived";
 

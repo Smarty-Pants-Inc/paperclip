@@ -1,4 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
+import { companyIsBeingDeleted } from "../../../services/company-deletion-fence.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -60,7 +61,7 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
-import { HttpError } from "../../../errors.js";
+import { HttpError, conflict } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
@@ -1932,6 +1933,8 @@ export function createFreshIssueRunStore(
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
     async insertQueuedRun(seed) {
+      // A company that is being deleted admits no run (see deleteCompany); the whole transaction rolls back.
+      if (await companyIsBeingDeleted(tx, companyId)) throw conflict("Company is not active", { status: "deleting" });
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",

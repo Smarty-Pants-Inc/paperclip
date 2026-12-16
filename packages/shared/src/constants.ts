@@ -1,4 +1,10 @@
-export const COMPANY_STATUSES = ["active", "paused", "archived"] as const;
+/** The statuses a person can set. */
+export const COMPANY_SETTABLE_STATUSES = ["active", "paused", "archived"] as const;
+/**
+ * `deleting` is set only by deleting the company: from that moment no first run is admitted for it, and no other change
+ * of status may lift it. See `deleteCompany`.
+ */
+export const COMPANY_STATUSES = [...COMPANY_SETTABLE_STATUSES, "deleting"] as const;
 /**
  * IDs per `/issues/summaries` request. Large enough that a typical recent-task
  * list is one request; callers split longer lists into parallel chunks.

@@ -1,6 +1,7 @@
 import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
 import { conflict } from "../errors.js";
+import { COMPANY_DELETING_STATUS } from "./company-deletion-fence.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -116,10 +117,30 @@ async function refuseWhileRunHistoryRetained(db: Pick<Db, "select">, companyId: 
   if (retained) throw runHistoryRetained();
 }
 
+/**
+ * Admits no first run for the company from now on, after checking that it has none. The check and the status are one
+ * transaction on the company row held FOR UPDATE: a run that was admitted before has its own KEY SHARE on that row, so this
+ * waits for it and then sees it; a run admitted after reads the status under the same row (see `companyIsBeingDeleted`).
+ * Returns false when the company does not exist. It throws, changing nothing, when the company has a run.
+ */
+export async function fenceCompanyAgainstFirstRuns(db: Db, companyId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [company] = await tx.select({ id: companies.id, status: companies.status }).from(companies)
+      .where(eq(companies.id, companyId)).for("update");
+    if (!company) return false;
+    await refuseWhileRunHistoryRetained(tx, companyId);
+    if (company.status !== COMPANY_DELETING_STATUS) {
+      await tx.update(companies).set({ status: COMPANY_DELETING_STATUS, updatedAt: new Date() }).where(eq(companies.id, companyId));
+    }
+    return true;
+  });
+}
+
 export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
   // First of all, before the Photon endpoints are retired and before the agents are terminated or anything is removed:
-  // a refused deletion changes nothing.
-  await refuseWhileRunHistoryRetained(db, id);
+  // check that the company has no run and keep it that way. A refused deletion changes nothing. Once the fence is set it
+  // stays set through a failure and a retry, because the steps below do not roll back.
+  if (!(await fenceCompanyAgainstFirstRuns(db, id))) return null;
   await preparePhotonCompanyDeletion(db, id, actorUserId);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);
