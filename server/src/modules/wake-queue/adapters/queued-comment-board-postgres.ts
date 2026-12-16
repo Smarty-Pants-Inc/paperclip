@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
-import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
+import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
@@ -407,12 +407,15 @@ export async function findAutomaticSteeringHead(
   includeAnswers: boolean,
   /** The line is the run's creation for a person's own Steer and for automatic delivery alike. */
   mode: "automatic" | "manual" = "automatic",
+  /** The message a person's own Steer names: its earlier Queue choice (theirs or the agent's default) does not hold it. */
+  target?: string,
 ): Promise<{ queueId: string; commentId: string; answeredByUserId?: string } | null> {
   if (!issue.assigneeAgentId || activeRun.status !== "running" || !runTargetsIssue(activeRun as IssueQueueRun, issue.id)) return null;
   // The agent's own chat default 'queue' holds every message into its chat (a person's, another agent's) from automatic
-  // delivery: it runs on its own after this run. A person's own Steer (manual) is theirs to make.
+  // delivery, as a person's own Queue choice does: it runs on its own after this run. Parked input (no other route) and a
+  // person's explicit Steer for this run are not held; a person's own Steer (manual) is theirs to make.
   const receiver = await readChatDeliveryAgent(executor, issue.companyId, issue.assigneeAgentId);
-  if (mode === "automatic" && issue.conversationAgentId && agentChatHoldsMessages(receiver)) return null;
+  const heldByDefault = mode === "automatic" && Boolean(issue.conversationAgentId) && agentChatHoldsMessages(receiver);
   const wakes = await executor.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, issue.companyId),
     eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
@@ -463,10 +466,12 @@ export async function findAutomaticSteeringHead(
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
+    const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       const intent = comment.chatDeliveryIntent;
-      if (intent?.mode === "queue" || intent?.mode === "interrupt") continue;
+      if ((intent?.mode === "queue" && comment.id !== target) || intent?.mode === "interrupt") continue;
+      if (heldByDefault && !exempt) continue;
       return { queueId: wake.id, commentId: comment.id };
     }
   }
@@ -900,8 +905,9 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
                 // Send's browser automation respects a saved answer; a person's explicit Steer keeps its existing priority.
                 const includeAnswers = Boolean(automaticAnswer || options.includeAnswersInQueueHead ||
                   (input.automatic && !issue.conversationAgentId));
+                const manualSteer = !(input.automatic || automaticAnswer);
                 const first = await findAutomaticSteeringHead(tx, issue, run, includeAnswers,
-                  input.automatic || automaticAnswer ? "automatic" : "manual");
+                  manualSteer ? "manual" : "automatic", manualSteer ? commentId : undefined);
                 if (!first || first.queueId !== input.queueId || first.commentId !== commentId ||
                     first.answeredByUserId !== (automaticAnswer ? actor.actorId : undefined) ||
                     (automaticAnswer && actor.actorType !== "user")) {
