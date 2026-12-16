@@ -136,7 +136,7 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
     <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
-    {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 text-muted-foreground tabular-nums"
+    {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"
       aria-label={`Elapsed ${clockScope} time`}>
       {duration}
     </span> : null}
