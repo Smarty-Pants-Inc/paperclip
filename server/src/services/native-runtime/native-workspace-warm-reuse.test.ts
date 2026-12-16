@@ -12,7 +12,8 @@ import * as providers from "../sandbox-provider-runtime.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { recoverRetainedWorkspace } from "../workspace-recovery.js";
 import { preserveLegacyWorkspaceRestoreSources } from "../legacy-workspace-restore-recovery.js";
-import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
+import { recordRequiredWorkspaceRestoreFailure, UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
 import { settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "../workspace-restore-hold-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
@@ -93,6 +94,49 @@ describe("native workspace export warm reuse fence", () => {
     const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));
     expect(held).toMatchObject({ leasePolicy: "retain_on_failure", status: "pending_cleanup" });
   });
+
+  // The run shape from the daily path: the native session was interrupted and could not be recovered (no failed
+  // connection stage), and the lease release retained the prepared workspace conservatively. Its files were not
+  // shown to be unrestored, so the hold names what stopped.
+  it("names what stopped when the session could not be recovered, not the saved files", async () => {
+    const f = await seed(true, false);
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_session_interrupted",
+      error: "native_session_recovery_failed: Error: runner_local_connect_failed: runnerd exited unexpectedly", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.runId)).returning();
+    await recordRequiredWorkspaceRestoreFailure(db, failed, { workspaceRestoreFailure: "restore_failed" }, f.lease);
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
+    expect(action.nextAction).toBe("The agent's run failed. This attempt did not finish. Your message is saved. Press Retry to start it again.");
+    expect(action.nextAction).not.toMatch(/saved files|put back|not applied/i);
+    expect(action.evidence.workspaceRestoreRecovery).toMatchObject({ leaseIds: [f.lease.id] });
+  });
+
+  // The same shape, read as the person reads it: the system owns the saved work from the moment it is held, so the
+  // task shows "Recovering saved work…" and never a board hold or a failure banner while the automatic path runs.
+  it("holds the conservatively retained files for the automatic recovery, not for the board", async () => {
+    const f = await seed(true, false);
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_session_interrupted",
+      error: "native_session_recovery_failed: Error: runner_local_connect_failed: runnerd exited unexpectedly", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.runId)).returning();
+    await recordRequiredWorkspaceRestoreFailure(db, failed, { workspaceRestoreFailure: "restore_failed" }, f.lease);
+    const blocker = await getExecutionBlocker(db, f.input.companyId, f.input.issueId);
+    expect(blocker?.workspaceRecovery).toMatchObject({ status: "queued", message: "Recovering saved work…" });
+    expect(blocker?.nextAction).not.toMatch(/saved files|put back|not applied/i);
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
+    expect(action).toMatchObject({ ownerType: "system", ownerUserId: null });
+    expect(action.evidence.systemRecovery).toMatchObject({ sourceRunId: f.runId, state: "scheduled" });
+  });
+
+  // The files sentence stays where the files really were not put back.
+  it.each(["restore_unsafe_archive", "restore_permission_denied", "restore_lock_timeout", "restore_invalid_metadata"])(
+    "keeps the saved-files sentence for a classified restore failure: %s", async code => {
+      const f = await seed(true, false);
+      const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_session_interrupted",
+        error: "native_session_recovery_failed: Error: runner_local_connect_failed: runnerd exited unexpectedly", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, f.runId)).returning();
+      await recordRequiredWorkspaceRestoreFailure(db, failed, { workspaceRestoreFailure: code }, f.lease);
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
+      expect(action.nextAction).toBe(UNRESTORED_FILES_NEXT_ACTION);
+    });
 
   async function expectFreshAllocation(f: Awaited<ReturnType<typeof seed>>, runtime = f.runtime) {
     const [protectedLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));
