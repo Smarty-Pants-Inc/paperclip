@@ -17,6 +17,7 @@ import * as executionDriverModule from "./native-runner-execution-driver.js";
 import {
   executePaperclipNativeSession,
   scopedRunnerdStateRoot,
+  verifyNativeHarnessBackupStreamed,
 } from "./native-session-executor.js";
 
 const mockRunnerState = vi.hoisted(() => ({
@@ -411,5 +412,15 @@ describe("warm Pi custody on a retained sandbox", () => {
     expect(sharedDb.updatedLeaseIds).toContain("lease-2");
     expect(box.idleReads).toContain(turn2.binding.runId);
     expect(warmSession.close).not.toHaveBeenCalled();
+
+    // The box is then lost. A replacement box restores the verified backup selected for the session's next
+    // turn (restoreVerifiedHarnessBackup). That selection must be turn 2's settled custody copy, hash-intact.
+    // Staging it onto a real replacement box runs inside the Runner launch, which this harness mocks.
+    const turn3 = createSandboxExecution(root, suffix, `run-${suffix}-3`);
+    const selected = await verifyNativeHarnessBackupStreamed({ root: scopedRunnerdStateRoot(turn3), execution: turn3,
+      runnerInstanceId: `runner-${suffix}` });
+    expect(selected).not.toBeNull();
+    const restorable = JSON.parse(await readFile(join(selected!.root, "runner", "runner-state.json"), "utf8")) as Record<string, unknown>;
+    expect(restorable).toMatchObject({ runId: turn2.binding.runId, lifecycle: "suspended" });
   });
 });
