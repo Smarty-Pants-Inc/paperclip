@@ -2047,6 +2047,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    */
   onStartupStep?(step: RunnerdStartupStep): void;
   onDiagnostic?: (message: string) => void;
+  /** After a close that settled: the step durations in ms (stop, drain, suspend, probes, checkpoint, release, total). Numbers only. */
+  onCloseTimings?: (timings: Readonly<Record<string, number>>) => void;
   /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
   onRunnerReplaced?: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void;
   onEvidence?: (evidence: Readonly<CapabilityRunnerdProcessEvidence>) => void;
@@ -6891,6 +6893,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     try {
       await finishClose(closeDeadline);
+      // Diagnostic only, and only for a close that settled: a failed one reports through its own error and diagnostic.
+      try { this.options.onCloseTimings?.({ ...timings, totalMs: Date.now() - closeStartedAt }); } catch { /* never changes the close */ }
     } catch (error) {
       if (error instanceof NativeSessionCloseUnrecoverableError && !releaseFailed && !processStopFailed && lateSuspensionProvable()) {
         this.#pendingCloseCheckpointRetry = {

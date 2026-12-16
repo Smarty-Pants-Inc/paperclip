@@ -1314,10 +1314,17 @@ async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveI
   }
 }
 
+/** The run's controller step timer, handed to a predecessor's retirement so its two long steps get names in the new run's log. */
+type PredecessorStepTimer = <T>(phase: "warm_predecessor_close" | "warm_predecessor_instruction_collection", work: () => Promise<T>) => Promise<T>;
+
 async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, origin: WarmNativeCloseOrigin, options?: {
   preserveInstructionsForRunId?: string;
   discardUnsettledSession?: boolean;
   onForcedStopFailed?: (error: unknown) => void;
+  /** Names the session close and the instruction collection as steps of the run that waits for this retirement. */
+  time?: PredecessorStepTimer;
+  /** Called once the retirement settled, with the Runner's own step durations (whole ms) when it reported them. */
+  onClosed?: (timings: Readonly<Record<string, number>> | undefined) => void;
 }) {
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   // Revoke before awaiting process retirement/checkpoint IO.
@@ -1326,7 +1333,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     if (entry.checkpointInFlight) await entry.checkpointInFlight;
     const diagnostics = nativeSessionDiagnostics(entry.session);
     const close = () => entry.session.close({ reason });
-    try { await (diagnostics ? diagnostics.observeClose(origin, reason, close) : close()); }
+    const closeSession = () => diagnostics ? diagnostics.observeClose(origin, reason, close) : close();
+    try { await (options?.time ? options.time("warm_predecessor_close", async () => closeSession()) : closeSession()); }
     catch (error) {
       // A new conversation does not consume the old checkpoint, so the old
       // owner's unprovable close must not fail it once that owner is contained:
@@ -1361,7 +1369,9 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         throw error;
       }
     }
-    await collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
+    const collect = () => collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
+    await (options?.time ? options.time("warm_predecessor_instruction_collection", collect) : collect());
+    try { options?.onClosed?.(diagnostics?.takeCloseTimings()); } catch { /* a report never changes the retirement */ }
   }
   finally { await stopping; }
 }
@@ -13422,6 +13432,19 @@ async function executePaperclipNativeSessionAttempt(
     };
   const timeController = createScopedControllerTiming("task.prepare");
   const backendTimeController = createScopedControllerTiming("native.controller.backend_setup");
+  // The predecessor's retirement is awaited on this run's path. Its two long steps are named controller steps; this one run event
+  // says which road led here and what the Runner reported for its close (whole ms by step name, nothing else).
+  const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed") => ({
+    time: timeController as PredecessorStepTimer,
+    onClosed: (timings: Readonly<Record<string, number>> | undefined) => {
+      void appendHeartbeatRunEvent(input.db, {
+        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
+        eventType: "native.warm_predecessor_closed", stream: "system", level: "info",
+        message: "The conversation's previous warm Runner was closed before this run started.",
+        payload: { road, closeTimingsMs: timings ?? null },
+      }).catch(() => undefined);
+    },
+  });
   const target = input.runnerExecutionTarget;
   const portableTarget = target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask ? target : undefined;
   const companyId = input.execution.binding.companyId;
@@ -13533,8 +13556,8 @@ async function executePaperclipNativeSessionAttempt(
     supersededWarmOwner.busy = true;
     supersededWarmOwner.closeOnReleaseReason = "warm native session configuration changed";
     try {
-      const outcome = await retireWarmPredecessor(supersededWarmOwner, supersededWarmOwner.closeOnReleaseReason,
-        { otherSandboxTarget: input.runnerExecutionTarget });
+      const outcome = await timeController("warm_predecessor_retire", () => retireWarmPredecessor(supersededWarmOwner, supersededWarmOwner.closeOnReleaseReason!,
+        { otherSandboxTarget: input.runnerExecutionTarget, ...retirementOptions("environment_runs_per_turn") }));
       forgetWarmNativeSession(restartedOwnerScope, supersededWarmOwner);
       if (outcome === "retired" && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
         await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input,
@@ -14318,10 +14341,11 @@ async function executePaperclipNativeSessionAttempt(
     entry.closeOnReleaseReason = "warm native session configuration changed";
     let retirementOutcome: WarmRetirementOutcome;
     try {
-      retirementOutcome = await retireWarmPredecessor(entry, entry.closeOnReleaseReason, {
+      retirementOutcome = await timeController("warm_predecessor_retire", () => retireWarmPredecessor(entry, entry.closeOnReleaseReason!, {
         preserveInstructionsForRunId: input.execution.binding.runId,
         otherSandboxTarget: input.runnerExecutionTarget,
-      });
+        ...retirementOptions("configuration_changed"),
+      }));
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
     if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
@@ -24184,6 +24208,7 @@ async function createRunnerdBackendWithinSessionClaim(
           `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
         ),
         onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
+        onCloseTimings: timings => diagnostics.closeTimings(timings),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution

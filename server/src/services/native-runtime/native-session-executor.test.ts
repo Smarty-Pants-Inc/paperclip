@@ -12,6 +12,8 @@ import * as controllerRecovery from "./native-controller-recovery.js";
 import * as nativeSshCommandRunner from "./native-ssh-command-runner.js";
 import * as adapterSsh from "@paperclipai/adapter-utils/ssh";
 import * as ownerProof from "../owner-proof.js";
+import * as preparationTiming from "../execution-preparation-timing.js";
+import { NativeSessionDiagnostics } from "./native-session-diagnostics.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
@@ -13718,6 +13720,51 @@ describe("native warm session supervision", () => {
       if (replaced) expect(first.close).toHaveBeenCalledWith({ reason: "warm native session configuration changed" });
       await vi.advanceTimersByTimeAsync(20);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("names the predecessor's retirement in the new run's controller steps and reports its close timings", async () => {
+    const name = `warm-retire-names-${randomUUID()}`;
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 20 } },
+    } as NativeExecutionInputV1;
+    const channelOwner = { companyId: "company", sessionScope: "session", runId: "run-a" };
+    const channel = new NativeSessionDiagnostics(channelOwner, channelOwner, () => undefined, () => undefined);
+    // The Runner transport reports its close steps while the session closes; the session is what the diagnostics channel is bound to.
+    const first = { close: vi.fn(async () => { channel.closeTimings({ suspendMs: 41, checkpointMs: 7, totalMs: 60, "bad name!": 1 }); }) };
+    channel.bind(first);
+    const second = { close: vi.fn(async () => undefined) };
+    const result = { result: { summary: "done" }, terminal: { runTerminalState: "succeeded" },
+      turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    state.execute.mockReset()
+      .mockImplementationOnce(async options => { await options.onSession?.(first); return result; })
+      .mockImplementationOnce(async options => { await options.onSession?.(second); return result; });
+    const steps: Array<{ runId: string; scope: string; phase: string }> = [];
+    const original = preparationTiming.createRunPreparationTiming;
+    const timingSpy = vi.spyOn(preparationTiming, "createRunPreparationTiming").mockImplementation((runId, scope) => {
+      const timed = original(runId, scope);
+      return ((phase, work) => { steps.push({ runId, scope: scope ?? "heartbeat.prepare", phase }); return timed(phase, work); }) as typeof timed;
+    });
+    const events = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent").mockResolvedValue({
+      row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
+        runnerEnvironment: configuredEnvironmentProjection({ CUSTOM_TOKEN: "first" }) });
+      const next = { ...current, binding: { ...current.binding, runId: `${name}-two` } };
+      await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: name,
+        runnerEnvironment: configuredEnvironmentProjection({ CUSTOM_TOKEN: "second" }) });
+      expect(first.close).toHaveBeenCalledWith({ reason: "warm native session configuration changed" });
+      for (const phase of ["warm_predecessor_retire", "warm_predecessor_close", "warm_predecessor_instruction_collection"]) {
+        expect(steps, phase).toContainEqual({ runId: `${name}-two`, scope: "native.controller", phase });
+      }
+      const closed = events.mock.calls.map(([, event]) => event).filter(event => event.eventType === "native.warm_predecessor_closed");
+      expect(closed).toHaveLength(1);
+      expect(closed[0]).toMatchObject({ runId: `${name}-two`, payload: { road: "configuration_changed",
+        closeTimingsMs: { suspendMs: 41, checkpointMs: 7, totalMs: 60 } } });
+      await vi.advanceTimersByTimeAsync(20);
+    } finally { vi.useRealTimers(); timingSpy.mockRestore(); events.mockRestore(); }
   });
 
   it.each([
