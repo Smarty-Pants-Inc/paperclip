@@ -50,8 +50,16 @@ function runReceived(id: ReturnType<typeof sql> | null) {
     ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
     : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
   const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
+  // Ours: Pi's acknowledgement only says it queued the steer; Pi may lose it before it enters the
+  // conversation. A Pi run received it once the run has the userMessage entry for it.
   const steered = id
-    ? sql`coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)`
+    ? sql`(coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)
+        and (coalesce(answer_run.runner_profile_json#>>'{nativeExecutionInput,provider,kind}', '') <> 'pi_rpc'
+          or exists (select 1 from heartbeat_run_events entered
+            where entered.company_id = answer_run.company_id and entered.run_id = answer_run.id
+              and entered.event_type = 'item.started' and entered.source_event_id is not null
+              and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
+              and entered.payload->'prpEvent'->>'itemId' like '%:input:' || ${id})))`
     : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
         and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
   return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
