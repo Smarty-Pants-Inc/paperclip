@@ -76,14 +76,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     return { proven: false, reason: "workspace_recovery_required" };
   }
   const failedBeforeTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson);
-  // A follow-up stopped before its first turn has the same proof in its own journal.
-  const stoppedFollower = failedBeforeTurn === null
-    && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  const beforeProviderTurn = failedBeforeTurn !== null || stoppedFollower;
-  // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
-  // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
-  // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).
-  if (run.sessionIdAfter !== null && ((failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE && !stoppedFollower)
+  const beforeProviderTurn = failedBeforeTurn !== null
+    // A follow-up stopped before its first turn has the same proof in its own journal.
+    || await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
+  // A recorded provider session is the run's own, except the session a warm follow-up
+  // inherited when the controller refused its turn before sending it (refused-turn-follower.ts).
+  if (run.sessionIdAfter !== null && (failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE
     || run.sessionIdAfter !== await inheritedSessionId(tx, workspace.companyId, runId, run.runnerProfileJson)))
     return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
