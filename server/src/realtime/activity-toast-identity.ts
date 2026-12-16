@@ -1,5 +1,5 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { activityLog, agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, type LiveEvent } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -21,6 +21,13 @@ export async function activityToastIdentity(
     ? payload.entityId : null;
   const details = payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
     ? payload.details as Record<string, unknown> : {};
+  // The answer is committed before this activity. Identify the closed card on
+  // the authorized task without publishing the answer or the activity details.
+  if (issueId && payload.action === "issue.thread_interaction_answered" &&
+      details.interactionKind === "ask_user_questions" && details.interactionStatus === "answered" &&
+      typeof details.interactionId === "string" && isUuidLike(details.interactionId)) {
+    return { ...actorIdentity, answeredQuestionId: details.interactionId };
+  }
   const commentInputId = payload.action === "issue.queued_comment_steered"
     ? details.commentId
     : payload.action === "issue.conversation_session_started" && details.automatic !== true
@@ -33,7 +40,18 @@ export async function activityToastIdentity(
         eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
         eq(issueComments.id, commentInputId), isNull(issueComments.deletedAt),
       )).limit(1);
-      return { ...actorIdentity, commentInputId: comment?.id };
+      const targetRunId = details.targetRunId;
+      if (!comment || payload.action !== "issue.queued_comment_steered" || typeof targetRunId !== "string"
+        || !isUuidLike(targetRunId)) return { ...actorIdentity, commentInputId: comment?.id };
+      // The steer's own ids, so the open page places the message on arrival, not after a re-read.
+      const [steered] = await db.select({ id: activityLog.id, createdAt: activityLog.createdAt }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.queued_comment_steered"),
+        sql`${activityLog.details}->>'commentId' = ${comment.id}`, sql`${activityLog.details}->>'targetRunId' = ${targetRunId}`,
+        sql`coalesce(${activityLog.details}->>'duplicate', 'false') <> 'true'`,
+      )).orderBy(desc(activityLog.createdAt)).limit(1);
+      return { ...actorIdentity, commentInputId: comment.id, ...(steered ? { steeredActivityId: steered.id,
+        steeredAt: steered.createdAt.toISOString(), steeredTargetRunId: targetRunId } : {}) };
     } catch (err) {
       logger.warn({ err, companyId, issueId }, "comment input identity lookup failed");
       return actorIdentity;

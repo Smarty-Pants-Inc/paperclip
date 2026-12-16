@@ -13,7 +13,7 @@ import {
 } from "@paperclipai/shared";
 
 export type GitHubAutomaticPolicyContext =
-  | Pick<GitHubReviewEventContext, "event" | "repositoryId" | "repository" | "author" | "sender" | "draft" | "baseBranch" | "labels">
+  | Pick<GitHubReviewEventContext, "event" | "repositoryId" | "repository" | "headRepository" | "author" | "sender" | "draft" | "baseBranch" | "labels">
   | Pick<GitHubIssueEventContext, "event" | "repositoryId" | "repository" | "author" | "sender" | "labels">;
 
 export function effectiveGitHubReviewPolicy(
@@ -24,6 +24,20 @@ export function effectiveGitHubReviewPolicy(
     ...configuration.defaults,
     ...configuration.repositories[repositoryId],
   };
+}
+
+/**
+ * True when GitHub reports the pull request's head in a repository other than
+ * the base: a fork, or a deleted fork (null). Code from such a head must not
+ * reach an agent's box, so Paperclip starts no work for it. `undefined` means
+ * the head repository was not stated (contexts saved before it was recorded).
+ */
+export function githubHeadIsOutsideRepository(
+  repository: string,
+  headRepository: string | null | undefined,
+): boolean {
+  if (headRepository === undefined) return false;
+  return headRepository === null || headRepository.toLowerCase() !== repository.toLowerCase();
 }
 
 /** Small deterministic glob grammar: *, **, ?. No regexp or expression execution. */
@@ -108,6 +122,11 @@ export function githubReviewSchedulingDecision(input: {
     return { allowed: false, reason: "repository_disabled" };
   if (!configuration.toolsEnabled)
     return { allowed: false, reason: "bot_tools_disabled" };
+  if (
+    "headRepository" in context &&
+    githubHeadIsOutsideRepository(context.repository, context.headRepository)
+  )
+    return { allowed: false, reason: "fork_head" };
   const person = configuration.people.find(
     (p) =>
       p.githubUserId === (input.manual ? context.sender.id : context.author.id),

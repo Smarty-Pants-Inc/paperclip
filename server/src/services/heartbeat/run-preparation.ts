@@ -15,6 +15,7 @@ import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
+import { nativeProviderCatalogFor } from "../native-provider-catalogs.js";
 import { explicitOperatorRunIdentity } from "../run-identity.js";
 import {
   type DurableChatWakeupRequest,
@@ -791,6 +792,9 @@ export interface WakeupOptions {
   queuedCommentRequestId?: string;
   /** Internal delivery of the authenticated task-level Retry receipt. */
   taskRetryRequestId?: string;
+  /** Set only by the approvals route: the board decided an approval this agent requested. The
+   * decision wakes the requester even when its Agent Chat is waiting, as the hire docs promise. */
+  approvalDecisionWake?: boolean;
   /** Exact failed run selected by an authenticated board Retry request. */
   failedRunId?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;
@@ -894,12 +898,12 @@ export async function revokeHeartbeatRunGatewayTokens(input: {
     );
 }
 
-export async function buildPaperclipRuntimeMcpServers(input: {
-  db: Db;
-  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "name">;
-  runId: string;
-  expectedAssignmentDigest?: string | null;
-}): Promise<AdapterRuntimeMcpServer[]> {
+type RuntimeMcpAgent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "name">;
+
+/** The connections this run is permitted and would be given, and those the
+ * left-out rule drops for their health. One rule for the tool handoff and for
+ * the run's notice about it. */
+async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAgent; runId: string }) {
   const access = toolAccessService(input.db);
   const effective = await access.getEffectiveToolAssignmentsForAgent(
     input.agent.companyId,
@@ -959,7 +963,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     .filter(
       (connection) =>
         (connection.transport === "mcp_remote" ||
-          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection)) &&
+          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection)) &&
         !allInstalledConnectionIds.has(connection.id),
     )
     .map(({ id, name }) => ({ id, name }))
@@ -974,41 +978,68 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         identityContextId: runIdentity?.activeIdentityContextId,
       })).map(tool => tool.connectionId))
     : new Set<string>();
+  const deliverable = (connection: (typeof resolvedInstalledConnections)[number]) =>
+    permittedConnectionIds.has(connection.id) &&
+    connection.status === "active" &&
+    connection.enabled &&
+    // Keep this transport list equal to the native runtime assignment
+    // digest in native-runtime/runtime-context.ts.
+    (connection.transport === "mcp_remote" ||
+      connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id));
+  const keptThroughAttention = (connection: (typeof resolvedInstalledConnections)[number]) =>
+    (Boolean(runIdentity?.activeIdentityContextId) &&
+      (connection.config?.sourceTemplateKey === "github" ||
+        connection.transportConfig?.sourceTemplateKey === "github")) ||
+    connection.credentialPolicy === "per_user" ||
+    // A plugin connection's health mostly reflects its worker, which the
+    // host restarts; calls fail retryably while it is down. Match the
+    // gateway, which keeps these tools discoverable.
+    connection.transport === "plugin";
   const assignedConnections = resolvedInstalledConnections.filter(
     (connection) =>
-      permittedConnectionIds.has(connection.id) &&
-      connection.status === "active" &&
-      connection.enabled &&
-      ((Boolean(runIdentity?.activeIdentityContextId) &&
-        (connection.config?.sourceTemplateKey === "github" ||
-          connection.transportConfig?.sourceTemplateKey === "github")) ||
-        connection.credentialPolicy === "per_user" ||
-        // A plugin connection's health mostly reflects its worker, which the
-        // host restarts; calls fail retryably while it is down. Match the
-        // gateway, which keeps these tools discoverable.
-        connection.transport === "plugin" ||
-        !isToolConnectionAttentionHealth(connection.healthStatus)) &&
-      // Keep this transport list equal to the native runtime assignment
-      // digest in native-runtime/runtime-context.ts.
-      (connection.transport === "mcp_remote" ||
-        connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id)),
+      deliverable(connection) &&
+      (keptThroughAttention(connection) || !isToolConnectionAttentionHealth(connection.healthStatus)),
   );
+  // Permitted, installed and deliverable, but left out of this run for its health.
+  const leftOutForHealth = resolvedInstalledConnections
+    .filter((connection) =>
+      deliverable(connection) && !keptThroughAttention(connection) && isToolConnectionAttentionHealth(connection.healthStatus))
+    .map(({ id, name, healthStatus, healthMessage }) => ({ id, name, healthStatus, healthMessage: healthMessage ?? null }))
+    .sort((a, b) => a.name.localeCompare(b.name));
   const assignedConnectionIds = new Set(
     assignedConnections.map((connection) => connection.id),
   );
   const assignedTools = effective.allowedTools.filter((tool) =>
     assignedConnectionIds.has(tool.connectionId),
   );
+  return { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth };
+}
+
+/** Connections permitted to this run but left out of its tools for their health (the run's notice). */
+export async function connectionsLeftOutForHealth(input: { db: Db; agent: RuntimeMcpAgent; runId: string }) {
+  return (await resolveRuntimeMcpAssignment(input)).leftOutForHealth;
+}
+
+export async function buildPaperclipRuntimeMcpServers(input: {
+  db: Db;
+  agent: RuntimeMcpAgent;
+  runId: string;
+  expectedAssignmentDigest?: string | null;
+}): Promise<AdapterRuntimeMcpServer[]> {
+  const { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth } =
+    await resolveRuntimeMcpAssignment(input);
   const service = createToolGatewayService(input.db);
-  if (assignedConnections.length === 0) {
+  if (assignedConnections.length === 0 || leftOutForHealth.length) {
     await service.recordRuntimeMcpDeliveryDiagnostic({
       companyId: input.agent.companyId,
       agentId: input.agent.id,
       runId: input.runId,
-      permittedNotInstalledConnections,
+      permittedNotInstalledConnections: assignedConnections.length === 0 ? permittedNotInstalledConnections : [],
+      permittedNeedAttentionConnections: leftOutForHealth,
+      deliveredServerCount: assignedConnections.length,
     });
-    return [];
   }
+  if (assignedConnections.length === 0) return [];
   const assignment = {
     version: 1,
     agentId: input.agent.id,
@@ -1540,19 +1571,27 @@ export async function createManagedMcpRunConfig(input: {
   };
 }
 
+const ISSUE_IDENTIFIER_TASK_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+const ISSUE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function deriveTaskKey(
   contextSnapshot: Record<string, unknown> | null | undefined,
   payload: Record<string, unknown> | null | undefined,
 ) {
-  return (
+  const key =
     readNonEmptyString(contextSnapshot?.taskKey) ??
     readNonEmptyString(contextSnapshot?.taskId) ??
     readNonEmptyString(contextSnapshot?.issueId) ??
     readNonEmptyString(payload?.taskKey) ??
     readNonEmptyString(payload?.taskId) ??
     readNonEmptyString(payload?.issueId) ??
-    null
-  );
+    null;
+  // Chat wakes name an issue's task by its identifier (ABC-123), board wakes by its id. One task then had
+  // two task-session rows, and a board turn after a chat turn (or the reverse) started a new session. An issue-scoped
+  // run keys its task session by the issue id; the raw context.taskKey is left as the wake wrote it.
+  const issueId = readNonEmptyString(contextSnapshot?.issueId) ?? readNonEmptyString(payload?.issueId);
+  if (key && issueId && key !== issueId && ISSUE_IDENTIFIER_TASK_KEY.test(key) && ISSUE_UUID.test(issueId)) return issueId;
+  return key;
 }
 
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {

@@ -373,7 +373,7 @@ release digest existed keep the exact binding and fail closed as above.
 
 ## Profile identity
 
-Every ACPX provider's `commandDigest` attests only its own upstream release.
+Each ACPX provider's `commandDigest` attests its own release or source snapshot.
 Each provider declares how in `ACPX_RELEASE_ATTESTATIONS`
 (`scripts/acpx-release-attestations.mjs`):
 
@@ -381,12 +381,15 @@ Each provider declares how in `ACPX_RELEASE_ATTESTATIONS`
 | --- | --- | --- |
 | `installed-command` | Claude, Codex | the upstream package's launch command, hashed at installation |
 | `launcher` | Grok | the SHA-256 of the launcher shipped verbatim |
-| `closure` | Copilot, Pi, Kimi | upstream versions and the complete platform closure pins |
+| `closure` | Copilot, Pi, Kimi | distribution versions and the complete platform closure pins |
 | `declaration` | Cursor, Antigravity | a checked-in release declaration, as canonical JSON |
 
+Pi profile 37 binds [snapshot `50c8fb1c`](../../../doc/architecture/runner-pi-capabilities.md#current-profile-identity):
+upstream Pi `a7a798eb` (beyond the 1.10.0 tag) plus three changes on our fork.
+
 `generate:acpx-profiles` writes the computed digests and `check:acpx-profiles`
-refuses a stale one, so a digest changes only with its upstream release. Every
-ACPX harness binds the shared ACPX layer the same way. Saved sessions carry
+refuses a stale one. A digest changes only with its provider distribution.
+Every ACPX harness binds the shared ACPX layer the same way. Saved sessions carry
 forward across an ACPX upgrade when the new ACPX loads the records the old one
 wrote: Runner moves a saved descriptor that names a release in
 `CARRIED_ACPX_RELEASES` to the current one, and the session identity keeps its

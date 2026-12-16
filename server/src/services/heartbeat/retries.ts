@@ -10,6 +10,7 @@ import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import {
   WORKSPACE_VALIDATION_FAILURE_CODE,
@@ -89,7 +90,9 @@ import {
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
   isPreparationWaitRetryReason,
+  allowsIssueInteractionWake,
 } from "../../modules/run-dispatch/index.js";
+import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 
 import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -99,6 +102,7 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } fro
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
+import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -473,6 +477,31 @@ export function computeInterruptedPreparationRetrySchedule(
   return schedule ? { ...schedule, attempt } : null;
 }
 
+/** How long the first retry of a preserved sandbox's refused resume waits. */
+export const REUSABLE_SANDBOX_RESUME_FIRST_RETRY_DELAY_MS = 1_000;
+
+/**
+ * A preserved sandbox that the provider did not resume. The task's own box is
+ * still there and usually resumes moments later, so the first retry asks again
+ * after a second. A later retry backs off like a transient failure (from its
+ * shortest delay), within the same attempt bound.
+ */
+export function computeReusableSandboxResumeRetrySchedule(
+  attempt: number,
+  now = new Date(),
+  random: () => number = Math.random,
+) {
+  if (!Number.isInteger(attempt) || attempt <= 0) return null;
+  if (attempt === 1) {
+    const delayMs = REUSABLE_SANDBOX_RESUME_FIRST_RETRY_DELAY_MS;
+    return { attempt, baseDelayMs: delayMs, delayMs, dueAt: new Date(now.getTime() + delayMs),
+      maxAttempts: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS };
+  }
+  const schedule = computeBoundedTransientHeartbeatRetrySchedule(
+    Math.min(attempt - 1, BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS), now, random);
+  return schedule ? { ...schedule, attempt } : null;
+}
+
 export { normalizeAgentNameKey };
 
 function readNonEmptyString(value: unknown): string | null {
@@ -635,7 +664,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           // after that, so a run that keeps taking the server down is slowed.
           ? interruptedPreparationLane || serverRestartLane
             ? computeInterruptedPreparationRetrySchedule(nextAttempt, now, opts?.random)
-            : computeBoundedTransientHeartbeatRetrySchedule(
+            : retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON && run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
+              ? computeReusableSandboxResumeRetrySchedule(nextAttempt, now, opts?.random)
+              : computeBoundedTransientHeartbeatRetrySchedule(
               nextAttempt,
               now,
               opts?.random,
@@ -909,13 +940,23 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "issue_not_in_progress"
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
-            | "issue_execution_lock_changed";
+            | "issue_execution_lock_changed"
+            | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
         };
 
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
+        // A person's Stop recorded on this run gave its input back to them: no automatic retry may carry
+        // that input again. Read it after this transaction's issue/run lock, as the Stop writes it under them.
+        const personStopRefusal = async (): Promise<ScheduledRetryTransactionResult | null> => {
+          const [locked] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+          if (!parseObject(locked?.resultJson).personStop) return null;
+          return { outcome: "not_scheduled", errorCode: "person_stopped", issueId, details: { personStopped: true },
+            reason: "A person stopped this run and its messages went back to them, so it is not retried automatically." };
+        };
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
         if (
@@ -929,6 +970,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
           );
+          const stopped = await personStopRefusal();
+          if (stopped) return stopped;
           const [existing] = await tx
             .select()
             .from(heartbeatRuns)
@@ -965,6 +1008,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
             );
           }
+          const stopped = await personStopRefusal();
+          if (stopped) return stopped;
 
           const existingContinuation = await tx
             .select()
@@ -1032,6 +1077,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
             );
           }
+          const stopped = await personStopRefusal();
+          if (stopped) return stopped;
 
           const existingContinuation = await tx
             .select()
@@ -1887,7 +1934,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         {
           now,
           retryReason: WORKSPACE_BUSY_RETRY_REASON,
-          wakeReason: WORKSPACE_BUSY_RETRY_WAKE_REASON,
+          // A person's comment that admission ran on a blocked task in the reply-only scope keeps its
+          // wake reason, so both dependency gates still see the comment when the retry comes due.
+          wakeReason: runContext.dependencyBlockedInteraction === true
+            && allowsIssueInteractionWake(runContext, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
+            ? String(runContext.wakeReason) : WORKSPACE_BUSY_RETRY_WAKE_REASON,
           // Always admit the next attempt: workspace-busy deferral is bounded by
           // holder liveness, not by an attempt counter.
           maxAttempts: (cancelledRun.scheduledRetryAttempt ?? 0) + 1,
@@ -2091,7 +2142,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot,
+          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
           updatedAt: now,
         })
         .where(

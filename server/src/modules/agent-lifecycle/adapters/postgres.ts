@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { agents, agentApiKeys, companies, budgetPolicies, type Db } from "@paperclipai/db";
+import { agents, agentApiKeys, companies, budgetPolicies, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AgentLifecycleOperation } from "@paperclipai/shared";
 import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
@@ -114,7 +114,7 @@ export async function wakeStoppingAgentLifecycleInTransaction(
 
 /** The caller owns the accounting transaction and has locked this agent. */
 async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: LifecycleRow,
-  command: LifecycleCommand, options: ChangeOptions = {}, policyHolds?: string[], restartPause = false) {
+  command: LifecycleCommand, options: ChangeOptions = {}, policyHolds?: string[], restartPause?: boolean) {
   if (options.version !== undefined && options.version !== agent.lifecycleVersion) return null;
   if (command === "resume" && agent.lifecycleHolds.includes("setup")) throw new AgentLifecycleConflict("Finish agent setup before resuming");
   if (command === "complete" && (!options.owner || !agent.lifecycleOperation?.leaseUntil || agent.lifecycleOperation?.leaseOwner !== options.owner ||
@@ -168,12 +168,23 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
       : !holds.length && agent.lifecycleState === "paused" ? "resuming" as const : agent.lifecycleState
     : command === "resume" && (holds.length || agent.lifecycleState === "pausing") ? agent.lifecycleState
     : transition(agent.lifecycleState, command, agent.lifecycleOperation?.resumeState);
-  if (restartPause && next === "paused") next = "pausing";
+  // An ordinary company stop may already have kept queued work. A stronger hold
+  // needs its own versioned stop, even between runHost and its completion write.
+  // Company projection already checked for work; agent commands have not.
+  const cause = agent.lifecycleOperation?.pauseCause;
+  const previousHolds = agent.lifecycleState === "pausing" ? cause?.holds : agent.lifecycleHolds;
+  const supersedesPause = next === agent.lifecycleState && (next === "paused" || next === "pausing")
+    && previousHolds?.length === 1 && previousHolds[0] === "company_paused" && cause?.companyPauseReason == null
+    && holds.some(hold => hold !== "company_paused" && !agent.lifecycleHolds.includes(hold))
+    && (restartPause ?? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "queued"),
+    )).limit(1)).length > 0);
+  if ((restartPause || supersedesPause) && next === "paused") next = "pausing";
   if (command === "complete" && next === "ready" && holds.length) next = "pausing";
   if (command === "complete" && next === "paused" && !holds.length) next = "resuming";
   if (["complete", "reconcile"].includes(command) && next === "paused" && holds.length === 1 && holds[0] === "setup"
     && await effects.setupRequiresPreparation(tx, agent.companyId, agent.defaultEnvironmentId, agent)) next = "preparing";
-  if (next === agent.lifecycleState) {
+  if (next === agent.lifecycleState && !supersedesPause) {
     if (JSON.stringify(holds) !== JSON.stringify(agent.lifecycleHolds) || agent.pauseReason !== (holds[0] ?? null)) {
       const [updated] = await tx.update(agents).set({ lifecycleHolds: holds, pauseReason: holds[0] ?? null }).where(eq(agents.id, agent.id)).returning();
       return updated;

@@ -142,6 +142,12 @@ export const ENVIRONMENT_CONFIG_SCHEMA_KEYS = {
   ssh: Object.keys(sshEnvironmentConfigPersistenceSchema.shape),
   fakeSandbox: Object.keys(fakeSandboxEnvironmentConfigSchema.shape),
   pluginSandbox: Object.keys(pluginSandboxEnvironmentConfigSchema.shape),
+  /**
+   * Provider-owned keys a plugin sandbox config carries through the schema's catchall (the Boat sandbox provider's
+   * pool and source settings). Declared so the session fingerprint classifies them instead of hashing them
+   * as unknown keys; validation is unchanged.
+   */
+  pluginSandboxProvider: ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds", "apiKey", "from"],
   plugin: Object.keys(pluginEnvironmentConfigSchema.shape),
 } as const;
 

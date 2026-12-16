@@ -29,7 +29,7 @@ import { TRANSIENT_WORKSPACE_PREPARATION_CODES } from "./failed-preparation-retr
 import { hasVerifiedWorkspaceRepair, readWorkspaceRecovery, type WorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
-import { classifyNativeWorkspaceFailure, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
+import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
@@ -38,7 +38,7 @@ import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
-import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold } from "./workspace-recovery-fallback.js";
+import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
@@ -51,6 +51,7 @@ const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"
 const sandboxDiskFull = /No space left on device|Disk quota exceeded/i;
 export const SANDBOX_DISK_FULL_RECOVERY_CAUSE = { label: "sandbox_disk_full", code: "ENOSPC", status: null } as const;
 export const GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE = { label: "git_operation_in_progress", code: null, status: null } as const;
+export const UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE = { label: "unsupported_git_setting", code: null, status: null } as const;
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
 type StopEvidenceSource = Omit<Source, "actionId"> & { actionId?: string };
@@ -202,6 +203,18 @@ export async function requestWorkspaceRecovery(input: Source & { db: Db; idempot
   });
 }
 
+async function newerSiblingOwnsSave(db: Db, input: Source) {
+  const [self] = await db.select({ createdAt: issueRecoveryActions.createdAt }).from(issueRecoveryActions)
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
+  if (!self) return false;
+  const [newer] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.id} <> ${input.actionId}`, sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+    sql`(${issueRecoveryActions.createdAt}, ${issueRecoveryActions.id}) > (${self.createdAt.toISOString()}::timestamptz, ${input.actionId}::uuid)`,
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`)).limit(1);
+  return Boolean(newer);
+}
+
 /** Physical repair remains serialized by the existing source ownership lock.
  * Neither preservation nor cleanup creates an agent turn. */
 export async function recoverRetainedWorkspace(input: Source & { db: Db; environmentRuntime: EnvironmentRuntimeService }) {
@@ -230,6 +243,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   }
   if (!initial || initial.state === "complete" ||
       (initial.nextAttemptAt !== null && initial.nextAttemptAt > Date.now())) return;
+  // One physical save per source run: a newer hold of the same run whose own
+  // generation is still to run or running owns the save; this one waits (R53).
+  if (await newerSiblingOwnsSave(db, input)) return;
   const runAttempt = async (ownership: { token: string; assertHeld(): Promise<void> }) => {
     let current = await loadSystemRecovery(db, input);
     if (!current) return;
@@ -499,6 +515,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       });
       current = next;
       try { publishActivity(activity.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+      return true;
     } catch (error) {
       await ownership.assertHeld();
       if (current!.state === "complete") {
@@ -509,8 +526,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const saveRestCause = error instanceof SystemRecoveryFailure ? null : workspaceSaveRestCause(error);
       const diskFull = saveRestCause === "sandbox_disk_full" && !cacheReclaimUnconfirmed;
       const gitOperationInProgress = saveRestCause === "git_operation_in_progress";
+      // The same files refuse the same Git setting on every try: rest at once and name it.
+      const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
       const failure = error instanceof SystemRecoveryFailure ? error
-        : diskFull || gitOperationInProgress ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
+        : diskFull || gitOperationInProgress || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
         : classifyWorkspaceRestoreFailure(error) === "restore_invalid_metadata"
           ? new SystemRecoveryFailure("snapshot_verification_failed", "service_required")
         : classification.code === "workspace_sync_out_unsafe_archive"
@@ -530,6 +549,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ? { ...SANDBOX_DISK_FULL_RECOVERY_CAUSE }
         : gitOperationInProgress
           ? { ...GIT_OPERATION_IN_PROGRESS_RECOVERY_CAUSE }
+        : gitSettingRefusal
+          ? { ...UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE }
           : generic
             ? sandboxProviderFailureLabel(error)
             : undefined;
@@ -537,6 +558,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         immediate: databaseTransient && current!.retriesUsed === 0,
         ...(typeof retryAfterAt === "number" && Number.isFinite(retryAfterAt) ? { retryAfterAt } : {}),
         ...(cause ? { cause } : {}),
+        ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
       });
       const recorded = await updateSystemRecovery(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
@@ -558,6 +580,18 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   // A host copyback keeps its child proof or the board confirmation.
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
     retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
+  if (owned.acquired && owned.value) {
+    // Retry renews only the newest hold. An older export hold may already have
+    // been checked before this save. Settle it against the committed receipt
+    // without another save or another pass through the recovery queue.
+    const siblings = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      ne(issueRecoveryActions.id, input.actionId), inArray(issueRecoveryActions.cause, exportCauses),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`));
+    for (const sibling of siblings) await settleSiblingRecoveredHold(db, { ...input, actionId: sibling.id });
+  }
   if (!owned.acquired && owned.reason === "owner_unverified") {
     await holdForUnverifiedCopybackOwner(db, input);
     await recheckStoppedWorkspaceRecovery(db, input, false);

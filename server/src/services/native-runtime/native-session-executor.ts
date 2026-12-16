@@ -1,3 +1,4 @@
+import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -13,7 +14,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
-import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -26,6 +27,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
+import { isProcessRunAdmissionClosed } from "../heartbeat/run-admission.js";
 import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
@@ -50,7 +52,7 @@ import { nativeProviderStartedTurns, nativeProviderTurnWaitOptions } from "./nat
 import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage, usesNativeUsageDelivery, isNativeUsageAccountingEvent, isNativeUsageDeliveryEvent } from "./native-usage-accounting.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
-import { measureRunnerOperation, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
+import { measureRunnerOperationForRun, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
@@ -90,6 +92,8 @@ import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from 
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
+import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+  nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
   inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, sandboxSessionRunnerExited, type SandboxSessionRunnerInspection,
@@ -145,7 +149,8 @@ import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, protectedCheckpointExemptions } from "../agent-identity-redaction.js";
+import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
@@ -168,6 +173,7 @@ import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifa
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
+import { finishWorkspaceSaveCheck } from "./native-workspace-save-check.js";
 import { hasAcknowledgedNativeIssueCancelStopIntent, hasAcknowledgedNativeLifecycleStopIntent, hasAcknowledgedNativeReassignmentStopIntent, hasAcknowledgedNativeStopIntent, hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
@@ -285,6 +291,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
+import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 import {
   and,
   desc,
@@ -315,6 +322,8 @@ import {
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
+import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
+import { savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -324,6 +333,7 @@ import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownersh
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
+import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -342,7 +352,7 @@ import {
 } from "./native-runner-file-handoff.js";
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
-  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider,
+  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged,
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget,
 } from "./native-session-resume.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -357,7 +367,7 @@ import {
   remoteRecoveryProbeReason, runnerStateRequestsFreshBootstrap,
 } from "./remote-runner-recovery-diagnostics.js";
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
-import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner, withoutOwedRunnerClose } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
@@ -367,6 +377,7 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
+import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeAuthoritativeIssueStatus,
@@ -374,7 +385,7 @@ import {
 } from "./status-arbiter.js";
 import { conflict, HttpError } from "../../errors.js";
 import { planReviewConfirmationInput } from "./native-plan-review-card.js";
-import { redactSensitiveText } from "../../redaction.js";
+import { redactNativeResultText, redactSensitiveText } from "../../redaction.js";
 import { classifyRemoteConnectionError } from "../remote-connection-failure.js";
 import { resolvePaperclipRunnerBinary, resolvePaperclipRunnerBinaryAsync, resolveRemotePaperclipRunnerBinary, verifiedBundledRemoteRunnerBinary } from "./native-codex-runner.js";
 import { resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
@@ -389,7 +400,7 @@ import {
   type NativeRunSpanScope,
   type NativeRunTrace,
 } from "./native-run-trace.js";
-import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -551,6 +562,10 @@ type NativeSessionStartup = {
   leaseOwner?: string;
   executionLeaseRenewal?: NativeExecutionLeaseRenewal;
   providerPackSourceAbort: AbortController;
+  /** Fork: ends this startup's bootstrap-time assigned-tool discovery wait when startup ends, so no listing outlives it.
+   * Nothing else aborts it: Stop and lease loss keep the pre-existing slow-startup path (Stop waits for startup, then
+   * stays pending and is delivered again after startup ends or publishes). */
+  bootstrapDiscoveryAbort: AbortController;
   /** A fresh claim whose preparation failed before any provider turn. */
   unstartedClaim?: { leaseOwner: string; attempt: number };
   /** A provider session handle was published; a turn may have followed it. */
@@ -585,6 +600,13 @@ async function waitForNativeSessionStartup(
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function assertNoStopBeforeProviderSession(runId: string) {
+  const startup = nativeSessionStartups.get(runId);
+  if (startup?.stopRequested && startup.sessionPublished !== true && startup.providerWorkMayPrecede !== true) {
+    throw new NativeCancellationPendingRecoveryError();
   }
 }
 
@@ -730,6 +752,10 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "node-compile-cache",
   // npm's cache only: .npm/_logs holds npm's own command logs, which stay in the save.
   ".npm/_cacache",
+  // smarty-dev#25570: paperclip-pi-driver links box folders (Hindsight Pages at /home/user/hindsight-pages) into
+  // the session HOME at every launch. Box state, not conversation: an absolute link is refused by the checkpoint
+  // archive check (assertSafeRemoteCheckpointArchive) and by Boat's sync-out (a second, confined archive pass).
+  "hindsight-pages",
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";
@@ -3470,6 +3496,69 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     input.identity,
   );
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
+}
+
+/** True when the journal's last turn.start (any status) completed and nothing after it asked the Runner to close: no
+ * runner.drain, runner.suspend or runner.shutdown, in any state. The Runner may still have suspended itself on its
+ * own idle timer, so this alone never opens the gate: the box must also read `ready` (boxRunnerReadsReady). */
+function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boolean {
+  if (!Array.isArray(control.commands)) return false;
+  const commands = control.commands.map(record);
+  const lastTurn = commands.findLast(command => command.type === "turn.start");
+  const lastTurnSeq = Number(lastTurn?.controllerSeq);
+  if (!lastTurn || lastTurn.status !== "completed" || !Number.isSafeInteger(lastTurnSeq) || lastTurnSeq < 0) return false;
+  return !commands.some(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(String(command.type))
+    && !(Number(command.controllerSeq) < lastTurnSeq));
+}
+
+/** The box Runner's own state, read on the resumed sandbox: `ready` for exactly this Runner identity (the state the
+ * resumed branch refuses as resumed_not_suspended). Any failed or other read is false. */
+async function boxRunnerReadsReady(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>,
+  identity: RunnerdDurableIdentity): Promise<boolean> {
+  if (!target.runner || typeof target.remoteCwd !== "string" || !target.remoteCwd) return false;
+  try {
+    const state = await readRemoteRunnerState({ runner: target.runner,
+      stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, identity.normalizedSessionId) });
+    return state.lifecycle === "ready" && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => state[field] === identity[field]);
+  } catch {
+    return false;
+  }
+}
+
+/** An idle warm capture is also published as the custody backup, marked `suspended` while the Runner on the box
+ * stays live and `ready` (stageWarmCustodyBackup). On a resumed sandbox that copy does not speak for the Runner when
+ * this root holds no Runner state of its own (warm restore read the box, and it was not suspended) and the journal
+ * either still owes the Runner its close (withoutOwedRunnerClose), or never asked it to close and the box Runner
+ * itself reads `ready` for this identity: a controller restart only detaches a released warm owner
+ * (detachReleasedWarmNativeSession), so its box Runner stays `ready`, live or, once the box was stopped, gone. A Runner
+ * that suspended itself on its idle timer reads `suspended` and keeps the ordinary suspended resume. Warm recovery
+ * then decides by its proofs: adoption of the live Runner or the exited-idle relaunch (suspend and save first), each
+ * on the same conversation; before, the copy won and the resumed branch refused the `ready` box
+ * (resumed_not_suspended).
+ * Only a command-reached sandbox Runner (runner, no plugin task) has a custody copy. Never throws: false keeps the gate. */
+async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableIdentity,
+  target: AdapterExecutionTarget, portableSourceTaskId: string | undefined,
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>): Promise<boolean> {
+  if (portableSourceTaskId || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
+    || target.sandboxLeaseAcquisition?.outcome !== "resumed" || runnerdAuthorityLifecycle(root, identity) !== "absent") return false;
+  let owed: boolean;
+  try {
+    const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+    // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
+    owed = withoutOwedRunnerClose(control) !== control;
+    if (!owed && !runnerNeverClosedAfterLastTurn(control)) return false;
+  } catch {
+    return false;
+  }
+  // Never asked to close is not proof it did not suspend itself (its idle timer): only the box's own `ready` is.
+  if (!owed && !await boxRunnerReadsReady(target, identity)) return false;
+  try {
+    await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
+      + (owed ? "warm Runner never received its close" : "warm Runner was never asked to close")
+      + ". Verifying that Runner before the conversation resumes.\n");
+  } catch { /* The line is diagnostic; the gate's answer does not depend on it. */ }
+  return true;
 }
 
 type PriorRunnerdStateVerification =
@@ -6603,7 +6692,9 @@ const GONE_REMOTE_RUNNER_DELIVERY_COMMANDS = new Set(["run.attach", "semantic_to
   "session.goal.get"]);
 
 function readSettledRunnerdProjection(root: string, identity: Record<string, string>,
-  options: { localRunner?: boolean; controlBytes?: string; remoteRunnerGone?: boolean; parkedGovernedWait?: boolean; confirmedGonePluginTask?: boolean } = {}): SettledRunnerdProjection {
+  options: { localRunner?: boolean; controlBytes?: string; remoteRunnerGone?: boolean; parkedGovernedWait?: boolean; confirmedGonePluginTask?: boolean;
+    /** A Pi conversation's Runner ends a turn with turn.completed and no run.terminal, as remote warm recovery accepts. */
+    completedPiConversation?: boolean } = {}): SettledRunnerdProjection {
   const refuse = (refused: string): SettledRunnerdProjection => ({ refused });
   try {
     if (!isSafeNativeStateDirectory(root)) return refuse("root_unsafe");
@@ -6647,7 +6738,7 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
     if (Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) {
       return refuse("journal_identity_mismatch");
     }
-    if (!isSettledRemoteWarmControlState(settledControl, identity)) {
+    if (!isSettledRemoteWarmControlState(settledControl, identity, options.completedPiConversation === true)) {
       // Closed vocabulary only: known command types and statuses, never payloads.
       const unsettled = unsettledControllerCommands(settledCommands)
         .map(command => `${retirementReasonName("commandType", command.type)}.${retirementReasonName("commandStatus", command.status)}`);
@@ -6784,7 +6875,9 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   const parkedGovernedWait = remoteRunnerGone && await priorRunParkedOnGovernedWait(input.db, {
     companyId: binding.companyId, issueId: binding.issueId, runId: identity.runId });
-  const projectionOptions = { localRunner, controlBytes: input.projectedControlBytes, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask };
+  const completedPiConversation = input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true;
+  const projectionOptions = { localRunner, controlBytes: input.projectedControlBytes, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask,
+    completedPiConversation };
   const projection = readSettledRunnerdProjection(input.root, identity, projectionOptions);
   if (projection.refused !== undefined) return refuse(projection.refused);
   const controlBytes = projection.bytes;
@@ -6852,7 +6945,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     for (const name of readdirSync(quarantine)) {
       if (!name.startsWith(`${basename(input.root)}.`)) continue;
       if (quarantinedBootstrapOfOwnerHeldNoProviderWork(resolve(quarantine, name), identity, localRunner)) continue;
-      const copy = readSettledRunnerdProjection(resolve(quarantine, name), identity, { localRunner, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask });
+      const copy = readSettledRunnerdProjection(resolve(quarantine, name), identity, { localRunner, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask, completedPiConversation });
       if (copy.refused !== undefined) return refuse(`quarantine_${copy.refused}`);
     }
   }
@@ -7024,6 +7117,31 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
       return !nativeSessionScopeDigestIsBusy(scopeDigest) && !nativeSessionStartups.has(source.run.id);
     } finally { rmSync(controllerRoot, { recursive: true, force: true }); }
   } catch { return false; }
+}
+
+/**
+ * #24941: the custody copy of one settled warm capture. The idle Runner stays live and `ready`; only this copy is
+ * marked `suspended`, as the warm promotion below marks its copy, so the ordinary restore, custody, retention and
+ * migration readers accept it. Only the settled idle state qualifies, and the manifest is rebuilt over the copied bytes.
+ */
+export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestInput & {
+  captureRoot: string; providerArtifacts?: NativeHarnessBackupManifest["providerArtifacts"];
+}): Promise<NativeHarnessBackupManifest> {
+  const { captureRoot, providerArtifacts, ...manifestInput } = input;
+  const runner = record(JSON.parse(readBoundedNativeFile(resolve(captureRoot, "runner", "runner-state.json"),
+    NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+  const provider = record(JSON.parse(readBoundedNativeFile(resolve(captureRoot, "runner", runnerProviderStateFilename(input.execution)),
+    REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8")));
+  if (!idleReadyHarnessStateIsSettled(runner, provider)) throw new Error("runner_warm_custody_state_unsettled");
+  rmSync(input.backupRoot, { recursive: true, force: true });
+  await cp(captureRoot, input.backupRoot, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+  rmSync(resolve(input.backupRoot, "manifest.json"), { force: true });
+  writeFileSync(resolve(input.backupRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
+  const manifest = await buildNativeHarnessBackupManifestStreamed(manifestInput);
+  if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
+  writeFileSync(resolve(input.backupRoot, "manifest.json.tmp"), JSON.stringify(manifest), { encoding: "utf8", mode: 0o600 });
+  renameSync(resolve(input.backupRoot, "manifest.json.tmp"), resolve(input.backupRoot, "manifest.json"));
+  return manifest;
 }
 
 async function promoteWarmNativeCheckpoint(input: {
@@ -8396,6 +8514,14 @@ function matchesNativeSessionContinuation(
     ? { ...previous, provider: current.provider } as NativeExecutionInput
     : previous;
   if (saved !== previous && nativeSessionConfigDigest(saved, targetKind) === currentDigest) return true;
+  // smarty-dev#25608: a new version of the same selected skills continues a Pi
+  // session. The process is still not reused (its digest differs), so a new Pi
+  // launch resumes the checkpoint and reads the new skill lease.
+  if ("runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
+    current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
+    previous.binding.issueId === current.binding.issueId &&
+    piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
+    nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, targetKind) === currentDigest) return true;
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext }, targetKind) === currentDigest;
@@ -8406,7 +8532,15 @@ function matchesRemoteWarmExecution(
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
 ): boolean {
-  return matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume);
+  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume)) return true;
+  // A Pi session whose environment only changed its Runner lifecycle (warm or per turn,
+  // idle window) keeps its session: recover it from the settled warm Runner, then
+  // retire that Runner. canReuseProcess still compares the exact digest, so the
+  // recovery closes the old process and resumes the session cold under the new policy.
+  return previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
+    canonicalJson(previous.session.lifecyclePolicy) !== canonicalJson(current.session.lifecyclePolicy) &&
+    matchesNativeSessionContinuation({ ...previous, session: { ...previous.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput,
+      current, "remote", toolRefreshOnResume);
 }
 
 /** The retained pack's hash must name a real selection of this exact predecessor.
@@ -8721,8 +8855,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
       throw error;
     }
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
-    // A stopped follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
-    stoppedFollowerOwner = retained.admittedBy === "stopped_follower";
+    // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
+    stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower";
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
   }
@@ -8825,9 +8959,17 @@ async function restoreWarmRunnerdController(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
 }): Promise<void> {
-  if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
+  const allowBootstrapWarmRestore =
+    input.restartRecovery?.kind === "bootstrap_incomplete"
+    && input.restartRecovery.predecessorWarmFollowUp === true;
+  if ((input.restartRecovery && !allowBootstrapWarmRestore) ||
+      input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
+  if (allowBootstrapWarmRestore) {
+    const prior = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
+    if (prior?.runId === input.execution.binding.runId) return;
+  }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
@@ -9471,6 +9613,37 @@ function harnessBackupRoot(root: string): string {
   return resolve(root, "failover-backups");
 }
 
+/** Fork: cancellation for a bootstrap waiting for a tool-discovery slot. A bootstrap inside its run's startup
+ * observes only the startup's discovery abort, which startup end fires. Stop, lease loss and the execution context
+ * never reach the wait, so they keep the pre-wait semantics: Stop waits for startup, then stays pending and is
+ * delivered again after startup ends or publishes. A replacement backend built after startup passes its own signal (its replacement
+ * deadline), which Stop cannot reach. A completed startup's signal is not reused. Exported for the fork's tests. */
+export function nativeBootstrapDiscoverySignal(runId: string, ownSignal?: AbortSignal,
+  /** The signal read when construction began (null: none); read now when omitted. */
+  startupSignal: AbortSignal | null | undefined = nativeStartupDiscoverySignal(runId)) {
+  const signals = [startupSignal, ownSignal]
+    .filter((signal): signal is AbortSignal => signal != null && !nativeStartupCompleted(signal));
+  return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+}
+
+function nativeStartupCompleted(signal: AbortSignal) {
+  return signal.aborted && signal.reason instanceof Error && signal.reason.message === "native_execution_startup_completed";
+}
+
+/** Fork: the discovery signal of the startup that owns a backend construction, read when the construction begins,
+ * before its asynchronous preparation. A construction that begins inside a live startup keeps that signal even if
+ * the startup ends first, so its listing cannot join the queue after the startup's only cancellation has fired. A
+ * construction that begins after its startup completed, or without one, gets none, as before. */
+export function nativeStartupDiscoverySignal(runId: string): AbortSignal | undefined {
+  const signal = nativeSessionStartups.get(runId)?.bootstrapDiscoveryAbort.signal;
+  return signal && !nativeStartupCompleted(signal) ? signal : undefined;
+}
+
+/** Fork: whether a backend construction holds this session scope's initialization reservation. For the fork's tests. */
+export function nativeSessionScopeInitializing(execution: NativeExecutionInput): boolean {
+  return initializingSessionToolAuthorities.has(nativeSessionScopeKey(execution));
+}
+
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
@@ -10094,6 +10267,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_provider_model_rejected" ||
     sourceFailureCode === "native_provider_approval_required" ||
     sourceFailureCode === "native_event_replay_conflict" ||
+    // Ours (T11c): the saved checkpoint is stale or missing; the person decides.
+    sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED ||
     sourceFailureCode === "command_journal_full" ||
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
@@ -10256,7 +10431,7 @@ export function nativeProviderRefusalEvidence(input: { providerFailure?: unknown
     + `${failure.providerCode ? ` code=${failure.providerCode}` : ""}${stage ? ` failedStage=${stage}` : ""} message=${message}]` };
 }
 
-/** The typed refusal a failed resume left on its error (evidence only; see native-session-runtime.ts). */
+/** The typed refusal a failed resume left on its error (evidence; see native-session-runtime.ts). Only a model refusal changes the classification. */
 export function nativeRecoveryProviderFailure(error: unknown, depth = 0): ReturnType<typeof readProviderFailure> {
   if (!error || typeof error !== "object" || depth > 5) return null;
   const value = error as { recoveryProviderFailure?: unknown; cause?: unknown };
@@ -10274,8 +10449,8 @@ export function nativeStartupFailureSignature(failure: unknown): string | null {
  * On a remote target, a definite startup rejection retries on the same run
  * only when the Runner proved its failed runner exited (so no second runner
  * can own the sandbox) and the previous attempt did not fail with the same
- * startup error. Otherwise it ends at once with Retry. A deterministic
- * rejection never reaches here: it is already NATIVE_PROVIDER_STARTUP_REJECTED.
+ * startup error. Otherwise it ends at once with Retry. A model refusal that
+ * requires action stops before that check: restarting cannot change the model.
  *
  * A rate limit or an allowance with a reported reset can end as a usage-limit
  * hold, which retries the task at the reset like a limit reported on a turn.
@@ -10286,10 +10461,13 @@ export function nativeRemoteStartupRejectionCode<Code extends string>(
   error: unknown,
   remoteTarget: boolean,
   previousStartupSignature?: string | null,
-): Code | typeof NATIVE_PROVIDER_STARTUP_REJECTED | "native_provider_usage_limit" {
+): Code | typeof NATIVE_PROVIDER_STARTUP_REJECTED | "native_provider_usage_limit" | "native_provider_model_rejected" {
   if (!remoteTarget || sourceFailureCode !== "provider_session_open_rejected") return sourceFailureCode;
   const failure = providerFailureFromError(error);
   if (failure?.phase !== "startup") return sourceFailureCode;
+  if (failure.category === "model_unavailable" && failure.retryability === "requires_action") {
+    return "native_provider_model_rejected";
+  }
   if (nativeRunnerExitConfirmed(error) && !nativeRepeatedStartupFailure(error, previousStartupSignature)) return sourceFailureCode;
   return failure.category === "rate_limit" || failure.category === "quota_exhausted"
     ? "native_provider_usage_limit" : NATIVE_PROVIDER_STARTUP_REJECTED;
@@ -10398,7 +10576,17 @@ function classifyNativeSessionFailure(
   | typeof RUNNER_REVISION_MISMATCH_CODE
   | WorkspaceStorageRetryCode
   | typeof WORKSPACE_PROVIDER_FAILED_CODE
+  | typeof NATIVE_CHECKPOINT_RESUME_REFUSED
   | "native_session_interrupted" {
+  // Ours (T11c): a refused exact resume of a stale or missing checkpoint is classified whatever
+  // wraps it, before any generic, admission or run.attach classification. A stale failover backup
+  // keeps the integrity conflict it always was (board reconciliation, no one-click Retry); the Pi
+  // driver's refusal has its own terminal code. A typed side-effect, integrity or provider
+  // terminal failure keeps its own meaning.
+  const checkpointRefusal = findNativeCheckpointResumeRefusal(error);
+  if (checkpointRefusal && !(error instanceof NativeProviderSideEffectPendingError)
+      && !(error instanceof NativeSessionProtocolIntegrityError) && !(error instanceof NativeProviderTerminalFailure))
+    return checkpointRefusal.reason === "stale_backup" ? "native_event_replay_conflict" : NATIVE_CHECKPOINT_RESUME_REFUSED;
   // Keep the controller's count-limit classification through the existing
   // notification-stream failure wrapper, without changing payload-size failures.
   if (error instanceof Error && /^(?:Notification transport failed closed: )?Durable PRP command journal bound exceeded: command_journal_full\.$/.test(error.message))
@@ -10572,6 +10760,12 @@ function classifyNativeSessionFailure(
     return "local_runtime_api_listener_unavailable";
   }
   if (runnerIngressConnectionFailure(error)) return "runner_ingress_startup_failed";
+  // A warm resume the provider refused for its model keeps the typed refusal as
+  // evidence (native-session-runtime.ts). Retrying would resume the same session
+  // with the same model and fail the same way, so it needs a model choice.
+  const recoveryRefusal = nativeRecoveryProviderFailure(error);
+  if (recoveryRefusal?.phase === "startup" && recoveryRefusal.category === "model_unavailable"
+    && recoveryRefusal.retryability === "requires_action") return "native_provider_model_rejected";
   return "native_session_interrupted";
 }
 
@@ -11240,6 +11434,8 @@ export function cancelNativeSession(
     localExecutorExitedBeforeDispatch?: boolean;
     /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
     retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+    /** How long to wait for another controller's acknowledgement (default 20 s; 0 reads it once). */
+    ackWaitMs?: number;
   },
 ): Promise<{
   dispatched: boolean;
@@ -11262,6 +11458,8 @@ export async function cancelNativeSession(
     localExecutorExitedBeforeDispatch?: boolean;
     /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
     retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+    /** How long to wait for another controller's acknowledgement (default 20 s; 0 reads it once). */
+    ackWaitMs?: number;
   },
 ): Promise<
   | boolean
@@ -11288,7 +11486,8 @@ async function performNativeCancellation(
   runId: string,
   reason: string,
   options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt },
+    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+    ackWaitMs?: number },
 ) {
   const runStop = (options?.scope ?? "run") === "run";
   const retiredRunnerExit = runStop ? options?.retiredRunnerExit : undefined;
@@ -11593,7 +11792,7 @@ async function performNativeCancellation(
       && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,
-      });
+      }, options.ackWaitMs);
       return { ...acknowledged, decision };
     }
     if (intent.acknowledged && (!runStop || intent.dispatched ||
@@ -11959,6 +12158,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   bindAttachmentSession?: (session: NativeSession | null) => void;
   prepareAttachmentPrompt?: () => Promise<string>;
+  /** Called once the first turn's dispatch admission has settled: true when it reserved a fresh first turn. Pages publish
+   * only then (an adopted turn never gets here), and report after it. */
+  afterFirstTurnAdmitted?: (reserved: boolean) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -12054,6 +12256,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   let settle!: () => void;
   const startup: NativeSessionStartup = {
     providerPackSourceAbort: new AbortController(),
+    bootstrapDiscoveryAbort: new AbortController(),
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
     providerWorkMayPrecede: Boolean(input.restartRecovery),
     settled: new Promise<void>(resolve => { settle = resolve; }),
@@ -12178,7 +12381,22 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      const prepareAttachmentPrompt = async () => {
+      // Hindsight Pages start beside the bootstrap on every start, recoveries included: the first input waits only for the owner
+      // guard (a wipe when the box held another entitlement). Publication runs in the background only once the Runner's fresh
+      // first turn is admitted (an adopted turn never is, so it publishes nothing); the receipt goes out after that admission.
+      let firstTurnAdmitted!: () => void, freshTurn!: (reserved: boolean) => void;
+      const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
+      const newTurn = new Promise<boolean>(resolve => { freshTurn = resolve; });
+      const afterFirstTurnAdmitted = (reserved: boolean) => { freshTurn(reserved); firstTurnAdmitted(); };
+      const pagesLine = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+        db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
+        target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
+        binding: input.execution.binding, onEvent: input.onEvent, log: logger,
+        assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+        afterFirstInput, newTurn,
+      })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+      const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
@@ -12198,6 +12416,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       cleanupStagedAttachments = async () => {
         closed = true;
+        afterFirstTurnAdmitted(false); // a run whose fresh first turn was never admitted publishes nothing, and still reports
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
           ...wakeStages.map(wake => wake.then(stage => stage.cleanup(), () => undefined)),
@@ -12207,7 +12426,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           throw new Error("paperclip_runner_attachment_staging_cleanup_failed");
         }
       };
-      preparedInput = { ...input, chatAttachmentReadScope };
+      preparedInput = { ...input, chatAttachmentReadScope, afterFirstTurnAdmitted };
       if (downloadRemoteAttachment) {
         return {
           ...preparedInput,
@@ -12260,6 +12479,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   } finally {
     try {
       startup.providerPackSourceAbort.abort(new Error("native_execution_startup_completed"));
+      startup.bootstrapDiscoveryAbort.abort(new Error("native_execution_startup_completed"));
       for (const lease of diagnosticLeases) lease.retire();
       let startupUnsettled = false;
       if (startup.executionContext) {
@@ -12369,7 +12589,33 @@ async function executePaperclipNativeSessionWithinScope(
 
 /** The retired incarnation's exit is not proven: cleanup only. Restart
  * recovery claims the run again once this claim's lease has lapsed. */
-class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {}
+export class NativeRetiredRunnerStopPendingError extends NativeControllerRecoveryWaitingError {
+  override name = "NativeRetiredRunnerStopPendingError";
+}
+
+/**
+ * A retirement recorded before its attempt read any Runner identity names no
+ * incarnation: the Runner of that attempt died at start (for example on an
+ * ingress bind conflict) before the controller saw its identity. The sandbox's
+ * own identity marker still names the last Runner launched for this session.
+ * When it names this exact Runner instance, that is the incarnation to stop or
+ * read as gone; anything else (no marker, another instance, an unreadable
+ * marker) proves nothing and the retirement keeps waiting (bounded by restart
+ * recovery).
+ */
+async function retiredRunnerIncarnationFromMarker(runner: CommandManagedRuntimeRunner,
+  remoteCwd: string, execution: NativeExecutionInput, retired: NativeRetiredRunner): Promise<NativeRetiredRunner["incarnation"]> {
+  const markerPath = posix.join(remoteRunnerStateDirectory(remoteCwd, nativeSessionKey(execution)), "runner-process.identity");
+  const marker = await runner.execute({
+    command: "sh", args: ["-c", REMOTE_RECOVERY_MARKER_READ_SCRIPT, "paperclip-runner-retired-identity", markerPath],
+    bypassSession: true, timeoutMs: 20_000,
+  }).catch(() => null);
+  if (!marker || marker.exitCode !== 0 || marker.timedOut) return null;
+  const nonce = marker.stdout.split("\n")[0] ?? "";
+  if (!/^[a-zA-Z0-9_-]+$/.test(nonce)) return null;
+  const identity = parseRemoteRunnerProcessIdentity(marker.stdout, { nonce, runnerInstanceId: retired.runnerInstanceId });
+  return identity ? { nonce, pid: identity.pid, processStartFingerprint: identity.processStartFingerprint ?? null, markerPath } : null;
+}
 
 /**
  * Stops the retired incarnation a restart claim names and records its exit on
@@ -12385,8 +12631,15 @@ async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executeP
   }
   const target = input.runnerExecutionTarget;
   const sandbox = target?.kind === "remote" && target.transport === "sandbox" ? target : null;
-  const evidence = await stopRetiredRemoteRunner({ runner: sandbox && !sandbox.runnerTask ? sandbox.runner : undefined, retired,
-    sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition });
+  const runner = sandbox && !sandbox.runnerTask ? sandbox.runner : undefined;
+  const stopInput = { runner, sandboxRestartKey: sandboxProcessRestartKey(target), sandboxLeaseAcquisition: sandbox?.sandboxLeaseAcquisition };
+  // The sandbox restart and replacement proofs come first; only a retirement with
+  // no incarnation that they cannot settle reads the sandbox's identity marker.
+  let evidence = await stopRetiredRemoteRunner({ ...stopInput, retired });
+  if (!evidence && !retired.incarnation && runner && sandbox) {
+    const incarnation = await retiredRunnerIncarnationFromMarker(runner, sandbox.remoteCwd, input.execution, retired);
+    if (incarnation) evidence = await stopRetiredRemoteRunner({ ...stopInput, retired: { ...retired, incarnation } });
+  }
   if (!evidence) {
     await input.onLog?.("stderr", "[paperclip-runner] retired runner stop is not proven; recovery waits\n").catch(() => undefined);
     throw new NativeRetiredRunnerStopPendingError(new Date(Date.now() + REMOTE_CONTROLLER_LEASE_MS));
@@ -12499,7 +12752,12 @@ async function executePaperclipNativeSessionAttempt(
     throw remoteRecoveryLeaseMismatch("runner_verification", "plugin_task");
   }
   const replayPortablePreparation = portablePreparationLeaseId !== undefined;
-  const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation;
+  const recoverPreAttachWarmFollowUp =
+    input.restartRecovery?.kind === "bootstrap_incomplete"
+    && input.restartRecovery.predecessorWarmFollowUp === true
+    && input.runnerExecutionTarget?.kind === "remote"
+    && input.execution.session.lifecyclePolicy.mode === "warm";
+  const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation || recoverPreAttachWarmFollowUp;
   // A provider reboot preserves the conversation but invalidates the cached
   // process on this same allocation. Different-task released owners go through
   // the scoped released-owner branch below, including its stop-proof check.
@@ -12526,6 +12784,80 @@ async function executePaperclipNativeSessionAttempt(
     try { await detachReleasedWarmNativeSession(restartedOwner); }
     finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
   }
+  // A sandbox stopped outside this server keeps its allocation (and, for a while, its processes), but
+  // the idle owner's transport lost its Runner and closed itself: the close it queued reached no
+  // Runner, and the durable journal still owes it. The cached session no longer speaks for the Runner.
+  // Detach it locally, as a restart would, so the warm recovery below proves the Runner (alive and
+  // adopted, or gone) and completes the owed close before the conversation resumes. Never suspend here.
+  const owingOwner = warmNativeSessions.get(restartedOwnerScope);
+  const owingOwnerDiagnostics = owingOwner ? nativeSessionDiagnostics(owingOwner.session) : undefined;
+  if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && input.execution.session.lifecyclePolicy.mode === "warm" && owingOwner
+    && owingOwner.runId !== input.execution.binding.runId
+    && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed" && owingOwnerDiagnostics?.transportClosedItself() !== true) {
+    // The ordinary warm return: the owner's transport is still its own. Recorded so a missed stop is visible.
+    logger.info({ runId: input.execution.binding.runId, ownerRunId: owingOwner.runId, released: owingOwner.released === true,
+      diagnosticsBound: owingOwnerDiagnostics !== undefined }, "warm owner kept on a resumed sandbox");
+  }
+  if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && input.execution.session.lifecyclePolicy.mode === "warm" && owingOwner
+    && owingOwner.runId !== input.execution.binding.runId
+    && owingOwnerDiagnostics?.transportClosedItself() === true) {
+    // A resumed acquisition can omit the provider lease id; the environment then names the sandbox.
+    const targetProviderLeaseId = restartedTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined;
+    const ownInstructionPreparation = owingOwner.instructionPreparationRunId === input.execution.binding.runId
+      && input.instructionWorkingCopy?.runId === input.execution.binding.runId;
+    // A released owner (its Runner kept between turns) is detached the same way: its controller side is stale.
+    const skipped = owingOwner.busy && !ownInstructionPreparation ? "busy"
+      : owingOwner.preparingRunId && owingOwner.preparingRunId !== input.execution.binding.runId ? "preparing_other_run"
+      : owingOwner.instructionPreparationRunId && !ownInstructionPreparation ? "instruction_preparation_other_run"
+      : owingOwner.closeOnReleaseReason ? "close_pending"
+      : owingOwner.companyId !== input.execution.binding.companyId ? "company"
+      : owingOwner.environmentId !== restartedTarget.environmentId ? "environment"
+      : owingOwner.providerLeaseId && targetProviderLeaseId && owingOwner.providerLeaseId !== targetProviderLeaseId ? "sandbox"
+      : null;
+    if (skipped) {
+      logger.warn({ runId: input.execution.binding.runId, ownerRunId: owingOwner.runId, released: owingOwner.released === true, skipped },
+        "warm owner whose transport closed itself was kept");
+    } else {
+      if (owingOwner.idleTimer !== null) clearTimeout(owingOwner.idleTimer);
+      await closingWarmNativeSessions.get(restartedOwnerScope);
+      await input.onLog?.("stdout", "[paperclip-runner] This conversation's sandbox stopped while its warm Runner was idle, "
+        + "before the Runner received its close. Verifying that Runner before the conversation resumes.\n");
+      try { await detachReleasedWarmNativeSession(owingOwner); }
+      finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
+    }
+  }
+  // An idle warm Pi owner of this conversation, met by a turn whose environment now runs
+  // per turn: close it now, as its idle timer would, while its sandbox is still this
+  // run's, so its Runner suspends and saves the last turn before this turn resumes the
+  // conversation cold. Left alone, it holds the only copy of that turn until its idle
+  // timer fires after this run, and this run starts a new provider session.
+  const supersededWarmOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (canRecoverWarmOwner && input.execution.session.lifecyclePolicy.mode !== "warm"
+    && input.execution.provider.kind === "pi_rpc"
+    && supersededWarmOwner && !supersededWarmOwner.released && !supersededWarmOwner.busy
+    && !supersededWarmOwner.preparingRunId && !supersededWarmOwner.instructionPreparationRunId
+    && !supersededWarmOwner.closeOnReleaseReason
+    && supersededWarmOwner.runId !== input.execution.binding.runId
+    && supersededWarmOwner.companyId === input.execution.binding.companyId) {
+    if (supersededWarmOwner.idleTimer !== null) clearTimeout(supersededWarmOwner.idleTimer);
+    supersededWarmOwner.idleTimer = null;
+    await closingWarmNativeSessions.get(restartedOwnerScope);
+    await input.onLog?.("stdout", "[paperclip-runner] This conversation's environment now runs one Runner per turn. "
+      + "Closing its idle warm Runner, which saves the last turn, before the conversation resumes.\n");
+    supersededWarmOwner.busy = true;
+    supersededWarmOwner.closeOnReleaseReason = "warm native session configuration changed";
+    try {
+      const outcome = await retireWarmPredecessor(supersededWarmOwner, supersededWarmOwner.closeOnReleaseReason,
+        { otherSandboxTarget: input.runnerExecutionTarget });
+      forgetWarmNativeSession(restartedOwnerScope, supersededWarmOwner);
+      if (outcome === "retired" && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
+        await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input,
+          { runId: supersededWarmOwner.runId, issueId: supersededWarmOwner.issueId }));
+      }
+    } finally { supersededWarmOwner.busy = false; }
+  }
   let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
     && input.execution.session.lifecyclePolicy.mode === "warm") {
@@ -12542,8 +12874,11 @@ async function executePaperclipNativeSessionAttempt(
     replayPortablePreparation
       ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
       : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
-  const identityRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY);
-  const outputRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY, input.outputSecrets);
+  // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
+  const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
+    createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY));
+  const outputRedactor = attachRunOutputRedactor(input.execution.binding.runId,
+    createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY, input.outputSecrets));
   const redactIdentityText = (text: string) => redactSensitiveText(
     identityRedactor.chunk("diagnostic", text) + identityRedactor.finish("diagnostic"),
   );
@@ -12755,7 +13090,8 @@ async function executePaperclipNativeSessionAttempt(
       });
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId &&
         !resumedOtherSandbox &&
-        await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended") {
+        (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended"
+          || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, input.onLog))) {
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
@@ -14172,6 +14508,8 @@ async function executePaperclipNativeSessionAttempt(
     const resolveWake = () => timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(input.db, input.execution.binding));
     const expectedCurrentWakeComments = await (executionContext ? executionContext.wait(resolveWake) : resolveWake());
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
+    let exitedIdlePredecessorRelaunched = false;
+    let retainedPiTurn: SavedPiTurn | undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
@@ -14206,8 +14544,16 @@ async function executePaperclipNativeSessionAttempt(
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
         ...recovery,
+        launchOwner: { bootId: controller.bootId, leaseOwner, generation: controllerGeneration },
         revalidate: async () => {
           if (remoteWarmRecoveryPending) await recovery.revalidate(leaseOwner);
+        },
+        // #24487 part (1): a gone but idle, settled predecessor is relaunched only to be suspended and saved, so
+        // never reuse that process: take the close-first branch below, then resume the saved conversation.
+        onExitedIdlePredecessor: saved => {
+          retainedPiTurn = saved;
+          recovery.reuseProcess = false;
+          exitedIdlePredecessorRelaunched = true;
         },
       }))(remoteWarmRecovery) : undefined,
       trace,
@@ -14285,7 +14631,10 @@ async function executePaperclipNativeSessionAttempt(
         if (!movedSession) trace.setBudgetStart("warm");
         persistedWarmSession = null;
       } else {
-        await recovered.session.close({ reason: "recovered warm session requires current process configuration" });
+        // A relaunched gone predecessor gets no turn: this close suspends it and saves its last turn (#24487).
+        await recovered.session.close({ reason: exitedIdlePredecessorRelaunched
+          ? "relaunched idle warm Runner saves its last turn before the conversation resumes"
+          : "recovered warm session requires current process configuration" });
         if (executionContext) await finishStartupContextForFallback();
         // Closing an externally persisted controller leaves an identity marker,
         // not its attachment template. The next backend must rotate the saved
@@ -14299,6 +14648,7 @@ async function executePaperclipNativeSessionAttempt(
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, verifiedConfigDigest, "remote");
         runnerdBackend = await createRunnerdBackend({
           ...input,
+          retainedPiTurn,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -14406,6 +14756,7 @@ async function executePaperclipNativeSessionAttempt(
       });
       await trace.measure("runner.port_holders.retire", () => executionContext ? executionContext.wait(retirePortHolders) : retirePortHolders());
     }
+    if (!existingWarmSession) assertNoStopBeforeProviderSession(input.execution.binding.runId);
     nativeSessionExecuteStartedAtMs = Date.now();
     native = await trace.measure(
       "native.session.execute",
@@ -14466,7 +14817,8 @@ async function executePaperclipNativeSessionAttempt(
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
                 return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
-              });
+              }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
+                error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
@@ -14594,7 +14946,7 @@ async function executePaperclipNativeSessionAttempt(
                   .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                 if (saved) completedConversationReply = record(record(saved.payload).prpEvent) as unknown as PrpEvent;
               }
-              return nativeConversationReplyResult({
+              const conversationReply = nativeConversationReplyResult({
                 conversation: conversation?.agentId === input.execution.binding.agentId
                   || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                   || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
@@ -14602,6 +14954,18 @@ async function executePaperclipNativeSessionAttempt(
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               });
+              if (conversationReply || isConversation) return conversationReply;
+              // A task turn that replied but had every completion report refused ends without an accepted
+              // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
+              const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,
+                input.execution.completionContract.contract);
+              // The reply stays the agent's own; the Board is told separately that the turn ended without an accepted finish.
+              if (refusedFinish) await appendHeartbeatRunEvent(input.db, { companyId: input.execution.binding.companyId,
+                agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
+                eventType: "lifecycle", stream: "system", level: "warn",
+                message: "The agent replied but ended without an accepted finish: every completion report it made was refused as a wait this task cannot hold. The task keeps its status and waits for the next input.",
+                payload: { reason: "native_finish_refused", turnId: terminalEvent.turnId ?? null } });
+              return refusedFinish;
             },
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
@@ -14626,7 +14990,7 @@ async function executePaperclipNativeSessionAttempt(
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 if (startup) startup.governedWait = true;
               }
-              snapshot = identityRedactor.redact(snapshot);
+              snapshot = identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot));
               if (input.runnerExecutionTarget?.kind === "remote") snapshot = redactRunnerApiPayloads(snapshot);
               if (warmSessionId !== null && warmConfigDigest !== null) {
                 await persistWarmNativeCheckpoint(
@@ -15099,7 +15463,9 @@ async function executePaperclipNativeSessionAttempt(
     // same-run retry. A remote Runner has no process evidence on this host, so
     // it keeps the bootstrap retry below.
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)
-      || (error instanceof LocalRuntimeApiListenerClosedError && input.runnerExecutionTarget?.kind !== "remote")) {
+      || (error instanceof LocalRuntimeApiListenerClosedError
+        && (input.runnerExecutionTarget?.kind !== "remote"
+          || (isProcessRunAdmissionClosed() && input.execution.session.lifecyclePolicy.mode === "warm")))) {
       await leaseRenewal.stop().catch(() => undefined);
       liveQuestions.close();
       activeNativeSessions.delete(input.execution.binding.runId);
@@ -15307,8 +15673,16 @@ async function executePaperclipNativeSessionAttempt(
         throw error;
       }
       const now = new Date();
-      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error,
-        attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved()));
+      const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+      // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
+      // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
+      // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
+      if (sandboxDiskFullObserved) await input.db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ sandboxDiskFull: { observedAt: now.toISOString() } })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
+        .catch(() => undefined);
+      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
@@ -15331,6 +15705,7 @@ async function executePaperclipNativeSessionAttempt(
         && nativeRepeatedStartupFailure(error, previousStartupSignature);
       const sourceFailureCode =
         classifiedFailureCode === "native_event_replay_conflict" || classifiedFailureCode === "command_journal_full"
+          || classifiedFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
           ? classifiedFailureCode
           : providerUsageLimitObserved
             ? "native_provider_usage_limit"
@@ -15590,6 +15965,10 @@ async function executePaperclipNativeSessionAttempt(
           if (!stillWritable) rejectStaleFailureOwner();
           throw unsettledFailure;
         }
+        // A run that left running wakes its workspace-busy waiters once this
+        // transaction commits, never under its run lock.
+        if (runBeforeWrite?.status === "running" && executionStatusDeliveryId !== null)
+          wakeWorkspaceWaitersAfterCommit(input.db, runId);
         if (recoveryEvidence.unclaimedBootstrap && bootstrap) {
           const currentEvidence = await nativeProviderRecoveryEvidence({ db: tx as unknown as Db,
             runId, executionTargetKind: input.runnerExecutionTarget?.kind ?? "local", sourceFailureCode, bootstrap });
@@ -15681,6 +16060,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
+                  : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -15799,6 +16180,8 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.checkoutRunId === input.execution.binding.runId);
         const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
+          // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
+          && !findNativeCheckpointResumeRefusal(error)
           ? await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as Db,
             companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
             runId: input.execution.binding.runId, agentId: input.execution.binding.agentId },
@@ -15903,6 +16286,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
+              : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"
@@ -15993,6 +16378,15 @@ async function executePaperclipNativeSessionAttempt(
               await input.onEvent?.({ eventType: "native.post_result_failure_cause", level: "info",
                 message: "Native post-result failure cause",
                 payload: postResultCause });
+            }
+          });
+          // Hand the warm session back as the other failure roads do: the rethrow below
+          // skips the cleanup that would release it, and a busy owner is never closed
+          // (no idle timer, every close road skips it), so its backup is never written.
+          await boundedExecutionCleanup(async () => {
+            if (!ownershipUnverified && warmSessionId !== null && lifecyclePolicy.mode === "warm"
+                && !nativeRunsDetachingForRestart.has(runId)) {
+              await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
           });
         }
@@ -16307,6 +16701,9 @@ async function executePaperclipNativeSessionAttempt(
   const providerExplanation = acceptedOutcome ? null : providerFailureObservation.providerFailureForTerminal(native.turnId, native.terminal);
   // Keep the generic failure behavior, but record why the turn failed.
   const unclassifiedTurnFailure = providerFailureObservation.unclassifiedTurnFailure(native.turnId, terminal);
+  // Ours: this attempt's Runner hit a full sandbox disk, and no provider named the cause. Only the message of an
+  // unsuccessful turn names it; the code stays the ordinary one, so the usual continuation (a fresh computer) applies.
+  const sandboxDiskFull = !providerFailure && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
@@ -16314,12 +16711,15 @@ async function executePaperclipNativeSessionAttempt(
     errorMessage:
       terminal.runTerminalState === "succeeded"
         ? null
-        : providerFailure?.errorMessage ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
+        : providerFailure?.errorMessage ?? (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE : null)
+          ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
           ?? `Native session ${terminal.runTerminalState}`,
     ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
+    // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
+    // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
     resultJson: {
-      nativeResult: native.result as unknown as Record<string, unknown>,
-      nativeTerminal: terminal as unknown as Record<string, unknown>,
+      nativeResult: redactNativeResultText(native.result) as unknown as Record<string, unknown>,
+      nativeTerminal: redactNativeResultText(terminal) as unknown as Record<string, unknown>,
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
@@ -16330,7 +16730,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
       planSynchronizations,
     },
-    summary: native.result.summary,
+    summary: redactNativeResultText(native.result.summary),
     sessionId: native.normalizedSessionId,
     sessionDisplayId: native.providerSessionId ?? native.normalizedSessionId,
     ...resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),
@@ -17456,9 +17856,9 @@ export async function retryTransientRemoteCheckpointRead<T>(
  * Some provider homes contain process-local scratch trees (for example Codex's
  * `tmp/arg0` executable aliases). Those aliases can point outside the directory
  * and are neither portable nor required to resume a provider session. When a
- * provider supplies a native syncOut implementation, create a sibling snapshot
- * first so the live runtime remains untouched and the provider's archive safety
- * checks still apply to every persisted entry.
+ * provider supplies a native syncOut implementation, normally create a sibling
+ * snapshot first. For a stopped writer the provider can take the snapshot
+ * itself with literal root-relative exclusions and the same archive checks.
  *
  * The snapshot needs free sandbox disk. When the disk is full, the provider
  * applies the exclusions itself: its transfer can stream the directory without
@@ -17469,11 +17869,13 @@ export async function retryTransientRemoteCheckpointRead<T>(
  * no checkpoint.
  */
 export async function syncRemoteRunnerDirectoryOut(input: {
+  onArchiveFailure?: (error: Error) => void;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
   targetPath: string;
   mode: number;
   excludeEntries?: readonly string[];
+  providerSnapshot?: boolean;
 }): Promise<void> {
   if (
     !(await remoteRunnerPathExists({
@@ -17491,8 +17893,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   if (input.runner.syncOut) {
     let syncSourcePath = input.sourcePath;
     let snapshotPath: string | null = null;
-    let providerExclude: string[] | null = null;
-    if (excluded.length > 0) {
+    let providerExclude: string[] | null = input.providerSnapshot ? [...excluded] : null;
+    if (!input.providerSnapshot && excluded.length > 0) {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
         posix.dirname(input.sourcePath),
@@ -17524,7 +17926,12 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `${snapshotResult.stderr}\n${snapshotResult.stdout}`,
           )
         ) {
-          throw new Error("runner_remote_checkpoint_snapshot_failed");
+          const first = snapshotResult.stderr.split("\n", 1)[0] ?? "";
+          const reason = snapshotResult.timedOut ? "timeout"
+            : first.includes("file changed as we read it") ? "source_changed"
+            : first.includes("Permission denied") ? "permission_denied"
+            : first.includes("Read-only file system") ? "read_only" : "unknown";
+          throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
         }
         providerExclude = [...excluded];
       } else {
@@ -17542,10 +17949,17 @@ export async function syncRemoteRunnerDirectoryOut(input: {
               kind: "directory",
               mode: input.mode,
               ...(providerExclude ? { exclude: providerExclude } : {}),
+              ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
             },
           ],
         },
-      ]);
+      ]).catch((error: unknown) => {
+        // Boat's outbound archive command receipt, not preflight, timeout, validation or extraction.
+        if (error instanceof Error && /^Boat sync command failed \(exit [12], timedOut false\)$/.test(error.message)) {
+          input.onArchiveFailure?.(error);
+        }
+        throw error;
+      });
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
@@ -17659,6 +18073,23 @@ export async function readRemoteRunnerState(input: {
     throw input.recoveryDeadline === undefined ? error : attachRemoteRunnerRecoveryDiagnostic(error,
       { stage: "runner_state", reason: "state_invalid" });
   }
+}
+
+/**
+ * A Runner that exited before session.open (for example on a held ingress port)
+ * left the state it wrote for this run, and no controller ever reached it: no
+ * protocol version, no controller command, nothing processed or owed. With no
+ * command there was no provider work, so a new Runner may start from it.
+ * A start that died again only adds its own reconciled event to the outbox.
+ */
+function remoteRunnerStateNeverReachedByController(state: Record<string, unknown>): boolean {
+  const empty = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).length === 0;
+  return state.lifecycle === "connecting" && state.lastConnectionProtocolVersion == null
+    && state.lastControllerCommandSeq === 0 && empty(state.processedCommands)
+    && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null
+    && state.recoverableFailure == null && Array.isArray(state.outbox)
+    && state.outbox.every(event => record(event).eventType === "runner.reconciled");
 }
 
 export function remoteRunnerStateNeverConnected(state: Record<string, unknown>): boolean {
@@ -17898,10 +18329,11 @@ const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
   'if test -L "$fence_log" || { test -e "$fence_log" && test ! -f "$fence_log"; }; then fence_log=/dev/null; fi; ' +
   `node -e "${REMOTE_RUNNER_STALE_LINEAGE_STOP_SCRIPT}" "$1" "$state_dir" $stale_pids 2>>"$fence_log" || exit 75; fi; fi; `;
 
-export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
+const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut) =>
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
+  (cut ? idleTurnCheck(cut) : "") +
   'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); pid=$$; process_fingerprint=""; if ' +
   REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT +
   '; then :; else process_fingerprint=""; fi; ' +
@@ -17913,6 +18345,8 @@ export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
   `if test "\${stderr_size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES}; then mv -f -- "$stderr_log" "$stderr_log.1"; fi; ` +
   `( ( exec sh -c '${REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT}' paperclip-runner-stderr-trim "$pid" "$stderr_log" </dev/null >/dev/null 2>&1 ) & ); fi; ` +
   'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
+
+export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
 
 const REMOTE_RUNNER_FAILED_IDENTITY_CLEANUP_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; marker_wait=0; while { test ! -f "$identity_path" || test -L "$identity_path"; } && test "$marker_wait" -lt 50; do marker_wait=$((marker_wait + 1)); sleep 0.1; done; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test -n "$started_at" || exit 4; case "$pid" in ""|*[!0-9]*) exit 4 ;; esac; test "$pid" -gt 0 || exit 4; if kill -0 "$pid" 2>/dev/null; then if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi; signal_target=$pid; if command -v ps >/dev/null 2>&1; then session_id=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d " ") || true; if test "$session_id" = "$pid"; then signal_target="-$pid"; fi; fi; kill -TERM -- "$signal_target" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; term_wait=0; while kill -0 "$pid" 2>/dev/null && test "$term_wait" -lt 50; do term_wait=$((term_wait + 1)); sleep 0.1; done; if kill -0 "$pid" 2>/dev/null; then kill -KILL -- "$signal_target" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; kill_wait=0; while kill -0 "$pid" 2>/dev/null && test "$kill_wait" -lt 50; do kill_wait=$((kill_wait + 1)); sleep 0.1; done; fi; kill -0 "$pid" 2>/dev/null && exit 5; fi; test -f "$identity_path" && test ! -L "$identity_path" || exit 4; { IFS= read -r final_nonce; IFS= read -r final_pid; IFS= read -r final_started_at; IFS= read -r final_runner_id; } < "$identity_path"; test "$final_nonce" = "$nonce" && test "$final_pid" = "$pid" && test "$final_started_at" = "$started_at" && test "$final_runner_id" = "$runner_id" || exit 4; rm -f -- "$identity_path"';
@@ -17942,8 +18376,9 @@ export function parseRemoteRunnerProcessIdentity(
 
 // The Runner's parked-checkpoint settlement list, plus the provider's idle
 // event/tool queues. Only the opt-in warm capture and its promotion use it.
-function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provider: Record<string, unknown>): boolean {
-  return runner.schema === RUNNERD_STATE_SCHEMA && runner.lifecycle === "ready"
+function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provider: Record<string, unknown>,
+  lifecycle: "ready" | "suspended" = "ready"): boolean {
+  return runner.schema === RUNNERD_STATE_SCHEMA && runner.lifecycle === lifecycle
     && Number.isSafeInteger(runner.nextSourceSeq) && (runner.nextSourceSeq as number) > 0
     && runner.ackedSourceSeq === (runner.nextSourceSeq as number) - 1
     && Array.isArray(runner.outbox) && runner.outbox.length === 0
@@ -18408,6 +18843,7 @@ export function createRemoteRunnerProcessLauncher(input: {
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
+  idleTurnFence?: () => IdleTurnLaunchFence | undefined;
   requireProcessStartFingerprint?: boolean;
   onSpawn?: (meta: {
     pid: number;
@@ -18550,9 +18986,11 @@ export function createRemoteRunnerProcessLauncher(input: {
         endedAtMs: Date.now(),
         attributes: { target: "remote" },
       });
-      // Trace publication can yield after staging; recheck at dispatch.
+      // Trace publication can yield after staging; recheck at dispatch. With a saved idle turn,
+      // delay the spawn notification until we hold the dispatch fence.
       if (pendingSignal) return cancelledBeforeDispatch();
-      input.onRunnerProcessSpawned?.();
+      const fence = input.idleTurnFence?.();
+      if (!fence) input.onRunnerProcessSpawned?.();
       if (pendingSignal) return cancelledBeforeDispatch();
       const identityNonce = randomUUID();
       const remoteArgs = [...spec.args];
@@ -18571,47 +19009,54 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
-      launchDispatched = true;
-      const launchResult = await runner.execute({
-        command: "sh",
-        args: [
-          "-c",
-          'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
-          "paperclip-runner-launch",
-          input.processIdentityPath,
-          identityNonce,
-          input.runnerInstanceId,
-          REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
-          input.diagnosticsDirectory,
-          input.remoteBinary,
-          ...remoteArgs,
-        ],
-        cwd: input.target.remoteCwd,
-        env: processEnvironment(launchEnvironment),
-        timeoutMs: 20_000,
-        bypassSession: true,
-        onLog: input.onLog,
-      }).catch((error: unknown) => {
-        if (isPluginRpcTimeout(error)) return null;
-        throw error;
-      });
-      if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
-        throw new Error(
-          launchResult.timedOut
-            ? "runner_remote_process_launch_timed_out"
-            : "runner_remote_process_launch_failed",
-        );
-      }
-      let identity: Awaited<ReturnType<typeof waitForRemoteRunnerProcessIdentity>>;
-      try {
-        identity = await waitForRemoteRunnerProcessIdentity({
+      const launch = async (cut?: IdleTurnCut) => {
+        if (pendingSignal) return null;
+        if (cut) input.onRunnerProcessSpawned?.();
+        if (pendingSignal) return null;
+        launchDispatched = true;
+        const launchResult = await runner.execute({
+          command: "sh",
+          args: [
+            "-c",
+            'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
+            "paperclip-runner-launch",
+            input.processIdentityPath,
+            identityNonce,
+            input.runnerInstanceId,
+            cut ? remoteRunnerChildLaunchScript(cut) : REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+            input.diagnosticsDirectory,
+            input.remoteBinary,
+            ...remoteArgs,
+          ],
+          cwd: input.target.remoteCwd,
+          env: processEnvironment(launchEnvironment),
+          timeoutMs: 20_000,
+          bypassSession: true,
+          onLog: input.onLog,
+        }).catch((error: unknown) => {
+          if (isPluginRpcTimeout(error)) return null;
+          throw error;
+        });
+        if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
+          throw new Error(
+            launchResult.timedOut
+              ? "runner_remote_process_launch_timed_out"
+              : "runner_remote_process_launch_failed",
+          );
+        }
+        return waitForRemoteRunnerProcessIdentity({
           runner,
           identityPath: input.processIdentityPath,
           nonce: identityNonce,
           runnerInstanceId: input.runnerInstanceId,
           requireProcessStartFingerprint: input.requireProcessStartFingerprint,
-        });
-      } catch {
+        }).catch(() => null);
+      };
+      // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
+      // such dispatch through the child's post-check identity receipt, not only the first preparation.
+      const identity = fence ? await fence(launch) : await launch();
+      if (!identity) {
+        if (!launchDispatched) return cancelledBeforeDispatch();
         const cleanupStartedAtMs = Date.now();
         const cleaned = await cleanupRemoteRunnerAfterIdentityFailure({
           runner,
@@ -18820,7 +19265,11 @@ export async function createRunnerdBackend(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   recoveryPurpose?: "execution" | "stop_cleanup";
   durableEnvironmentLeaseId?: string;
-  remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void> };
+  remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
+    launchOwner?: { leaseOwner: string; bootId: string; generation: number };
+    /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
+    onExitedIdlePredecessor?: (saved?: SavedPiTurn) => void };
+  retainedPiTurn?: SavedPiTurn;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
   onPluginTaskOwner?: (owner: ReturnType<typeof createPluginRunnerTaskOwner>) => void;
@@ -18876,6 +19325,8 @@ export async function createRunnerdBackend(input: {
     },
   ) => Promise<unknown>;
 }): Promise<ManagedRunnerdBackend> {
+  // Fork: read before any asynchronous preparation; see nativeStartupDiscoverySignal.
+  const startupDiscoverySignal = nativeStartupDiscoverySignal(input.execution.binding.runId);
   if (input.recoveryPurpose === "stop_cleanup") {
     const [run] = await input.db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
@@ -18931,6 +19382,8 @@ export async function createRunnerdBackend(input: {
       input,
       sessionScopeId,
       retainedTransition,
+      undefined,
+      startupDiscoverySignal,
     );
     input.executionContext?.signal.throwIfAborted();
     return backend;
@@ -19075,83 +19528,14 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
 };
 
-/**
- * Which of the given agent message items of one provider turn this run's transcript holds any completion
- * record for from its Runner: the item's completion, or a plan or memory citation its completion derives.
- */
-async function recordedRunnerTurnItemIds(db: Db, binding: { companyId: string; runId: string },
-  providerTurnId: string, itemIds: readonly string[]) {
-  if (itemIds.length === 0) return [];
-  const itemId = sql<string | null>`coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,messageItemId}',
-    ${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}')`;
-  const rows = await db.selectDistinct({ itemId }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, binding.companyId),
-    eq(heartbeatRunEvents.runId, binding.runId),
-    inArray(heartbeatRunEvents.eventType, ["item.completed", "plan.proposed", "memory.citation.referenced"]),
-    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,sourceKind}' = 'runner'`,
-    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${providerTurnId}`,
-    inArray(itemId, [...itemIds]),
-  ));
-  return rows.flatMap(row => row.itemId ? [row.itemId] : []);
-}
-
-/**
- * How far this run's transcript has applied its Runner's events: the newest of its events from this
- * driver source that names the Runner event it was mapped from, and the canonical events the transcript
- * holds for that same Runner event. Reads newest first along heartbeat_run_events_run_source_seq_uq and
- * stops at the first older Runner event, so a reattach reads one or two short pages however long the run.
- * Source sequence 0 means the transcript applied no Runner event; null, that it cannot tell (a transcript
- * written before its rows named their Runner events, or one too long to read back).
- */
-async function runnerApplicationFrontier(db: Db, binding: { companyId: string; runId: string },
-  sourceInstanceId: string): Promise<RunnerApplicationFrontier | null> {
-  const PAGE = 64, UNNAMED_LIMIT = 512;
-  let frontier: RunnerApplicationFrontier | null = null;
-  let before: number | null = null, unnamed = 0, unnamedTurnStart = false;
-  for (;;) {
-    const rows = await db.select({
-      sourceSeq: heartbeatRunEvents.sourceSeq,
-      eventType: heartbeatRunEvents.eventType,
-      turnId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}'`,
-      itemId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}'`,
-      deliveryEventId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,sourceEventId}'`,
-      deliverySeq: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,sourceSeq}'`,
-      ordinal: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,ordinal}'`,
-    }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, binding.companyId),
-      eq(heartbeatRunEvents.runId, binding.runId),
-      eq(heartbeatRunEvents.sourceInstanceId, sourceInstanceId),
-      isNotNull(heartbeatRunEvents.sourceSeq),
-      before === null ? undefined : lt(heartbeatRunEvents.sourceSeq, before),
-    )).orderBy(desc(heartbeatRunEvents.sourceSeq)).limit(PAGE);
-    for (const row of rows) {
-      const deliverySeq = Number(row.deliverySeq);
-      if (!row.deliveryEventId || !Number.isSafeInteger(deliverySeq) || deliverySeq < 1) {
-        if (frontier === null && ++unnamed > UNNAMED_LIMIT) return null;
-        if (row.eventType === "turn.started") unnamedTurnStart = true;
-        continue;
-      }
-      if (frontier === null) frontier = { sourceEventId: row.deliveryEventId, sourceSeq: deliverySeq, committed: [] };
-      else if (row.deliveryEventId !== frontier.sourceEventId) return frontier;
-      frontier.committed.push({ eventType: row.eventType, ordinal: Number(row.ordinal),
-        ...(row.turnId ? { turnId: row.turnId } : {}), ...(row.itemId ? { itemId: row.itemId } : {}) });
-    }
-    // No row names a Runner event. If one still came from a Runner event (a
-    // provider turn's start; the transcript was written before rows named
-    // theirs), how far it got is unknown: resume after the ACK, as before.
-    // Otherwise it applied none, and every retained Runner event is delivered
-    // again.
-    if (rows.length < PAGE) {
-      return frontier ?? (unnamedTurnStart ? null : { sourceEventId: "", sourceSeq: 0, committed: [] });
-    }
-    before = rows.at(-1)!.sourceSeq!;
-  }
-}
-
 async function createRunnerdBackendWithinSessionClaim(
   input: Parameters<typeof createRunnerdBackend>[0],
   sessionScopeId: string,
   retainedTransition?: VerifiedWarmTransitionBinding,
+  /** Fork: the replacement bootstrap's own abort (the Runner's replacement deadline), for its discovery wait. */
+  bootstrapSignal?: AbortSignal,
+  /** Fork: the owning startup's discovery signal, read before this construction's asynchronous preparation. */
+  startupDiscoverySignal?: AbortSignal,
 ): Promise<ManagedRunnerdBackend> {
   const timeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   if ("runtimeContext" in input.execution) {
@@ -19244,15 +19628,25 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.execution.schema !== "paperclip.native-execution-input.v6"
     && input.execution.schema !== "paperclip.native-execution-input.v8"
     && ["codex", "opencode", "pi_rpc"].includes(input.execution.provider.kind);
+  // Fork: the waiting listing ends with startup, or with a replacement's own deadline; Stop and lease loss do not reach it.
+  // A construction that outlived its startup does not join the queue: it is refused at once, as a full queue refused
+  // it before the wait, and so releases its initialization reservation.
+  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, bootstrapSignal,
+    startupDiscoverySignal?.aborted ? null : startupDiscoverySignal ?? null);
   const [preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
-      ? timeController("assigned_mcp", () => createAssignedMcpTools({
+      ? timeController("assigned_mcp", () => startupDiscoverySignal?.aborted ? Promise.reject(startupDiscoverySignal.reason) : createAssignedMcpTools({
         gateway: getAssignedMcpGateway(input.db),
         gatewayPublicId: assignedGatewayPublicId!,
         bearerToken: assignedMcpToken,
         companyId: input.execution.binding.companyId,
         workMode: input.execution.task.workMode,
         ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+        // Bootstraps, including reattaches after a controller restart, wait for
+        // a discovery slot; the 503 busy cap is for external listing requests.
+        // Stop does not remove a waiting bootstrap: it takes the pre-existing slow-startup path.
+        discoveryAdmission: { wait: true },
+        ...(discoverySignal ? { signal: discoverySignal } : {}),
       }))
       : undefined),
     earlyPluginTaskOwner,
@@ -19590,7 +19984,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...accountingTransportOptions,
         ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
+        measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
         onCredentialsUpdated: event => owner.credentialsUpdated(event),
@@ -19866,6 +20260,11 @@ async function createRunnerdBackendWithinSessionClaim(
   // exited. The transport then relaunches it from durable state, which needs
   // the admitted provider pack's launch inputs that adoption does not.
   let relaunchesSettledRemoteRunner = false;
+  // #24487 part (1): set when the warm Runner this run came to adopt is proven gone but left idle and settled
+  // (a server that died before its idle save, a box stopped and kept for that owed save). This backend then
+  // relaunches it only to suspend and save it; its save belongs to that predecessor's own lease row.
+  let exitedIdlePredecessor: { runId: string; leaseId: string; runnerInstanceId: string;
+    normalizedSessionId: string } | null = null;
   let replacesUnansweredLiveRunner = false;
   const explicitRemoteCodex = input.runnerRemoteCodexPath?.trim() || null;
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
@@ -19949,6 +20348,12 @@ async function createRunnerdBackendWithinSessionClaim(
         }
       : sourceRuntimeContext;
   let remotePrepared = false;
+  // Set by this run's own runnerd verification (fixed install or staged
+  // binary). The first host preparation after it does not repeat that exec.
+  let remoteRunnerJustVerified = false;
+  // A lease created for this run holds no runtime bundle until its first
+  // launch stages one, so that launch skips the on-box presence probe.
+  let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   // Set when this invocation's authority rotation moved the live Runner state
@@ -19986,6 +20391,7 @@ async function createRunnerdBackendWithinSessionClaim(
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
         tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog,
+        assertStartupActive: input.retainedWarmAttachment ? undefined : () => assertNoStopBeforeProviderSession(input.execution.binding.runId),
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
       })
@@ -20131,6 +20537,8 @@ async function createRunnerdBackendWithinSessionClaim(
       return;
     }
     await remoteNativeArtifacts?.prepare(requiredMode);
+    // prepare() ends in a --build-metadata check of remoteBinary for this mode.
+    remoteRunnerJustVerified = remoteNativeArtifacts !== null;
     if (artifactStorage && providerArtifacts) {
       providerPackVerified = true;
       remotePrepared = true;
@@ -20258,7 +20666,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let transientResumeProviderStateReadFailure: Error | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
-    accept: "suspended" | "idle_ready" = "suspended",
+    accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -20297,7 +20705,7 @@ async function createRunnerdBackendWithinSessionClaim(
       command: "sh",
       args: [
         "-c",
-        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept === "idle_ready"
+        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept !== "suspended"
           ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
           : `base64 < '${escapedRunnerState}'`),
       ],
@@ -20348,7 +20756,7 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "unavailable",
       };
     }
-    const warmBytes = accept === "idle_ready" ? inspected.stdout.trim().split("\n") : undefined;
+    const warmBytes = accept !== "suspended" ? inspected.stdout.trim().split("\n") : undefined;
     const runnerBytes = Buffer.from((warmBytes?.[0] ?? inspected.stdout).replace(/\s+/g, ""), "base64").toString("utf8");
     let runnerState: Record<string, unknown>;
     try {
@@ -20409,7 +20817,8 @@ async function createRunnerdBackendWithinSessionClaim(
       if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
-    if (accept === "idle_ready" && !idleReadyHarnessStateIsSettled(runnerState, providerState)) {
+    if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
+        accept === "idle_ready" ? "ready" : "suspended")) {
       return { complete: false, runnerState: null, providerSessionIdentity: null, incompleteReason: "not_suspended" };
     }
     // Only the in-place resume hands an ambiguous turn start to the restored
@@ -20459,14 +20868,17 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState,
       providerSessionIdentity,
       incompleteReason: null,
-      ...(accept === "idle_ready" ? { runnerBytes, providerBytes } : {}),
+      ...(accept !== "suspended" ? { runnerBytes, providerBytes } : {}),
     };
   };
 
   const retainsFreshBootstrapRunnerState = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !durableIdentity) return false;
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });
-    return runnerStateRequestsFreshBootstrap(runnerState)
+    const exitedBeforeSessionOpen = input.restartRecovery?.kind === "reattach_remote_runner"
+      && input.restartRecovery.exitedBeforeSessionOpen === true;
+    return (runnerStateRequestsFreshBootstrap(runnerState)
+      || (exitedBeforeSessionOpen && remoteRunnerStateNeverReachedByController(runnerState)))
       && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => runnerState[field] === durableIdentity[field]);
   };
 
@@ -20505,6 +20917,138 @@ async function createRunnerdBackendWithinSessionClaim(
       timeoutMs: 30_000,
     });
     return moved.exitCode === 0 && !moved.timedOut;
+  };
+
+  type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
+  let idleCaptureRefusal = "idle_checkpoint_capture_failed";
+  let savedIdleProof: {
+    leaseId: string;
+    dispatch: IdleTurnLaunchFence;
+    history: SavedPiTurn;
+    verifySuspension: () => Promise<void>;
+  } | undefined;
+
+  // A completed warm turn can already have a published custody copy. After a failed transfer, use it
+  // instead of a second private copy only if it proves exactly the same cut. Never restore over the box:
+  // the existing suspend-only relaunch reads its settled journals in place, not a previous generation.
+  const usePublishedIdleTurn = async (before: InspectedHarness): Promise<boolean> => {
+    const recovery = input.remoteWarmRecovery;
+    const refuse = (reason: string) => { idleCaptureRefusal = reason; return false; };
+    if (!recovery?.onExitedIdlePredecessor || !recovery.launchOwner || input.execution.provider.kind !== "pi_rpc" ||
+        remoteTarget?.transport !== "sandbox" || remoteTarget.providerKey !== "boat" || !remoteTarget.environmentId ||
+        !remoteTarget.leaseId || !remoteStateDirectory || !remoteCommandRunner || !input.execution.binding.issueId ||
+        !before.complete || !before.runnerState || !before.runnerBytes || !before.providerBytes) return refuse("idle_save_not_eligible");
+    const { identity, checkpoint, remote, previousExecution } = recovery;
+    const { environmentId, providerKey, leaseId } = remoteTarget;
+    const owner = { ...input.execution.binding, ...recovery.launchOwner, issueId: input.execution.binding.issueId,
+      authorityRunId: input.execution.binding.runId };
+    const conversation = previousExecution.provider.kind === "pi_rpc" && previousExecution.provider.conversationMode === true;
+    const runner = before.runnerState;
+    const providerSessionId = checkpoint.providerSessionId;
+    if (!providerSessionId || REMOTE_RUNNER_IDENTITY_FIELDS.some(key => runner[key] !== identity[key]) ||
+        before.providerSessionIdentity?.providerSessionId !== providerSessionId ||
+        (before.providerSessionIdentity.providerBackendSessionId != null && before.providerSessionIdentity.providerBackendSessionId !== providerSessionId)) return refuse("idle_save_identity_mismatch");
+
+    // A same-box handoff can carry the stamp through other leases. Read the original producer's row.
+    const readLease = async () => {
+      const rows = await input.db.select({ id: environmentLeases.id, metadata: environmentLeases.metadata })
+        .from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, input.execution.binding.companyId),
+          eq(environmentLeases.heartbeatRunId, identity.runId), eq(environmentLeases.issueId, input.execution.binding.issueId),
+          eq(environmentLeases.environmentId, environmentId), eq(environmentLeases.provider, providerKey),
+          eq(environmentLeases.providerLeaseId, remote.providerLeaseId), isNotNull(environmentLeases.releasedAt),
+          eq(environmentLeases.cleanupStatus, "success"), inArray(environmentLeases.status, ["released", "expired"]))).limit(2);
+      const [row] = rows;
+      return rows.length === 1 && row?.metadata?.remoteCwd === remote.remoteCwd && row.metadata.pendingCleanupInFlight !== true
+        ? row : undefined;
+    };
+    const lease = await readLease();
+    const stamp = readNativeHarnessBackupStamp(lease?.metadata?.nativeHarnessBackup, remote.providerLeaseId);
+    if (!lease || !stamp || stamp.sessionScopeSha256 !== createHash("sha256").update(sessionScopeId).digest("hex") ||
+        stamp.sourceProviderLeaseId !== remote.providerLeaseId || stamp.normalizedSessionId !== identity.normalizedSessionId ||
+        stamp.runnerInstanceId !== identity.runnerInstanceId) return refuse(lease ? "idle_save_stamp_unavailable" : "idle_save_lease_unavailable");
+    const current = resolve(harnessBackupRoot(root), "current");
+    const signal = input.executionContext?.signal ?? new AbortController().signal;
+
+    // stageWarmCustodyBackup changes only lifecycle. A later disconnect can append a diagnostic
+    // and increment reconnectCount without any work (durable/runner.rs). Allow only that accounting
+    // difference against the older copy. Every live check still hashes the entire unmodified journal.
+    const matchesSavedRunner = (bytes: string) => {
+      const suspended = { ...runner, lifecycle: "suspended" };
+      if (bytes === JSON.stringify(suspended)) return true;
+      const saved = record(JSON.parse(bytes));
+      const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+      const diagnostics = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 32 &&
+        value.every(line => typeof line === "string");
+      const prior = saved.diagnostics, live = runner.diagnostics;
+      if (!count(saved.reconnectCount) || !count(runner.reconnectCount) || runner.reconnectCount <= saved.reconnectCount ||
+          !diagnostics(prior) || !diagnostics(live)) return false;
+      // DurableState::record_diagnostic drops the oldest line when the 32-entry buffer fills.
+      if (live.length < 32 && !prior.every((line, index) => live[index] === line)) return false;
+      return bytes === JSON.stringify({ ...suspended, reconnectCount: saved.reconnectCount, diagnostics: prior });
+    };
+    const runnerPath = resolve(current, "runner", "runner-state.json");
+    const providerPath = resolve(current, "runner", runnerProviderStateFilename(input.execution));
+    const historyInput = { normalizedSessionId: identity.normalizedSessionId, providerSessionId, signal };
+    const history = await savedPiHistory({ ...historyInput, root: current });
+    const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+    const cut = { sessionHash: hash(identity.normalizedSessionId), history: history.sha256,
+      runner: hash(before.runnerBytes), provider: hash(before.providerBytes) };
+    const checkLive = async (expected: IdleTurnCut, prefixBytes?: number) => {
+      const live = await remoteCommandRunner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000,
+        args: ["-c", `set -eu; state_dir=$1; ${idleTurnCheck(expected, prefixBytes)}`, "paperclip-runner-idle-cut", remoteStateDirectory] });
+      return live.exitCode === 0 && !live.timedOut;
+    };
+    const recheck = async () => {
+      if (!await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return refuse("idle_save_archive_mismatch");
+      const [saved] = compatibleNativeHarnessBackupManifests({ root, execution: input.execution,
+        runnerInstanceId: identity.runnerInstanceId }, [current]);
+      if (!saved || saved.manifest.completedAt !== stamp.completedAt ||
+          canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return refuse("idle_save_manifest_mismatch");
+      if ((await savedPiHistory({ ...historyInput, root: current })).sha256 !== cut.history ||
+          !await checkLive(cut)) return refuse("idle_save_live_cut_mismatch");
+      const control = runnerControlPlane ? record(runnerControlPlane.store.state) : readRunnerdControlPlaneState(root);
+      if (control.ackedSourceSeq !== runner.ackedSourceSeq ||
+          !isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation)) return refuse("idle_save_controller_mismatch");
+      if (nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) !== stamp.manifestSha256 ||
+          !matchesSavedRunner(readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")) ||
+          readBoundedNativeFile(providerPath, REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== before.providerBytes) {
+        return refuse("idle_save_journal_mismatch");
+      }
+      return true;
+    };
+    const stampCurrent = async () => {
+      const latest = await readLease();
+      return latest?.id === lease.id && canonicalJson(latest.metadata?.nativeHarnessBackup) === canonicalJson(stamp);
+    };
+    if (!await stampCurrent()) return refuse("idle_save_lease_changed");
+    if (await hasWorkSinceIdleSave(input.db, owner.companyId, stamp)) return refuse("idle_save_newer_work");
+    if (!await recheck()) return false;
+    await recovery.revalidate();
+    savedIdleProof = {
+      leaseId: lease.id,
+      dispatch: async start => {
+        await recovery.revalidate();
+        return dispatchVerifiedIdleTurn({ db: input.db, owner, stamp, signal, recheck, durable: !!durableNativeHarnessStorage(),
+          environmentId, leaseId, remoteCwd: remote.remoteCwd, priorRunId: identity.runId, priorLeaseId: lease.id }, () => start(cut));
+      },
+      history: { normalizedSessionId: identity.normalizedSessionId, providerSessionId, prefix: history },
+      verifySuspension: async () => {
+        await recovery.revalidate();
+        const stopped = await inspectRemoteHarnessState("live", "idle_suspended");
+        if (!stopped.complete || !stopped.runnerBytes || !stopped.providerBytes || !stopped.runnerState ||
+            REMOTE_RUNNER_IDENTITY_FIELDS.some(key => stopped.runnerState?.[key] !== identity[key]) ||
+            Number(stopped.runnerState.ackedSourceSeq) < Number(runner.ackedSourceSeq) ||
+            canonicalJson(stopped.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity) ||
+            !await stampCurrent() || nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) !== stamp.manifestSha256 ||
+            (await savedPiHistory({ ...historyInput, root: current })).sha256 !== history.sha256 ||
+            !await checkLive({ ...cut, runner: hash(stopped.runnerBytes), provider: hash(stopped.providerBytes) }, history.bytes)) {
+          throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unproven");
+        }
+      },
+    };
+    await input.onLog?.("stdout", "[paperclip-runner] Verified the saved idle turn against both journals after the checkpoint transfer failed.\n");
+    return true;
   };
 
   const recordInPlaceHarnessReuse = async (
@@ -20546,6 +21090,11 @@ async function createRunnerdBackendWithinSessionClaim(
     if (remoteTarget?.transport !== "sandbox" || !remoteTarget.leaseId) {
       return;
     }
+    // #24487 part (1): a relaunched gone predecessor saves the predecessor's turn. Stamp its own lease row (expired or
+    // released after its run), never this run's row or the sandbox tip: those would read as this run's turn saved
+    // before it ran, and #873 would stop keeping the box for it.
+    const predecessor = exitedIdlePredecessor;
+    const stampedLeaseId = predecessor?.leaseId ?? remoteTarget.leaseId;
     const leaseRow = await input.db
       .select({
         metadata: environmentLeases.metadata,
@@ -20553,9 +21102,10 @@ async function createRunnerdBackendWithinSessionClaim(
         companyId: environmentLeases.companyId,
         heartbeatRunId: environmentLeases.heartbeatRunId,
         executionWorkspaceId: environmentLeases.executionWorkspaceId,
+        status: environmentLeases.status,
       })
       .from(environmentLeases)
-      .where(eq(environmentLeases.id, remoteTarget.leaseId))
+      .where(eq(environmentLeases.id, stampedLeaseId))
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!leaseRow?.providerLeaseId) {
@@ -20567,6 +21117,16 @@ async function createRunnerdBackendWithinSessionClaim(
     ) {
       throw new Error("runner_harness_backup_lease_mismatch");
     }
+    if (predecessor) {
+      const priorStamp = readNativeHarnessBackupStamp(leaseRow.metadata?.nativeHarnessBackup, leaseRow.providerLeaseId);
+      if (leaseRow.companyId !== input.execution.binding.companyId || leaseRow.heartbeatRunId !== predecessor.runId
+        || !["released", "expired"].includes(leaseRow.status)
+        || backup.manifest.runnerInstanceId !== predecessor.runnerInstanceId
+        || backup.manifest.normalizedSessionId !== predecessor.normalizedSessionId
+        || (priorStamp && Date.parse(priorStamp.completedAt) >= Date.parse(backup.manifest.completedAt))) {
+        throw new Error("runner_harness_backup_predecessor_lease_mismatch");
+      }
+    }
     const stamp = createNativeHarnessBackupStamp({
       manifestPath: resolve(backup.root, "manifest.json"),
       sessionScopeId,
@@ -20575,7 +21135,7 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: backup.manifest.runnerInstanceId,
       completedAt: backup.manifest.completedAt,
     });
-    const leaseId = remoteTarget.leaseId;
+    const leaseId = stampedLeaseId;
     const updated = await writeEnvironmentCleanup(input.db, tx => tx
       .update(environmentLeases)
       // Smarty seam: merge the stamp into the CURRENT metadata; a whole-object write could erase a concurrent handoff.
@@ -20583,10 +21143,14 @@ async function createRunnerdBackendWithinSessionClaim(
         metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
         updatedAt: new Date(),
       })
-      .where(eq(environmentLeases.id, leaseId))
+      .where(predecessor
+        ? and(eq(environmentLeases.id, leaseId), eq(environmentLeases.heartbeatRunId, predecessor.runId),
+          inArray(environmentLeases.status, ["released", "expired"]))
+        : eq(environmentLeases.id, leaseId))
       .returning({ id: environmentLeases.id })
       .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId });
-    if (!updated) throw new Error("runner_harness_backup_lease_missing");
+    if (!updated) throw new Error(predecessor ? "runner_harness_backup_predecessor_lease_mismatch" : "runner_harness_backup_lease_missing");
+    if (predecessor) return;
     // Smarty seam: a later run that reused this runner owns the sandbox's tip row, which the restore roads read.
     // The launch row's stamp above is the save; a failed tip write leaves today's state and is logged, not thrown.
     if (!alsoTip) return;
@@ -20643,7 +21207,8 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!backup) throw new Error("runner_harness_backup_unavailable");
     const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
       controllerState: runnerControlPlane?.store.state });
-    if (cursorConflict) throw new Error(cursorConflict);
+    // Ours (T11c): typed, so no same-run replacement or automatic successor follows a proven stale backup.
+    if (cursorConflict) throw new NativeCheckpointResumeRefusedError("stale_backup", cursorConflict);
     // Record provenance BEFORE copying. A failure during copy/inspection must
     // not leave restored files looking like an untouched own-box continuation
     // to this invocation or to a later invocation of the same retry run.
@@ -20697,7 +21262,9 @@ async function createRunnerdBackendWithinSessionClaim(
           throw new Error("runner_remote_transport_mode_unresolved");
         }
         try {
-          await verifyRemoteRunner(selectedRemoteMode);
+          // Once only: a later preparation (relaunch, recovery) verifies again.
+          if (remoteRunnerJustVerified) remoteRunnerJustVerified = false;
+          else await verifyRemoteRunner(selectedRemoteMode);
           await verifyRemoteCodex();
           if (requiresRemoteProviderPack) {
             if (!activeRemoteProviderPackRoot) {
@@ -20710,6 +21277,7 @@ async function createRunnerdBackendWithinSessionClaim(
         } catch {
           remotePrepared = false;
           await prepareRemoteRunner(selectedRemoteMode);
+          remoteRunnerJustVerified = false;
         }
         if (!remoteHarnessStatePrepared) {
           await measureNativeRunnerSpan(input.trace, "stage.asset.home", () =>
@@ -20785,6 +21353,18 @@ async function createRunnerdBackendWithinSessionClaim(
                       await input.remoteWarmRecovery?.revalidate();
                       if (!await adoptedProcess.isAlive()) {
                         throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running" });
+                      }
+                    });
+                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && exitedIdlePredecessor) {
+                    // #24487 part (1): the gone predecessor was proven idle and settled, its lineage reaped and its
+                    // state copied before this relaunch (proveExitedIdleWarmPredecessor). The relaunch only suspends
+                    // and saves it, so it is not read as a suspended resume here. Check that nothing changed since.
+                    const predecessor = exitedIdlePredecessor;
+                    await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
+                      await input.remoteWarmRecovery?.revalidate();
+                      const state = await inspectRemoteHarnessState("live", "idle_ready");
+                      if (!state.complete || state.runnerState?.runId !== predecessor.runId) {
+                        throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
                       }
                     });
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed" && replacesUnansweredLiveRunner) {
@@ -20953,8 +21533,11 @@ async function createRunnerdBackendWithinSessionClaim(
         // still stage those fresh files even when history was already restored.
         // Launch material is never recovered from a failover backup.
         if (remoteTarget && remoteCommandRunner) {
+          const bundlesAbsent = runtimeBundlesProbeSkippable;
+          runtimeBundlesProbeSkippable = false;
           await stageRemoteLaunchAssets({
             scope: launchScope,
+            bundlesAbsent,
             root,
             transport: remoteTarget.transport,
             runner: remoteCommandRunner,
@@ -20999,6 +21582,15 @@ async function createRunnerdBackendWithinSessionClaim(
   const checkpointRemoteRunner = async (
     settlement: "settled" | "unsettled",
   ) => {
+    // The recovered predecessor received no turn. Keep its verified save current rather than
+    // repeat a failing archive after switching the on-box journals to suspended. The next backend
+    // resumes in place and must prove the complete history before it can replace this save.
+    if (savedIdleProof) {
+      if (settlement !== "settled") throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unsettled");
+      await savedIdleProof.verifySuspension();
+      await input.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
+      return;
+    }
     let saved: boolean;
     checkpointBackupStored = false;
     try {
@@ -21024,7 +21616,9 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   const persistRemoteRunnerCheckpoint = async (
     settlement: "settled" | "unsettled",
-    warm?: { runId: string; isIdle: () => boolean },
+    // custody: only the flag-gated warm release capture saves custody. The exited-predecessor proof never does:
+    // it runs before exitedIdlePredecessor is known, so its stamp would land on this run's lease.
+    warm?: { runId: string; isIdle: () => boolean; custody: boolean },
   ): Promise<boolean> => {
     if (
       !remoteCommandRunner ||
@@ -21057,6 +21651,7 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
       ),
     );
+    let failedTransfer: { error: Error; state: InspectedHarness } | undefined;
     let checkpointable = await inspectForCheckpoint();
     // The remote runner writes its suspended lifecycle and provider state
     // before the outer process-owner RPC necessarily observes completion.
@@ -21100,12 +21695,15 @@ async function createRunnerdBackendWithinSessionClaim(
                 backupRoot,
                 `.pending-${randomUUID()}`,
               );
+              let custodyRoot: string | undefined;
+              let custodyManifest: NativeHarnessBackupManifest | undefined;
               // Reading the settled state out of the sandbox writes nothing
               // durable, so a dropped sandbox connection can repeat the whole
               // read. Without this, one reset loses the only copy of the
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
               const captureSettledState = async () => {
+                failedTransfer = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
                 const verified = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", inspectCheckpointState);
@@ -21124,11 +21722,20 @@ async function createRunnerdBackendWithinSessionClaim(
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
                   await syncRemoteRunnerDirectoryOut({
+                    onArchiveFailure: error => {
+                      if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
+                          checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
+                    },
                     runner: remoteCommandRunner,
                     sourcePath,
                     targetPath,
                     mode: 0o700,
                     excludeEntries: directory.excludeEntries,
+                    // After the idle writer has exited, let Boat archive the runner tree once.
+                    // A preliminary tar can fail as restored files hydrate on first read.
+                    // The live and copied journal comparisons below still fence the save.
+                    providerSnapshot: warm?.custody === false && input.execution.provider.kind === "pi_rpc"
+                      && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat",
                   });
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
@@ -21183,6 +21790,23 @@ async function createRunnerdBackendWithinSessionClaim(
                 renameSync(temporaryManifest, manifestPath);
 
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                // #24941: the warm capture is also the custody save while the box stays warm.
+                if (warm?.custody) {
+                  custodyRoot = resolve(harnessBackupRoot(root), `.pending-custody-${randomUUID()}`);
+                  custodyManifest = await stageWarmCustodyBackup({ captureRoot: pendingRoot, backupRoot: custodyRoot,
+                    execution: input.execution, runnerInstanceId: input.runnerInstanceId, providerSessionIdentity,
+                    sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, providerArtifacts });
+                }
+                // A failed recopy never licenses retiring the last complete conversation. Check the
+                // follow-up's history before either durable or local publication can rotate the save.
+                if (input.retainedPiTurn) {
+                  const saved = input.retainedPiTurn;
+                  if (providerSessionIdentity.providerSessionId !== saved.providerSessionId ||
+                      (providerSessionIdentity.providerBackendSessionId != null && providerSessionIdentity.providerBackendSessionId !== saved.providerSessionId)) {
+                    throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
+                  }
+                  await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
+                }
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
@@ -21202,8 +21826,33 @@ async function createRunnerdBackendWithinSessionClaim(
                   } : undefined,
                 });
                 if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
+                if (warm && custodyRoot && custodyManifest) {
+                  const savedRoot = custodyRoot, saved = custodyManifest;
+                  const custodyStorage = durableNativeHarnessStorage();
+                  const custodyOwner = custodyStorage
+                    ? sessionHarnessBackupOwners.get(currentAuthority) ?? sessionHarnessBackupOwners.get(authorityEpoch) ?? null
+                    : null;
+                  if (custodyStorage && !custodyOwner) throw new Error("native_harness_storage_owner_missing");
+                  if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                  if (custodyStorage && custodyOwner) {
+                    await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
+                      scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
+                      transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
+                  }
+                  await publishNativeHarnessBackup({
+                    db: input.db, companyId: input.execution.binding.companyId,
+                    scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"),
+                    backupRoot: harnessBackupRoot(root), pendingRoot: savedRoot,
+                    stamp: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId ? async currentRoot => {
+                      if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                      await recordHarnessBackupStampForCurrentLease({ root: currentRoot, manifest: saved,
+                        bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
+                    } : undefined,
+                  });
+                }
               } finally {
                 await removeNativeHarnessBackup(pendingRoot);
+                if (custodyRoot) await removeNativeHarnessBackup(custodyRoot);
               }
             },
             {
@@ -21223,6 +21872,8 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint failed: ${detail || "unknown failure"}\n`,
       );
       if (!warm) throw error;
+      if (failedTransfer !== undefined && failedTransfer.error === error && await usePublishedIdleTurn(failedTransfer.state)) return true;
+      if (!warm.custody) throw new Error(idleCaptureRefusal);
       return false;
     }
     return true;
@@ -21307,6 +21958,7 @@ async function createRunnerdBackendWithinSessionClaim(
           diagnosticsDirectory: posix.join(remoteSessionRoot!, "diagnostics"),
           runnerInstanceId: input.runnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
+          idleTurnFence: () => savedIdleProof?.dispatch,
           ensureArtifact: spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
             const isolatedCodex = input.execution.provider.kind === "codex"
@@ -21449,6 +22101,65 @@ async function createRunnerdBackendWithinSessionClaim(
     expectedProviderPackManifest = providerPackAuthority?.manifest ?? null;
     providerPackVerified = false;
   };
+  // #24487 part (1). The warm Runner this run came to adopt is gone, but a dead server never ran its idle save, so the
+  // kept box holds the only copy of its last turn. Before relaunching it to suspend and save that turn, prove: the
+  // process check failed only because that process is gone (45; 47 for a PID reused after the box restarted); no
+  // writer of its recorded process lineage survives (reap-lineage); its predecessor lease row exists to take the save;
+  // and both the Runner and provider journals are idle and settled at the acknowledged cut under the claimed identity,
+  // which the private copy below also keeps before anything touches the box. Anything else keeps today's failure.
+  const proveExitedIdleWarmPredecessor = async (
+    error: unknown,
+    recovery: NonNullable<typeof input.remoteWarmRecovery>,
+  ): Promise<string | null> => {
+    const diagnostic = readRemoteRunnerRecoveryError(error);
+    const identity = recovery.identity;
+    if (diagnostic?.stage !== "process_verification"
+      || (diagnostic.reason !== "process_not_running" && diagnostic.reason !== "process_generation_changed")
+      || remoteTarget?.transport !== "sandbox" || remoteTarget.runnerTask || !remoteTarget.runner
+      || remoteTarget.sandboxLeaseAcquisition?.outcome !== "resumed"
+      || remoteTarget.sandboxLeaseAcquisition.providerLeaseId !== recovery.remote.providerLeaseId
+      || recovery.portableSourceTaskId || recovery.releasedSource
+      || !remoteCommandRunner || !remoteStateDirectory || !remoteBinary
+      || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => typeof identity[field] !== "string" || !identity[field])) return null;
+    const refuse = async (reason: string) => {
+      await input.onLog?.("stderr", `[paperclip-runner] The gone warm Runner was not relaunched to save its turn: ${reason}\n`);
+      return null;
+    };
+    try {
+      // The Runner identity's environmentLeaseId names its durable binding, not a lease row: find the predecessor
+      // run's own ended lease row on this box (as the warm checkpoint promotion does), and only when it is unique.
+      const leases = await input.db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, input.execution.binding.companyId),
+        eq(environmentLeases.heartbeatRunId, identity.runId), eq(environmentLeases.providerLeaseId, recovery.remote.providerLeaseId),
+        inArray(environmentLeases.status, ["released", "expired"]))).limit(2);
+      if (leases.length !== 1) return await refuse("predecessor_lease_unavailable");
+      const marker = await remoteCommandRunner.execute({ command: "sh", args: ["-c", REMOTE_RECOVERY_MARKER_READ_SCRIPT,
+        "paperclip-runner-recovery-identity", posix.join(remoteStateDirectory, "runner-process.identity")],
+      bypassSession: true, timeoutMs: 10_000 });
+      const [, rawPid, , markerRunnerId] = marker.stdout.split("\n");
+      const pid = Number(rawPid);
+      if (marker.exitCode !== 0 || marker.timedOut || markerRunnerId !== identity.runnerInstanceId
+        || !Number.isSafeInteger(pid) || pid <= 1) return await refuse("process_marker_unreadable");
+      const reaped = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
+        'exec "$1" reap-lineage --state-dir "$2" --runner-pid "$3" --grace-ms 1000 --deadline-ms 5000',
+        "paperclip-runner-predecessor-reap", remoteBinary, remoteStateDirectory, String(pid)],
+      bypassSession: true, timeoutMs: 15_000 });
+      let report: Record<string, unknown> = {};
+      try { report = record(JSON.parse(reaped.stdout.trim().split("\n").pop() ?? "")); } catch { /* refused below */ }
+      if (reaped.exitCode !== 0 || reaped.timedOut || report.verified !== true) {
+        return await refuse(`lineage_${typeof report.reason === "string" && /^[a-z_]{1,64}$/.test(report.reason) ? report.reason : "unproven"}`);
+      }
+      // The warm capture reads both journals, accepts only idle_ready state that is settled at the acknowledged
+      // cut (idleReadyHarnessStateIsSettled) for this exact run, and keeps a private copy of the owed checkpoint.
+      if (!await persistRemoteRunnerCheckpoint("settled", { runId: identity.runId, isIdle: () => true, custody: false })) {
+        return await refuse("journals_not_idle_settled");
+      }
+      return leases[0]!.id;
+    } catch (proofError) {
+      return await refuse(`proof_failed: ${redactSensitiveText(proofError instanceof Error ? proofError.message : String(proofError))
+        .replace(/[\r\n]+/g, " ").slice(0, 200)}`);
+    }
+  };
   const localRecoveryProcess =
     input.restartRecovery?.kind === "reattach_existing_runner"
       ? input.restartRecovery.process
@@ -21458,13 +22169,28 @@ async function createRunnerdBackendWithinSessionClaim(
       ? await verifyStagedRemoteRunner({ recovery: stagedRecovery, execution: input.execution, target, claim: input.restartRecovery })
       : input.remoteWarmRecovery
       ? await (async () => {
-          await input.remoteWarmRecovery!.revalidate();
-          return verifyRemoteRunnerReattachment({
-            claim: { runId: input.remoteWarmRecovery!.identity.runId, remote: input.remoteWarmRecovery!.remote },
-            target, identity: input.remoteWarmRecovery!.identity,
-            runId: input.remoteWarmRecovery!.identity.runId,
-            normalizedSessionId: nativeSessionKey(input.execution), requireIdle: true,
-          });
+          const recovery = input.remoteWarmRecovery!;
+          await recovery.revalidate();
+          try {
+            return await verifyRemoteRunnerReattachment({
+              claim: { runId: recovery.identity.runId, remote: recovery.remote },
+              target, identity: recovery.identity,
+              runId: recovery.identity.runId,
+              normalizedSessionId: nativeSessionKey(input.execution), requireIdle: true,
+            });
+          } catch (error) {
+            const predecessorLeaseId = recovery.onExitedIdlePredecessor ? await measureNativeRunnerSpan(input.trace,
+              "runner.exited_idle_predecessor.prove", () => proveExitedIdleWarmPredecessor(error, recovery)) : null;
+            if (!predecessorLeaseId || !recovery.onExitedIdlePredecessor ||
+                (savedIdleProof && savedIdleProof.leaseId !== predecessorLeaseId)) throw error;
+            exitedIdlePredecessor = { runId: recovery.identity.runId, leaseId: predecessorLeaseId,
+              runnerInstanceId: recovery.identity.runnerInstanceId, normalizedSessionId: recovery.identity.normalizedSessionId };
+            relaunchesSettledRemoteRunner = true;
+            recovery.onExitedIdlePredecessor(savedIdleProof?.history);
+            await input.onLog?.("stdout", "[paperclip-runner] This conversation's warm Runner stopped while idle, before its "
+              + "idle save, and its box was kept. Starting it once only to suspend and save it, then resuming the conversation.\n");
+            return undefined;
+          }
         })()
       : input.restartRecovery?.kind === "reattach_remote_runner"
       ? await verifyRemoteRunnerOrSettledExit({
@@ -21487,7 +22213,7 @@ async function createRunnerdBackendWithinSessionClaim(
               signalVerifiedRecoveryProcess(localRecoveryProcess, signal),
           }
         : undefined;
-  if (input.restartRecovery?.kind === "reattach_remote_runner" && !adoptedProcess && requiresRemoteProviderPack) {
+  if ((input.restartRecovery?.kind === "reattach_remote_runner" || exitedIdlePredecessor) && !adoptedProcess && requiresRemoteProviderPack) {
     // Bind the relaunch to the pack this session was admitted with (the saved
     // authority, verified as an exact installed identity), never a newer one.
     relaunchesSettledRemoteRunner = true;
@@ -21575,6 +22301,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (!current) throw new Error("native_session_tool_authority_unavailable");
       await current.definitions(); // Reject a revoked run authority before reading task state.
+      await finishWorkspaceSaveCheck({ db: input.db, binding: input.execution.binding, runId: current.runId, pluginTask, remoteTarget, runner: remoteCommandRunner, result, session: activeNativeSessions.get(current.runId) });
       return nativeCompletionFeedback(input.db, current.runId, result);
     },
     dynamicToolHandler: executeCurrentToolAuthority,
@@ -21594,7 +22321,7 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
+        measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         // Remote launchers record their own stage and launch spans.
         onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
@@ -21881,6 +22608,8 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveExternalRunnerState,
             runnerProcessLauncher: remoteProcessLauncher,
             adoptExistingRunner: adoptedProcess,
+            // #24487 part (1): the gone predecessor is relaunched only to be suspended and saved.
+            withdrawOwedRunnerClose: exitedIdlePredecessor !== null,
           },
           target,
           controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
@@ -22024,7 +22753,7 @@ async function createRunnerdBackendWithinSessionClaim(
     checkpointWarm: warmHarnessCheckpointEnabled(input.execution, input.runnerExecutionTarget)
       ? async (runId, isIdle) => replacementBackend?.checkpointWarm
         ? replacementBackend.checkpointWarm(runId, isIdle)
-        : persistRemoteRunnerCheckpoint("settled", { runId, isIdle })
+        : persistRemoteRunnerCheckpoint("settled", { runId, isIdle, custody: true })
       : undefined,
     sessionCheckpointPersisted: snapshot => {
       if (replacementBackend) return replacementBackend.sessionCheckpointPersisted?.(snapshot);
@@ -22114,6 +22843,10 @@ async function createRunnerdBackendWithinSessionClaim(
       transientResumeProviderStateReadFailure = undefined;
       try {
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
+        // the run here, before the runtime may archive the saved state and open a replacement.
+        const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
+        if (checkpointRefusal) throw checkpointRefusal;
         // The reason says only "Provider request failed" for a typed refusal:
         // name it in the server log whether the run then fails or replaces.
         const refusal = result.recovered ? null
@@ -22176,6 +22909,7 @@ async function createRunnerdBackendWithinSessionClaim(
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
     openReplacementSession: async (sessionInput, previous) => {
+      const replacementStartupDiscoverySignal = nativeStartupDiscoverySignal(input.execution.binding.runId);
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
@@ -22199,7 +22933,7 @@ async function createRunnerdBackendWithinSessionClaim(
           ...input,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
-        }, sessionScopeId);
+        }, sessionScopeId, undefined, sessionInput.signal, replacementStartupDiscoverySignal);
         replacementBackend = fresh;
         return fresh.openSession(sessionInput);
       }
@@ -22248,6 +22982,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  assertStartupActive?: () => void;
 }) {
   const remoteTarget = input.target;
   const remoteCommandRunner = input.runner;
@@ -22413,6 +23148,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       }
     };
     const prepareRunner = async () => {
+      input.assertStartupActive?.();
       const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
       if (input.tryFixedRunnerArtifact && controllerArtifactAvailable) {
         try {
@@ -22452,8 +23188,13 @@ export function createRemoteNativeArtifactPreparation(input: {
               "runner.artifact.verify_preinstalled",
               () => verifyRemoteRunner(requiredMode, preinstalledRunner),
             );
+            input.assertStartupActive?.();
             if (controllerArtifactAvailable &&
-                !await matchesControllerRunnerArtifact(preinstalledRunner)) {
+                !await measureNativeRunnerSpan(
+                  input.trace,
+                  "runner.artifact.match_controller",
+                  () => matchesControllerRunnerArtifact(preinstalledRunner),
+                )) {
               throw new Error("runner_remote_preinstalled_artifact_mismatch");
             }
             await measureNativeRunnerSpan(
@@ -22466,12 +23207,14 @@ export function createRemoteNativeArtifactPreparation(input: {
               "stderr",
               "[paperclip-runner] using preinstalled runnerd from the sandbox image\n",
             );
-          } catch {
+          } catch (error) {
+            if (error instanceof NativeCancellationPendingRecoveryError) throw error;
             runnerArtifactPrepared = false;
           }
         }
       }
-      if (!runnerArtifactPrepared) {
+      if (!runnerArtifactPrepared) await measureNativeRunnerSpan(input.trace, "runner.artifact.stage", async () => {
+        input.assertStartupActive?.();
         const sourceBinary = controllerRunnerBinary;
         if (!existsSync(sourceBinary)) {
           throw new Error("runner_remote_artifact_unavailable");
@@ -22520,7 +23263,7 @@ export function createRemoteNativeArtifactPreparation(input: {
           targetPath: remoteBinary,
           mode: 0o700,
         });
-      }
+      });
       await measureNativeRunnerSpan(input.trace, "runner.artifact.verify", () =>
         verifyRemoteRunner(requiredMode, undefined, true),
       );

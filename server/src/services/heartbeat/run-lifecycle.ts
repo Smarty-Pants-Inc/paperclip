@@ -48,7 +48,7 @@ import {
   nativeRetryCancellationCommitCondition,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
-import { cancellationResultJson } from "../run-cancellation.js";
+import { cancellationResultJson, confirmNeverStartedUserStop } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
@@ -1219,11 +1219,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     ) {
       patch = {
         ...patch,
-        resultJson: {
+        // The same evidence confirms a person's Stop: no executor will ever acknowledge it.
+        resultJson: confirmNeverStartedUserStop({
           ...previousStatus.resultJson,
           ...patch?.resultJson,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-        },
+        }, new Date()),
       };
     }
     const updated = await writeRunStatus(status, previousStatus, writer =>
@@ -1338,11 +1339,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     ) {
       patch = {
         ...patch,
-        resultJson: {
+        // The same evidence confirms a person's Stop: no executor will ever acknowledge it.
+        resultJson: confirmNeverStartedUserStop({
           ...previousStatus.resultJson,
           ...patch?.resultJson,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-        },
+        }, new Date()),
       };
     }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
@@ -1652,13 +1654,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
   ) {
     if (!wakeupRequestId) return;
+    let settledReviewRun: typeof heartbeatRuns.$inferSelect | null = null;
     await db.transaction(async tx => {
-      const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status,
-        runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` })
+      const [current] = await tx.select({
+        companyId: agentWakeupRequests.companyId,
+        agentId: agentWakeupRequests.agentId,
+        reason: agentWakeupRequests.reason,
+        status: agentWakeupRequests.status,
+        runId: agentWakeupRequests.runId,
+        issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+      })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
       if (!current || current.status === "cancelled") return;
-      if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
-        const runId = patch?.runId ?? current.runId;
+      const nextStatus = patch?.status ?? status;
+      const runId = patch?.runId ?? current.runId;
+      if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {
         const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;
         await notifyExternalConversationSettlement(tx, issueId || runId
           ? { companyId: current.companyId, issueId, runId: runId ?? undefined } : { companyId: current.companyId });
@@ -1666,10 +1676,30 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
       await tx.update(agentWakeupRequests)
         .set({ status, ...patch, updatedAt: new Date() })
-
-
         .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+      const activeWakeStatuses = new Set(["queued", "claimed", "deferred_issue_execution"]);
+      if (
+        current.reason === "native_completion_review" &&
+        activeWakeStatuses.has(current.status) &&
+        !activeWakeStatuses.has(nextStatus) &&
+        runId
+      ) {
+        const [run] = await tx.select().from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, runId)))
+          .limit(1);
+        if (run && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) {
+          settledReviewRun = run;
+        }
+      }
     });
+    if (settledReviewRun) {
+      const run = settledReviewRun as typeof heartbeatRuns.$inferSelect;
+      publishLiveEvent({
+        companyId: run.companyId,
+        type: "heartbeat.run.status",
+        payload: buildHeartbeatRunStatusLiveEventPayload(run),
+      });
+    }
   }
 
   async function addContinuationExhaustedCommentOnce(input: {

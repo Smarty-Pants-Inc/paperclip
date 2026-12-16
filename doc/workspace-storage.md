@@ -220,6 +220,21 @@ provider cannot confirm the command's result, the failure is the provider's
 unconfirmed-result error instead. Re-creatable data, such as a full clone of a
 large Git repository, keeps saves fast when it lives outside the workspace.
 
+A save of an unchanged tree does not read the files again. After a full capture
+during which the tree did not change, the sandbox keeps the capture's receipt,
+its manifest and a fingerprint of the tree's metadata in
+`.paperclip-runtime/workspace-capture-cache`. The fingerprint records every
+entry's path, mode, size, modification and change times, device, inode, link
+count and link target, Git internals included. It is kept only if no entry
+changed in the 2 seconds before the capture. The next save fingerprints the tree
+again. On an exact match it offers the kept receipt, and the server accepts it
+only when it names the committed parent snapshot exactly: same manifest digest,
+archive hash and size. That save then reuses the parent snapshot without a
+capture, transfer or upload. Any other case runs the full capture. That
+includes a new sandbox restored from a snapshot, and a tree whose Git storage
+the fingerprint cannot cover: a linked worktree, a common directory or alternate
+objects outside the workspace, or a link inside Git storage.
+
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
 bytes renew that idle deadline, so a large download can take longer while it
@@ -493,6 +508,21 @@ grace. Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
+
+Configure retention at startup on every controller (or the combined server),
+not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
+`on` (default), `dry-run` (log the company and snapshot IDs it would claim,
+without changing rows or touching storage), or `off` (no retention worker).
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
+comma-separated list of company UUIDs to skip, including pending deletion
+retries. Omit the variable for no exclusions. Blank or invalid values for
+either setting stop startup. If a UUID matches no company, the controller
+logs `snapshot_retention_unknown_company` with `unknownCompanyCount` and
+starts without retention for any company. Check the mode, exclusions and
+`matchedCompanyCount` on every controller after restart. An old process
+keeps its previous settings until it stops. Exclusion does not restore a
+snapshot already claimed for deletion. Cleanup failures log a
+`snapshot_cleanup_failed` warning with `count` and `errorCode`.
 
 When retention finds a pinned version, it records the first reference that holds
 it in `metadata.retentionPin`: the current pointer, an importing parent, an

@@ -75,6 +75,7 @@ export interface MaintenanceServerOptions {
   childPreload?: URL;
   databasePoolMax?: number;
   artifactRoot?: string; enabled?: boolean; clock?: boolean; suppressed?: boolean; githubOrigin?: string;
+  nativeHarnessBackupExpiration?: boolean;
   connector?: { origin: string; signPrivateKey: string; sealPrivateKey: string; instanceId?: string };
   cloud?: { jwks: string; s3Origin: string; standby: boolean };
   configuration?: MaintenanceConfiguration;
@@ -184,6 +185,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         ...(configuration?.otelOrigin ? { OTEL_EXPORTER_OTLP_ENDPOINT: configuration.otelOrigin, OTEL_EXPORTER_OTLP_PROTOCOL: "http/json" } : {}),
         HEARTBEAT_SCHEDULER_ENABLED: String(options.enabled ?? true),
         PAPERCLIP_MAINTENANCE_FAKE_CLOCK: String(options.clock ?? false),
+        ...(options.nativeHarnessBackupExpiration ? { PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED: "true" } : {}),
         ...(options.suppressed ? { PAPERCLIP_IN_WORKTREE: "true" } : {}),
         ...(options.githubOrigin ? { PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN: options.githubOrigin } : {}),
         ...(options.connector ? {

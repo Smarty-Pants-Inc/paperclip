@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -303,6 +303,8 @@ import {
   createAutomaticGoalCommentSteering,
   createQueuedCommentQueue,
   requireQueuedCommentMutationTarget,
+  wakeDispatchesBefore,
+  wakeDispatchOrder,
   QueuedCommentMutationError,
   QueuedCommentMutationForbiddenError,
   type QueuedCommentIssueContext,
@@ -410,6 +412,7 @@ import {
 import {
   loadParentChainWith,
   placeTaskParent,
+  confirmPlacement,
   planParentChange,
   type IssueParentDepthPolicy,
   type ParentPlacement,
@@ -457,6 +460,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
+import { isTaskWithinLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
@@ -484,7 +488,7 @@ import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
-import { undeliveredLegacyUserCommentIds } from "../services/explicit-native-continuation.js";
+import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -2317,6 +2321,7 @@ function isClosedIssueStatus(
 
 function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   issueStatus: string | null | undefined;
+  conversation: boolean;
   assigneeAgentId: string | null | undefined;
   actorType: "agent" | "user";
   actorId: string;
@@ -2345,14 +2350,11 @@ function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   ) {
     return false;
   }
-  // Only human comments should implicitly reopen finished work.
-  // Agent-authored comments remain communicative unless reopen was explicit.
+  // A comment on a cancelled task is a note unless the caller asks to reopen.
+  // Preserve conversation delivery and the existing Done and Blocked paths.
   if (input.actorType !== "user") return false;
-  if (
-    !isClosedIssueStatus(input.issueStatus) &&
-    input.issueStatus !== "blocked"
-  )
-    return false;
+  if (input.issueStatus === "cancelled" && !input.conversation) return false;
+  if (!isClosedIssueStatus(input.issueStatus) && input.issueStatus !== "blocked") return false;
   if (
     typeof input.assigneeAgentId !== "string" ||
     input.assigneeAgentId.length === 0
@@ -4073,6 +4075,22 @@ export function issueRoutes(
   };
   const environmentsSvc = environmentService(db);
 
+  async function managedPiSelectionEnvironment(
+    issue: Pick<IssueRouteSnapshot, "conversationAgentId" | "executionWorkspaceSettings">,
+    agent: { id: string; adapterType: string; adapterConfig: unknown; defaultEnvironmentId: string | null },
+    submittedEnvironmentId?: string | null,
+    readDb = db,
+  ) {
+    if (issue.conversationAgentId !== agent.id || !isNativePiAgent(agent) || !agent.defaultEnvironmentId
+      || submittedEnvironmentId
+      || parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId) return undefined;
+    const [environment, settings] = await Promise.all([
+      (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
+      (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
+    ]);
+    return piChatCatalogEnvironmentId(environment, settings);
+  }
+
   async function queueTaskWatchdogEvaluation(
     issue: { id: string; companyId: string },
     runId?: string | null,
@@ -5448,6 +5466,42 @@ export function issueRoutes(
     // Under a deployment model policy, the agent names both choices for a native Pi assignee (none inherited).
     assertAgentTaskModelPolicy(assignee, overrides, point);
     if (overrides != null) assertAgentPiTaskLevel(assignee, overrides);
+  }
+
+  /** A low-trust assignee's run starts only for a task inside its trust boundary or one a person directed to it;
+   * any other run is refused at start (`low_trust_boundary_mismatch`). Refuse an agent's create or assignment of
+   * such a task here, before a task, a wake or a failed run exists. Board requests keep stock behavior: a person's
+   * own assignment lets the run start. The refusal names only boundary projects the caller may read. */
+  async function assertAgentTaskInAssigneeTrustBoundary(req: Request, companyId: string,
+    assigneeAgentId: string | null | undefined,
+    task: { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown },
+    point: "created" | "assigned" = "created") {
+    if (req.actor.type !== "agent" || !assigneeAgentId) return;
+    const trust = await resolveAgentTrustForIssue({ agentId: assigneeAgentId }, companyId,
+      { companyId, projectId: task.projectId, executionPolicy: task.executionPolicy });
+    if (trust?.kind !== "low_trust_review") return;
+    if (await isTaskWithinLowTrustBoundary(db, trust.boundary, { companyId, ...task })) return;
+    const [assignee, boundaryProjects] = await Promise.all([
+      agentsSvc.getById(assigneeAgentId),
+      Promise.all((trust.boundary.projectIds ?? []).map((id) => projectsSvc.getById(id))),
+    ]);
+    const readableProjects: Array<{ id: string; name: string }> = [];
+    for (const project of boundaryProjects) {
+      if (project?.companyId === companyId && (await canActorReadProject(req, project))) readableProjects.push(project);
+    }
+    const where = readableProjects.length > 0
+      ? `project ${readableProjects.slice(0, 5).map((project) => `"${project.name}"`).join(" or ")}`
+      : "the tasks its trust boundary allows";
+    throw unprocessable(
+      `${assignee?.name ?? "This agent"} may work only in ${where}, and this task is outside that boundary, so ` +
+        `its run would be refused at start unless a person directs the task to it. The task was not ${point}. ` +
+        "If this is a review, it starts from the pull request on GitHub; do not create a review task by hand.",
+      {
+        code: "low_trust_assignee_outside_boundary",
+        assigneeAgentId,
+        allowedProjectIds: readableProjects.map((project) => project.id),
+      },
+    );
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -7484,11 +7538,15 @@ export function issueRoutes(
     if (req.actor.type !== "board") return true;
     const hold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
     if (!hold) return true;
+    sendPausedCommentRefusal(res, issue.id, hold);
+    return false;
+  }
+
+  function sendPausedCommentRefusal(res: Response, issueId: string, hold: { holdId: string; rootIssueId: string }) {
     res.status(409).json({
       error: "Task is paused. Resume it before sending a message.",
-      details: { issueId: issue.id, holdId: hold.holdId, rootIssueId: hold.rootIssueId },
+      details: { issueId, holdId: hold.holdId, rootIssueId: hold.rootIssueId },
     });
-    return false;
   }
 
   async function assertAgentMayLeaveBlocked(
@@ -10733,6 +10791,54 @@ export function issueRoutes(
     });
   });
 
+  type PersonRestoreRetry = { requestId: string; finalizeRunId?: string; chatActionId?: string };
+
+  /** A board user's Try again (resolve as restored) on a task that another hold still keeps: that person's
+   * Retry of the run the resolved hold followed, reserved in the resolve's own transaction (task locked)
+   * through the same receipt as POST /issues/:id/retry. It binds to the original run: the hold that still
+   * keeps the task must be that run's, and Retry requires it to be the assignee's latest run. An expected
+   * Retry refusal (a hold, a newer run, a saved-files wait) leaves the ordinary wake; any other failure
+   * fails the resolve, so a request is never answered as done and then dropped. */
+  async function reservePersonRestoreRetry(tx: Db, input: { companyId: string; issueId: string; actorId: string;
+    actorSource?: string; action: { id: string; evidence: Record<string, unknown> } }): Promise<PersonRestoreRetry | null> {
+    const sourceRunId = [input.action.evidence.runId, input.action.evidence.sourceRunId]
+      .find((value): value is string => typeof value === "string" && isUuidLike(value));
+    if (!sourceRunId) return null;
+    const blocker = await getExecutionBlocker(tx, input.companyId, input.issueId);
+    if (!blocker || blocker.runId !== sourceRunId) return null;
+    const { requestTaskRetry } = await import("../services/task-retry.js");
+    let receipt: Awaited<ReturnType<typeof requestTaskRetry>>;
+    try {
+      receipt = await tx.transaction(savepoint => requestTaskRetry({ db: savepoint as unknown as Db,
+        companyId: input.companyId, issueId: input.issueId, actorId: input.actorId, actorSource: input.actorSource,
+        observedRunId: sourceRunId, idempotencyKey: `recovery-restore:${input.action.id}`,
+        prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry }));
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) return null;
+      throw error;
+    }
+    if (!receipt.accepted || !receipt.requestId) return null;
+    return { requestId: receipt.requestId,
+      ...("finalizeRunId" in receipt && receipt.finalizeRunId ? { finalizeRunId: receipt.finalizeRunId } : {}),
+      ...("chatActionId" in receipt && receipt.chatActionId ? { chatActionId: receipt.chatActionId } : {}) };
+  }
+
+  /** After the resolve commits: dispatch the person's Retry receipt as POST /issues/:id/retry does.
+   * The receipt is durable; maintenance redelivers its admission after a crash. */
+  async function dispatchPersonRestoreRetry(companyId: string, issueId: string, retry: PersonRestoreRetry) {
+    if (retry.finalizeRunId) {
+      const { refinalizeSavedNativeResult } = await import("../services/native-runtime/exhausted-finalization-retry.js");
+      void refinalizeSavedNativeResult(db, { companyId, runId: retry.finalizeRunId }).catch(err =>
+        logger.warn({ err, issueId, runId: retry.finalizeRunId }, "Saved result finalization remains queued"));
+    } else if (retry.chatActionId) {
+      void opts.chatRunRetries?.processFailedChatRunRetry(retry.chatActionId).catch(err =>
+        logger.warn({ err, issueId }, "Connected task Retry remains queued"));
+    } else {
+      void heartbeat.resumeTaskRetry(companyId, retry.requestId).catch(err =>
+        logger.warn({ err, issueId }, "Task Retry remains queued"));
+    }
+  }
+
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {
     // An agent holding a board user's tasks:retry grant presses Retry as that
     // person, so the person's gates apply, within a per-task daily cap.
@@ -10786,7 +10892,11 @@ export function issueRoutes(
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
       ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
-      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry });
+      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
+      // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
+      validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
+        req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
+        { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
@@ -11209,7 +11319,9 @@ export function issueRoutes(
         }
 
         if (outcome === "restored" && isNativeWorkspaceExportRepairCause(activeRecoveryAction.cause)) {
-          throw conflict("Repair the retained sandbox, then use Retry workspace export to finish the accepted result without another provider turn.", { code: "workspace_export_retry_required" });
+          // The task's page owns the next step: its file recovery panel, or the task's Retry where the page shows it
+          // (task-retry.ts renews the save). No separate export-retry control exists.
+          throw conflict("This action cannot resolve a workspace save. Open the task and follow its file recovery instructions. If Retry is available, use it to try the save again.", { code: "workspace_export_retry_required" });
         }
 
         // Retrying an exhausted disposition repair is an explicit retry of the
@@ -11546,9 +11658,28 @@ export function issueRoutes(
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
-        return { issue, recoveryAction, chatRetry };
+        // A board user's Try again on a task that another hold still keeps is that person's Retry:
+        // reserve its receipt here, with the resolve, so it is never answered as done and then dropped.
+        const personRetry = !chatRetry && !executionReconciliation && req.actor.type === "board"
+          && actor.actorType === "user" && outcome === "restored" && sourceIssueStatus === "todo"
+          && issue.status === "todo" && issue.assigneeAgentId
+          && (existing.status !== issue.status || existing.assigneeAgentId !== issue.assigneeAgentId)
+          ? await reservePersonRestoreRetry(tx as unknown as Db, { companyId: existing.companyId, issueId: existing.id,
+            actorId: actor.actorId, actorSource: req.actor.source, action: activeRecoveryAction })
+          : null;
+
+        return { issue, recoveryAction, chatRetry, personRetry };
       });
       if (result.replayed) {
+        // A repeated Try again re-dispatches the person's Retry receipt that its first request reserved,
+        // if admission has not taken it yet.
+        if (result.recoveryAction?.id && !("workspaceRepairOnly" in result)) {
+          const [reserved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, result.issue.companyId),
+            eq(agentWakeupRequests.idempotencyKey, `task-retry:recovery-restore:${result.recoveryAction.id}`),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).limit(1);
+          if (reserved) await dispatchPersonRestoreRetry(result.issue.companyId, result.issue.id, { requestId: reserved.id });
+        }
         res.json({
           issue: "workspaceRepairOnly" in result
             ? { ...result.issue, activeRecoveryAction: await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id) }
@@ -11627,7 +11758,14 @@ export function issueRoutes(
         (existing.status !== result.issue.status ||
           existing.assigneeAgentId !== result.issue.assigneeAgentId)
       ) {
-        try {
+        // A person's Try again on a task that another hold still keeps (for example "Saved work
+        // recovered. Send a message to continue.") was reserved above as that person's Retry: a wake
+        // without a comment or a Retry receipt would meet that hold as a skipped wait that nothing
+        // promotes. Its receipt starts once the hold allows it and shows its wait until then. With no
+        // remaining hold, or when Retry refused it, the ordinary wake below is unchanged.
+        const personRetry = "personRetry" in result ? result.personRetry : null;
+        if (personRetry) await dispatchPersonRestoreRetry(result.issue.companyId, result.issue.id, personRetry);
+        else try {
           await enqueueRecoveryActionWakeup(result.issue.assigneeAgentId, {
             source: "automation",
             triggerDetail: "system",
@@ -12957,12 +13095,23 @@ export function issueRoutes(
             createInput,
             actor.agentId,
           )
-        : await workProductsSvc.createForIssue(
-            issue.id,
-            issue.companyId,
-            createInput,
-            actor.agentId,
-          );
+        : actor.actorType === "agent" && actor.actorSource === "agent_jwt" &&
+            actor.agentId && actor.runId && createdByRunId === actor.runId
+          ? await workProductsSvc.createForIssue(
+              issue.id,
+              issue.companyId,
+              createInput,
+              actor.agentId,
+              // Only a signed run JWT can register a PR as its writer; an
+              // agent key's run id is an unsigned header.
+              { source: "agent_jwt", runId: actor.runId, agentId: actor.agentId },
+            )
+          : await workProductsSvc.createForIssue(
+              issue.id,
+              issue.companyId,
+              createInput,
+              actor.agentId,
+            );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
         return;
@@ -14077,6 +14226,11 @@ export function issueRoutes(
       // task as before, a new task is refused there before any insert, and the named channel below is created only
       // after the service replays (smarty-dev#22761).
       const piLevelRefusalForNewIssue = await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides)
+        .then(() => assertAgentTaskInAssigneeTrustBoundary(req, companyId, createBody.assigneeAgentId, {
+          projectId: createAssignmentScope.projectId,
+          parentId: createAssignmentScope.parentIssueId,
+          executionPolicy: createBody.executionPolicy,
+        }))
         .then(() => null, (error: unknown) => {
           if (!(error instanceof HttpError && error.status === 422 && createBody.idempotencyKey?.trim())) throw error;
           return error;
@@ -14524,6 +14678,11 @@ export function issueRoutes(
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
       await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
+      await assertAgentTaskInAssigneeTrustBoundary(req, parent.companyId, createBody.assigneeAgentId, {
+        projectId: childAssignmentScope.projectId,
+        parentId: childAssignmentScope.parentIssueId ?? parent.id,
+        executionPolicy: createBody.executionPolicy,
+      });
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14750,6 +14909,10 @@ export function issueRoutes(
       // request is new. A child's Pi level refusal goes to the service, which raises it for a new claim before any
       // write; an exact existing claim (same request) resumes or replays as before (smarty-dev#22761).
       let piLevelRefusalForNewClaim: HttpError | null = null;
+      // The boundary test uses the parent each child is written with: the service places it under the agent depth
+      // limit and, with no `expectedParentId`, writes a child that placement moves as standalone work.
+      const { effectiveParentId: placedChildParentId } = confirmPlacement(
+        await resolveRouteParentPlacement(sourceIssue.companyId, sourceIssue.id, "flatten"), undefined);
       const requestedChildren = [];
       for (const child of req.body.children as Array<
         (typeof req.body.children)[number]
@@ -14793,6 +14956,11 @@ export function issueRoutes(
           });
         }
         piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
+          .then(() => assertAgentTaskInAssigneeTrustBoundary(req, sourceIssue.companyId, childBody.assigneeAgentId, {
+            projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
+            parentId: placedChildParentId,
+            executionPolicy: childBody.executionPolicy,
+          }))
           .then(() => null, (error: unknown) => {
             if (!(error instanceof HttpError && error.status === 422)) throw error;
             return error;
@@ -15569,7 +15737,7 @@ export function issueRoutes(
       }
       next();
     },
-    validateIssueMutationBody(updateIssueRouteSchema),
+    (req, res, next) => (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next),
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
@@ -15858,7 +16026,10 @@ export function issueRoutes(
         if (modelAgent?.companyId === existing.companyId) {
           updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
           await validatePiGatewayModelSelection(db, modelAgent,
-            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides);
+            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
+            req.actor.type === "board" && req.actor.userId === existing.conversationUserId
+              ? { id: existing.id, environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) }
+              : undefined);
           if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
             let previous = existing.assigneeAdapterOverrides;
             // Invalid old rows must remain repairable with a qualified pick.
@@ -16128,6 +16299,7 @@ export function issueRoutes(
           (!!commentBody &&
             shouldImplicitlyMoveCommentedIssueToTodo({
               issueStatus: existing.status,
+              conversation: isConversation(existing),
               assigneeAgentId: requestedAssigneeAgentId,
               actorType: actor.actorType,
               actorId: actor.actorId,
@@ -16633,6 +16805,16 @@ export function issueRoutes(
             assigneeUserId: nextAssigneeUserId,
           });
         }
+        await assertAgentTaskInAssigneeTrustBoundary(req, existing.companyId, nextAssigneeAgentId, {
+          id: existing.id,
+          projectId: (updateFields.projectId === undefined
+            ? existing.projectId
+            : updateFields.projectId) as string | null,
+          parentId: (plannedParentId === undefined ? existing.parentId : plannedParentId) as string | null,
+          executionPolicy: updateFields.executionPolicy === undefined
+            ? existing.executionPolicy
+            : updateFields.executionPolicy,
+        }, "assigned");
       }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
@@ -17003,7 +17185,10 @@ export function issueRoutes(
       // issue stays terminal and the reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
+      const cancelledNote = !!commentBody && existing.status === "cancelled" &&
+        !isConversation(existing) && !effectiveMoveToTodoRequested &&
+        (typeof updateFields.status !== "string" || isClosedIssueStatus(updateFields.status));
+      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate) && !cancelledNote) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -18899,7 +19084,7 @@ export function issueRoutes(
           eq(agentWakeupRequests.requestedByActorType, "user"),
           sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
           sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' @> ${JSON.stringify([input.target.commentId])}::jsonb`,
-        )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(1);
+        )).orderBy(...wakeDispatchOrder).limit(1);
         if (!wake) return { submissionIntent: await markSavedInterruptHandled() };
         queueId = wake.id;
       } else {
@@ -18910,6 +19095,7 @@ export function issueRoutes(
         locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue: input.issue, actor: input.actor, queueId,
           targetRunId: input.target.targetRunId ?? undefined, allowStoppedTarget: true,
+          ...(!input.fromSavedIntent ? { revision: input.queueRevision, commentId: input.target.commentId } : {}),
         });
       } catch (error) {
         if (!isChatCommentPostCommitRefusal(error)) throw error;
@@ -18963,9 +19149,9 @@ export function issueRoutes(
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
-        lt(agentWakeupRequests.requestedAt, locked.wake.requestedAt),
+        wakeDispatchesBefore(locked.wake.id, input.issue.companyId),
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-      )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)) : [];
+      )).orderBy(...wakeDispatchOrder) : [];
       const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db, input.issue.companyId,
         input.issue.id, locked.wake.agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
       const firstOlder = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
@@ -19166,7 +19352,7 @@ export function issueRoutes(
       const interruptPlan = await runQueuedCommentMutation(() => db.transaction(async (tx): Promise<{ firstTurnRunId: string } | { runToInterrupt: string | null }> => {
         const locked = await queuedCommentQueue.lockBoardQueue({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
-          allowStoppedTarget: true,
+          revision: req.body.revision, allowStoppedTarget: true,
         });
         requireQueuedCommentMutationTarget(locked.queue, req.body.queueId, req.body.revision);
         if (locked.state !== "deferred" || !locked.queue.entries.length ||
@@ -19256,7 +19442,8 @@ export function issueRoutes(
       const { queue, turnId, duplicate, pending } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-          ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
+          // An automatic send stays automatic on every hop, so the chat fence applies to it.
+          ...(req.body.automatic === true ? { automatic: true as const } : {}),
         }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
       if (!crossProcess) await logActivity(db, {
@@ -20978,6 +21165,11 @@ export function issueRoutes(
       const agent = resolved.agent;
       const existing = await svc.getConversation(companyId, agent.id, req.actor.userId);
       if (existing && !(await assertIssueReadAllowed(req, res, existing))) return;
+      if (isNativePiAgent(agent)) {
+        void warmPiGatewayModelCatalog(db, agent, req.actor.userId, existing?.assigneeAdapterOverrides).catch(() => {
+          logger.warn({ code: "pi_gateway_warmup_failed" }, "Could not warm the Pi gateway model list");
+        });
+      }
       if (existing || method === "get") {
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
@@ -20996,8 +21188,8 @@ export function issueRoutes(
 
   router.post(
     "/issues/:id/comments",
-    // A /swarm request without a request text gets the route's documented refusal, not a validation error.
-    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentRouteSchema)(req, res, next),
+    // A /swarm request without a request text gets the route's documented refusal; a literalBody (board composer) is stored as sent.
+    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : req.body?.literalBody === true ? addIssueCommentRouteSchema.extend({ body: z.string().min(1) }) : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
@@ -21052,24 +21244,54 @@ export function issueRoutes(
         if (req.actor.userId !== issue.conversationUserId) throw forbidden("Only the conversation owner can send messages or start a new session");
         if (!req.body.clientRequestId) throw unprocessable("Chat messages require a clientRequestId for safe retries");
         if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
-        if (req.body.body.trim() !== "/new" && !(await assertBoardCommentNotPaused(req, res, issue))) return;
+        const isReset = req.body.body.trim() === "/new";
+        const sendHold = isReset ? null : await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
         const comment = await db.transaction(async (tx) => {
-          await tx.select({ id: issueRows.id }).from(issueRows).where(and(
+          const txDb = tx as unknown as Db;
+          const [lockedSelection] = await tx.select({
+            assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
+            executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+          }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
-          const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          // Read the receipt after acquiring the lock (it may have just been
+          // committed by the prior sender). Project only Pi's agent inputs.
+          const [sendState] = await tx.select({
+            existing: issueComments.id,
+            agent: {
+              id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType,
+              adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig,
+              defaultEnvironmentId: agents.defaultEnvironmentId,
+            },
+          }).from(issueRows).leftJoin(issueComments, and(
+            eq(issueComments.companyId, issueRows.companyId), eq(issueComments.issueId, issueRows.id),
             eq(issueComments.authorUserId, userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
-          ));
+          )).leftJoin(agents, and(
+            eq(agents.id, issueRows.conversationAgentId), eq(agents.companyId, issueRows.companyId),
+            !isReset && !sendHold ? and(eq(agents.adapterType, "paperclip_runner"), isNull(issueComments.id)) : sql`false`,
+          )).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
+          const existing = sendState?.existing;
+          // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
+          if (!existing && sendHold) return null;
+          const agent = sendState?.agent;
+          if (!existing && lockedSelection && agent && isNativePiAgent(agent)) {
+            await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
+              id: issue.id,
+              environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
+              send: true,
+            });
+          }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
             ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
             ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
           } : undefined;
+          const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
@@ -21079,12 +21301,18 @@ export function issueRoutes(
           if (!existing) await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-            details: { commentId: saved.id, identifier: issue.identifier },
+            details: { commentId: saved.id, identifier: issue.identifier,
+              ...(resubmittedCommentIds ? { resubmittedCommentIds } : {}) },
           }, publications);
           if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
+        if (!comment && sendHold) {
+          sendPausedCommentRefusal(res, issue.id, sendHold);
+          return;
+        }
+        if (!comment) throw new Error("Chat comment did not produce a receipt");
         for (const publication of publications) publishActivity(publication);
         const reportRefusal = (error: unknown, step: "delivery" | "interrupt_plan" | "interrupt_dispatch") => {
           if (!isChatCommentPostCommitRefusal(error)) throw error;
@@ -21094,7 +21322,8 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
-        if (intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
+        // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
+        if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);
@@ -21279,6 +21508,7 @@ export function issueRoutes(
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
             issueStatus: issue.status,
+            conversation: isConversation(issue),
             assigneeAgentId: issue.assigneeAgentId,
             actorType: actor.actorType,
             actorId: actor.actorId,
@@ -21323,7 +21553,8 @@ export function issueRoutes(
       // reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace) {
+      const cancelledNote = issue.status === "cancelled" && !isConversation(issue) && !effectiveMoveToTodoRequested;
+      if (closedExecutionWorkspace && !cancelledNote) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -22279,7 +22510,7 @@ export function issueRoutes(
 
       // saveIssueVote has committed the export and notified its worker.
       // Return the saved vote without waiting for an upload or backlog.
-      res.status(201).json(result.vote);
+      res.status(201).json(result.sharingRefused ? { ...result.vote, sharingRefused: true } : result.vote);
     },
   );
 

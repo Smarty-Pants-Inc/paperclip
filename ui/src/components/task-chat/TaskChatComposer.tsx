@@ -34,6 +34,7 @@ import {
   saveDraft,
   saveRestoredDraft,
   restoreStoppedCommentDrafts,
+  retireResubmittedDrafts,
   discardStoppedCommentDrafts,
   saveDraftAttachments,
   loadDraftSubmission,
@@ -89,7 +90,8 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import type { IssueAttachment, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
-import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
+import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
+import { useRetryDrawn } from "@/hooks/useVerifiedTaskRetry";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
@@ -100,7 +102,7 @@ import { ComposerImageAttachments, type ComposerImageAttachment } from "./Compos
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, ComposerSandboxChip, type ComposerSandboxSize } from "./ComposerAddMenu";
-import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
+import { composerCatalogProvider, supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 
@@ -127,8 +129,18 @@ export interface TaskChatComposerTakeover {
   hideSkip?: boolean;
 }
 
+export interface ChatModelRetryControl {
+  runId: string;
+  rejectedModel: string;
+  enabled: boolean;
+  pending: boolean;
+  onDrawn: (runId: string) => void;
+  onRetry: (choice: TaskRetryModelCorrection) => void;
+}
+
 interface TaskChatComposerProps {
   composerRef?: Ref<IssueChatComposerHandle>;
+  modelRetryControl?: ChatModelRetryControl | null;
   onAdd?: (
     body: string,
     reopen?: boolean,
@@ -161,10 +173,11 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
+  resubmittedCommentIds?: ReadonlySet<string>;
   onStop?: () => Promise<void>;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
@@ -358,13 +371,25 @@ function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
 }
 
+/**
+ * A one-line message is trimmed. A message of several lines keeps each line's
+ * own whitespace (a pasted indented block); only wholly blank leading and
+ * trailing lines go.
+ */
+function trimMessage(body: string): string {
+  const lines = body.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+  return lines.includes("\n") ? lines : lines.trim();
+}
+
 export function TaskChatComposer({
   composerRef,
   onAdd,
+  modelRetryControl,
   creation,
   confirmedSubmissionIds,
   onRetainedSubmissionChange,
   onRestoreReady,
+  resubmittedCommentIds,
   onStop,
   deliveryRun,
   confirmedStoppedRunIds,
@@ -565,9 +590,14 @@ export function TaskChatComposer({
     focus: () => editorRef.current?.focus(),
     restoreStoppedMessages: (comments, orderedIds) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
+      const pending = comments.filter(comment => !resubmittedCommentIds?.has(comment.id));
+      if (!pending.length) return [];
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, pending, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
+      // Into the editor now: a keystroke before React renders must edit this text, not replace it.
+      // Where the returns went tells the editor which text the caret stays with.
+      editorRef.current?.setValue?.(restored.body, restored.insertedAt);
       setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
@@ -588,6 +618,14 @@ export function TaskChatComposer({
   useLayoutEffect(() => {
     if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
   }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, onRestoreReady]);
+  useLayoutEffect(() => {
+    if (!draftKey || creation || queuedEdit || submitting || uncertainSubmission || !resubmittedCommentIds?.size) return;
+    const next = retireResubmittedDrafts(draftKey, bodyRef.current, resubmittedCommentIds);
+    if (next === null) return;
+    bodyRef.current = next;
+    editorRef.current?.setValue?.(next);
+    setBody(next);
+  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, resubmittedCommentIds]);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
@@ -727,7 +765,10 @@ export function TaskChatComposer({
     enableReassign && reassignOptions && reassignOptions.length > 0,
   );
   const assigneeValue = creation || conversationMode ? currentAssigneeValue : pendingAssignee ?? suggestedAssigneeValue ?? currentAssigneeValue;
-  const showConversationModel = coordinator && conversationMode && supportsComposerModel(modelAgents?.get(assigneeValue.slice(6)));
+  const conversationAgent = modelAgents?.get(assigneeValue.slice(6));
+  // A Pi chat's owner can always correct a refused level in the chat, in either workspace.
+  const showConversationModel = conversationMode && (coordinator || composerCatalogProvider(conversationAgent) === "pi_rpc")
+    && supportsComposerModel(conversationAgent);
   const swarmSetting = useAntigravitySwarmSetting();
   // A light hint that the message will start a swarm (the server decides on send).
   // A bare /swarm is refused on send, so it gets no hint.
@@ -963,6 +1004,16 @@ export function TaskChatComposer({
   const hasDraftContent = body.trim().length > 0 || draftAttachments.length > 0;
   const showStop = canShowStop && !submitting && !hasDraftContent;
   const showSecondaryStop = canShowStop && !showStop;
+  const modelRetry = showConversationModel && !creation && !queuedEdit && !pause && !takeover && !canShowStop
+    ? modelRetryControl : null;
+  useRetryDrawn(modelRetry?.runId, modelRetry?.onDrawn);
+  const agentModel = modelRetry ? modelAgents?.get(assigneeValue.slice(6))?.adapterConfig?.model : undefined;
+  const retryChoice = modelRetry && localRunSettings && taskRetryModelCorrectionSchema.safeParse({
+    model: localRunSettings.model ?? agentModel, effort: localRunSettings.effort,
+  }).data;
+  const namespace = typeof agentModel === "string" && agentModel.includes("/") ? agentModel.split("/")[0] : null;
+  const selectedModel = retryChoice && namespace && !retryChoice.model.includes("/") ? `${namespace}/${retryChoice.model}` : retryChoice?.model;
+  const changedModel = Boolean(selectedModel && selectedModel !== modelRetry?.rejectedModel);
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -973,6 +1024,42 @@ export function TaskChatComposer({
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
+  // Phone row: the text keeps a readable minimum width (index.css). When the
+  // controls beside it leave less, the text takes its own line above them.
+  const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
+  const phoneRowFit = useRef("");
+  const fitPhoneRow = useCallback((force = false) => {
+    const row = phoneRowElement;
+    if (!row) return;
+    // The fit depends on the row width and the controls beside the text, not on the text.
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
+    if (!force && key === phoneRowFit.current) return;
+    phoneRowFit.current = key;
+    // The one-line trial must not shorten the row even for this measure: a
+    // shorter composer moves the thread a reader is following.
+    const own = row.getAttribute("data-input-line") === "own";
+    const minHeight = row.style.minHeight;
+    if (own) row.style.minHeight = `${row.offsetHeight}px`;
+    row.removeAttribute("data-input-line");
+    if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
+    if (own) row.style.minHeight = minHeight;
+  }, [phoneRowElement]);
+  // A render can add or remove a control (Stop, delivery menu, mode chip).
+  useLayoutEffect(() => fitPhoneRow());
+  useLayoutEffect(() => {
+    const row = phoneRowElement;
+    if (!row) return;
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    // A control's own subtree can change without a render here (the model label).
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
+    for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
+    // The row width, and a control group's size (label fonts), can change without a mutation.
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    sizes?.observe(row);
+    for (const group of controls) sizes?.observe(group);
+    return () => { mutations?.disconnect(); sizes?.disconnect(); };
+  }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
@@ -988,12 +1075,15 @@ export function TaskChatComposer({
   const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
   const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
   const interruptKey = isMac ? "Shift+⌘+Enter" : "Ctrl+Shift+Enter";
-  const defaultSendLabel = offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
-  const SendControlGroup = offerDelivery ? "div" : Fragment;
+  const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
+  const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
+  const splitSend = Boolean(offerDelivery || offerReopen);
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
+  const SendControlGroup = splitSend ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
-  async function submit(mode?: ChatSendMode) {
+  async function submit(mode?: ChatSendMode, reopenTask = false) {
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -1069,7 +1159,8 @@ export function TaskChatComposer({
       setActionError("Send /swarm without changing the assignee.");
       return;
     }
-    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text : submittedBody.trim();
+    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text
+      : creation ? submittedBody.trim() : trimMessage(submittedBody);
     const goalCommand = queuedEdit
       ? ({ matched: false } as const)
       : parseRunnerGoalCommand(submittedBody);
@@ -1165,7 +1256,7 @@ export function TaskChatComposer({
     const reassignment = hasReassignment
       ? parseAssigneeValue(assigneeValue)
       : undefined;
-    const reopen = shouldImplicitlyReopenComment(issueStatus, assigneeValue)
+    const reopen = (noteOnly ? reopenTask : shouldImplicitlyReopenComment(issueStatus, assigneeValue))
       ? true
       : undefined;
 
@@ -1187,6 +1278,10 @@ export function TaskChatComposer({
       else clearDraft(draftKey);
     }
     setBody("");
+    // Empty the editor itself too: when the text arrived just before Enter (a
+    // paste), the parent's state may never have held it, so setting it to ""
+    // again is no change and would leave the editor showing the sent text.
+    editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
     if (!queuedEdit) setInterruptNoticeDraftKey(null);
@@ -1240,7 +1335,7 @@ export function TaskChatComposer({
       ];
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
-      const deliveryMode = mode ?? (offerDelivery?.canSteer ? "steer" : undefined);
+      const deliveryMode = mode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
@@ -1509,6 +1604,9 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
+        // A message is the agent's prompt: stored as typed, shown as Markdown in
+        // the thread. A new task's description keeps the Markdown editor.
+        plainText={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);
@@ -1859,8 +1957,9 @@ export function TaskChatComposer({
             className={phoneRow ? undefined : cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
             data-testid="task-chat-composer-actions"
           >
-            <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}>
-            <div className="flex min-w-0 max-w-full items-center gap-2">
+            <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}
+              ref={phoneRow ? setPhoneRowElement : undefined}>
+            <div className={cn("flex min-w-0 max-w-full items-center gap-2", phoneRow && "task-chat-phone-add-group")}>
             {canAcceptFiles ? (
               <input ref={fileInputRef} type="file" className="hidden" multiple onChange={handleFileInputChange} />
             ) : null}
@@ -1983,6 +2082,15 @@ export function TaskChatComposer({
                 Cancel
               </button>
             ) : null}
+            {modelRetry ? (
+              <Button type="button" variant="outline" size="sm" className={cn("shrink-0", mobile && "min-h-11")}
+                data-testid="task-chat-model-retry" aria-busy={modelRetry.pending}
+                title={changedModel ? "Retry the original message with this model" : "Choose a different model to retry the original message"}
+                disabled={disabled || !modelRetry.enabled || !changedModel || submitting || Boolean(uncertainSubmission)}
+                onClick={() => { if (retryChoice) modelRetry.onRetry(retryChoice); }}>
+                {modelRetry.pending ? "Retrying…" : "Retry"}
+              </Button>
+            ) : null}
             {showSecondaryStop ? (
               <ComposerStopButton
                 stopping={stopControl.stopping}
@@ -1992,7 +2100,7 @@ export function TaskChatComposer({
                 testId="task-chat-composer-stop"
               />
             ) : null}
-            <SendControlGroup {...(offerDelivery ? { className: "flex shrink-0 items-center" } : {})}>
+            <SendControlGroup {...(splitSend ? { className: "flex shrink-0 items-center" } : {})}>
             <button
               type="button"
               onClick={() => void (showStop ? stopResponse() : submit())}
@@ -2026,7 +2134,7 @@ export function TaskChatComposer({
               aria-busy={submitting}
               className={cn(
                 "flex h-8 min-w-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                offerDelivery ? cn("rounded-r-none px-2.5 text-xs font-medium", mobile && "h-11") : "aspect-square transition-transform hover:scale-105 disabled:scale-100",
+                splitSend || noteOnly ? cn(splitSend && "rounded-r-none", "px-2.5 text-xs font-medium", mobile && "h-11") : "aspect-square transition-transform hover:scale-105 disabled:scale-100",
                 streamlined
                   ? "bg-foreground text-background disabled:bg-foreground disabled:text-background disabled:opacity-100"
                   : "bg-primary text-primary-foreground disabled:bg-muted disabled:text-muted-foreground",
@@ -2040,11 +2148,11 @@ export function TaskChatComposer({
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
               ) : showStop ? (
                 <Square className="h-4 w-4 fill-current" aria-hidden />
-              ) : offerDelivery ? "Send" : (
+              ) : noteOnly ? "Add note" : offerDelivery ? "Send" : (
                 <ArrowUp className="h-4 w-4" aria-hidden />
               )}
             </button>
-            {offerDelivery ? <DropdownMenu>
+            {splitSend ? <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button type="button" variant={streamlined ? "cta" : "default"} size="icon" className={cn("rounded-l-none rounded-r-full", mobile ? "size-11" : "size-8")}
                   aria-label="Send options" disabled={sendDisabled} data-testid="task-chat-composer-send-menu">
@@ -2052,7 +2160,10 @@ export function TaskChatComposer({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {[
+                {offerReopen ? (
+                  <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
+                ) : null}
+                {offerDelivery ? [
                   ...(offerDelivery.canSteer ? [["steer", "Steer", "After the current tool calls", defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
@@ -2062,7 +2173,7 @@ export function TaskChatComposer({
                       <span><span className="block">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></span>
                       {shortcut ? <kbd className="ml-auto whitespace-nowrap text-xs">{shortcut}</kbd> : null}
                     </DropdownMenuItem>
-                  ))}
+                  )) : null}
               </DropdownMenuContent>
             </DropdownMenu> : null}
             </SendControlGroup>

@@ -21,6 +21,8 @@ import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js"
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
+import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
+import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
 
@@ -114,7 +116,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!coordinator || (coordinator.resultId && !exhaustedAcceptedCopyback
       && !(options.requireCancelledStop && stoppedAcceptedCopyback(coordinator)))
       || !(options.allowPreterminal ? ["observed", "terminal_failure"] : ["terminal_failure"]).includes(coordinator.phase)) return;
-    const [run] = await tx.select().from(heartbeatRuns).where(and(
+    let [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, selected.id), eq(heartbeatRuns.companyId, selected.companyId),
     )).for("update");
     if (!run || run.runtimeMode !== "native" || (!options.allowPreterminal && run.status !== "failed")) return;
@@ -145,8 +147,27 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       if (!accepted) return;
     }
     // A run that ended without changing its files has nothing to keep: its
-    // workspace is handed on at the saved version it started from.
+    // workspace is handed on at the saved version it started from. A warm
+    // follow-up whose turn the controller refused unsent first records that proof,
+    // and so does a run whose provider refused to open its session (#23884).
+    if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure")
+      run = await recordStartupRefusalBeforeProviderTurn(tx, run, coordinator);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
+      && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx, run);
+    if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
+      && run.runnerProfileJson?.nativeWorkspaceSync == null
+      && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
+        workspaceId: currentReference.workspaceId, runId: run.id })) return;
+    // A host-synced workspace whose run the provider refused before any session opened
+    // is still the host's saved version: nothing ran there, so its descriptor is settled
+    // with the run and nothing is held (#23884). A run that opened a session or ran a
+    // turn carries no such proof and is kept below.
+    if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
+      && run.runnerProfileJson?.nativeWorkspaceSync != null && await settleStartupRefusedNativeWorkspace(tx, run)) return;
+    // A run stopped before any provider work (a pause or Stop while it was starting) has no result and its
+    // finalizer may still be observed. The same fail-closed proof (remote-workspace-unchanged-proof.ts) hands
+    // its workspace on at the saved version it started from; any missing fact keeps the hold below.
+    if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "observed" && run.status === "cancelled"
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
         workspaceId: currentReference.workspaceId, runId: run.id })) return;

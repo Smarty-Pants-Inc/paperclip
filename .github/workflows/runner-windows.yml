@@ -5,6 +5,7 @@ name: Runner Windows
 # would not run on the pull request that adds or changes it.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/runner-windows.yml
       - packages/paperclip-runner/rust-toolchain.toml
@@ -37,6 +38,13 @@ concurrency:
 
 jobs:
   rust:
+    # Pull requests: CI only after review marks the exact head ready (see pr.yml).
+    # Drafts create no jobs here; ci-base/ and ci-tip/ baseline drafts keep CI.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'ready_for_review' && !github.event.pull_request.draft) ||
+      startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+      startsWith(github.event.pull_request.head.ref, 'ci-tip/')
     name: Runner Rust (Windows x64)
     runs-on: windows-2025
     timeout-minutes: 60

@@ -16,6 +16,7 @@ import WebSocket from "ws";
 import { and, asc, eq, getTableColumns, inArray, isNull, ne, sql } from "drizzle-orm";
 import {
   type Db,
+  afterTransactionCommit,
   agents,
   projects,
   chatEndpoints,
@@ -49,6 +50,7 @@ import type {
   EmailEnvelope,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { publishLiveEvent } from "./live-events.js";
 import { environmentService } from "./environments.js";
 import { resolveExecutionWorkspaceEnvironmentId } from "./execution-workspace-policy.js";
 import { emailConnectionService } from "./email-connections.js";
@@ -148,6 +150,12 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
   let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
   let worker: ReturnType<ReturnType<typeof createDeliveryWorkCoordinator>["register"]> | undefined;
   let nextWorkAt: number | null = null;
+  // An open task page reads its email thread on this event while its socket is
+  // healthy: announce each committed change to the thread's messages or sends.
+  function announceThread(companyId: string, issueId: string | null | undefined) {
+    if (!issueId) return;
+    afterTransactionCommit(() => publishLiveEvent({ companyId, type: "email.thread.updated", payload: { issueId } }));
+  }
   function needWorkAt(at: number) {
     nextWorkAt = Math.min(nextWorkAt ?? Infinity, Math.max(Date.now() + 1000, at));
   }
@@ -1158,6 +1166,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         .update(emailSends)
         .set({ outcome: "sent" })
         .where(eq(emailSends.publicationId, publicationId));
+    announceThread(endpoint.companyId, send.publication.issueId);
   }
   async function retainMessage(
     tx: Tx,
@@ -1224,6 +1233,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         direction,
       })
       .onConflictDoNothing();
+    announceThread(endpoint.companyId, conversation.issueId);
     if (direction === "inbound") {
       emitChatChannelMessageAfterCommit({
         endpoint,
@@ -1341,6 +1351,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
                 .update(chatPublications)
                 .set({ redactedError: `AgentMail reported ${event.kind}` })
                 .where(eq(chatPublications.id, publication.id));
+            announceThread(endpoint.companyId, publication.issueId);
             if (conversation)
               await retainMessage(
                 tx,
@@ -1564,6 +1575,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     await tx.insert(chatPublications).values({ id: request.id, companyId: request.companyId, endpointId: endpoint.id, conversationId: request.conversationId!, issueId: request.issueId!, commentId,
       idempotencyKey: `fast-response:${request.id}`, payload: { text } });
     await tx.insert(emailSends).values({ companyId: request.companyId, endpointId: endpoint.id, publicationId: request.id, request: input, actor, digest: hash({ input, actor }) });
+    announceThread(request.companyId, request.issueId);
   }
 
   async function queueSend(
@@ -1695,6 +1707,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         actor,
         digest,
       });
+      announceThread(companyId, conversation.issueId);
     });
     await audit(endpoint, "email.queued", actor, {
       publicationId: input.idempotencyKey,
@@ -1746,6 +1759,19 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       (pub.nextAttemptAt && pub.nextAttemptAt > new Date())
     )
       return;
+    // Only an attempt changes the thread, so a send that is not due announces nothing.
+    try {
+      await attemptSend(endpoint, send, pub, fence);
+    } finally {
+      announceThread(endpoint.companyId, pub.issueId);
+    }
+  }
+  async function attemptSend(
+    endpoint: Endpoint,
+    send: typeof emailSends.$inferSelect,
+    pub: typeof chatPublications.$inferSelect,
+    fence: () => Promise<void>,
+  ) {
     if (
       send.firstAttemptAt &&
       Date.now() - send.firstAttemptAt.getTime() >= 23 * 60 * 60_000
@@ -2726,6 +2752,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
                   "Operator confirmed that this email was not sent. A new explicit send is required.",
               })
               .where(eq(chatPublications.id, publicationId));
+            announceThread(companyId, pub.issueId);
           });
         }
         await audit(endpoint, "email.resolved", actor, {

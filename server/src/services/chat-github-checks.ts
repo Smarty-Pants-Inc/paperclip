@@ -26,6 +26,11 @@ import {
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
 } from "./chat-github-review-check-target.js";
+import {
+  GitHubReleaseHeadOwned,
+  githubReleaseHeadGuard,
+  githubReleasePcrEdges,
+} from "./chat-channels/github/release-ledger.js";
 
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
@@ -50,6 +55,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    // GitHub does not merge a draft, and marking it ready sends a new event
+    // that is admitted on its own. A refused draft gets no check.
+    if (event.draft && !admitted) return;
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
@@ -109,6 +117,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
+        // A head claimed by another open PR refuses this PR's check writes.
+        const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
+          repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
+        if (!guard.allowed) {
+          await lease.commit(async tx => {
+            await tx.update(chatActions).set({ status: "processed",
+              result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
+              .where(eq(chatActions.id, id));
+          });
+          return;
+        }
+        const releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
+          repositoryId: event.repositoryId, repository: event.repository, pullNumber: event.pullNumber },
+          event.headSha, `check:${id}:${fresh.updatedAt.getTime()}`);
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
@@ -128,8 +150,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
-          const title =
-            state === "manual_required"
+          // A fork head starts no work, so no mention can bring a review for it.
+          const forkHead = state === "manual_required" && fresh.payload.reason === "fork_head";
+          const title = forkHead
+            ? "Not reviewed: the head is in another repository"
+            : state === "manual_required"
               ? "Authorized manual review required"
               : state === "incomplete"
                 ? "Agent finished without a complete assessment"
@@ -207,6 +232,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             const updateCheck =
               check &&
               !(check.status === "completed" && status !== "completed");
+            await releaseEdges.intent(lease.commit);
             const posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
@@ -222,11 +248,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     : {}),
                   output: {
                     title,
-                    summary: `${title}. ${state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
                   },
                 },
               },
             );
+            await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
             if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
@@ -271,7 +298,17 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               .where(eq(chatActions.id, id));
           });
         } catch (error) {
+          // A check write that may have landed leaves its intent unresolved.
+          await releaseEdges.unknown(lease.commit, error).catch(() => {});
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
+          if (error instanceof GitHubReleaseHeadOwned) {
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ status: "processed",
+                result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
+                .where(eq(chatActions.id, id));
+            });
+            return;
+          }
           attempts++;
           await lease.commit(async (tx) => {
             await tx

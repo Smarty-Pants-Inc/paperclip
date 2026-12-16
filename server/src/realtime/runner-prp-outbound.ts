@@ -11,6 +11,10 @@ const DEFAULT_STARTUP_DEADLINE_MS = 60_000;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
+// Before the first authentication runnerd is usually still starting, and it
+// listens within tens of ms of its start: redial on a short fixed step for a
+// bounded number of dials, then fall back to the recovery backoff.
+const STARTUP_REDIAL_MS = 100, STARTUP_FAST_REDIALS = 30;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
 // but live runner from a half-open connection (for example a preview proxy that
@@ -475,8 +479,9 @@ export function connectRunnerPrpIngress(input: {
           failureReject(terminal);
           return;
         }
-        const base = RECONNECT_DELAYS_MS[
-          Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)
+        const fast = !readySettled && attempt < STARTUP_FAST_REDIALS;
+        const base = fast ? STARTUP_REDIAL_MS : RECONNECT_DELAYS_MS[
+          Math.min(readySettled ? attempt : attempt - STARTUP_FAST_REDIALS, RECONNECT_DELAYS_MS.length - 1)
         ]!;
         attempt += 1;
         await delay(Math.max(1, Math.round(base * (0.75 + random() * 0.5))), abort.signal);

@@ -25,6 +25,7 @@ on:
     branches:
       - master
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     # Every input of scripts/runner-image-identity.mjs, .dockerignore (it
     # decides which of those files the build receives), and the pipeline's
     # own files. A test checks that every identity input is covered.
@@ -224,7 +225,10 @@ jobs:
   build:
     name: Build and check (${{ matrix.arch }})
     needs: identity
-    if: needs.identity.outputs.lock == 'current' && (github.event_name != 'push' || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && needs.identity.outputs.exists != 'true'))
+    # Pull requests: CI only after review marks the exact head ready (see
+    # pr.yml), so a draft builds nothing here; the ci-base/ and ci-tip/ baseline
+    # drafts keep CI. The condition stays on one line: a test reads it that way.
+    if: needs.identity.outputs.lock == 'current' && (github.event_name != 'pull_request' || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft) || startsWith(github.event.pull_request.head.ref, 'ci-base/') || startsWith(github.event.pull_request.head.ref, 'ci-tip/')) && (github.event_name != 'push' || (github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && needs.identity.outputs.exists != 'true'))
     strategy:
       fail-fast: false
       matrix:

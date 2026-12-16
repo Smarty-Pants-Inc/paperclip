@@ -5,6 +5,7 @@ import { agents, toolCatalogEntries } from "@paperclipai/db";
 import { GITHUB_BOT_TOOLS, syncGitHubBotTools } from "./chat-github-tools.js";
 import { and, desc, eq, sql } from "drizzle-orm";
 import {
+  chatActions,
   chatEndpoints,
   chatEndpointResources,
   chatExternalPrincipals,
@@ -14,6 +15,7 @@ import {
   companyMemberships,
   instanceUserRoles,
   connectionGrants,
+  heartbeatRuns,
   toolConnections,
   type Db,
 } from "@paperclipai/db";
@@ -22,6 +24,7 @@ import {
   safeGitHubInstallationManagementUrl,
   updateGitHubChatConfigurationSchema,
   type GitHubChatConfiguration,
+  type GitHubReviewModelEvidence,
   type GitHubVerificationCheck,
 } from "@paperclipai/shared";
 import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -39,6 +42,60 @@ function isGitHubNotFoundError(error: unknown): boolean {
   if (!(error instanceof HttpError)) return false;
   if (!error.details || typeof error.details !== "object") return false;
   return (error.details as { providerStatus?: unknown }).providerStatus === 404;
+}
+
+const REVIEW_LEVEL_FIELDS = ["piRpcThinkingLevel", "piThinkingLevel", "reasoningEffort", "claudeEffort", "grokEffort"] as const;
+
+/**
+ * Joins a review to the session that submitted it and to that run's dispatch
+ * input. Reads only the provider kind, model and level fields, never the rest
+ * of the run profile. The agent's current configuration is not evidence: it may
+ * have changed after the run started.
+ */
+export async function githubReviewModelEvidence(
+  db: Db,
+  review: { id: string; companyId: string; endpointId: string; runId: string | null },
+): Promise<GitHubReviewModelEvidence> {
+  const served = { status: "unknown", model: null, level: null } as const;
+  const sessions = await db.select({
+    agentId: sql<string | null>`${chatActions.payload}#>>'{session,agentId}'`,
+    runId: sql<string | null>`${chatActions.payload}#>>'{session,runId}'`,
+    companyId: sql<string | null>`${chatActions.payload}#>>'{session,companyId}'`,
+  }).from(chatActions).where(and(
+    eq(chatActions.companyId, review.companyId),
+    eq(chatActions.endpointId, review.endpointId),
+    eq(chatActions.kind, "github_review_publication"),
+    sql`${chatActions.payload}->>'toolName' = 'submit_review'`,
+    sql`${chatActions.payload}->>'reviewId' = ${review.id}`,
+  )).limit(10);
+  if (!sessions.length) return { status: "not_submitted", caller: null, requested: null, served };
+  const [first] = sessions;
+  const caller = first.agentId && first.runId ? { agentId: first.agentId, runId: first.runId } : null;
+  if (!caller || sessions.some(s => s.agentId !== caller.agentId || s.runId !== caller.runId || s.companyId !== review.companyId) ||
+    caller.runId !== review.runId)
+    return { status: "caller_mismatch", caller, requested: null, served };
+  const provider = sql`${heartbeatRuns.runnerProfileJson}#>'{nativeExecutionInput,provider}'`;
+  const field = (key: string) => sql<string | null>`${provider}->>${key}`;
+  const [run] = await db.select({
+    agentId: heartbeatRuns.agentId,
+    kind: field("kind"),
+    model: field("model"),
+    ...Object.fromEntries(REVIEW_LEVEL_FIELDS.map(key => [key, field(key)])),
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, review.companyId),
+    eq(heartbeatRuns.id, caller.runId),
+  ));
+  if (!run) return { status: "run_unavailable", caller, requested: null, served };
+  if (run.agentId !== caller.agentId) return { status: "caller_mismatch", caller, requested: null, served };
+  if (!run.kind) return { status: "no_dispatch_input", caller, requested: null, served };
+  const levels = run as unknown as Record<string, string | null>;
+  const levelField = REVIEW_LEVEL_FIELDS.find(key => levels[key]) ?? null;
+  return {
+    status: "requested_only",
+    caller,
+    requested: { provider: run.kind, model: run.model ?? null, level: levelField ? levels[levelField] : null, levelField },
+    served,
+  };
 }
 
 export function githubChatManagementService(db: Db, fetchImpl = fetch) {
@@ -815,7 +872,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
         eq(chatGitHubReviews.id, reviewId),
       ));
       if (!review) throw notFound("This review was not found in this connection");
-      return review;
+      return { ...review, modelEvidence: await githubReviewModelEvidence(db, review) };
     },
     reviews: async (endpointId: string) => {
       const bot = await endpoint(endpointId);

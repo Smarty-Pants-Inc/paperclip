@@ -5,10 +5,24 @@ import { createNativeControllerRecovery, readNativeControllerRecovery } from "./
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
-import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import type { DurablePrpCheckpoint, PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** The follower's journal holds no work command, or only the one completed run.attach that attached this run
+ * to the session it restored (a warm follow-up after the warm window had closed: stoppedFollowerDidNoProviderWork
+ * has already proved that journal is only that attach, Runner maintenance and pre-turn events). */
+function onlyRestoredSessionAttach(journal: DurablePrpCheckpoint): boolean {
+  if (journal.workCommandIds.length === 0) return true;
+  if (journal.workCommandIds.length !== 1) return false;
+  const [id] = journal.workCommandIds;
+  return [...journal.records].some(([part, value]) => {
+    if (!part.startsWith("command:")) return false;
+    const command = object(JSON.parse(value));
+    return command.commandId === id && command.type === "run.attach" && command.status === "completed";
+  });
+}
 
 /**
  * Write the recovery record a stopped warm follow-up never wrote, so the next
@@ -21,7 +35,8 @@ const object = (value: unknown): Record<string, unknown> =>
  * - it inherited from a succeeded run of the same task and session that has a
  *   complete recovery record;
  * - its finalization ended by that Stop, with no result and no live lease;
- * - its journal names the same Runner and session as the predecessor's record;
+ * - its journal names the same Runner and session as the predecessor's record, and holds no work command
+ *   but, for a follow-up that restored the closed session, its own run.attach;
  * - its rebound checkpoint holds the predecessor's provider session;
  * - its admitted configuration digest equals the predecessor's recorded one.
  * The record is built from the follower's own checkpoint and journal, with the
@@ -57,7 +72,7 @@ export async function importStoppedFollowerRecovery(db: Db, input: {
       if (!priorRecord?.checkpoint || priorRecord.checkpoint.runId !== prior.id
         || priorRecord.checkpoint.normalizedSessionId !== input.normalizedSessionId) return false;
       const journal = await loadNativeRunnerCheckpoint(tx, { companyId: input.companyId, issueId: input.issueId, runId: run.id });
-      if (!journal || journal.workCommandIds.length > 0
+      if (!journal || !onlyRestoredSessionAttach(journal)
         || journal.recoveryEvidence.runnerInstanceId !== priorRecord.checkpoint.runnerInstanceId
         || journal.recoveryEvidence.normalizedSessionId !== input.normalizedSessionId
         || run.runnerInstanceId !== priorRecord.checkpoint.runnerInstanceId) return false;

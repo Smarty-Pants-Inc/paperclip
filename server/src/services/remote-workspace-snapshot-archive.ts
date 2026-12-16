@@ -14,7 +14,12 @@ export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
  * self-contained: the same implementation runs locally and in a sandbox.
  */
 export async function workspaceArchive(input: {
-  kind: "capture" | "restore";
+  /**
+   * `check` applies capture's own refusal rules to `cwd` without reading file
+   * bodies or writing anything, so an agent can repair its workspace before the
+   * save runs. It accepts and refuses exactly what capture does for these rules.
+   */
+  kind: "capture" | "restore" | "check";
   cwd?: string;
   archivePath: string;
   manifestPath?: string;
@@ -49,15 +54,42 @@ export async function workspaceArchive(input: {
   const child = await import("node:child_process");
   const schema = "paperclip.remote-workspace-archive.v1" as const;
   const magic = Buffer.from("PCWS1\n");
-  const singlePass = input.singlePass === true;
+  const singlePass = input.singlePass === true || input.kind === "check";
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
-  // Never attach raw source paths, stat values, or Git contents to a refusal.
+  // Never attach raw source paths, stat values, or Git contents to a refusal. The
+  // one path a refusal may name is a Git repository's path inside the workspace,
+  // in a closed character set (failGitSetting below).
   let captureRoot = ".";
   const failChanged = (check: string, key: string, relative: string): never => {
     const hash = crypto.createHash("sha256").update(relative || ".").digest("hex").slice(0, 12);
     return fail(`changed: check=${check} key=${key} pathHash=${hash}`);
   };
+  // A refused Git setting names the repository's path in the workspace and the
+  // setting's config key or Git file, never a value. A name outside a small safe
+  // set is replaced: a repository path by its hash, a remote or branch name by
+  // `(url)` or `(name)`, because a remote can be named by a URL with a credential.
+  const repositoryNames = new Map<string, string>();
+  const repositoryField = (repo: string) => {
+    const relative = repositoryNames.get(repo) ?? (path.relative(captureRoot, repo).split(path.sep).join("/") || ".");
+    return relative.length <= 256 && /^(?:\.|[A-Za-z0-9._@+-]{1,128}(?:\/[A-Za-z0-9._@+-]{1,128}){0,31})$/u.test(relative)
+      && !relative.split("/").includes("..")
+      ? `repo=${relative}` : `repoHash=${crypto.createHash("sha256").update(relative).digest("hex").slice(0, 12)}`;
+  };
+  const settingName = (key: string) => {
+    const parts = /^([a-z0-9-]{1,32})\.(?:(.+)\.)?([a-z0-9-]{1,32})$/iu.exec(key);
+    if (!parts) return "(unprintable)";
+    const name = parts[2];
+    const shown = name === undefined ? ""
+      : name.length <= 64 && /^[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/u.test(name) ? `${name}.`
+      : /[:@]/u.test(name) ? "(url)." : "(name).";
+    return `${parts[1]!.toLowerCase()}.${shown}${parts[3]!.toLowerCase()}`;
+  };
+  const gitFileName = (relative: string) => /^[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,3}$/u.test(relative) ? relative : "(name)";
+  const failGitSetting = (repo: string, key: string, reason: string): never =>
+    fail(`unsupported_git_setting: ${repositoryField(repo)} key=${settingName(key)} reason=${reason}`);
+  const failGitFile = (repo: string, file: string, reason: string): never =>
+    fail(`unsupported_git_setting: ${repositoryField(repo)} file=objects/${gitFileName(file)} reason=${reason}`);
   const check = () => input.signal?.throwIfAborted();
   const deadline = typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
     ? Date.now() + input.timeoutMs : undefined;
@@ -107,6 +139,9 @@ export async function workspaceArchive(input: {
     if (/^[a-z]:[\/\\]/iu.test(value)) return false;
     return /^(?:[a-z0-9._-]+@)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[^\s]+$/iu.test(value);
   };
+  // A partial-clone filter on a remote the copy leaves out. Git still treats that
+  // remote as a promisor, so objects it never downloaded may be missing from the copy.
+  const omittedFilters = new Map([] as [string, string][]);
   const portableGitSettings = async (repo: string) => {
     // Read only the repository's own allowlisted values. Includes, execution
     // hooks, filters, credential helpers, and machine-specific paths stay out.
@@ -117,11 +152,18 @@ export async function workspaceArchive(input: {
       .catch((error: { code?: number }) => { if (error.code === 1) return "false"; throw error; });
     const raw = await read("--local", "^(remote\\..*\\.(url|pushurl|fetch|promisor|partialclonefilter)|branch\\..*\\.(remote|merge|rebase)|user\\.(name|email)|extensions\\.partialclone|core\\.(sparsecheckout|sparsecheckoutcone)|index\\.sparse)$")
       + (perWorktree.trim() === "true" ? await read("--worktree", sparsePattern) : "");
-    const boolean = (value: string) => /^(true|yes|on|1|)$/iu.test(value) ? "true"
-      : /^(false|no|off|0)$/iu.test(value) ? "false" : fail("unsupported_git_setting");
+    const refuse = (key: string, reason: string) => failGitSetting(repo, key, reason);
+    // Only Git's own verdict refuses a setting: `check-ref-format` exits 1 for an
+    // invalid ref. Any other exit (128 when Git cannot start in the repository), a
+    // signal, a timeout or a spawn failure keeps its error, which recovery may retry.
+    const gitVerdict = (refusal: () => never) => (error: { code?: unknown; killed?: unknown; signal?: unknown }) =>
+      error?.code === 1 && error.killed !== true && !error.signal ? refusal() : Promise.reject(error);
+    const boolean = (key: string, value: string) => /^(true|yes|on|1|)$/iu.test(value) ? "true"
+      : /^(false|no|off|0)$/iu.test(value) ? "false" : refuse(key, "value_not_boolean");
     const rows = raw.split("\0").filter(Boolean).map(row => {
       const split = row.indexOf("\n"), key = row.slice(0, split), value = row.slice(split + 1);
-      if (split < 1 || /[\u0000-\x20\u007f\\]/u.test(key) || /[\u0000-\u001f\u007f\\]/u.test(value)) fail("unsupported_git_setting");
+      if (split < 1 || /[\u0000-\x20\u007f\\]/u.test(key)) refuse(split < 1 ? "" : key, "key_not_printable");
+      if (/[\u0000-\u001f\u007f\\]/u.test(value)) refuse(key, "value_not_printable");
       return { key, value, remote: /^remote\.(.+)\.(url|pushurl|fetch|promisor|partialclonefilter)$/.exec(key),
         branch: /^branch\.(.+)\.(remote|merge|rebase)$/.exec(key), identity: /^user\.(name|email)$/.test(key),
         sparse: /^(core\.(sparsecheckout|sparsecheckoutcone)|index\.sparse)$/.test(key) };
@@ -131,9 +173,16 @@ export async function workspaceArchive(input: {
     for (const setting of settings) if (setting.remote && ["url", "pushurl"].includes(setting.remote[2]!)) {
       if (!portableRemoteUrl(setting.value)) remotes.delete(setting.remote[1]!);
     }
-    const promisors = new Set(settings.filter(setting => setting.remote?.[2] === "promisor" && boolean(setting.value) === "true")
+    const promisors = new Set(settings.filter(setting => setting.remote?.[2] === "promisor" && boolean(setting.key, setting.value) === "true")
       .map(setting => setting.remote![1]!));
-    if ([...promisors].some(name => !remotes.has(name))) fail("unsupported_git_setting");
+    // A promisor remote is kept only with a portable URL, so the restored copy
+    // can fetch what it promises. `git fetch --filter <URL>` without a named
+    // remote records `remote.<URL>.promisor` and no `url` key.
+    const unnamedPromisor = [...promisors].find(name => !remotes.has(name));
+    if (unnamedPromisor !== undefined) {
+      const hasUrl = settings.some(setting => setting.remote?.[1] === unnamedPromisor && setting.remote[2] === "url");
+      refuse(`remote.${unnamedPromisor}.promisor`, hasUrl ? "promisor_remote_url_not_portable" : "promisor_remote_without_url");
+    }
     const branches = new Map<string, boolean>();
     for (const setting of settings) if (setting.branch?.[2] === "remote") {
       const name = setting.branch[1]!;
@@ -142,29 +191,34 @@ export async function workspaceArchive(input: {
     const retained: Array<{ key: string; value: string }> = [];
     for (const setting of settings) {
       if (setting.remote) {
-        if (!remotes.has(setting.remote[1]!)) continue;
-        if (setting.remote[2] === "promisor") setting.value = boolean(setting.value);
-        if (setting.remote[2] === "partialclonefilter" && (!promisors.has(setting.remote[1]!)
-          || !/^(blob:none|blob:limit=[0-9]+[kmg]?|tree:[0-9]+)$/iu.test(setting.value))) fail("unsupported_git_setting");
+        if (!remotes.has(setting.remote[1]!)) {
+          if (setting.remote[2] === "partialclonefilter") omittedFilters.set(repo, setting.key);
+          continue;
+        }
+        if (setting.remote[2] === "promisor") setting.value = boolean(setting.key, setting.value);
+        if (setting.remote[2] === "partialclonefilter") {
+          if (!promisors.has(setting.remote[1]!)) refuse(setting.key, "filter_without_promisor");
+          if (!/^(blob:none|blob:limit=[0-9]+[kmg]?|tree:[0-9]+)$/iu.test(setting.value)) refuse(setting.key, "filter_not_supported");
+        }
         if (setting.remote[2] === "fetch") {
           const refs = setting.value.replace(/^[+^]/u, "").split(":");
-          if (refs.length > 2 || !refs.some(Boolean)) fail("unsupported_git_setting");
+          if (refs.length > 2 || !refs.some(Boolean)) refuse(setting.key, "refspec_invalid");
           for (const ref of refs.filter(Boolean)) {
-            if (ref.startsWith("-")) fail("unsupported_git_setting");
-            await git(repo, ["check-ref-format", "--allow-onelevel", "--refspec-pattern", ref]).catch(() => fail("unsupported_git_setting"));
+            if (ref.startsWith("-")) refuse(setting.key, "refspec_invalid");
+            await git(repo, ["check-ref-format", "--allow-onelevel", "--refspec-pattern", ref]).catch(gitVerdict(() => refuse(setting.key, "refspec_invalid")));
           }
         }
       } else if (setting.branch) {
         if (!(branches.get(setting.branch[1]!) ?? remotes.has("origin"))) continue;
         if (setting.branch[2] === "merge") {
-          if (setting.value.startsWith("-")) fail("unsupported_git_setting");
-          await git(repo, ["check-ref-format", "--allow-onelevel", setting.value]).catch(() => fail("unsupported_git_setting"));
+          if (setting.value.startsWith("-")) refuse(setting.key, "ref_invalid");
+          await git(repo, ["check-ref-format", "--allow-onelevel", setting.value]).catch(gitVerdict(() => refuse(setting.key, "ref_invalid")));
         }
-        if (setting.branch[2] === "rebase" && !["true", "false", "merges", "interactive", "preserve", "yes", "no", "on", "off", "1", "0", ""].includes(setting.value)) fail("unsupported_git_setting");
-      } else if (setting.sparse) setting.value = boolean(setting.value);
+        if (setting.branch[2] === "rebase" && !["true", "false", "merges", "interactive", "preserve", "yes", "no", "on", "off", "1", "0", ""].includes(setting.value)) refuse(setting.key, "value_not_supported");
+      } else if (setting.sparse) setting.value = boolean(setting.key, setting.value);
       else if (setting.key === "extensions.partialclone") {
-        if (!promisors.has(setting.value)) fail("unsupported_git_setting");
-      } else if (!setting.identity) fail("unsupported_git_setting");
+        if (!promisors.has(setting.value)) refuse(setting.key, "remote_not_promisor");
+      } else if (!setting.identity) refuse(setting.key, "setting_not_supported");
       retained.push({ key: setting.key, value: setting.value });
     }
     return retained;
@@ -386,7 +440,7 @@ export async function workspaceArchive(input: {
   const verifyGitObjects = async (repo: string) => {
     await git(repo, ["fsck", "--connectivity-only", "--no-dangling"]);
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
-    if (!["sha1", "sha256"].includes(format)) fail("unsupported_git_setting");
+    if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
     const zlib = await import("node:zlib");
     const { pipeline } = await import("node:stream/promises");
     const objects = await gitStatePath(repo, "objects");
@@ -429,14 +483,14 @@ export async function workspaceArchive(input: {
         if (!relative && (name === "pack" || name === "info" || /^[a-f0-9]{2}$/u.test(name))) { await visit(next); continue; }
         // Alternates are a separate local object store. The ordinary mirror
         // path still dissociates them; this offline path must not drop them.
-        if (relative === "info" && ["alternates", "http-alternates"].includes(name)) fail("unsupported_git_setting");
+        if (relative === "info" && ["alternates", "http-alternates"].includes(name)) failGitFile(repo, next, "alternate_object_store");
         if (relative === "info" && name === "commit-graphs" && stat.isDirectory()) continue;
         const object = /^[a-f0-9]{2}\/[a-f0-9]{38}(?:[a-f0-9]{24})?$/u.test(next)
           || /^pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(pack|idx|promisor|rev|bitmap|keep)$/u.test(next);
         if (object) {
           if (!stat.isFile()) fail("unsafe_git_link");
           files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String) });
-        } else if (!stat.isFile()) fail("unsupported_git_setting");
+        } else if (!stat.isFile()) failGitFile(repo, next, "not_a_regular_file");
       }
     };
     await visit("");
@@ -473,9 +527,14 @@ export async function workspaceArchive(input: {
       if (skipGit && names.includes(".git") && !excluded(relative ? `${relative}/.git` : ".git")) {
         if (input.requireNoGit) fail("online_source_git_requires_shared_fence");
         // Validate the repository before any Git read below, including the
-        // tracked check for node_modules, can use a damaged entry.
-        if ((await fs.lstat(path.join(directory, ".git"))).isSymbolicLink()) fail("unsafe_git_link");
-        await assertRepositoryRoot(directory);
+        // tracked check for node_modules, can use a damaged entry. The finish
+        // check names the linked or damaged repository in its feedback.
+        await (async () => {
+          if ((await fs.lstat(path.join(directory, ".git"))).isSymbolicLink()) fail("unsafe_git_link");
+          await assertRepositoryRoot(directory);
+        })().catch((error: unknown) => {
+          throw error instanceof Error ? Object.assign(error, { repository: repositoryField(directory) }) : error;
+        });
       }
       for (const name of names) {
         checkWalk();
@@ -543,6 +602,43 @@ export async function workspaceArchive(input: {
     }
   };
   const manifestHash = (manifest: { schema: string; entries: Entry[] }) => crypto.createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  if (input.kind === "check") {
+    // Capture's walk (names, entry types, Git links and roots), then each
+    // repository's settings, unfinished Git operation and object store, in
+    // capture's order. A refusal also carries its repository's path in the
+    // workspace and, for an unfinished operation, which one.
+    if (!input.cwd) fail("source_missing");
+    const sourceEntry = await fs.lstat(input.cwd!);
+    if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
+    const root = captureRoot = await fs.realpath(input.cwd!);
+    const entries = await walk(root, true);
+    for (const relative of new Set(directories)) {
+      const repo = path.join(root, relative);
+      repositoryNames.set(repo, relative || ".");
+      try {
+        const settings = await portableGitSettings(repo);
+        await assertGitOperationComplete(repo);
+        if (await gitStateHash(repo, "shallow") !== null
+          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true")) await gitObjectFiles(repo);
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
+        let operation: string | null = null, linkedWorktree = false;
+        if (error.message.startsWith("remote_workspace_archive_git_operation_in_progress")) {
+          const gitDir = (await git(repo, ["rev-parse", "--absolute-git-dir"]).catch(() => "")).trim();
+          const commonDir = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => "")).trim();
+          linkedWorktree = Boolean(gitDir && commonDir && gitDir !== commonDir);
+          const has = (name: string) => gitDir ? fs.lstat(path.join(gitDir, name)).then(() => true, () => false) : Promise.resolve(false);
+          operation = await has("rebase-apply/applying") ? "am"
+            : await has("rebase-merge") || await has("rebase-apply") || await has("REBASE_HEAD") ? "rebase"
+            : await has("CHERRY_PICK_HEAD") ? "cherry-pick" : await has("REVERT_HEAD") ? "revert"
+            : await has("MERGE_HEAD") || await has("MERGE_AUTOSTASH") ? "merge" : await has("BISECT_START") ? "bisect"
+            : await has("sequencer") ? "sequencer" : null;
+        }
+        throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
+      }
+    }
+    return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
+  }
   if (input.kind === "capture") {
     if (!input.cwd) fail("source_missing");
     const sourceEntry = await fs.lstat(input.cwd!);
@@ -568,6 +664,7 @@ export async function workspaceArchive(input: {
       };
       for (let index = 0; index < repositories.length; index++) {
         const relative = repositories[index]!, repo = path.join(root, relative), normalized = path.join(scratch, `repo-${index}.git`);
+        repositoryNames.set(repo, relative || "."); repositoryNames.set(path.join(tree, relative), relative || ".");
         if (singlePass) await assertGitSourceFence(repo);
         const settings = await portableGitSettings(repo);
         if (!singlePass) gitSignatures.set(relative, await signature(repo, settings));
@@ -579,7 +676,7 @@ export async function workspaceArchive(input: {
           // Preserve its existing stores and promisor boundaries without fetch.
           if (!singlePass) await verifyGitObjects(repo);
           const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
-          if (!["sha1", "sha256"].includes(format)) fail("unsupported_git_setting");
+          if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
           await git(root, ["init", "--bare", "--template=", `--object-format=${format}`, normalized]);
           const { objects, files } = await gitObjectFiles(repo);
           for (const file of files) await copyGitFile(path.join(objects, file.path), path.join(normalized, "objects", file.path));
@@ -629,7 +726,13 @@ export async function workspaceArchive(input: {
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
-          await verifyGitObjects(restoredRepo);
+          // Missing objects (exit 2) promised by a left-out remote's filter cannot be
+          // supplied by any retry. Name that setting instead of an unexplained failure.
+          await verifyGitObjects(restoredRepo).catch((error: { code?: unknown }) => {
+            const filter = omittedFilters.get(repo);
+            if (filter && error?.code === 2) failGitSetting(repo, filter, "promisor_remote_url_not_portable");
+            throw error;
+          });
           if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }
@@ -823,7 +926,11 @@ archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMe
         let result: Awaited<ReturnType<typeof workspaceArchive>> | undefined, failure: Error | undefined;
         worker.once("message", (message: { result?: typeof result; error?: Record<string, unknown> }) => {
           result = message.result;
-          if (message.error) failure = Object.assign(new Error(String(message.error.message)), message.error);
+          // The posted message is applied once: a refused Git setting keeps the bare code as the message.
+          if (message.error) {
+            const { message: text, ...fields } = message.error;
+            failure = Object.assign(remoteWorkspaceArchiveError(String(text)), fields);
+          }
         });
         worker.once("error", error => { failure = error; });
         worker.once("exit", code => {
@@ -838,6 +945,34 @@ archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMe
     try { if (workerScratch) await fs.rm(workerScratch, { recursive: true, force: true }); }
     finally { release(); }
   }
+}
+
+export const REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE = "remote_workspace_archive_unsupported_git_setting";
+
+/**
+ * The error for an archive refusal read back from a worker or a sandbox. A
+ * refused Git setting keeps its stable code as the message, as callers compare
+ * it; the text that names the repository and the setting is the error's cause.
+ */
+export function remoteWorkspaceArchiveError(text: string): Error {
+  return text.startsWith(`${REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE}: `) && remoteWorkspaceCaptureFailureMessage({ message: text }) === text
+    ? new Error(REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, { cause: new Error(text) })
+    : new Error(text);
+}
+
+/**
+ * The refusal of a Git setting that an error or a recorded cause carries: the
+ * text that names the repository and the setting when there is one, else the
+ * bare code. Only the archive's allowlisted grammar is returned; otherwise null.
+ */
+export function remoteWorkspaceGitSettingRefusal(value: unknown): string | null {
+  const allowed = (text: unknown) => typeof text === "string"
+    && (text === REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE || text.startsWith(`${REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE}: `))
+    && remoteWorkspaceCaptureFailureMessage({ message: text }) === text ? text : null;
+  if (!(value instanceof Error)) return allowed(typeof value === "string" ? value.trim() : value);
+  const message = allowed(value.message.trim());
+  if (!message) return null;
+  return (value.cause instanceof Error ? allowed(value.cause.message) : null) ?? message;
 }
 
 export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {
@@ -885,12 +1020,16 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
     "remote_workspace_archive_source_invalid", "remote_workspace_archive_credential_in_git_remote",
     "remote_workspace_archive_unsupported_git_setting", "remote_workspace_archive_manifest_too_large",
     "remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace",
-    diskFull,
+    "remote_workspace_sandbox_restoring: the workspace disk was still restoring after 120 s; nothing was saved", "remote_workspace_sandbox_restore_pending", diskFull,
   ];
   if (typeof failure.message === "string" && (validation.includes(failure.message)
     // This allowlist also runs in the relay and controller; a bare prefix
     // match there would copy untrusted sandbox text into save receipts.
-    || /^remote_workspace_archive_changed: check=(?:file_open|file_read|directory|git_state|git_copy|archive_entry|manifest_write|tree_compare|git_recheck) key=(?:type|dev|ino|realpath|size|mode|mtimeNs|ctimeNs|sha256|signature|entry)(?:,(?:dev|ino|size|mode|mtimeNs|ctimeNs)){0,5} pathHash=[a-f0-9]{12}$/.test(failure.message))) {
+    || /^remote_workspace_archive_changed: check=(?:file_open|file_read|directory|git_state|git_copy|archive_entry|manifest_write|tree_compare|git_recheck) key=(?:type|dev|ino|realpath|size|mode|mtimeNs|ctimeNs|sha256|signature|entry)(?:,(?:dev|ino|size|mode|mtimeNs|ctimeNs)){0,5} pathHash=[a-f0-9]{12}$/.test(failure.message)
+    // A refused Git setting: the repository's path in the workspace and the
+    // setting's key or Git file, in the closed grammar workspaceArchive writes.
+    || failure.message.length <= 640
+      && /^remote_workspace_archive_unsupported_git_setting: (?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12}) (?:key=(?:[a-z0-9-]{1,32}\.(?:[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}){0,31}\.|\(url\)\.|\(name\)\.)?[a-z0-9-]{1,32}|\(unprintable\))|file=objects\/(?:[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,3}|\(name\))) reason=[a-z_]{1,48}$/.test(failure.message))) {
     return failure.message;
   }
   const childText = (typeof failure.stderr === "string" ? failure.stderr : "")
@@ -936,6 +1075,54 @@ export function remoteWorkspaceFailureDetail(error: unknown): string {
     }
   }
   return fields.join(" ");
+}
+
+const REMOTE_WORKSPACE_CHECK_OPERATIONS = ["am", "rebase", "cherry-pick", "revert", "merge", "bisect", "sequencer"] as const;
+export type RemoteWorkspaceSaveCheck = {
+  refusal: string;
+  repository: string | null;
+  operation: typeof REMOTE_WORKSPACE_CHECK_OPERATIONS[number] | null;
+  linkedWorktree: boolean;
+};
+
+/**
+ * Runs in the sandbox: capture's refusal rules on one directory, without
+ * writing. Prints `{"ok":true}` or the refusal, its repository and operation.
+ */
+export function remoteWorkspaceCheckScript(): string {
+  const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+}
+
+/**
+ * The check script failed without a refusal because a Git child was killed
+ * after its budget ran out. The check did not finish; nothing was refused.
+ */
+export function remoteWorkspaceSaveCheckTimedOut(stdout: string): boolean {
+  try {
+    const record = JSON.parse(stdout) as Record<string, unknown> | null;
+    return record?.ok === false && record.refusal === null && record.timedOut === true;
+  } catch { return false; }
+}
+
+/**
+ * Reads the check script's output. Sandbox text is untrusted: the refusal must
+ * be one capture can write, the repository must be in capture's closed
+ * grammar, and the operation one of a fixed set. Anything else reads as null.
+ */
+export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSaveCheck | null {
+  let value: unknown;
+  try { value = JSON.parse(stdout); } catch { return null; }
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  if (record.ok !== false || typeof record.refusal !== "string") return null;
+  if (remoteWorkspaceCaptureFailureMessage({ message: record.refusal }) !== record.refusal) return null;
+  const repository = typeof record.repository === "string" && record.repository.length <= 300
+    && /^(?:repo=(?:\.|(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}(?:\/(?!\.\.?[/ ])[A-Za-z0-9._@+-]{1,128}){0,31})|repoHash=[a-f0-9]{12})$/.test(record.repository)
+    // Capture never names a repository through a `.` or `..` segment.
+    && (record.repository === "repo=." || !record.repository.slice("repo=".length).split("/").some(part => part === "." || part === ".."))
+    ? record.repository : null;
+  const operation = REMOTE_WORKSPACE_CHECK_OPERATIONS.find(name => name === record.operation) ?? null;
+  return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true };
 }
 
 export function remoteWorkspaceArchiveScript(): string {

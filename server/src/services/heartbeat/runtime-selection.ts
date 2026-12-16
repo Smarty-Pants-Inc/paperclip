@@ -31,6 +31,7 @@ import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt
 import type { CaseExecutionContext } from "../case-context.js";
 import type { buildExecutionContinuation } from "../execution-continuation.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -91,10 +92,11 @@ import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-st
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import type { issueService } from "../issues.js";
 import { buildPlanReviewContext } from "../plan-review-context.js";
-import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@paperclipai/adapter-utils/server-utils";
+import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
+import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -127,6 +129,10 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
     configFreshness?: Record<string, unknown>;
+    /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
+    skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
+    /** The fingerprint kept the saved session across an instructions edit. */
+    instructionsReplayed?: boolean;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -437,13 +443,24 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             message.body.trim().length > 0,
         );
       const latestRequest = latestComment?.body;
+      // The same comment can arrive both ways: the wake's inline copy is cut to 4,000 characters
+      // (run-preparation.ts MAX_INLINE_WAKE_COMMENT_BODY_CHARS) while the continuation keeps the full body.
+      // Match by comment id as well as text, or a long message becomes a second criterion carrying its
+      // whole body (tracker #25803).
+      const wakeCommentIds = new Set(
+        (safeWakeComments.length > 0 ? safeWakeComments : safeWakeCommentContext ? [safeWakeCommentContext] : [])
+          .map((comment) => comment.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      );
+      const latestRequestText = latestRequest ? trimMessageBody(latestRequest) : "";
       if (
         latestRequest &&
+        !wakeCommentIds.has(latestComment!.id) &&
         !requests.some(
-          (request) => request === latestRequest.trim(),
+          (request) => request === latestRequestText,
         )
       ) {
-        requests.push(latestRequest.trim());
+        requests.push(latestRequestText);
         sources.push(nativeCompletionSource("comment", latestComment!.id, latestRequest));
       }
       return { requests: requests.length > 0 ? requests : undefined, sources };
@@ -959,24 +976,76 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
       })));
       toolRefreshOnResume = backendDescriptor.capabilities.toolRefreshOnResume === true;
+      // The native skill-version exception needs the fingerprint's own authorization:
+      // replayed skills for exactly the saved task session. A legacy retry source or a
+      // preassigned native id never receives it.
+      const replayed = input.session.skillVersionsReplayed ?? [];
+      const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId;
+      // The same authority for an instructions edit. The saved conversation holds the
+      // text it began with, so a kept session also needs the current text in its next
+      // turn; without it the session is not kept.
+      const instructionsUpdateNotice = input.session.instructionsReplayed === true && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId
+        ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
+        : null;
+      const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
+      // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
+      // never answered by archiving the session and opening a replacement.
+      const keptSessionBlockerContinuation = context.forceFreshSession !== true
+        && (context.livenessContinuationReason === "native_environment_blocker"
+          || context.livenessContinuationReason === "native_agent_blocker_continuation");
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        allowPiSkillVersionChange,
+        allowPiInstructionChange,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
+        requireSameSession: keptSessionBlockerContinuation,
         buildExecution,
       });
+      let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      // Only a nomination: the saved session's own checkpoint was selected. Completion
+      // records it once the run really ended on this provider session.
+      if (allowPiSkillVersionChange && nativeResumeCheckpoint
+        && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
+      }
+      // Deliver the changed instructions once, in this turn: the session's saved
+      // fingerprint takes the new instructions when this run settles.
+      if (instructionsUpdateNotice !== null && nativeResumeCheckpoint
+        && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
+        // Select again with the notice in the wake: the same checkpoint and input
+        // format (a retained older format included), now carrying the notice.
+        selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          allowPiSkillVersionChange,
+          allowPiInstructionChange,
+          previousRun: previousNativeRun,
+          normalizedSessionId: nativeSessionId,
+          executionTargetKind: executionTarget?.kind ?? "local",
+          assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
+          toolRefreshOnResume,
+          refreshTools: context.refreshTools === true,
+          requireSameSession: keptSessionBlockerContinuation,
+          buildExecution,
+        });
+        nativeExecution = selectedNativeExecution.execution;
+        nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
+      }
       if (
         nativeSessionId !==
-        nativeExecutionWithCheckpoint.normalizedSessionId
+        selectedNativeExecution.normalizedSessionId
       ) {
         nativeRunnerInstanceId = randomUUID();
       }
-      nativeSessionId = nativeExecutionWithCheckpoint.normalizedSessionId;
+      nativeSessionId = selectedNativeExecution.normalizedSessionId;
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
@@ -1068,7 +1137,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         }));
       freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
-      // TEST build only (smarty-dev#4605): display IDs never become resume inputs.
+      // TEST build only (tracker #4605): display IDs never become resume inputs.
       try {
         const priorNativeSessionId = requestedNativeSessionId ?? (isNativeSessionId(run.sessionIdBefore) ? run.sessionIdBefore : null);
         if (!nativeResumeCheckpoint && lockedProfile.sessionCheckpoint == null && priorNativeSessionId) {
@@ -1287,4 +1356,41 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+}
+
+/**
+ * The note that carries an edited instruction entry into a kept Pi conversation.
+ * The conversation holds the instructions it began with, so its next turn names
+ * the change and gives the whole current entry. Null when the entry cannot be read:
+ * then the session is not kept and a fresh one starts with the current text.
+ */
+async function readAgentInstructionsUpdateNotice(
+  db: Db,
+  agent: Parameters<ReturnType<typeof agentInstructionsService>["readFile"]>[0],
+  runtimeConfig: Record<string, unknown>,
+  agentHome: string | null,
+): Promise<string | null> {
+  try {
+    const current = { ...agent, adapterConfig: runtimeConfig };
+    const service = agentInstructionsService(db);
+    const { entryFile } = await service.getBundleLocation(current);
+    const file = await service.readFile(current, entryFile);
+    if (file.binary || typeof file.content !== "string") return null;
+    // A fence longer than any backtick run inside keeps the entry intact.
+    const longestRun = Math.max(0, ...[...file.content.matchAll(/`+/gu)].map((match) => match[0].length));
+    const fence = "`".repeat(Math.max(3, longestRun + 1));
+    return [
+      "## Agent instructions changed",
+      "",
+      "This is a Paperclip system notice, not a message from a person.",
+      `Your agent instructions changed since this conversation began. They now read as below (${entryFile}). Follow these instead of the earlier copy.`,
+      ...(agentHome ? [`Your agent directory (AGENT_HOME) for this turn is ${agentHome}; its ${entryFile} has this text.`] : []),
+      "",
+      `${fence}markdown`,
+      file.content,
+      fence,
+    ].join("\n");
+  } catch {
+    return null;
+  }
 }
