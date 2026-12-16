@@ -551,6 +551,8 @@ export function issueTreeControlRoutes(
               continue;
             }
             const interruptedRunId = owed?.interruptedRunId ?? member.activeRunId ?? null;
+            // Overlapping pauses: the run is resumed from the pause that stopped it, not from whichever was released last.
+            const resumeHoldId = owed?.holdId ?? hold.id;
             await heartbeat.wakeup(issue.assigneeAgentId, {
               source: "assignment",
               triggerDetail: "system",
@@ -558,7 +560,7 @@ export function issueTreeControlRoutes(
               payload: {
                 issueId: issue.id,
                 rootIssueId: root.id,
-                holdId: hold.id,
+                holdId: resumeHoldId,
                 ...(interruptedRunId ? { interruptedRunId } : {}),
               },
               requestedByActorType: actor.actorType,
@@ -569,7 +571,7 @@ export function issueTreeControlRoutes(
                 wakeReason: "issue_tree_resumed",
                 source: "issue.tree_resume",
                 rootIssueId: root.id,
-                holdId: hold.id,
+                holdId: resumeHoldId,
                 ...(interruptedRunId ? { interruptedRunId } : {}),
               },
             });

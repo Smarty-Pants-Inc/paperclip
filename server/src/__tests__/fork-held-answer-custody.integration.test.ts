@@ -1158,6 +1158,57 @@ describe("Stop-held question answers", () => {
     expect(opening?.match(new RegExp(word, "g"))).toHaveLength(1);
   });
 
+  it("overlapping Task Pauses released in either order resume the stopped message with its held answer (the pause that stopped that run, not the last one released)", async () => {
+    const [{ default: express }, { default: request }, { issueTreeControlRoutes }, { errorHandler }] = await Promise.all([
+      import("express"), import("supertest"), import("../routes/issue-tree-control.js"), import("../middleware/index.js"),
+    ]);
+    const releaseOrders = [{ word: "BALSAMFIR", firstReleased: "stopper" as const }, { word: "YEWTREE", firstReleased: "later" as const }];
+    for (const { word, firstReleased } of releaseOrders) {
+      const f = await stopped(word);
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
+      const sentRun = await f.send();
+      await db.update(issues).set({ executionRunId: sentRun.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+      const pausedAt = new Date();
+      const hold = async (activeRunId: string | null, createdAt: Date) => {
+        const [row] = await db.insert(issueTreeHolds).values({ companyId: f.companyId, rootIssueId: f.issueId, mode: "pause", status: "active",
+          createdByActorType: "user", createdByUserId: f.userId, createdAt, updatedAt: createdAt }).returning();
+        await db.insert(issueTreeHoldMembers).values({ holdId: row.id, companyId: f.companyId, issueId: f.issueId, issueTitle: "Question",
+          issueStatus: "in_progress", activeRunId, skipped: false });
+        return row;
+      };
+      // The first pause stops the run before provider startup; a second pause is placed over the same task afterwards.
+      const stopper = await hold(sentRun.id, pausedAt);
+      await heartbeatService(db).cancelRun(sentRun.id, "Cancelled by a user's subtree pause", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+      expect((await f.delivery()).status).toBe("held");
+      const later = await hold(null, new Date(Date.now() + 1_000));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      await db.insert(runs).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", triggerDetail: "system",
+        status: "running", startedAt: new Date(), contextSnapshot: { wakeReason: "test_busy_slot" } });
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        (req as unknown as { actor: unknown }).actor = { type: "board", userId: f.userId, companyIds: [f.companyId], source: "session",
+          memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false };
+        next();
+      });
+      app.use("/api", issueTreeControlRoutes(db));
+      app.use(errorHandler);
+      const release = async (target: { id: string }) => {
+        const res = await request(app).post(`/api/issues/${f.issueId}/tree-holds/${target.id}/release`).send({ metadata: { wakeAgents: true } });
+        expect(res.status).toBe(200);
+      };
+      const [first, last] = firstReleased === "stopper" ? [stopper, later] : [later, stopper];
+      await release(first);
+      await release(last);
+      const [admitted] = await db.select().from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.issueId, f.issueId), eq(runs.status, "queued")));
+      expect(admitted, `${word}: the last release starts one resumed run`).toBeTruthy();
+      expect(admitted.contextSnapshot?.stopHeldAnswerIds, `${word}: released ${firstReleased} first`).toEqual([f.interactionId]);
+      expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: admitted.id });
+      expect((await f.start(admitted.id))?.match(new RegExp(word, "g"))).toHaveLength(1);
+    }
+  });
+
   it.each([
     { word: "WALNUT", completedFirst: false },
     { word: "PEARWOOD", completedFirst: true },
