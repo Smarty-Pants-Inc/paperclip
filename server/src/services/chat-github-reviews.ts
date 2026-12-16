@@ -1756,12 +1756,34 @@ export function githubChatReviewService(
               appId: source.endpoint.botExternalId,
             }, allowBoardMetadata, checks.check_runs);
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
+            const existingCheckId =
+              check?.id ??
+              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+                ? Number(review.checkId)
+                : null);
+            // Persist a recovered check's ID before sending the completion
+            // PATCH so a lost response on retry still targets this exact check
+            // instead of skipping it once completed and creating a duplicate.
+            if (check && !review.checkId) {
+              const recovered = check;
+              await lease.commit(async (tx) => {
+                await tx
+                  .update(chatGitHubReviews)
+                  .set({ checkId: String(recovered.id), updatedAt: new Date() })
+                  .where(
+                    and(
+                      eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.checkId),
+                    ),
+                  );
+              });
+            }
             await releaseEdges!.intent(lease.commit);
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
-            }>(check ? `/check-runs/${check.id}` : "/check-runs", {
-              method: check ? "PATCH" : "POST",
+            }>(existingCheckId ? `/check-runs/${existingCheckId}` : "/check-runs", {
+              method: existingCheckId ? "PATCH" : "POST",
               body: {
                 name: "Paperclip Review",
                 head_sha: review.headSha,
