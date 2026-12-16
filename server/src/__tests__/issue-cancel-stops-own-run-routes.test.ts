@@ -147,6 +147,36 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await run(parentRun!.id)).toMatchObject({ status: "running", errorCode: null });
   }, 60_000);
 
+  // An assignee's heartbeat run that finished one task, released it and checked out another of its tasks keeps its
+  // first task's binding (self-checkout makes no new run). It holds the second task's lock and is working it, so a
+  // Cancel of that task still stops it.
+  it("a person's Cancel stops the assignee's own run that released another task and checked this one out", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Cancel own run", issuePrefix: `F${companyId.slice(0, 6)}` });
+    const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", adapterType: "process",
+      status: "active" }).returning();
+    const [first] = await db.insert(issues).values({ companyId, title: "First task", status: "done",
+      assigneeAgentId: worker!.id }).returning();
+    const startedAt = new Date(Date.now() - 60_000);
+    const [heartbeatRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker!.id, issueId: first!.id,
+      status: "running", invocationSource: "timer", triggerDetail: "system", startedAt,
+      contextSnapshot: { issueId: first!.id } }).returning();
+    const [second] = await db.insert(issues).values({ companyId, title: "Second task", status: "in_progress",
+      assigneeAgentId: worker!.id, checkoutRunId: heartbeatRun!.id, executionRunId: heartbeatRun!.id,
+      executionLockedAt: new Date() }).returning();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: "board-user", companyIds: [companyId], isInstanceAdmin: true, source: "local_implicit" };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    const response = await request(app).patch(`/api/issues/${second!.id}`).send({ status: "cancelled" });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await run(heartbeatRun!.id)).toMatchObject({ status: "cancelled", errorCode: "issue_cancelled" });
+  }, 60_000);
+
   it.each(["person", "parent_agent"] as const)("a %s's Cancel stops the cancelled task's live run, not the agent's newest run", async canceller => {
     const f = await fixture(canceller);
     const response = await request(f.app).patch(`/api/issues/${f.duplicate.id}`).send({ status: "cancelled" });

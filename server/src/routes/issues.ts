@@ -8020,14 +8020,21 @@ export function issueRoutes(
    * native task, then the run's task, then its context. A bound run that names no task stays the task's run, as before:
    * the binding is the only evidence, and only a run that names another task is provably not this task's. (The task
    * API cancel looks at an unbound run, where no binding vouches for it, so it skips one that names no task.)
+   * The assignee's own run that holds this task's lock is working it even when it names another task: a run that
+   * releases its task and checks out another of its agent's tasks keeps its first task (self-checkout makes no new
+   * run), so only another agent's run holding the lock is set aside.
    */
-  async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null }) {
+  async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null;
+    checkoutRunId?: string | null }) {
     const bound = await resolveActiveIssueRun(issue);
     if (!bound) return null;
-    const row = bound as { nativeIssueId?: string | null; issueId?: string | null; contextSnapshot?: unknown };
+    const row = bound as { agentId?: string | null; nativeIssueId?: string | null; issueId?: string | null; contextSnapshot?: unknown };
     const task = readNonEmptyString(row.nativeIssueId) ?? readNonEmptyString(row.issueId)
       ?? readNonEmptyString(parseObject(row.contextSnapshot).issueId);
-    return !task || task === issue.id ? bound : resolveActiveIssueRun({ ...issue, executionRunId: null });
+    if (!task || task === issue.id) return bound;
+    const holdsLock = issue.executionRunId === bound.id || issue.checkoutRunId === bound.id;
+    if (holdsLock && issue.assigneeAgentId && row.agentId === issue.assigneeAgentId) return bound;
+    return resolveActiveIssueRun({ ...issue, executionRunId: null });
   }
 
   async function resolveQueuedOutgoingAssigneeRun(issue: {
