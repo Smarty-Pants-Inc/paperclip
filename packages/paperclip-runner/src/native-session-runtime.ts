@@ -557,6 +557,45 @@ function isGovernedDrainRetainedEvent(event: PrpEvent, turnId: string | undefine
     || (event.eventType === "run.terminal" && ["failed", "cancelled"].includes(String(event.payload.runTerminalState)));
 }
 
+/**
+ * Ours: the failed outcome runnerd settles for a Pi turn it cannot continue
+ * (provider_backend.rs terminal_events, failure branch), less its transport-only
+ * fallback marker. Returns null if it does not validate, so the caller keeps
+ * its ordinary failure.
+ */
+function piLostContinuationOutcome(
+  input: NativeExecutionInput,
+  turnId: string | null,
+): { result: PrpStructuredRunResult; terminal: PrpTerminalState; turnId: string | null } | null {
+  const contract = input.completionContract.contract;
+  const validated = validatePrpStructuredRunResult({
+    schema: "paperclip.run_result.v1",
+    reportedWorkDisposition: "needs_review",
+    summary: "The Pi run failed before it completed.",
+    completionClaim: {
+      contractRevision: contract.revision,
+      objectiveSatisfied: false,
+      criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "unknown", evidenceRefs: [] })),
+      remainingWork: [{ description: "Review the stopped Pi run and continue the task.", blocksCompletion: true }],
+    },
+    evidence: [],
+    verification: [],
+    attentionRequests: [{ kind: "review", summary: "Review the stopped Pi run before continuing.", ownerClass: "human" }],
+    artifacts: [],
+  });
+  if (!validated.ok) return null;
+  return {
+    result: validated.result,
+    terminal: {
+      schema: "paperclip.prp.terminal.v1",
+      turnTerminalState: "failed",
+      runTerminalState: "failed",
+      reportedWorkDisposition: "needs_review",
+    },
+    turnId,
+  };
+}
+
 function terminalFromEvent(
   event: PrpEvent,
   disposition: PrpTerminalState["reportedWorkDisposition"],
@@ -3825,6 +3864,20 @@ export async function executeNativeSession(
                   turnId: terminalEvent.turnId ?? null,
                 };
           signal.throwIfAborted();
+          // Ours: Pi's restart continuation was itself lost to another restore.
+          // Settle the failed outcome the runner gave before Pi turns were
+          // continuable, so the run keeps its one same-session retry instead of
+          // ending as a permanent provider failure with a fresh next session.
+          if (
+            settledCompletion === null &&
+            terminalEvent.eventType === "turn.failed" &&
+            input.provider.kind === "pi_rpc" &&
+            restartContinuationTurnId !== null &&
+            terminalEvent.turnId === restartContinuationTurnId &&
+            isNativeRestartInterruption((terminalEvent.payload as Record<string, unknown>).error)
+          ) {
+            settledCompletion = piLostContinuationOutcome(input, terminalEvent.turnId);
+          }
           if (
             settledCompletion === null &&
             terminalEvent.eventType === "turn.failed"
