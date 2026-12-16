@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentTaskSessions, agents, chatConversations, chatEndpoints, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, toolApplications, toolConnections,
+  agentTaskSessions, agents, chatConversations, chatEndpoints, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, runIdentityContexts, toolApplications, toolConnections,
   startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { heartbeatService } from "../heartbeat.js";
-import { holdReleaseKeepsSession } from "./hold-release-keeps-session.js";
+import { holdReleaseKeepsSession, restoreKeepsSession } from "./hold-release-keeps-session.js";
 import { retryKeepsSession } from "./retry-keeps-session.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -228,6 +228,75 @@ describe("a person's message that releases a run-stopped hold", () => {
       const f = await heldRun(sealed);
       expect(await retryKeepsSession(db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, adapterType: "paperclip_runner",
         sourceRunId: f.sourceId })).toBe(false);
+    }, 60_000);
+  });
+  // Round 3 (both readers of round 2): another person's text or session never enters the kept conversation.
+  describe("only the releasing person's own conversation and text", () => {
+    const decide = (f: Held, extra: Partial<Parameters<typeof holdReleaseKeepsSession>[1]> = {}) => holdReleaseKeepsSession(db, {
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, sourceRunId: f.sourceId, releasedByPerson: f.actor, ...extra });
+
+    it("starts a new session when a message it delivers was written by another person (a queued Send)", async () => {
+      const f = await heldRun();
+      expect({ own: await decide(f, { deliveredAuthors: [f.actor] }), mixed: await decide(f, { deliveredAuthors: [f.actor, "someone-else"] }),
+        unreadable: await decide(f, { deliveredAuthors: [] }), queuedWithoutAuthors: await decide(f, { queuedSend: true }),
+        queuedOwn: await decide(f, { queuedSend: true, deliveredAuthors: [f.actor] }) })
+        .toEqual({ own: true, mixed: false, unreadable: false, queuedWithoutAuthors: false, queuedOwn: true });
+    }, 60_000);
+
+    it("starts a new session when another person steered the held run", async () => {
+      const f = await heldRun();
+      await db.insert(runIdentityContexts).values([
+        { companyId: f.companyId, runId: f.sourceId, revision: 1, responsibleUserId: f.actor, cause: "wake", correlationId: randomUUID() },
+        { companyId: f.companyId, runId: f.sourceId, revision: 2, responsibleUserId: "someone-else", cause: "steer", correlationId: randomUUID() },
+      ]);
+      expect(await decide(f)).toBe(false);
+    }, 60_000);
+
+    it("starts a new session when the run whose session a resume loads was another person's", async () => {
+      // A kept continuation that did no provider work: its saved session is an earlier run's, someone else's.
+      const f = await heldRun({ turn: false, pointer: false, sourceContext: { keptSessionContinuation: true } });
+      const ownerId = randomUUID(), earlier = new Date("2026-09-11T08:00:00Z");
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, id: ownerId, issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native",
+        driverKind: "pi_rpc", status: "succeeded", responsibleUserId: "someone-else", nativeSessionId: f.sessionId, sessionIdAfter: "provider-session",
+        createdAt: earlier, startedAt: earlier, finishedAt: new Date("2026-09-11T08:30:00Z"), contextSnapshot: { issueId: f.issueId },
+        runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId: f.sessionId, providerSessionId: "provider-session", cursor: "40",
+          activeTurnId: null, identity: { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId: ownerId, sessionId: f.sessionId } } } });
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: ownerId, eventType: "turn.started", seq: 1 });
+      await db.update(heartbeatRuns).set({ sessionIdAfter: null, processPid: null, runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc",
+        sessionId: f.sessionId, providerSessionId: "provider-session", cursor: "40", identity: { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId: ownerId,
+          sessionId: f.sessionId } } } }).where(eq(heartbeatRuns.id, f.sourceId));
+      await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+        sessionParamsJson: { sessionId: f.sessionId }, lastRunId: ownerId });
+      expect(await decide(f)).toBe(false);
+    }, 60_000);
+  });
+
+  // A person's authorised Restore of a held sealed cancel keeps the session, with the same checks.
+  describe("a person's Restore of a held stopped run", () => {
+    const restore = (f: Held, restoredByPerson: string | undefined, deliveredAuthors?: string[]) => restoreKeepsSession(db, {
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, sourceRunId: f.sourceId, restoredByPerson, ...(deliveredAuthors ? { deliveredAuthors } : {}) });
+
+    it("keeps the session of a sealed system cancel for its own person, and of a failed run", async () => {
+      expect({ sealed: await restore(await heldRun(sealed), "board"), failed: await restore(await heldRun(), "board") }).toEqual({ sealed: true, failed: true });
+    }, 60_000);
+
+    it("starts a new session for another person, after a Stop, or with another person's owed message", async () => {
+      expect({
+        other: await restore(await heldRun(sealed), "someone-else"),
+        stopped: await restore(await heldRun({ ...sealed, resultJson: { ...SYSTEM_CANCEL, pauseTurnStop: { requestedAt: "2026-09-11T09:58:00.000Z" } } }), "board"),
+        owedByOther: await restore(await heldRun(sealed), "board", ["board", "someone-else"]),
+      }).toEqual({ other: false, stopped: false, owedByOther: false });
+    }, 60_000);
+
+    it("a Restore the system resolved keeps only the held run's own person's conversation", async () => {
+      const steered = await heldRun(sealed);
+      await db.insert(runIdentityContexts).values({ companyId: steered.companyId, runId: steered.sourceId, revision: 1, responsibleUserId: "someone-else",
+        cause: "steer", correlationId: randomUUID() });
+      expect({
+        own: await restore(await heldRun(sealed), undefined),
+        steered: await restore(steered, undefined),
+        owedByOther: await restore(await heldRun(sealed), undefined, ["board", "someone-else"]),
+      }).toEqual({ own: true, steered: false, owedByOther: false });
     }, 60_000);
   });
 });

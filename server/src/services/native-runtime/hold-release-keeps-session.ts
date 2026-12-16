@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, nativeRunFinalizations, runIdentityContexts, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { isAgentLifecycleStopRecord, isGovernancePauseStop } from "../governance-pause-stop.js";
 import { readRunCancellation, recordedUserStop } from "../run-cancellation.js";
@@ -41,28 +41,75 @@ async function sealedSystemCancel(tx: Db, run: Run): Promise<boolean> {
   return coordinator?.phase === "committed";
 }
 
+/** Whether a run was only this person's: its responsible user and every identity context (a Steer adds one) name them alone. */
+async function runOnlyFor(tx: Db, run: Run, person: string): Promise<boolean> {
+  if (run.responsibleUserId !== person) return false;
+  const contexts = await tx.select({ responsibleUserId: runIdentityContexts.responsibleUserId }).from(runIdentityContexts)
+    .where(and(eq(runIdentityContexts.companyId, run.companyId), eq(runIdentityContexts.runId, run.id)));
+  return contexts.every(context => context.responsibleUserId === person);
+}
+
 /**
- * Ours. Whether a person's MESSAGE that releases a run-stopped hold keeps the task's Pi session. Only that person's own held run: the person
- * who releases it must be the held run's responsible person. A Stop, a pause or a requested stop on the held run, or on the run whose saved
- * session a resume would load, is the person's direction and keeps it fresh, whatever status the run settled with. A cancelled run qualifies
- * only as a sealed system cancel. The shared keep rule (continuationKeepsSession) then decides as it does for every other continuation; it
- * refuses a task bound to an external chat.
+ * The shared checks for a person who continues their own stopped Pi run: the run, and the run whose saved session a resume
+ * would load when the held run did no provider work, were that person's alone and carry no Stop or pause evidence; whatever the
+ * continuation delivers was written by that person; a cancelled run qualifies only as a sealed system cancel; then the shared
+ * keep rule decides as for every other continuation (it refuses a task bound to an external chat).
  */
-export async function holdReleaseKeepsSession(tx: Db, input: {
+async function ownStoppedRunKeepsSession(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  /** The person whose message releases the hold; undefined when the wake is not a person's, which never keeps. */
-  releasedByPerson: string | undefined;
+  /** The person continuing it; "held-run" for a continuation by the system, which keeps only the held run's own person's conversation. */
+  person: string | "held-run" | undefined;
+  deliveredAuthors?: readonly (string | null | undefined)[]; queuedSend?: boolean;
 }): Promise<boolean> {
-  if (!input.releasedByPerson) return false;
+  if (!input.person) return false;
+  // An author list that is given but empty or unreadable keeps nothing; a queued send keeps only with its authors given.
+  if (input.deliveredAuthors !== undefined && input.deliveredAuthors.length === 0) return false;
+  if (input.queuedSend && input.deliveredAuthors === undefined) return false;
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
-  if (!source || source.responsibleUserId !== input.releasedByPerson || !source.nativeSessionId || runStoppedOrPaused(source)) return false;
+  const person = input.person === "held-run" ? source?.responsibleUserId : input.person;
+  if (!source || !person || !source.nativeSessionId || runStoppedOrPaused(source) || !await runOnlyFor(tx, source, person)) return false;
+  // Another person's text never enters the kept conversation: every delivered message must be this person's.
+  if (input.deliveredAuthors?.some(author => author !== person)) return false;
   // The run whose saved session a resume would load when the held run did no provider work: the keep rule's own selection.
   const selected = await findNativeSessionResumeRunForKeep(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
     normalizedSessionId: source.nativeSessionId, beforeCreatedAt: new Date(Date.now() + 60_000), olderThanRunId: source.id });
   const [owner] = selected ? await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, selected.id))).limit(1) : [];
-  if (owner && runStoppedOrPaused(owner)) return false;
+  if (owner && (runStoppedOrPaused(owner) || !await runOnlyFor(tx, owner, person))) return false;
   return continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: source.id,
-    releasedByPerson: input.releasedByPerson, acceptStoppedSource: run => sealedSystemCancel(tx, run) });
+    releasedByPerson: person, acceptStoppedSource: run => sealedSystemCancel(tx, run) });
+}
+
+/**
+ * Ours. Whether a person's MESSAGE that releases a run-stopped hold keeps the task's Pi session. Only that person's own held run: the person
+ * who releases it must be the held run's responsible person, and the only one it was for. A Stop, a pause or a requested stop on the held run,
+ * or on the run whose saved session a resume would load, is the person's direction and keeps it fresh, whatever status the run settled with.
+ * A queued message sent on someone's behalf keeps it only if every delivered text is the releasing person's own.
+ */
+export async function holdReleaseKeepsSession(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; sourceRunId: string;
+  /** The person whose message releases the hold; undefined when the wake is not a person's, which never keeps. */
+  releasedByPerson: string | undefined;
+  /** The authors of every message this wake delivers (the wake comment, a queued message sent with it); empty keeps nothing. */
+  deliveredAuthors?: readonly (string | null | undefined)[];
+  /** The wake sends queued input (Send on a saved message): it keeps only with its authors given, all the releasing person. */
+  queuedSend?: boolean;
+}): Promise<boolean> {
+  return ownStoppedRunKeepsSession(tx, { ...input, person: input.releasedByPerson });
+}
+
+/**
+ * Ours. Whether a Restore of a held stopped run keeps the task's Pi session: the same checks as a message that releases the hold, for the
+ * person who authorised it. A Restore the system resolved itself (no person) keeps only the held run's own person's conversation: the same
+ * vetoes and the same person checks against that run's responsible person. It changes nothing for a Retry.
+ */
+export async function restoreKeepsSession(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; sourceRunId: string;
+  /** The person who authorised the Restore; undefined for a Restore the system resolved. */
+  restoredByPerson: string | undefined;
+  /** The authors of every owed message the restored wake delivers; empty keeps nothing. */
+  deliveredAuthors?: readonly (string | null | undefined)[];
+}): Promise<boolean> {
+  return ownStoppedRunKeepsSession(tx, { ...input, person: input.restoredByPerson ?? "held-run" });
 }
