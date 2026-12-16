@@ -91,7 +91,7 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
+              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
@@ -118,8 +118,9 @@ queue_rules:
       # v2-review. The one exception: a labelled PR may land on the Paperclip Review check while `review`
       # has not failed, when the PR workflow's Typecheck job passed and no changed path handles raw agent
       # session traces or redact secrets: trace, custody, retention, purge, run-log, session, redact,
-      # secret or credential in a server/ or packages/ file name, plus heartbeat/run-output.ts,
-      # run-evidence-migration.ts and maintenance/ephemeral-migration-data.ts. A trace lost or altered,
+      # secret, credential, logger, feedback, sanitiz, mask or export in a server/ or packages/ file name, any file
+      # under server/src/middleware/, plus heartbeat/run-output.ts, run-evidence-migration.ts and
+      # maintenance/ephemeral-migration-data.ts. A trace lost or altered,
       # or a credential written into a log, cannot be undone, so those still need `review`.
       # Solo and revert PRs never take that path.
       - or:
@@ -136,7 +137,7 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
+              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
@@ -166,7 +167,7 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
+              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
       - or:
