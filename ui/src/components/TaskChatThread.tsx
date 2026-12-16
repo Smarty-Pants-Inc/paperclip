@@ -2399,14 +2399,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       inputs.get(comment.consumedByRunId)?.questionIds.add(comment.id);
     }
     // A retained session's first read (or admission) can predate this request.
-    // Bound only opening placement by every loaded starting input's send time;
-    // keep the read clock and all later session-read splits unchanged.
+    // Bound only opening placement by every loaded starting input's drawn position (its send time,
+    // or for a queued follow-up this run consumed, its run's start, where the chat draws it), so the
+    // run's turn never sorts above the message that opened it; keep the read clock and all later
+    // session-read splits unchanged.
     for (const input of inputs.values()) for (const id of input.questionIds) {
       const comment = commentsById.get(id);
-      if (comment && !comment.deletedAt) input.placementMs = Math.max(input.placementMs, toMs(comment.createdAt));
+      if (!comment || comment.deletedAt) continue;
+      const drawnAt = conversationMode && comment.followUpRequested && comment.consumedByRunId &&
+        !comment.steeredIntoRunId && comment.conversationAnchorAt ? comment.conversationAnchorAt : comment.createdAt;
+      input.placementMs = Math.max(input.placementMs, toMs(drawnAt));
     }
     return inputs;
-  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById]);
+  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById, conversationMode]);
 
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
