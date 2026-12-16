@@ -2,7 +2,8 @@
 //! the provider's stderr lines that the runner read DURING the turn, not only
 //! the lines still queued when the exit is noticed. A line read while the
 //! runner waited for a reply still appears exactly once. A later turn on the
-//! same warm process reports only its own lines.
+//! same warm process reports only its own lines; a run attached to the warm
+//! process reports nothing read for the earlier run. Lines are never cut.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,6 +89,18 @@ fn command(id: &str, sequence: u64, command_type: &str, payload: Value) -> Comma
 /// completed) and polls until its exit is recorded; returns the
 /// provider_process_exited diagnostic's stderrTail.
 fn stderr_tail_after_turns(directory: &Path, config: CodexProviderConfig, turns: u64) -> String {
+    stderr_tail_after_turns_attaching(directory, config, turns, None)
+}
+
+/// As `stderr_tail_after_turns`; before turn `attach_before` a new run attaches
+/// to the warm process (run.attach), then the file `attached` is created and
+/// the runner keeps polling for 500 ms before that turn starts.
+fn stderr_tail_after_turns_attaching(
+    directory: &Path,
+    config: CodexProviderConfig,
+    turns: u64,
+    attach_before: Option<u64>,
+) -> String {
     let mut executor = CodexCommandExecutor::new(directory);
     executor
         .execute(&command(
@@ -102,11 +115,32 @@ fn stderr_tail_after_turns(directory: &Path, config: CodexProviderConfig, turns:
         .execute(&command("open", 2, "session.open", json!({})))
         .unwrap();
     let mut events: Vec<PolledEvent> = Vec::new();
+    let mut sequence = 2;
     for turn in 1..=turns {
+        if attach_before == Some(turn) {
+            sequence += 1;
+            executor
+                .execute(&command(
+                    "attach",
+                    sequence,
+                    "run.attach",
+                    json!({"completionContract":
+                        {"revision": "contract-1", "criterionIds": ["output"]}}),
+                ))
+                .expect("attach a new run to the warm provider");
+            fs::write(directory.join("attached"), b"").unwrap();
+            for _ in 0..50 {
+                let batch = executor.poll_events().expect("poll the provider");
+                executor.acknowledge_events(batch.len()).unwrap();
+                events.extend(batch);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        sequence += 1;
         executor
             .execute(&command(
                 &format!("start-{turn}"),
-                2 + turn,
+                sequence,
                 "turn.start",
                 json!({"text": "Run the step."}),
             ))
@@ -214,5 +248,99 @@ fn a_later_turn_on_the_same_process_reports_only_its_own_stderr() {
     assert!(
         !tail.contains("[fixture] line from before turn 1"),
         "turn 1's lines are not reported for turn 2; stderrTail: {tail:?}"
+    );
+}
+
+#[test]
+fn a_run_attached_to_the_warm_process_reports_only_its_own_stderr() {
+    // Run 1 reads a line during its turn. A new run then attaches to the same
+    // process; a line arrives after the attachment and before its turn, and one
+    // during its turn, which ends with exit 1. The new run's diagnostic holds
+    // both of its own lines and none of run 1's.
+    let directory = temporary_directory("warm-attach");
+    let requests = directory.join("requests.log");
+    let attached = directory.join("attached");
+    let turn_starts = |count: u32| {
+        format!(
+            "until [ \"$(cat '{log}' 2>/dev/null | grep -c '\"method\":\"turn/start\"')\" -ge {count} ]; do sleep 0.02; done",
+            log = requests.display()
+        )
+    };
+    let script = format!(
+        "exec 3<&0; \"$0\" \"$@\" <&3 3<&- & provider=$!; exec 3<&-; \
+         {first}; echo '[fixture] line from run 1' >&2; \
+         until [ -e '{attached}' ]; do sleep 0.02; done; echo '[fixture] line after the attachment' >&2; \
+         {second}; echo '[fixture] line from the attached run' >&2; \
+         sleep 0.3; kill $provider; wait $provider; exit 1",
+        first = turn_starts(1),
+        second = turn_starts(2),
+        attached = attached.display()
+    );
+    let request_log = requests.to_string_lossy().into_owned();
+    let config =
+        scripted_provider_config_with(&directory, &script, &["--request-log", &request_log]);
+    let tail = stderr_tail_after_turns_attaching(&directory, config, 2, Some(2));
+    let _ = fs::remove_dir_all(&directory);
+    for own in [
+        "[fixture] line after the attachment",
+        "[fixture] line from the attached run",
+    ] {
+        assert!(
+            tail.contains(own),
+            "the attached run's own line {own:?} is kept; stderrTail: {tail:?}"
+        );
+    }
+    assert!(
+        !tail.contains("[fixture] line from run 1"),
+        "run 1's line is not reported for the attached run; stderrTail: {tail:?}"
+    );
+}
+
+#[test]
+fn the_tail_keeps_whole_lines_and_withholds_a_long_one() {
+    // 30 numbered lines of 200 bytes (about 6 KiB) exceed the 4 KiB tail, and
+    // one 600-byte line exceeds the per-line bound. The tail holds only whole
+    // lines, the newest ones, and the long line as a length-only marker.
+    let line = |n: u32| format!("[fixture] {n:03} {}", "w".repeat(186));
+    let mut script = String::from("\"$0\" \"$@\"; ");
+    script.push_str(&format!("echo '{}' >&2; ", "L".repeat(600)));
+    for n in 0..30 {
+        script.push_str(&format!("echo '{}' >&2; ", line(n)));
+    }
+    script.push_str("sleep 1; exit 1");
+    let tail = stderr_tail_after_exit("whole-lines", &script);
+    assert!(
+        tail.len() <= 4096,
+        "the tail fits 4 KiB; {} bytes",
+        tail.len()
+    );
+    assert!(
+        tail.contains(&line(29)),
+        "the newest line is kept; stderrTail: {tail:?}"
+    );
+    for kept in tail.split('\n') {
+        assert!(
+            (0..30).any(|n| kept == line(n)) || kept.starts_with("[stderr line of"),
+            "every kept line is whole ({kept:?}); stderrTail: {tail:?}"
+        );
+    }
+    assert!(
+        !tail.contains("LLLL"),
+        "the long line is not cut; stderrTail: {tail:?}"
+    );
+}
+
+#[test]
+fn a_long_line_is_withheld_with_its_length() {
+    let script = format!(
+        "\"$0\" \"$@\"; echo '{}' >&2; echo '[fixture] short reason' >&2; sleep 1; exit 1",
+        "L".repeat(600)
+    );
+    let tail = stderr_tail_after_exit("withheld", &script);
+    assert!(
+        tail.contains("[stderr line of 600 bytes withheld]")
+            && tail.contains("[fixture] short reason")
+            && !tail.contains("LLLL"),
+        "the long line is a marker and the short one is whole; stderrTail: {tail:?}"
     );
 }
