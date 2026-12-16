@@ -12,7 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use paperclip_runner_core::codex_provider::CodexProviderConfig;
-use paperclip_runner_core::durable::{Command, CommandExecutor, PolledEvent};
+use paperclip_runner_core::durable::{
+    Command, CommandExecutor, DurableRunnerConfig, DurableStateStore, PolledEvent,
+};
 use paperclip_runner_core::provider_backend::CodexCommandExecutor;
 use serde_json::{json, Value};
 
@@ -123,16 +125,75 @@ fn exit_diagnostic_and_saved_state(directory: &Path, script: &str) -> (String, S
     (tail, saved)
 }
 
-/// A provider that writes `lines` on stderr and exits before it answers
-/// anything: the error the runner returns for that, every event it reports, and
-/// the saved provider state (empty if none was saved).
+fn durable_config(state_dir: PathBuf) -> DurableRunnerConfig {
+    DurableRunnerConfig {
+        connect_url: "ws://127.0.0.1:3000/api/runner/v1/connect/run_1".to_owned(),
+        ca_bundle_path: None,
+        state_dir,
+        runner_instance_id: "runner_1".to_owned(),
+        environment_lease_id: "environment_1".to_owned(),
+        run_id: "run_1".to_owned(),
+        normalized_session_id: "session_1".to_owned(),
+        turn_id: "turn_1".to_owned(),
+        item_id: "item_1".to_owned(),
+        runner_version: "0.0.0".to_owned(),
+        runner_digest: "sha256:test".to_owned(),
+        acpx_launch_profile: None,
+        opencode_launch_profile: None,
+        cursor_cloud_launch_profile: None,
+        max_outbox_bytes: 1 << 20,
+        p0_reserve_bytes: 4096,
+        max_frame_bytes: 65_536,
+        reconnect_delay: std::time::Duration::from_millis(1),
+        reconnect_grace: None,
+        max_runtime: std::time::Duration::from_secs(1),
+        turn_scoped: false,
+        controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
+    }
+}
+
+/// Every file under `directory`, as text, each prefixed by its path.
+fn every_file(directory: &Path) -> String {
+    let mut text = String::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if let Ok(bytes) = fs::read(&path) {
+                text.push_str(&format!(
+                    "{}\n{}\n",
+                    path.display(),
+                    String::from_utf8_lossy(&bytes)
+                ));
+            }
+        }
+    }
+    text
+}
+
+/// A provider that writes `lines` on stderr, reads the runner's initialize
+/// request and exits without answering it. Each command's outcome is kept as
+/// the durable runner keeps it (runner.rs: a failed command's message in
+/// fail_command, a result's events in enqueue_event, then save), in a real
+/// DurableStateStore. Returns the runner's error, the reported events, and
+/// every file the provider executor and the durable store saved.
 fn provider_error_events_and_saved_state(
     directory: &Path,
     lines: &str,
 ) -> (String, String, String) {
     fs::write(directory.join("lines"), lines).unwrap();
-    let script = format!("cat '{}' >&2; exit 1", directory.join("lines").display());
-    let mut executor = CodexCommandExecutor::new(directory);
+    let script = format!(
+        "cat '{}' >&2; read -r initialize; exit 1",
+        directory.join("lines").display()
+    );
+    let durable_dir = directory.join("durable");
+    let config = durable_config(durable_dir.clone());
+    let store = DurableStateStore::new(&durable_dir).expect("create the durable store");
+    let (mut state, _) = store.load_or_create(&config).expect("create durable state");
+    fs::create_dir_all(directory.join("provider")).unwrap();
+    let mut executor = CodexCommandExecutor::new(&directory.join("provider"));
     let mut errors = Vec::new();
     let mut events = Vec::new();
     for (id, sequence, kind, payload) in [
@@ -145,16 +206,41 @@ fn provider_error_events_and_saved_state(
         ),
         ("open", 2, "session.open", json!({})),
     ] {
-        match executor.execute(&command(id, sequence, kind, payload)) {
-            Ok(result) => events.push(format!("{:?}", result.events)),
-            Err(error) => errors.push(error.to_string()),
+        let command = command(id, sequence, kind, payload);
+        state.begin_command(&command).expect("journal the command");
+        match executor.execute(&command) {
+            Ok(result) => {
+                events.push(format!("{:?}", result.events));
+                for (event_type, priority, payload) in result.events {
+                    state
+                        .enqueue_event(&config, event_type, priority, payload)
+                        .expect("keep the event");
+                }
+                state
+                    .complete_command(&command, result.result)
+                    .expect("keep the result");
+            }
+            Err(error) => {
+                errors.push(error.to_string());
+                state
+                    .fail_command(
+                        &command,
+                        json!({"code": "command_execution_failed", "message": error.to_string()}),
+                    )
+                    .expect("keep the failure");
+            }
         }
+        store.save(&state).expect("save the durable state");
     }
     if let Ok(batch) = executor.poll_events() {
         events.extend(batch.iter().map(|event| event.payload.to_string()));
     }
     drop(executor);
-    let saved = fs::read_to_string(directory.join("codex-provider-state.json")).unwrap_or_default();
+    let saved = every_file(&directory.join("provider")) + &every_file(&durable_dir);
+    assert!(
+        saved.contains("runner-state.json") && saved.contains("command_execution_failed"),
+        "the durable state was saved with the failed command"
+    );
     (errors.join("\n"), events.join("\n"), saved)
 }
 
