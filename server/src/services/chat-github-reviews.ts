@@ -11,6 +11,7 @@ import {
 } from "./chat-github-publication-lease.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
+import { maskOutboundText, outboundSecretValues } from "./run-secret-redaction.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import {
   githubReviewAllowsBoardMetadata,
@@ -1486,11 +1487,15 @@ export function githubChatReviewService(
             };
           };
           const operation = action.payload.operation;
+          // What the run wrote is published on GitHub (a reply, a progress update, a formal review, the summary and its
+          // findings): it holds none of the values registered for the run or the task's runs; a failed read withholds it.
+          const runValues = await outboundSecretValues(db, action.companyId, { runId: source.run.id, issueId: source.issue.id });
+          const maskRun = (text: string) => maskOutboundText(text, runValues);
           let receipt: Record<string, unknown>;
           let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
-              body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
+              body: maskRun(String(action.payload.body)), final: operation === "comment", versionAt: action.createdAt,
             }, async () => assertPublicationAuthority(await scope(session, true), action));
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
@@ -1517,7 +1522,7 @@ export function githubChatReviewService(
                   body: {
                     commit_id: parsed.reviewedCommit,
                     event: parsed.event,
-                    body: `${projectSafeChatPublicationText(parsed.body)}\n\n${publicationMarker}`,
+                    body: `${projectSafeChatPublicationText(maskRun(parsed.body))}\n\n${publicationMarker}`,
                   },
                 },
               ));
@@ -1573,7 +1578,7 @@ export function githubChatReviewService(
                 rationale: assessment.rationale,
                 useGenericHeading,
               })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}`;
-              if (!allowBoardMetadata) return projectSafeChatPublicationText(summaryText);
+              if (!allowBoardMetadata) return projectSafeChatPublicationText(maskRun(summaryText));
               const taskLink = board
                 ? `[${source.issue.identifier}](${board}/issues/${source.issue.id})`
                 : source.issue.identifier;
@@ -1583,7 +1588,7 @@ export function githubChatReviewService(
               const historyLink = board
                 ? ` · [Review history](${board}/apps/chat/${source.endpoint.id}/reviews)`
                 : "";
-              return projectSafeChatPublicationText(`${summaryText}\n\nTask: ${taskLink} · ${runLink}${historyLink}`);
+              return projectSafeChatPublicationText(`${maskRun(summaryText)}\n\nTask: ${taskLink} · ${runLink}${historyLink}`);
             };
             const summaryMarker = marker(
               "review",
@@ -1673,7 +1678,7 @@ export function githubChatReviewService(
                     {
                       method: "POST",
                       body: {
-                        body: `**${finding.severity} · ${finding.category}**\n\n${projectSafeChatPublicationText(finding.body)}\n\n${findingMarker}`,
+                        body: `**${finding.severity} · ${finding.category}**\n\n${projectSafeChatPublicationText(maskRun(finding.body))}\n\n${findingMarker}`,
                         commit_id: review.headSha,
                         path: finding.path,
                         line: finding.line,
