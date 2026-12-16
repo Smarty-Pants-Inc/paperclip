@@ -19605,7 +19605,7 @@ export function issueRoutes(
       if (target?.type !== "custom" || target.key !== "native_completion_review") return interaction;
       const allowed = await personCanActOnResumeReview(req, issue, interaction);
       const resumeReviewOffer = allowed ? await nativeReviewResumeOffer(db, {
-        companyId: issue.companyId, issueId: issue.id, interactionId: interaction.id, userId: req.actor.userId ?? null,
+        companyId: issue.companyId, issueId: issue.id, interactionId: interaction.id,
       }) : null;
       return { ...interaction, canResumeReview: resumeReviewOffer !== null, resumeReviewOffer };
     }));
@@ -19624,7 +19624,6 @@ export function issueRoutes(
     }
     const result = await resumeNativeReview(db, {
       companyId: issue.companyId, issueId: issue.id, interactionId: authorization.current.id, offer,
-      userId: req.actor.userId ?? null,
       // Re-read audience/conversation authority while the issue and card are locked.
       authorize: current => personCanActOnResumeReview(req, current.issue, current.interaction),
     });
