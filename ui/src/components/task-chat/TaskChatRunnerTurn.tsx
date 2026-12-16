@@ -275,6 +275,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponseAnchorIds,
@@ -318,6 +319,8 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
+  unsavedNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -435,10 +438,20 @@ function RunnerTurnContent({
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
+  // A turn can write several answers, and each was readable live. An earlier
+  // one that no saved comment carries stays as prose when the turn settles,
+  // instead of being skipped as the answer and drawn nowhere.
+  const unsavedFinals = new Set(unsavedNativeFinalIds);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
     item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
-    item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
+    item.kind === "message" && item.id !== final?.id ? {
+      ...item,
+      interstitial: true,
+      ...(item.channel === "final" && unsavedFinals.has(item.id) && turnItems.indexOf(item) < answerPosition
+        ? { channel: "progress" as const } : {}),
+    } : item,
   ));
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
