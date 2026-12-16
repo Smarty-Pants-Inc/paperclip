@@ -1,7 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { CreateBucketCommand, PutBucketVersioningCommand, S3Client } from "@aws-sdk/client-s3";
 import type { StorageProvider } from "../storage/types.js";
+import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { objectJournalUploadSlots } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 
@@ -35,19 +37,34 @@ function memory() {
     async deleteObject(i) { objects.delete(i.objectKey); },
     async listObjects(i) { return { keys: [...objects.keys()].filter(k => k.startsWith(i.prefix)) }; },
   };
-  return { provider, objects };
+  return { provider, objects, prefix: `logs-${randomUUID()}` };
 }
 const run = { companyId: "company", agentId: "agent", runId: "run" };
 const event = (seq: number, chunk = `line ${seq}`) => ({ stream: "stdout" as const, chunk, ts: "2026-10-30T00:00:00Z", seq });
-const store = (m: ReturnType<typeof memory>, flushMs: number) =>
-  createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs, assertWriterAuthority: async () => undefined });
+type Backend = { provider: StorageProvider; prefix: string };
+const store = (m: Backend, flushMs: number) =>
+  createObjectRunLogStore({ provider: m.provider, keyPrefix: m.prefix, flushMs, assertWriterAuthority: async () => undefined });
 // The execution that owns a handle opts in per handle (heartbeat/run-output.ts); a repair or a reader does not.
 const execution = (signal: AbortSignal, extra: Record<string, unknown> = {}) => ({ ...run, signal, publishAdmittedBytesPastAbort: true, ...extra });
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-describe("object run log bytes admitted before the run's signal aborts", () => {
+// The same cases run twice when PAPERCLIP_TEST_S3_ENDPOINT names a local, isolated S3 (a SeaweedFS in a scratch directory; test-only credentials from the environment, a
+// fresh versioned bucket per run, a fresh key prefix per case): once over an in-memory provider, once over the real S3 provider and its conditional writes.
+const s3Endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
+const bucket = `abort-fork-${randomUUID()}`;
+const kinds = ["memory", ...(s3Endpoint ? ["s3"] : [])] as const;
+describe.each(kinds)("object run log bytes admitted before the run's signal aborts (%s provider)", kind => {
+  beforeAll(async () => {
+    if (kind !== "s3") return;
+    const client = new S3Client({ endpoint: s3Endpoint, region: "us-east-1", forcePathStyle: true });
+    await client.send(new CreateBucketCommand({ Bucket: bucket }));
+    await client.send(new PutBucketVersioningCommand({ Bucket: bucket, VersioningConfiguration: { Status: "Enabled" } }));
+  }, 30_000);
+  const backend = (): Backend => kind === "s3"
+    ? { provider: createS3StorageProvider({ bucket, region: "us-east-1", endpoint: s3Endpoint, forcePathStyle: true }), prefix: `logs-${randomUUID()}` }
+    : memory();
   it("a batch admitted just before Stop is saved by finalize, with its size and digest", async () => {
-    const m = memory(), s = store(m, 1000), stop = new AbortController();
+    const m = backend(), s = store(m, 1000), stop = new AbortController();
     const handle = await s.begin(execution(stop.signal));
     const queued = await s.enqueue!(handle, event(1));
     const committed = queued.committed.then(() => "committed", () => "lost");
@@ -61,7 +78,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
   }, 30_000);
 
   it("a flush whose timer fires after Stop still publishes", async () => {
-    const m = memory(), s = store(m, 100), stop = new AbortController();
+    const m = backend(), s = store(m, 100), stop = new AbortController();
     const handle = await s.begin(execution(stop.signal));
     const queued = await s.enqueue!(handle, event(1));
     const committed = queued.committed.then(() => "committed", () => "lost");
@@ -74,7 +91,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
   }, 30_000);
 
   it("a shutdown that aborts every run first, then flushes in-flight tails, loses nothing", async () => {
-    const m = memory(), s = store(m, 10_000), stops = [new AbortController(), new AbortController()];
+    const m = backend(), s = store(m, 10_000), stops = [new AbortController(), new AbortController()];
     const handles = await Promise.all(stops.map((stop, i) => s.begin(execution(stop.signal, { runId: `run-${i}` }))));
     const queued = await Promise.all(handles.map((handle, i) => s.enqueue!(handle, event(i + 1))));
     const committed = queued.map(item => item.committed.then(() => "committed", () => "lost"));
@@ -85,7 +102,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
   }, 30_000);
 
   it("still refuses a NEW write once the run's signal has aborted", async () => {
-    const m = memory(), s = store(m, 1000), stop = new AbortController();
+    const m = backend(), s = store(m, 1000), stop = new AbortController();
     const handle = await s.begin(execution(stop.signal));
     await s.append(handle, event(1));
     stop.abort(new Error("Stop"));
@@ -98,7 +115,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
 
   // The opt-in is the execution handle's: a handle that does not set it (a repair, a reader) keeps upstream's contract, where the signal also cancels publication.
   it("keeps upstream's contract for a handle that does not opt in: an aborted handle's pending batch is not published", async () => {
-    const m = memory(), s = store(m, 1000), stop = new AbortController();
+    const m = backend(), s = store(m, 1000), stop = new AbortController();
     const handle = await s.begin({ ...run, signal: stop.signal });
     const queued = await s.enqueue!(handle, event(1));
     const committed = queued.committed.then(() => "committed", () => "lost");
@@ -110,7 +127,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
   // More writers than upload slots, every run stopped while the last ones still wait for a slot. A slot queue wait is not a publication deadline: every
   // batch must still be saved, and a fresh reader (another store over the same provider) must see all of it.
   it("saves every admitted batch when more writers than upload slots are stopped while they queue", async () => {
-    const m = memory(), put = m.provider.putObjectConditional!.bind(m.provider);
+    const m = backend(), put = m.provider.putObjectConditional!.bind(m.provider);
     let release!: () => void, held = 0;
     const gate = new Promise<void>(resolve => { release = resolve; });
     m.provider.putObjectConditional = async value => {
@@ -142,7 +159,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
   // A takeover: a second writer claims the same log (the successor of a stopped execution) while the first handle's admitted batch is still pending after its Stop.
   // What the first admitted before its Stop must be in the log; the successor's lines follow; the log is one consistent sequence, read by a cold store.
   it("a takeover while the stopped execution's admitted batch is pending: the log holds both writers' lines once, read cold", async () => {
-    const m = memory(), first = store(m, 10_000), stop = new AbortController();
+    const m = backend(), first = store(m, 10_000), stop = new AbortController();
     const one = await first.begin(execution(stop.signal));
     const queued = await first.enqueue!(one, event(1, "first writer line 1"));
     const firstOutcome = queued.committed.then(() => "committed", () => "lost");
