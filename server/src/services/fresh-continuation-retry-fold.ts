@@ -157,8 +157,9 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null };
 }
 
-export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {
-  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId, forceFreshSession: true,
+export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>, keepsSession = false) {
+  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId,
+    ...(keepsSession ? { keptSessionContinuation: true } : { forceFreshSession: true }),
     ...(typeof context.previousRunId === "string" ? {} : { previousRunId: continuation.sourceRunId }),
     ...(continuation.isolation === "fresh_isolated_workspace" ? { freshContinuationIsolation: continuation.recoveryActionId } : {}) };
 }
