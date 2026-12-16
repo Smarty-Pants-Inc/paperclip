@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { ANTIGRAVITY_JOURNEY_EXECUTION } from "./antigravity-journey-cases.js";
 import { ANTIGRAVITY_JOURNEY_MODEL, antigravityConnectionConfig, type AntigravityJourneyConfig } from "./antigravity-journey-config.js";
 import { ConnectionBlock, ConnectionFailure } from "./connection-config.js";
-import { ConnectionApi, connectionDelay, verifyConnectionTarget } from "./connection-target.js";
+import { ConnectionApi, connectionDelay, verifyConnectionTarget, type ConnectionStatusFailure } from "./connection-target.js";
 import type { AntigravityJourneyEvidence, AntigravityPrimaryOwner } from "./antigravity-journey-evidence.js";
 import { antigravityPrimaryOwner, reacquireAntigravityNativeFences, validAntigravityPrimaryOwner } from "./antigravity-journey-evidence.js";
 import { observeRunProcesses } from "./copilot-local-fixtures.js";
@@ -184,15 +184,6 @@ export function parseAntigravityOwnedResources(input: unknown, config: Antigravi
 }
 
 const RETAINED_AGENT_CODES = new Set(["agent_cost_history_retained", "agent_run_history_retained"]);
-
-/** A refused purge reads the same again, so repeat the delete once to read its body: true only for a retention code. */
-async function agentPurgeRefusedAsRetained(api: ConnectionApi, agentId: string): Promise<boolean> {
-  const response = await api.request.fetch(`${api.origin}/api/agents/${agentId}`, { method: "DELETE", headers: { Origin: api.origin }, maxRedirects: 0, timeout: 30_000 });
-  if (response.status() !== 409) return false;
-  // The server's error body carries the code at the top level.
-  const body = await response.json().catch(() => null) as { code?: unknown } | null;
-  return typeof body?.code === "string" && RETAINED_AGENT_CODES.has(body.code);
-}
 
 export async function cleanupAntigravityJourney(input: {
   api: ConnectionApi; config: AntigravityJourneyConfig; resources: AntigravityJourneyResources;
@@ -399,9 +390,9 @@ export async function cleanupAntigravityJourney(input: {
       try {
         await api.delete(`/api/agents/${agent.id}`);
       } catch (error) {
-        // The client reports only the status, so read the refusal's own body and keep the agent (retained) only for the
-        // two exact retention codes; any other failure, including another 409, still stops the teardown.
-        if (!(error instanceof ConnectionFailure && error.message === "api_status_409" && await agentPurgeRefusedAsRetained(api, agent.id))) throw error;
+        // The client's status failure carries the response's own code from the first and only DELETE: keep the agent
+        // (retained) only for the two exact retention codes; any other failure, including another 409, still stops the teardown.
+        if (!(error instanceof ConnectionFailure && error.message === "api_status_409" && RETAINED_AGENT_CODES.has((error as ConnectionStatusFailure).responseCode ?? ""))) throw error;
         keptByHistory = true;
       }
     } else {
