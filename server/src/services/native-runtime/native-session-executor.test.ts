@@ -23545,6 +23545,8 @@ describe("runnerd provider runtime wiring", () => {
       await expect(lstat(join(remoteSession, "runner/runner-state.json"))).rejects.toMatchObject({ code: "ENOENT" });
       expect(JSON.parse(await readFile(archivedPath, "utf8"))).toEqual(runnerState);
       expect(syncIn).not.toHaveBeenCalled();
+      // The small provider state came back inside the inspection command: no separate sync-out.
+      expect(providerReads).toBe(0);
       // The replacement Runner stops before it writes runner-state.json. Close
       // checkpointing must inspect live state, never the retired archive.
       const controller = new DurablePrpControlPlane({ stateDirectory: join(options.stateDirectory!, "control-plane"),
