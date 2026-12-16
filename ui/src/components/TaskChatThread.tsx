@@ -2618,17 +2618,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
   // The run's own saved notes: its agent comments that are not a reply to the person (no native reply key or
-  // placement). Paperclip names them in the run's result (`report_progress` receipts); until the result carries one,
-  // a note is any such comment that is not the text of an authored final. They split its turn (splitRunnerAtOwnNotes).
+  // placement, not the text of an authored final). They split its turn (splitRunnerAtOwnNotes).
   const ownNoteMs = useCallback((runId: string, runEntries: readonly TranscriptEntry[]) => {
-    const recorded = semanticProgressCommentIds(linkedRunMetaById.get(runId)?.resultJson);
     const finals = new Set(runEntries.flatMap(entry => entry.kind === "assistant" && entry.channel === "final"
       ? [normalizedMessageText(entry.text)] : []));
     return (replyCommentsByRun.get(runId) ?? []).filter(comment => !replyPlacementByCommentId.has(comment.id) &&
       !nativeReplyKeysByCommentId.has(comment.id) && !comment.clientRequestId?.startsWith(`native-final:${runId}:`) &&
-      (recorded.size ? recorded.has(comment.id) : !finals.has(normalizedMessageText(comment.body))))
+      !finals.has(normalizedMessageText(comment.body)))
       .map(comment => toMs(comment.createdAt)).filter(Number.isFinite).sort((a, b) => a - b);
-  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId, linkedRunMetaById]);
+  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId]);
   // The run's saved work marks (its compact work preview), for a split that a compact read must still make.
   const workMarkMs = useCallback((runId: string) => (linkedRunMetaById.get(runId)?.workPreview ?? [])
     .flatMap(mark => mark.kind === "compaction" ? [] : [Date.parse(mark.at)]), [linkedRunMetaById]);
