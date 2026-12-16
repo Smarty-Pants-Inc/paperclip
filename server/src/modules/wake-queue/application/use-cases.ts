@@ -37,6 +37,8 @@ import type {
 } from "./ports.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
+import { answerContinuation } from "./fresh-issue-run.js";
+import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -178,6 +180,12 @@ async function runReleaseDrain(
       preservedWakeIds.push(candidate.id);
       continue;
     }
+    // Never promote a Stop-held answer by itself. A promoted Send or Continue
+    // adopts it when the new run is bound, regardless of receipt order.
+    if (isPersonStopHeldAnswer(candidate.payload)) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
 
     // Settle only the exact response this successful live run already read.
     // Completion of the task is independent of delivery of its answer. Keep
@@ -185,8 +193,11 @@ async function runReleaseDrain(
     // A card read is not delivery proof for its person's source comment.
     const sourceCommentId = readNonEmptyString(candidate.payload.sourceCommentId);
     const interactionIds = candidate.payload.interactionIds;
+    // An answer steered into an earlier run is proven against that run, whatever this run's outcome.
+    const steeredTarget = parseObject(parseObject(candidate.payload.queuedSteeringReservations)[
+      String(candidate.payload.interactionId)]).targetRunId;
     if (
-      run.status === "succeeded" &&
+      (run.status === "succeeded" || (typeof steeredTarget === "string" && steeredTarget !== run.id)) &&
       run.agentId === issue.assigneeAgentId && candidate.agentId === run.agentId &&
       run.contextSnapshot.issueId === issue.id && !candidate.authorizedFailedChatRetry &&
       candidate.payload.mutation === "interaction" &&
@@ -607,6 +618,8 @@ async function promoteDeferredWake(
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
     payload: promotedPayload,
+    answerContinuation: answerContinuation(workingCandidate, promotedContextSnapshot,
+      promotedReason === "task_retry" ? workingCandidate.id : undefined),
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
@@ -907,6 +920,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
   liveRunExecutions: { has(id: string): boolean };
+  /** True with cross-process work: a running run may execute in another process, outside liveRunExecutions. */
+  runsInOtherProcesses?: boolean;
   wakeCommentId: string | null;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
@@ -996,8 +1011,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
-      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (shouldDeferFollowupWake &&
-        isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
+      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (isSameExecutionAgent &&
+        input.activeExecutionRun.status === "running" && ((shouldDeferFollowupWake && Boolean(input.wakeCommentId)) ||
+        // This process's liveness cannot see a run another process executes: hold an answer behind it like a comment.
+        (input.runsInOtherProcesses === true && interactionReceipt && shouldQueueFollowupForRunningWake))),
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };

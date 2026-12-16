@@ -5,6 +5,7 @@ import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governan
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
@@ -215,6 +216,8 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
   if (agentIds.length === 0) return 0;
   const owedBy = (pause: SQL) => and(inArray(agentWakeupRequests.agentId, agentIds), personWaitingCommentSql, pause,
     sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
+    // A Stop-held answer keeps its own hold: the lifted pause never sends it, only its person's Send or Continue.
+    notStopHeldAnswer,
     agentsOwnTaskSql);
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
     .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))
