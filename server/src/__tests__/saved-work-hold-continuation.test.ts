@@ -110,49 +110,6 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     expect(decided(before, after)).toBe(true);
   }, 60_000);
 
-  it("a superseded run's two holds with completed saves are settled without continuing it, and its own block is lifted", async () => {
-    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
-    const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
-    // Only one hold of a task is active at a time: the files' no-replay hold was settled as blocked beside it.
-    const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
-    await copiedBack(f, workspace.id);
-    // The replacement review's assignment, saved behind the holds.
-    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
-      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
-    await passes();
-    expect(decided(continuation, await read(continuation.id)), "the active hold is decided after its save").toBe(true);
-    void workspace;
-    const still = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
-      eq(issueRecoveryActions.status, "active")));
-    expect(still.map(row => row.fingerprint), "no hold stays active with nothing left to decide it").toEqual([]);
-    // The person sees a route, or nothing blocks the replacement any more.
-    const blocker = await getExecutionBlocker(db, companyId, f.issueId);
-    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    // The run's own failure block is lifted, and its settled no-replay files hold (files copied back) no longer holds
-    // the same agent's replacement review.
-    expect({ blocker: blocker && { nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue },
-      status: task!.status }, "nothing holds the replacement review").toEqual({ status: "todo", blocker: null });
-    // The replacement review's saved assignment starts (run admission is closed, so its run stays queued).
-    closeProcessRunAdmission();
-    try {
-      const heartbeat = heartbeatService(db);
-      for (let i = 0; i < 2; i++) {
-        await heartbeat.resumeDeferredExecutionReceipts({});
-        await heartbeat.reconcileStrandedAssignedIssues({ companyId });
-      }
-    } finally { resetProcessRunAdmissionForTests(); }
-    const replacements = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-      eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
-      sql`${heartbeatRuns.id} <> ${f.runId}`));
-    expect(replacements.map(run => run.status), "the replacement review runs once").toEqual(["queued"]);
-    // The superseded review is settled, not continued: its replacement is already queued (a continuation would review
-    // the old head again).
-    expect(holds.filter(h => h.outcome === "restored" || h.evidence.freshContinuation).map(h => h.fingerprint.split(":")[0]),
-      "the superseded review is not continued").toEqual([]);
-  }, 60_000);
-
   it.each([
     ["a stop that was not a superseded review", { errorCode: "user_cancelled", ownerType: "system", replacement: true }],
     ["a files hold a person settled", { errorCode: "github_review_superseded", ownerType: "user", replacement: true }],
@@ -168,20 +125,6 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
     expect(await getExecutionBlocker(db, companyId, f.issueId), "the files hold still holds the agent's next run")
       .toMatchObject({ recoveryActionId: workspace.id });
-  }, 60_000);
-
-  it("a superseded run's completed-save hold leaves a block somebody chose in place", async () => {
-    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
-    // A newer status decision owns the block: the hold's receipt names an older status version.
-    await db.update(issues).set({ statusVersion: 5 }).where(eq(issues.id, f.issueId));
-    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
-      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
-    const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
-    await passes();
-    expect(await read(continuation.id)).toMatchObject({ status: "resolved", outcome: "cancelled" });
-    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(task!.status, "the newer block stays").toBe("blocked");
   }, 60_000);
 
   /** The task's hourly cap: six automatic continuations in the last hour. */
@@ -227,20 +170,37 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
   }, 60_000);
 
-  it("an unrelated later wake does not stand in for a superseded review's replacement", async () => {
-    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "issue_assigned" });
+  it("a superseded review whose replacement is queued is never continued; the replacement waits for a person, who sees the hold's route", async () => {
+    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
     const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
     const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
     await copiedBack(f, workspace.id);
-    // A later saved wake of the same agent for the task that the Stop did not bind as the replacement.
-    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
-      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented" } } });
+    // The replacement review's assignment, saved behind the holds.
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
     await passes();
-    expect((await read(continuation.id)).status, "the hold keeps holding").toBe("active");
-    expect(await getExecutionBlocker(db, companyId, f.issueId), "the stopped review's holds still hold the task").not.toBeNull();
+    closeProcessRunAdmission();
+    try {
+      const heartbeat = heartbeatService(db);
+      for (let i = 0; i < 2; i++) {
+        await heartbeat.resumeDeferredExecutionReceipts({});
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId });
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(holds.filter(h => h.evidence.freshContinuation || h.outcome === "restored"), "never continued").toEqual([]);
+    expect((await read(continuation.id)).status, "the stopped review's hold keeps holding").toBe("active");
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`)),
+      "the replacement does not run by itself").toEqual([]);
+    const blocker = await getExecutionBlocker(db, companyId, f.issueId);
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(task!.status).toBe("blocked");
+    console.log("SUPERSEDED-REPLACEMENT-WAIT", JSON.stringify({ status: task!.status, blocker: blocker && {
+      recoveryActionId: blocker.recoveryActionId === continuation.id ? "continuation" : blocker.recoveryActionId === workspace.id ? "workspace" : blocker.recoveryActionId,
+      nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue } }));
+    expect(task!.status, "the task waits for a person").toBe("blocked");
+    expect(blocker, "a hold the person can act on is shown").toMatchObject({ recoveryActionId: continuation.id });
   }, 60_000);
 
   it("a superseded review whose replacement is gone is never continued: its saved holds keep holding, and nothing runs", async () => {
@@ -286,53 +246,6 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
       eq(issueRecoveryActions.status, "active")));
     expect({ status: task!.status, held: holds.length > 0, drained },
       "the stopped review's work is held for recovery, never silently dropped").toEqual({ status: "blocked", held: true, drained: false });
-  }, 60_000);
-
-  it.each(([["at the Stop's release", false], ["on a later pass over the saved queue", true]] as const)
-    .flatMap(([when, stranded]) => (["unchanged", "a decided hold"] as const).map(settledBy => [when, stranded, settledBy] as const)))(
-    "a superseded review's replacement does not start before the stopped review's files are kept (%s, saved-queue pass %s; then %s)",
-    async (_when, stranded, settledBy) => {
-    const issueId = randomUUID(), runId = randomUUID();
-    const startedAt = new Date(Date.now() - 5 * 60_000), finishedAt = new Date(Date.now() - 60_000);
-    await db.insert(issues).values({ id: issueId, companyId, title: "Review the pull request", status: "in_progress",
-      assigneeAgentId: agentId, statusVersion: 4 });
-    // The system stopped the review as superseded. Its workspace is still the one the run prepared: the files it changed
-    // are not kept yet (no files hold is recorded on the run).
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment", issueId,
-      nativeIssueId: issueId, runtimeMode: "native", status: "cancelled", errorCode: "github_review_superseded",
-      error: "A replacement GitHub review is queued for the current head", startedAt, finishedAt, createdAt: startedAt,
-      responsibleUserId: userId, nativePhase: "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned" },
-      runnerProfileJson: { remoteWorkspace: { state: "prepared" } } });
-    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure",
-      recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
-    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
-    // The replacement review the Stop bound to it, saved behind the stopped run.
-    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
-      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId, replacesSupersededReviewRunId: runId, _paperclipWakeContext: { issueId, wakeReason: "issue_assigned" } } });
-    const release = async () => {
-      let drained = false;
-      await createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => userId, getRoutineEnv: async () => ({}),
-        resolveSessionBeforeForWakeup: async () => null } as never)
-        .withIssueExecutionLock({ companyId, runId, now: new Date(), ...(stranded ? { resumeStrandedQueue: true } : {}) },
-          async () => { drained = true; return { outcome: { kind: "released" }, postCommitEffects: [] }; });
-      return drained;
-    };
-    expect(await release(), "the replacement waits while the stopped review's files are not kept").toBe(false);
-    if (settledBy === "unchanged") {
-      // The stopped review's workspace is settled: it ended without changing its files, so it was handed on at its saved
-      // version. Nothing is left to keep, and the replacement goes on.
-      await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { state: "saved" } } }).where(eq(heartbeatRuns.id, runId));
-    } else {
-      // A hold for the stopped review's files was recorded and decided (here the fallback continued from the last save,
-      // the files attached). The workspace stays as the run prepared it, with no restore record on the run: that hold,
-      // not the release, decided the files.
-      await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
-        status: "resolved", outcome: "restored", resolvedAt: new Date(), ownerType: "system", returnOwnerAgentId: null,
-        cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${runId}`, nextAction: "Settled",
-        maxAttempts: 3, evidence: { runId } });
-    }
-    expect(await release(), "with nothing left to keep, the replacement goes on").toBe(true);
   }, 60_000);
 
   it("completed saves the pass leaves with their owner do not starve another task's hold", async () => {

@@ -28,13 +28,9 @@ export function attributeBlock(entry: BlockEntry | undefined,
 
 type SourceRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt">;
 
-/** Returns the task to To do when its Blocked status still belongs to one of these holds' stopped runs, nobody chose
- * the block, and no unfinished task blocks it. `reason` names why: a continuation was queued (`successorRunId`), or the
- * stopped run was replaced by other queued work. Returns whether the block was lifted. */
 export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSelect,
-  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string | null,
-  reason: "continuation_queued" | "superseded_run_replaced" = "continuation_queued"): Promise<boolean> {
-  if (task.status !== "blocked" || task.unblockDescriptor) return false;
+  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string) {
+  if (task.status !== "blocked" || task.unblockDescriptor) return;
   const sourceFor = (action: typeof issueRecoveryActions.$inferSelect) =>
     sources.find(run => run.id === String(action.evidence.runId ?? action.evidence.sourceRunId));
   const blockedAt = task.blockedTransitionAt?.getTime();
@@ -43,7 +39,7 @@ export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSe
   const owned = actions.some(action => { const run = sourceFor(action); return run && holdOwnsBlockedStatus(action, task, run); })
     || (receiptless && task.lastStatusDecisionId === null && blockedAt !== undefined
       && sources.some(run => run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000));
-  if (!owned) return false;
+  if (!owned) return;
   const [blockEntry] = blockedAt === undefined ? [] : await db.select({ actorType: activityLog.actorType,
     actorId: activityLog.actorId, agentId: activityLog.agentId, details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
@@ -51,19 +47,18 @@ export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSe
       and ${new Date(blockedAt + BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz`,
     blockedStatusDetailsSql(activityLog.details),
   )).orderBy(desc(activityLog.createdAt)).limit(1);
-  if (attributeBlock(blockEntry, task.assigneeAgentId) === "user") return false;
+  if (attributeBlock(blockEntry, task.assigneeAgentId) === "user") return;
   const [openBlocker] = await db.select({ id: issueRelations.id }).from(issueRelations)
     .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
     .where(and(eq(issueRelations.companyId, task.companyId), eq(issueRelations.relatedIssueId, task.id),
       eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`)).limit(1);
-  if (openBlocker) return false;
+  if (openBlocker) return;
   const lifted = await db.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null,
     updatedAt: new Date() }).where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id),
     eq(issues.status, "blocked"), eq(issues.statusVersion, task.statusVersion))).returning({ id: issues.id });
-  if (!lifted.length) return false;
+  if (!lifted.length) return;
   await persistActivity(db, { companyId: task.companyId, actorType: "system", actorId: "task-recovery",
     action: "issue.updated", entityType: "issue", entityId: task.id,
-    details: { status: "todo", previousStatus: "blocked", reason, ...(successorRunId ? { successorRunId } : {}),
+    details: { status: "todo", previousStatus: "blocked", reason: "continuation_queued", successorRunId,
       _previous: { status: "blocked" } } });
-  return true;
 }

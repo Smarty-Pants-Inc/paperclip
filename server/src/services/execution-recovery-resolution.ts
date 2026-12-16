@@ -11,9 +11,6 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
-import { liftInterruptionBlock } from "./interruption-block-release.js";
-import { supersededReviewReplacedSql } from "./superseded-review-replacement.js";
-import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
@@ -65,20 +62,10 @@ export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELI
 const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The system stopped this GitHub review because a replacement review is queued for the current head
- * (`stopSupersededGitHubReviewRun`). The replacement carries the task, so the stopped run is not stranded work. */
+/** The system stopped this GitHub review because a newer review of the current head was queued
+ * (`stopSupersededGitHubReviewRun`). Continuing it would review an old head again. */
 function isSupersededGitHubReviewRun(run: { status: string; errorCode: string | null }): boolean {
   return run.status === "cancelled" && run.errorCode === "github_review_superseded";
-}
-
-/** A superseded review is replaced only while its replacement still exists: a saved wake, or a live run, of the same
- * agent for the same task, requested after the stopped run. A replacement consumed, skipped or cancelled since the Stop
- * leaves the stopped run's work to the ordinary continuation. */
-async function supersededReviewReplaced(db: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string): Promise<boolean> {
-  if (!isSupersededGitHubReviewRun(run)) return false;
-  const [row] = await db.select({ replaced: supersededReviewReplacedSql(stoppedRunColumns, sql`${issueId}`) })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-  return row?.replaced === true;
 }
 
 /** SQL, for the run joined as `heartbeat_runs`: a later run of its task follows it, by the fresh-continuation fallback's
@@ -94,32 +81,6 @@ function laterTaskRunFollowsSql() {
         and later_run.error_code = 'execution_reconciliation_required', false)
       and (later_run.status in ('queued', 'running', 'scheduled_retry')
         or (later_run.created_at, later_run.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id})))`;
-}
-
-const stoppedRunColumns = { id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`,
-  agentId: sql`${heartbeatRuns.agentId}`, status: sql`${heartbeatRuns.status}`, errorCode: sql`${heartbeatRuns.errorCode}`,
-  createdAt: sql`${heartbeatRuns.createdAt}` };
-
-/** Lifts the Blocked status a superseded review's own stop set, once no other hold of the task is open: the queued
- * replacement review carries the task. A block somebody chose, a newer status decision or an unfinished blocking task
- * keeps it (`liftInterruptionBlock`). Runs in the settlement transaction with the task row locked. */
-async function releaseSupersededRunBlock(db: Db, input: { task: typeof issues.$inferSelect;
-  run: typeof heartbeatRuns.$inferSelect; actionId: string; now: Date }) {
-  const { task, run } = input;
-  if (task.status !== "blocked") return;
-  const [open] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
-    inArray(issueRecoveryActions.status, ["active", "escalated"]), not(eq(issueRecoveryActions.id, input.actionId)))).limit(1);
-  if (open) return;
-  const holds = await db.select().from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
-    sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
-  // Register the work before the write it describes: the replacement's saved wake and the task's monitors.
-  await notifyDeferredExecutionWork(db, { companyId: task.companyId });
-  await notifyDeliveryWork(db, DELIVERY_QUEUES.issueMonitors);
-  await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
-  await notifyRoutineExecutionStatus(db, task.id, task.companyId);
-  await liftInterruptionBlock(db, task, holds, [run], null, "superseded_run_replaced");
 }
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
@@ -794,13 +755,12 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
         not(conversationRecoveryActionPredicate()!),
         // Saved-work recovery owns its hold until the save is complete. After that this pass decides the hold when
         // that leaves a route (the same rule the pass applies under its locks): the task's owner continues from the
-        // saved work, or a superseded review's replacement carries the task. Any other completed save stays with its
-        // owner and is not selected, so it never takes a place in the batch or schedules the pass again.
+        // saved work. Any other completed save stays with its owner and is not selected, so it never takes a place in
+        // the batch or schedules the pass again.
         sql`(not (${issueRecoveryActions.evidence} ? 'systemRecovery')
           or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
             and ${issueRecoveryActions.evidence}->'freshContinuation' is null
-            and (${supersededReviewReplacedSql(stoppedRunColumns, sql`${issueRecoveryActions.sourceIssueId}`)}
-              or (${issueRecoveryActions.returnOwnerAgentId} is not null
+            and ((${issueRecoveryActions.returnOwnerAgentId} is not null
                 and not (${heartbeatRuns.status} = 'cancelled' and coalesce(${heartbeatRuns.errorCode}, '') = 'github_review_superseded')
                 and exists (select 1 from issues held_task
                 where held_task.company_id = ${issueRecoveryActions.companyId} and held_task.id = ${issueRecoveryActions.sourceIssueId}
@@ -1013,11 +973,8 @@ export async function settleUnrecoverableExecutions(
             !coordinator.failureDetail?.replacementDenied)
         )
           return;
-        const replacedReview = await supersededReviewReplaced(tx as unknown as Db, run, task.id);
-        // A GitHub review the system stopped as superseded is never continued automatically, whether or not its
-        // replacement still exists: a continuation would carry the old review's GitHub delivery to an old head.
-        // With its replacement present the hold is settled for it; with none left the hold keeps holding (a person's
-        // message continues the task).
+        // A GitHub review the system stopped as superseded is never continued automatically: a continuation would
+        // carry the old review's GitHub delivery to an old head. Its hold is settled under the no-replay policy.
         const current =
           !isSupersededConversationRun(task, run) &&
           !isSupersededGitHubReviewRun(run) &&
@@ -1026,10 +983,10 @@ export async function settleUnrecoverableExecutions(
           !["done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
-        // A completed save is decided here only when that leaves a route: the run continues from its saved work, or a
-        // superseded review is settled and its replacement carries the task. Settling any other completed save would
-        // only trade the hold for a Blocked task that nothing continues, so it stays with its owner.
-        if (save && !current && !replacedReview) return;
+        // A completed save is decided here only when that leaves a route: the run continues from its saved work.
+        // Settling any other completed save would only trade the hold for a Blocked task that nothing continues, so it
+        // stays with its owner.
+        if (save && !current) return;
         // Exact recovery is ruled out. Unless the cause is the person's, the
         // task continues in a fresh run from its last saved work instead of
         // waiting for a person.
@@ -1097,8 +1054,7 @@ export async function settleUnrecoverableExecutions(
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
-                // A replaced review is not replayed and has nothing left to hold back: its replacement is a new review.
-                replay: replacedReview ? "superseded_review_replaced" : "blocked",
+                replay: "blocked",
                 actionOutcome: "unknown",
                 recordedAt: now.toISOString(),
               },
@@ -1136,11 +1092,9 @@ export async function settleUnrecoverableExecutions(
             recoveryActionId: action.id,
             cause: action.cause,
             automaticRecovery: "preserve_without_replay_v1",
-            replay: replacedReview ? "superseded_review_replaced" : "blocked",
+            replay: "blocked",
           },
         });
-        // A superseded review's own failure block would hold its replacement back; nothing else would lift it.
-        if (!current && replacedReview) await releaseSupersededRunBlock(tx as unknown as Db, { task, run, actionId: action.id, now });
         options.failpoint?.("persisted");
       });
     } catch (err) {
