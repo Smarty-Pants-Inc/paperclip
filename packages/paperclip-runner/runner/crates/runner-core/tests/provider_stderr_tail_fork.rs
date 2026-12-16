@@ -1,20 +1,17 @@
-//! Ours (fork-only): the provider_process_exited diagnostic's stderrTail keeps
-//! the provider's stderr lines that the runner read DURING the turn, not only
-//! the lines still queued when the exit is noticed. A line read while the
-//! runner waited for a reply still appears exactly once. A later turn on the
-//! same warm process reports only its own lines; a run attached to the warm
-//! process reports nothing read for the earlier run; a compaction is a turn
-//! like any other. Lines are never cut, and no later redaction of the tail
-//! can cut it either.
+//! Ours (fork-only): the provider_process_exited diagnostic reports the
+//! provider's exit as its streams show it, with no stderr text: how many stderr
+//! lines and bytes the runner took for the turn (read during the turn, while
+//! it waited for a reply, or still queued at the exit; each once), and whether
+//! each reader reached the end of its stream. A later turn on the same warm
+//! process, a compaction, and a run attached to the warm process each count
+//! only their own lines. The stderr text is withheld everywhere it is saved.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use paperclip_runner_core::codex_provider::CodexProviderConfig;
-use paperclip_runner_core::durable::{
-    redact_diagnostic_text, Command, CommandExecutor, PolledEvent,
-};
+use paperclip_runner_core::durable::{Command, CommandExecutor, PolledEvent};
 use paperclip_runner_core::provider_backend::CodexCommandExecutor;
 use serde_json::{json, Value};
 
@@ -91,21 +88,21 @@ fn command(id: &str, sequence: u64, command_type: &str, payload: Value) -> Comma
 
 /// Starts `turns` turns on the scripted provider (each after the previous one
 /// completed) and polls until its exit is recorded; returns the
-/// provider_process_exited diagnostic's stderrTail.
-fn stderr_tail_after_turns(directory: &Path, config: CodexProviderConfig, turns: u64) -> String {
-    stderr_tail_after_turns_attaching(directory, config, turns, None, &[])
+/// provider_process_exited diagnostic's payload.
+fn exit_after_turns(directory: &Path, config: CodexProviderConfig, turns: u64) -> Value {
+    exit_after_turns_attaching(directory, config, turns, None, &[])
 }
 
-/// As `stderr_tail_after_turns`; before turn `attach_before` a new run attaches
+/// As `exit_after_turns`; before turn `attach_before` a new run attaches
 /// to the warm process (run.attach), then the file `attached` is created and
 /// the runner keeps polling for 500 ms before that turn starts.
-fn stderr_tail_after_turns_attaching(
+fn exit_after_turns_attaching(
     directory: &Path,
     config: CodexProviderConfig,
     turns: u64,
     attach_before: Option<u64>,
     compactions: &[u64],
-) -> String {
+) -> Value {
     let mut executor = CodexCommandExecutor::new(directory);
     executor
         .execute(&command(
@@ -182,90 +179,137 @@ fn stderr_tail_after_turns_attaching(
         );
     }
     drop(executor);
-    let exit = events
+    events
         .iter()
         .find(|event| event.payload["code"] == "provider_process_exited")
-        .expect("the provider's exit is recorded");
-    exit.payload["stderrTail"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
+        .expect("the provider's exit is recorded")
+        .payload
+        .clone()
 }
 
 /// One turn on a provider that exits after the turn starts.
-fn stderr_tail_after_exit(label: &str, script: &str) -> String {
+fn exit_after_one_turn(label: &str, script: &str) -> Value {
     let directory = temporary_directory(label);
     let config = scripted_provider_config(&directory, script);
-    let tail = stderr_tail_after_turns(&directory, config, 1);
+    let exit = exit_after_turns(&directory, config, 1);
     let _ = fs::remove_dir_all(&directory);
-    tail
+    exit
+}
+
+fn streams(exit: &Value) -> (u64, u64, bool, bool) {
+    let streams = &exit["streams"];
+    (
+        streams["stderrLines"].as_u64().unwrap_or(u64::MAX),
+        streams["stderrBytes"].as_u64().unwrap_or(u64::MAX),
+        streams["stdoutEof"] == true,
+        streams["stderrEof"] == true,
+    )
+}
+
+/// The diagnostic carries no stderr text: no tail field, and none of `texts`.
+fn assert_no_stderr_text(exit: &Value, texts: &[&str]) {
+    let saved = exit.to_string();
+    assert!(
+        exit.get("stderrTail").is_none() && texts.iter().all(|text| !saved.contains(text)),
+        "the exit diagnostic carries no stderr text: {exit}"
+    );
 }
 
 #[test]
-fn a_stderr_line_read_during_the_turn_is_in_the_exit_diagnostic() {
+fn a_stderr_line_read_during_the_turn_is_counted_not_kept() {
     // The fake app-server accepts the turn and exits; the wrapper then writes one
     // stderr line while its stdout stays open, so the runner's turn polling reads
     // that line long before the exit. Then the provider exits 1.
-    let tail = stderr_tail_after_exit(
+    let line = "[fixture] fatal provider error: written during the turn";
+    let exit = exit_after_one_turn(
         "during-turn",
-        "\"$0\" \"$@\"; echo '[fixture] fatal provider error: written during the turn' >&2; sleep 1; exit 1",
-    );
-    assert!(
-        tail.contains("[fixture] fatal provider error: written during the turn"),
-        "the line read during the turn is kept; stderrTail: {tail:?}"
-    );
-}
-
-#[test]
-fn a_stderr_line_read_while_waiting_for_a_reply_appears_once() {
-    // The line is written before the provider answers anything, so the runner
-    // reads it while it waits for a reply. It must be reported once, not twice.
-    let tail = stderr_tail_after_exit(
-        "reply-wait",
-        "echo '[fixture] startup note' >&2; \"$0\" \"$@\"; sleep 1; exit 1",
+        &format!("\"$0\" \"$@\"; echo '{line}' >&2; sleep 1; exit 1"),
     );
     assert_eq!(
-        tail.matches("[fixture] startup note").count(),
-        1,
-        "the line appears exactly once; stderrTail: {tail:?}"
+        streams(&exit),
+        (1, line.len() as u64, true, true),
+        "one stderr line counted, both streams ended: {exit}"
     );
+    assert_eq!(exit["exitCode"], 1, "{exit}");
+    assert_no_stderr_text(&exit, &["fatal provider error"]);
 }
 
 #[test]
-fn a_later_turn_on_the_same_process_reports_only_its_own_stderr() {
-    // A startup line is read before turn 1. Turn 1 completes on the same
-    // process; once turn 2 has started, the wrapper writes a second line and
-    // ends the provider with exit 1. Turn 2's diagnostic holds only turn 2's line.
-    let directory = temporary_directory("warm-turn");
+fn a_stderr_line_read_while_waiting_for_a_reply_is_counted_once() {
+    // The line is written before the provider answers anything, so the runner
+    // reads it while it waits for a reply. It must be counted once, not twice.
+    let line = "[fixture] startup note";
+    let exit = exit_after_one_turn(
+        "reply-wait",
+        &format!("echo '{line}' >&2; \"$0\" \"$@\"; sleep 1; exit 1"),
+    );
+    assert_eq!(streams(&exit).0, 1, "counted once: {exit}");
+    assert_eq!(streams(&exit).1, line.len() as u64, "{exit}");
+    assert_no_stderr_text(&exit, &["startup note"]);
+}
+
+#[test]
+fn a_long_stderr_line_counts_its_bytes_and_is_not_kept() {
+    let exit = exit_after_one_turn(
+        "long-line",
+        &format!(
+            "\"$0\" \"$@\"; echo '{}' >&2; sleep 1; exit 1",
+            "L".repeat(600)
+        ),
+    );
+    assert_eq!(streams(&exit), (1, 600, true, true), "{exit}");
+    assert_no_stderr_text(&exit, &["LLLLLL"]);
+}
+
+/// A 1,000-byte startup line is read before the first turn; once the second
+/// turn (a prompt or a compaction) has started, a 7-byte line arrives and the
+/// provider exits 1. Returns the second turn's stderr bytes.
+fn second_turn_stderr_bytes(label: &str, compactions: &[u64]) -> u64 {
+    let directory = temporary_directory(label);
     let requests = directory.join("requests.log");
     let script = format!(
-        "echo '[fixture] line from before turn 1' >&2; \
+        "echo '{startup}' >&2; \
          exec 3<&0; \"$0\" \"$@\" <&3 3<&- & provider=$!; exec 3<&-; \
-         until [ \"$(cat '{log}' 2>/dev/null | grep -c '\"method\":\"turn/start\"')\" -ge 2 ]; do sleep 0.02; done; \
-         echo '[fixture] line from turn 2' >&2; sleep 0.3; kill $provider; wait $provider; exit 1",
+         until [ \"$(cat '{log}' 2>/dev/null | grep -cE '\"method\":\"(turn|thread/compact)/start\"')\" -ge 2 ]; do sleep 0.02; done; \
+         echo 'turn 2!' >&2; sleep 0.3; kill $provider; wait $provider; exit 1",
+        startup = "s".repeat(1000),
         log = requests.display()
     );
     let request_log = requests.to_string_lossy().into_owned();
     let config =
         scripted_provider_config_with(&directory, &script, &["--request-log", &request_log]);
-    let tail = stderr_tail_after_turns(&directory, config, 2);
+    let exit = exit_after_turns_attaching(&directory, config, 2, None, compactions);
     let _ = fs::remove_dir_all(&directory);
+    assert_no_stderr_text(&exit, &["ssssss", "turn 2!"]);
+    streams(&exit).1
+}
+
+#[test]
+fn a_later_prompt_turn_counts_only_its_own_stderr() {
+    let bytes = second_turn_stderr_bytes("warm-turn", &[]);
     assert!(
-        tail.contains("[fixture] line from turn 2"),
-        "turn 2's own line is kept; stderrTail: {tail:?}"
-    );
-    assert!(
-        !tail.contains("[fixture] line from before turn 1"),
-        "turn 1's lines are not reported for turn 2; stderrTail: {tail:?}"
+        (7..1000).contains(&bytes),
+        "turn 2 counts its own line and not the 1,000-byte line before turn 1: {bytes} bytes"
     );
 }
 
 #[test]
-fn a_run_attached_to_the_warm_process_reports_only_its_own_stderr() {
-    // Run 1 reads a line during its turn. A new run then attaches to the same
-    // process; a line arrives after the attachment and before its turn, and one
-    // during its turn, which ends with exit 1. The new run's diagnostic holds
-    // both of its own lines and none of run 1's.
+fn a_compaction_after_a_prompt_counts_only_its_own_stderr() {
+    let bytes = second_turn_stderr_bytes("prompt-compact", &[2]);
+    assert!((7..1000).contains(&bytes), "{bytes} bytes");
+}
+
+#[test]
+fn a_prompt_after_a_compaction_counts_only_its_own_stderr() {
+    let bytes = second_turn_stderr_bytes("compact-prompt", &[1]);
+    assert!((7..1000).contains(&bytes), "{bytes} bytes");
+}
+
+#[test]
+fn a_run_attached_to_the_warm_process_counts_only_its_own_stderr() {
+    // Run 1 reads a 1,000-byte line during its turn. A new run then attaches to
+    // the same process; a 300-byte line arrives after the attachment and before
+    // its turn, and a 50-byte line during its turn, which ends with exit 1.
     let directory = temporary_directory("warm-attach");
     let requests = directory.join("requests.log");
     let attached = directory.join("attached");
@@ -277,154 +321,26 @@ fn a_run_attached_to_the_warm_process_reports_only_its_own_stderr() {
     };
     let script = format!(
         "exec 3<&0; \"$0\" \"$@\" <&3 3<&- & provider=$!; exec 3<&-; \
-         {first}; echo '[fixture] line from run 1' >&2; \
-         until [ -e '{attached}' ]; do sleep 0.02; done; echo '[fixture] line after the attachment' >&2; \
-         {second}; echo '[fixture] line from the attached run' >&2; \
+         {first}; echo '{run1}' >&2; \
+         until [ -e '{attached}' ]; do sleep 0.02; done; echo '{after}' >&2; \
+         {second}; echo '{own}' >&2; \
          sleep 0.3; kill $provider; wait $provider; exit 1",
         first = turn_starts(1),
         second = turn_starts(2),
+        run1 = "r".repeat(1000),
+        after = "a".repeat(300),
+        own = "o".repeat(50),
         attached = attached.display()
     );
     let request_log = requests.to_string_lossy().into_owned();
     let config =
         scripted_provider_config_with(&directory, &script, &["--request-log", &request_log]);
-    let tail = stderr_tail_after_turns_attaching(&directory, config, 2, Some(2), &[]);
+    let exit = exit_after_turns_attaching(&directory, config, 2, Some(2), &[]);
     let _ = fs::remove_dir_all(&directory);
-    for own in [
-        "[fixture] line after the attachment",
-        "[fixture] line from the attached run",
-    ] {
-        assert!(
-            tail.contains(own),
-            "the attached run's own line {own:?} is kept; stderrTail: {tail:?}"
-        );
-    }
+    let bytes = streams(&exit).1;
     assert!(
-        !tail.contains("[fixture] line from run 1"),
-        "run 1's line is not reported for the attached run; stderrTail: {tail:?}"
+        (350..1000).contains(&bytes),
+        "the attached run counts its own 300- and 50-byte lines, not run 1's 1,000-byte line: {bytes} bytes; {exit}"
     );
-}
-
-#[test]
-fn the_tail_keeps_whole_lines_and_withholds_a_long_one() {
-    // 30 numbered lines of 200 bytes (about 6 KiB) exceed the 4 KiB tail, and
-    // one 600-byte line exceeds the per-line bound. The tail holds only whole
-    // lines, the newest ones, and the long line as a length-only marker.
-    let line = |n: u32| format!("[fixture] {n:03} {}", "w".repeat(186));
-    let mut script = String::from("\"$0\" \"$@\"; ");
-    script.push_str(&format!("echo '{}' >&2; ", "L".repeat(600)));
-    for n in 0..30 {
-        script.push_str(&format!("echo '{}' >&2; ", line(n)));
-    }
-    script.push_str("sleep 1; exit 1");
-    let tail = stderr_tail_after_exit("whole-lines", &script);
-    assert!(
-        tail.len() <= 4096,
-        "the tail fits 4 KiB; {} bytes",
-        tail.len()
-    );
-    assert!(
-        tail.contains(&line(29)),
-        "the newest line is kept; stderrTail: {tail:?}"
-    );
-    for kept in tail.split('\n') {
-        assert!(
-            (0..30).any(|n| kept == line(n)) || kept.starts_with("[stderr line of"),
-            "every kept line is whole ({kept:?}); stderrTail: {tail:?}"
-        );
-    }
-    assert!(
-        !tail.contains("LLLL"),
-        "the long line is not cut; stderrTail: {tail:?}"
-    );
-}
-
-#[test]
-fn a_long_line_is_withheld_with_its_length() {
-    let script = format!(
-        "\"$0\" \"$@\"; echo '{}' >&2; echo '[fixture] short reason' >&2; sleep 1; exit 1",
-        "L".repeat(600)
-    );
-    let tail = stderr_tail_after_exit("withheld", &script);
-    assert!(
-        tail.contains("[stderr line of 600 bytes withheld]")
-            && tail.contains("[fixture] short reason")
-            && !tail.contains("LLLL"),
-        "the long line is a marker and the short one is whole; stderrTail: {tail:?}"
-    );
-}
-
-/// A startup line is read before the first turn; once the second turn (a
-/// prompt or a compaction) has started, a second line arrives and the provider
-/// exits 1. Returns the second turn's stderrTail.
-fn stderr_tail_of_second_turn(label: &str, compactions: &[u64]) -> String {
-    let directory = temporary_directory(label);
-    let requests = directory.join("requests.log");
-    let script = format!(
-        "echo '[fixture] line from before turn 1' >&2; \
-         exec 3<&0; \"$0\" \"$@\" <&3 3<&- & provider=$!; exec 3<&-; \
-         until [ \"$(cat '{log}' 2>/dev/null | grep -cE '\"method\":\"(turn|thread/compact)/start\"')\" -ge 2 ]; do sleep 0.02; done; \
-         echo '[fixture] line from turn 2' >&2; sleep 0.3; kill $provider; wait $provider; exit 1",
-        log = requests.display()
-    );
-    let request_log = requests.to_string_lossy().into_owned();
-    let config =
-        scripted_provider_config_with(&directory, &script, &["--request-log", &request_log]);
-    let tail = stderr_tail_after_turns_attaching(&directory, config, 2, None, compactions);
-    let _ = fs::remove_dir_all(&directory);
-    tail
-}
-
-#[test]
-fn a_compaction_after_a_prompt_reports_only_its_own_stderr() {
-    let tail = stderr_tail_of_second_turn("prompt-compact", &[2]);
-    assert!(
-        tail.contains("[fixture] line from turn 2")
-            && !tail.contains("[fixture] line from before turn 1"),
-        "the compaction reports only its own line; stderrTail: {tail:?}"
-    );
-}
-
-#[test]
-fn a_prompt_after_a_compaction_reports_only_its_own_stderr() {
-    let tail = stderr_tail_of_second_turn("compact-prompt", &[1]);
-    assert!(
-        tail.contains("[fixture] line from turn 2")
-            && !tail.contains("[fixture] line from before turn 1"),
-        "the prompt reports only its own line; stderrTail: {tail:?}"
-    );
-}
-
-#[test]
-fn a_later_redaction_of_the_tail_does_not_cut_it() {
-    // Ten lines joined to exactly 4,096 bytes. Redacted as a whole, as each
-    // later save of the event redacts its strings, "token:" then "x" across
-    // the line break grows the text past 4 KiB, and a cut there would split
-    // the last line. The tail must already be what that redaction keeps.
-    let marker = "Tm3Qx8Vb2Nc7Lw4Hp9Rk1Zs6Yd5Fj0GaUeOiByCtXqWvMnPlKjHgFdSaZxCvBnM1";
-    assert_eq!(marker.len(), 64);
-    let last = format!("{}{marker}", "e".repeat(432));
-    let mut lines = vec!["token:".to_owned(), "x".to_owned()];
-    lines.extend((0..7).map(|_| "f".repeat(512)));
-    lines.push(last.clone());
-    assert_eq!(lines.join("\n").len(), 4096);
-    let directory = temporary_directory("later-redaction");
-    let file = directory.join("lines");
-    fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
-    let script = format!(
-        "\"$0\" \"$@\"; cat '{}' >&2; sleep 1; exit 1",
-        file.display()
-    );
-    let config = scripted_provider_config(&directory, &script);
-    let tail = stderr_tail_after_turns(&directory, config, 1);
-    let _ = fs::remove_dir_all(&directory);
-    let saved = redact_diagnostic_text(&tail);
-    assert!(
-        saved.len() <= 4096 && !saved.contains("[truncated]") && saved.ends_with(&last),
-        "a later redaction keeps the tail whole and its last line complete; \
-         stderrTail: {} bytes, redacted again: {} bytes ending {:?}",
-        tail.len(),
-        saved.len(),
-        &saved[saved.len().saturating_sub(80)..]
-    );
+    assert_no_stderr_text(&exit, &["rrrrrr", "aaaaaa", "oooooo"]);
 }
