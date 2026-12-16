@@ -64,6 +64,13 @@ export const authOidcConfigSchema = z.object({
   tokenUrl: z.string().url().optional(),
   userInfoUrl: z.string().url().optional(),
   clientId: z.string().min(1),
+  /**
+   * The one email domain whose people may sign in. When set, the email must be verified and in this domain, and a
+   * person whose local email is unverified may be linked if sign-up is closed.
+   */
+  allowedDomain: z.string().trim().toLowerCase()
+    .regex(/^(?=.{3,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/)
+    .optional(),
 }).strict();
 
 export const authConfigSchema = z.object({
