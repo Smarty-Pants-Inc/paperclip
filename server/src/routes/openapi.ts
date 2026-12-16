@@ -428,34 +428,45 @@ const zodDef = (schema: z.ZodTypeAny): ZodDefAny =>
   schema._def as unknown as ZodDefAny;
 const zodTypeName = (schema: z.ZodTypeAny): string => zodDef(schema).type;
 
+// The schema a pipe describes to a client. A `.transform()` or `.pipe()` is a
+// pipe whose `in` is the schema of the value a client sends, so read `in`.
+// `z.preprocess(fn, schema)` is also a pipe, but its `in` is the preprocess
+// function (a `transform`) and its `out` is the schema, so read `out`.
+function pipeDescribedSchema(def: ZodDefAny): z.ZodTypeAny {
+  const input = def.in as z.ZodTypeAny;
+  return zodDef(input).type === "transform"
+    ? (def.out as z.ZodTypeAny)
+    : input;
+}
+
+// `.default()`, `.prefault()` and `.catch()` fill in a missing value, so a
+// client may omit the field. `.prefault()` is Zod 4's default that runs the
+// inner schema on the fallback value.
+const isFallbackWrapper = (type: string): boolean =>
+  type === "optional" ||
+  type === "default" ||
+  type === "prefault" ||
+  type === "catch";
+
 function unwrapSchema(schema: z.ZodTypeAny): z.ZodTypeAny {
   const def = zodDef(schema);
-  if (
-    def.type === "optional" ||
-    def.type === "default" ||
-    def.type === "catch"
-  ) {
+  // `.required()` on an optional field is `nonoptional`: the field is the inner
+  // type, and a client must send it.
+  if (isFallbackWrapper(def.type) || def.type === "nonoptional") {
     return unwrapSchema(def.innerType as z.ZodTypeAny);
   }
-  // A `.transform()` or `.pipe()` becomes a pipe. Read the input schema so the
-  // published contract describes the value a client sends.
   if (def.type === "pipe") {
-    return unwrapSchema(def.in as z.ZodTypeAny);
+    return unwrapSchema(pipeDescribedSchema(def));
   }
   return schema;
 }
 
 function isOptionalSchema(schema: z.ZodTypeAny): boolean {
   const def = zodDef(schema);
-  if (
-    def.type === "optional" ||
-    def.type === "default" ||
-    def.type === "catch"
-  ) {
-    return true;
-  }
+  if (isFallbackWrapper(def.type)) return true;
+  if (def.type === "nonoptional") return false;
   if (def.type === "pipe") {
-    return isOptionalSchema(def.in as z.ZodTypeAny);
+    return isOptionalSchema(pipeDescribedSchema(def));
   }
   if (def.type === "nullable") {
     return isOptionalSchema(def.innerType as z.ZodTypeAny);
