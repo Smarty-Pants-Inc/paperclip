@@ -229,6 +229,58 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
     });
   });
 
+  // A Pi turn the controller does not continue (an on-demand compaction) is lost
+  // to a restore. Runnerd marks every Pi lost turn recoverable and withholds the failed
+  // result, so the controller has to settle base's failed outcome itself: a permanent
+  // provider failure would end the session and start the next run in a fresh one.
+  it("settles base's failed outcome, not a permanent failure, when an on-demand compaction is lost on a Pi restore", async () => {
+    const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
+    const checkpoint: PersistedNativeSession = {
+      backendKind: "runner", driverKind: "pi_rpc", sessionId: "thread-recovery", identity,
+      providerSessionId: "provider-recovery", cursor: "0", activeTurnId: "turn-recovery",
+      terminalTurns: [], semanticResult: null, pendingRuntimeRequests: [], lineage: [],
+    };
+    const interrupted: PersistedNativeSession = {
+      ...checkpoint, activeTurnId: null,
+      terminalTurns: [{ turnId: "turn-recovery", fingerprint: JSON.stringify({ terminalState: "failed", error: failure, result: null }) }],
+    };
+    const startTurn = vi.fn<NativeSession["startTurn"]>(async () => ({ turnId: "turn-continuation" }));
+    const session: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
+      async *events() { yield runnerEvent(1, "turn.failed", { status: "failed", error: failure }); },
+      startTurn,
+      async result() { return null; },
+      async snapshot() { return structuredClone(interrupted); },
+      async close() {},
+    };
+    const backend: NativeSessionBackend = {
+      async descriptor() { return { kind: "runner", name: "pi-restore", version: "1", capabilities: await session.capabilities() }; },
+      async openSession() { throw new Error("must preserve the provider session"); },
+      async recoverSession() { return { recovered: true, session }; },
+    };
+    const completed: unknown[] = [];
+    const port: ControlPlanePort = {
+      async openRun() {},
+      async checkpointSession() {},
+      async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+      async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+      async completeRun(value) { completed.push(structuredClone(value)); },
+    };
+    await expect(executeNativeSession({
+      input, backend, controlPlane: port, persistedSession: checkpoint,
+      runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+      resumeInterruptedTurn: true, sessionCompaction: { requestId: "compact-1" },
+    })).resolves.toMatchObject({
+      turnId: "turn-recovery",
+      result: { reportedWorkDisposition: "needs_review", summary: "The Pi run failed before it completed." },
+      terminal: { turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "needs_review" },
+    });
+    // No continuation and no task work: the turn is settled, not restarted.
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(completed).toHaveLength(1);
+  });
+
   // The Pi driver prompts ONLY the continuation's `events` text (plus its own run
   // context); it ignores other fields. Mirrors the served Pi driver's extraction:
   // a paperclip.native-continuation.v1 message is prompted as `events`.
