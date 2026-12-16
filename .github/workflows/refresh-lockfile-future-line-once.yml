@@ -14,8 +14,8 @@ name: Refresh Lockfile (future-line, once)
 # github-actions[bot] (the author of a pull request opened with github.token), because
 # .github/scripts/lockfile-trust.mjs lets only that pair change lock content. The lockfile policy
 # trusts only that one branch name, so the name is not per line.
-# Events caused by github.token do not start other workflows, so a maintainer starts the
-# pull request checks by adding the upstream-merge label (pr.yml runs on that label).
+# Events caused by github.token do not start other workflows, and pr.yml runs only for a non-draft
+# pull request, so a maintainer marks the pull request ready after review to start the checks.
 on:
   push:
     branches:
@@ -220,6 +220,22 @@ jobs:
         run: |
           fail() { echo "::error title=Future-line lockfile refresh stopped::$1"; exit 1; }
           remote_sha() { git ls-remote origin "refs/heads/$1" | cut -f1; }
+          # The fix-line refresh workflow writes the same branch name. Run this right before every write.
+          require_no_fix_line_refresh() {
+            local status active
+            for status in queued in_progress waiting requested pending; do
+              active="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f status="$status" -f per_page=100 \
+                --jq '[.workflow_runs[] | select(.path == ".github/workflows/refresh-lockfile-fix-line-ongoing.yml")] | length')" ||
+                fail "Could not read the fix-line refresh runs. Nothing was written."
+              [ "$active" = 0 ] || fail "The fix-line lockfile refresh has a $status run, and it writes the same branch. Nothing was written."
+            done
+          }
+          # Every write to the shared branch name holds an exact lease to the sha this run read. If the branch moved,
+          # the push is refused, and the run stops and says so. Nothing is written.
+          leased_push() { # leased_push <expected sha> <refspec>
+            git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$1" origin "$2" ||
+              fail "$REFRESH_BRANCH is no longer at $1 (another writer changed it). Nothing was written; run the refresh again by hand."
+          }
 
           # future-line may have moved while this ran. That is fine unless the move touched
           # something the refresh depends on. The next run starts from the new tip.
@@ -257,7 +273,8 @@ jobs:
               fail "$BASE_BRANCH changed workflow files since pull request #$number was opened. Close it and delete $REFRESH_BRANCH, then run this again."
             # No force push: merge future-line into the branch with one new commit whose tree is the refresh.
             merge="$(git commit-tree "$HEAD_SHA^{tree}" -p "$old" -p "$HEAD_SHA" -m "Merge $BASE_BRANCH into $REFRESH_BRANCH")"
-            git push origin "$merge:refs/heads/$REFRESH_BRANCH"
+            require_no_fix_line_refresh
+            leased_push "$old" "$merge:refs/heads/$REFRESH_BRANCH"
             gh pr comment "$number" --body "Refreshed from $RUN_URL. The lock content now matches $BASE_BRANCH at $GITHUB_SHA (head $merge). This changes lock content only."
             echo "Updated pull request #$number at $merge." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -269,16 +286,18 @@ jobs:
             pushed="$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch_sha" --jq .commit.committer.date)"
             [ "$(date -u +%s)" -ge $(( $(date -u -d "$pushed" +%s) + 900 )) ] ||
               fail "$REFRESH_BRANCH was pushed less than 15 minutes ago and has no pull request yet. Run this again later."
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$REFRESH_BRANCH" --silent ||
-              fail "Could not delete the stale $REFRESH_BRANCH."
+            # Delete only the exact commit read above: the lease refuses if the branch moved since.
+            require_no_fix_line_refresh
+            leased_push "$branch_sha" ":refs/heads/$REFRESH_BRANCH"
           fi
+          require_no_fix_line_refresh
           # GitHub refuses a new-branch push that carries future-line history, so create the
           # branch at future-line's tip by API. Create-only: it fails if the branch exists.
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent ||
             fail "Could not create $REFRESH_BRANCH at $GITHUB_SHA."
-          # Withdraw the branch on a later failure, only while it still holds one of our commits.
-          trap '[ $? = 0 ] || case "$(remote_sha "$REFRESH_BRANCH")" in "$GITHUB_SHA"|"$HEAD_SHA") git push --quiet origin ":refs/heads/$REFRESH_BRANCH" || true ;; esac' EXIT
-          git push origin "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
+          # Withdraw with a lease to the sha this run wrote (the candidate, else the base tip): a later writer's ref stays.
+          trap '[ $? = 0 ] || for sha in "$HEAD_SHA" "$GITHUB_SHA"; do git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$sha" origin ":refs/heads/$REFRESH_BRANCH" && break; done || true' EXIT
+          leased_push "$GITHUB_SHA" "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
 
           body="$RUNNER_TEMP/pr-body.md"
           cat > "$body" <<PR_BODY
@@ -320,7 +339,7 @@ jobs:
 
           ## Risks
 
-          This workflow holds no bot key and does not merge. The pull request is a draft and goes through review and the normal merge queue. Add the upstream-merge label to start the pull request checks. This update changes no permissions or paid enable gates.
+          This workflow holds no bot key and does not merge. The pull request is a draft and goes through review and the normal merge queue. After review, mark the pull request ready to start the checks. This update changes no permissions or paid enable gates.
 
           ## Model Used
 
