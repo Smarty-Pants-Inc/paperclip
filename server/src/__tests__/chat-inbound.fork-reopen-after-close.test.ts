@@ -70,13 +70,14 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const runsAfter = () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, f.companyId), ne(heartbeatRuns.id, failed!.id),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+    const readReceipt = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0]!;
     const state = async () => {
       const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id));
+      const wake = await readReceipt();
       return { status: task!.status, statusVersionDelta: task!.statusVersion - closed!.statusVersion,
-        runs: (await runsAfter()).length, receipt: wake!.status };
+        runs: (await runsAfter()).map(run => run.status), receipt: { status: wake.status, error: wake.error } };
     };
-    return { f, heartbeat, issueId, receipt, state };
+    return { f, heartbeat, issueId, receipt, readReceipt, state };
   }
 
   it("the recovery sweep leaves the task cancelled when the message was saved before the person cancelled it", async () => {
@@ -85,8 +86,9 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       const after = await s.state();
       console.log("REOPEN-AFTER-CANCEL sweep", JSON.stringify(after));
-      expect(after).toMatchObject({ status: "cancelled", statusVersionDelta: 0, runs: 0 });
-      expect(after.receipt, "the saved message is settled, not left to run").not.toBe("deferred_issue_execution");
+      // The task stays cancelled at the same version, no run starts, and the saved message is settled as task_closed.
+      expect(after).toEqual({ status: "cancelled", statusVersionDelta: 0, runs: [],
+        receipt: { status: "skipped", error: "task_closed" } });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
@@ -94,21 +96,28 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const s = await savedThenClosed("cancelled");
     try {
       // As releasing a run or a stopped run's cleanup resumes it: the owner's resume with no recovery sweep.
-      await resumeDeferredChatWake(db, { companyId: s.f.companyId, agentId: s.f.assignedAgentId, issueId: s.issueId,
-        requestId: s.receipt.id }).catch(() => undefined);
+      const before = await s.readReceipt();
+      const resumed = await resumeDeferredChatWake(db, { companyId: s.f.companyId, agentId: s.f.assignedAgentId,
+        issueId: s.issueId, requestId: s.receipt.id }).then(value => ({ value }), (error: unknown) => ({ error }));
       const after = await s.state();
-      console.log("REOPEN-AFTER-CANCEL outside", JSON.stringify(after));
-      expect(after).toMatchObject({ status: "cancelled", statusVersionDelta: 0, runs: 0 });
+      console.log("REOPEN-AFTER-CANCEL outside", JSON.stringify({ after, resumed: "error" in resumed
+        ? { error: String(resumed.error), details: (resumed.error as { details?: unknown }).details } : resumed }));
+      // The work-start authorization refuses the cancelled task: the task's assignment no longer admits work.
+      expect(resumed, "the specific refusal").toMatchObject({ error: { status: 403,
+        details: { code: "chat_action_authorization_changed", authorityReason: "task_assignment" } } });
+      expect(await s.readReceipt(), "the saved message is left exactly as it was").toEqual(before);
+      expect(after).toEqual({ status: "cancelled", statusVersionDelta: 0, runs: [],
+        receipt: { status: "deferred_issue_execution", error: before.error } });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
-  it("control: the sweep still reopens and answers a task marked done after the message was saved", async () => {
+  it("control: the sweep still reopens a task marked done after the message was saved, and queues a run", async () => {
     const s = await savedThenClosed("done");
     try {
       await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
       const after = await s.state();
       console.log("REOPEN-AFTER-CANCEL done", JSON.stringify(after));
-      expect(after).toMatchObject({ status: "todo", statusVersionDelta: 1, runs: 1 });
+      expect(after).toMatchObject({ status: "todo", statusVersionDelta: 1, runs: ["queued"], receipt: { status: "queued" } });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 });
