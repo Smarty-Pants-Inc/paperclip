@@ -44,6 +44,13 @@ export interface Company {
   budgetOwnerUserId: string | null;
   requireBoardApprovalForNewAgents: boolean;
   /**
+   * When true, an agent's secret binding proposal is accepted at once if the
+   * proposing agent holds the direct agents:configure grant on the target
+   * agent; without the grant it waits for the board as before. Off by default.
+   * Proposals for a new secret value are never accepted this way.
+   */
+  autoAcceptAgentSecretBindings: boolean;
+  /**
    * Board-owned text that Paperclip puts first in each new agent's entry
    * instructions file (hires and creates, supplied or default text) before it
    * can run. `null` or empty turns it off. An entry that already starts with it
