@@ -222,6 +222,12 @@ export interface TaskChatWorkHistory {
   message?: string;
   /** The run wrote no answer (it yielded to a card): its work opens from the disclosure on its own. */
   withoutAnswer?: boolean;
+  /**
+   * The run yielded to a card after writing only progress prose (it explained, then asked). Until its
+   * full history is read, its work is offered as one fold per span between that prose, at the span's
+   * first mark; the prose itself stays drawn as live.
+   */
+  aroundProse?: ReadonlyArray<{ label: string; atMs: number }>;
   /** Text-free work marks for one settled segment until its full history is available. */
   compact?: {
     source: NativeRunReasoningSource;
