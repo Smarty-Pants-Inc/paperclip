@@ -24,8 +24,10 @@ on:
       - "**/package.json"
       - "**/pnpm-workspace.yaml"
 
+# future-line has its own group: its frequent pushes must never replace the pending fix-line run.
+# fix-line keeps the exact group name it had.
 concurrency:
-  group: refresh-lockfile-fix-line-ongoing
+  group: ${{ github.ref_name == 'future-line' && 'refresh-lockfile-future-line-ongoing' || 'refresh-lockfile-fix-line-ongoing' }}
   cancel-in-progress: false
 
 env:
