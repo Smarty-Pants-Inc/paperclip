@@ -81,7 +81,7 @@ import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAccepts
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
-import { chatDeliveryForSend, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
+import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
@@ -19425,7 +19425,10 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (issue.conversationAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") throw conflict("Conversation messages are processed in order at turn boundaries");
+      // The chat agent's own delivery default allows a person's Steer; with none, the instance setting decides (agent-chat-delivery.ts).
+      if (issue.conversationAgentId && !chatManualSteeringAllowed({ inChat: true, agent: (await db.select({ adapterType: agents.adapterType,
+        runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId))).limit(1))[0] }))
+        throw conflict("Conversation messages are processed in order at turn boundaries");
       const decision = await decideIssueAccess(req, issue, "issue:comment");
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       // Seam 0251: a run a person is stopping takes no new steer (the 0233 mark is set before its interrupt).
