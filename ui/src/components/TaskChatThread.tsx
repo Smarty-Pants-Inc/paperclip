@@ -3643,7 +3643,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const answerlessYield = sourceYielded && source.status === "succeeded" &&
         !sourceYieldedResponse && !sourceHasPresentationComment &&
         !entries.some(entry => entry.kind === "assistant" && entry.text.trim().length > 0);
-      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || answerlessYield && finishedWithWork) &&
+      // A yielded run whose prose is drawn as its answer (an explanation before its card) is an answered
+      // run: its work stays openable above that answer, as live.
+      const inspectableHistory = sourceIsPaperclipRunner &&
+        (!sourceYielded || Boolean(sourceYieldedResponse) || answerlessYield && finishedWithWork) &&
         (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
@@ -4179,7 +4182,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
         const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
         const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
-        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment || finalResponse : savedReplySegment || finalResponse || failedWorkSegment) &&
           workHistory ? {
           ...workHistory,
           ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
