@@ -18,7 +18,7 @@ import {
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
-import { canSwitchPiSessionModel, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
+import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
@@ -220,6 +220,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (skillVersionChanges) {
     const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
+  }
+  // A Pi session saved while its Runner lifecycle keys were still hashed in the environment
+  // category: the same inputs with those keys put back (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).
+  if (piSession && storedFingerprintDiffers) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
+      .map(candidate => ({ ...candidate, retainPiEnvironmentLifecycle: true })));
+  }
+  // A session saved while the sandbox pool keys (and, for Pi, `from`) were still hashed in the environment
+  // category: the same inputs, every earlier candidate included, with those keys put back.
+  if (storedFingerprintDiffers) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
+      .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))

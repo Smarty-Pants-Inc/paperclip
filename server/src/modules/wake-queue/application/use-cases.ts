@@ -15,6 +15,7 @@ import {
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
+  TERMINAL_TASK_DEFERRED_WAKE_REASON,
 } from "../domain/values.js";
 import type {
   AdmitWakeBehindIssueExecutionResult,
@@ -125,6 +126,8 @@ export type ReleaseIssueExecutionInput = {
   now: Date;
   suppressImmediateRecovery?: boolean;
   resumeStrandedQueue?: boolean;
+  /** A stranded-queue release on behalf of this settled recovery hold of the run (see the adapter's lock). */
+  settledRecoveryHoldId?: string;
 };
 
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
@@ -508,7 +511,7 @@ async function promoteDeferredWake(
     await ports.transaction.cancelDeferredWake({
       companyId: run.companyId,
       wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
-      reason: "Deferred execution wake no longer applies to a terminal task",
+      reason: TERMINAL_TASK_DEFERRED_WAKE_REASON,
       now: input.now,
     });
     return null;
@@ -912,6 +915,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   activeExecutionRun: WakeAdmissionActiveExecutionRun;
   allowRunCoalescing?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
+  /** The durable receipt is an existing deferred wake its owner is reconsidering. */
+  resumedReceipt?: boolean;
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
   liveRunExecutions: { has(id: string): boolean };
@@ -1013,6 +1018,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };
+    // A reconsidered saved receipt is already the deferred wake. Writing it
+    // again (merged, coalesced or inserted under its own id) would fail on that
+    // id and drop the request, so it keeps waiting as it is.
+    if (input.resumedReceipt) return { kind: "deferred" };
 
     if (decision.kind === "coalesce") {
       const target = availableActiveExecutionRun!;
@@ -1139,7 +1148,8 @@ export function createReleaseIssueExecution(deps: {
   ): Promise<{ outcome: ReleaseOutcome; postCommitEffects: PostCommitEffect[] }> {
     const result = await deps.issueLock.withIssueExecutionLock(
       { companyId: input.companyId, runId: input.runId, now: input.now,
-        ...(input.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}) },
+        ...(input.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
+        ...(input.resumeStrandedQueue && input.settledRecoveryHoldId ? { settledRecoveryHoldId: input.settledRecoveryHoldId } : {}) },
       (locked, ports) => runReleaseDrain(locked, ports, input),
     );
 

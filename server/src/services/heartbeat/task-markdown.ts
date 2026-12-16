@@ -1,4 +1,5 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
+import { trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
 import { AGENT_CHAT_DIRECTIVE, CASES_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
@@ -134,11 +135,11 @@ export function buildPaperclipTaskMarkdown(input: {
       (comment) =>
         comment.body.trim().length > 0 || Boolean(comment.attachments?.length),
     )
-    .map((comment) => ({ ...comment, body: comment.body.trim() }));
+    .map((comment) => ({ ...comment, body: trimMessageBody(comment.body) }));
   const wakeComment =
     wakeComments.at(-1) ??
     (input.wakeComment?.body.trim()
-      ? { ...input.wakeComment, body: input.wakeComment.body.trim() }
+      ? { ...input.wakeComment, body: trimMessageBody(input.wakeComment.body) }
       : null);
   const effectiveWakeComments =
     wakeComments.length > 0 ? wakeComments : wakeComment ? [wakeComment] : [];

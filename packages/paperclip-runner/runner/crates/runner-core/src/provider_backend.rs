@@ -713,6 +713,36 @@ fn pi_context_usage(params: &Value) -> Option<Value> {
     Some(json!({"usedTokens": used, "windowTokens": window}))
 }
 
+// The generic Codex mapper fabricates a thread:turn id. For Pi, never
+// promote an unbound, malformed or content-bearing notification to a divider.
+fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
+    // The original four-field notification is reserved for confirmed manual RPCs.
+    let reason = match (params.as_object()?.len(), params.get("trigger")) {
+        (4, None) => "manual",
+        (5, Some(trigger)) if trigger == "automatic" => "context_window",
+        _ => return None,
+    };
+    let id = params.get("compactionId")?.as_str()?;
+    let suffix = id.strip_prefix("cmp_")?;
+    let before = params.get("preTokens")?.as_u64()?;
+    if suffix.is_empty()
+        || id.len() > 128
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || before > 9_007_199_254_740_991
+    {
+        return None;
+    }
+    Some(NormalizedProviderEvent {
+        event_type: "context.compacted".into(),
+        priority: EventPriority::P1,
+        // Pi's post-compact estimate isn't a provider measurement.
+        payload: json!({"schema":"paperclip.context.compacted.v1", "reason":reason,
+            "compactionId":id, "sameSession":true, "preTokens":before, "postTokens":null}),
+    })
+}
+
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -849,10 +879,44 @@ fn normalize_provider_notification(
     }
     if method != "paperclip/runResult" {
         let provider = state.config.provider.as_str();
+        let bound_pi_turn = provider == "pi_rpc"
+            && state.lifecycle == "turn_active"
+            && state
+                .thread_id
+                .as_ref()
+                .is_some_and(|id| params["threadId"] == *id)
+            && state
+                .active_provider_turn_id
+                .as_ref()
+                .is_some_and(|id| params["turnId"] == *id);
+        if provider == "pi_rpc" && method == "thread/compacted" {
+            return Ok(if bound_pi_turn {
+                pi_compaction(params).into_iter().collect()
+            } else {
+                vec![]
+            });
+        }
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))
                 .into_iter()
                 .map(|mut event| {
+                    if bound_pi_turn
+                        && method == "warning"
+                        && event.event_type == "provider.notice.recorded"
+                    {
+                        if let Some(
+                            code @ ("pi_compact_declined"
+                            | "pi_compact_failed"
+                            | "pi_compact_unconfirmed"
+                            | "pi_compact_stopped"
+                            | "pi_compact_native_unavailable"),
+                        ) = params["code"].as_str()
+                        {
+                            event.payload["category"] = json!(code);
+                            event.payload["summary"] =
+                                json!("Pi did not confirm context compaction.");
+                        }
+                    }
                     if provider == "pi_rpc" && event.event_type == "usage.reported" {
                         if let Some(context) = pi_context_usage(params) {
                             event.payload["context"] = context;
@@ -3602,6 +3666,13 @@ impl CodexCommandExecutor {
     }
 
     fn ensure_provider(&mut self) -> Result<&mut CodexProvider, DurableRunnerError> {
+        self.ensure_provider_inner(false)
+    }
+
+    fn ensure_provider_inner(
+        &mut self,
+        commit_open_without_goal_probe: bool,
+    ) -> Result<&mut CodexProvider, DurableRunnerError> {
         self.restore_provider_if_needed()?;
         if self
             .state
@@ -3691,9 +3762,30 @@ impl CodexCommandExecutor {
                     state.provider_process_generation = process_generation;
                     state.thread_id = Some(provider.thread_id().to_owned());
                     state.provider_session_id = provider.provider_session_id().map(str::to_owned);
-                    state.lifecycle = "session_open".to_owned();
                     state.settled_provider_turn_ids = settled_provider_turn_ids;
                     state.settled_provider_turn_filter = settled_provider_turn_filter;
+                    if commit_open_without_goal_probe {
+                        let active_turn = provider.active_provider_turn_id().map(str::to_owned);
+                        state.active_provider_turn_id = active_turn.clone();
+                        state.receipt_limit_diagnostic_emitted = false;
+                        state.receipt_limit_interrupt_pending = false;
+                        state.receipt_limit_interrupt_accepted = false;
+                        state.receipt_limit_interrupt_attempts = 0;
+                        state.receipt_limit_interrupt_deadline_unix_ms = None;
+                        state.lifecycle = if active_turn.is_some() {
+                            "turn_active".to_owned()
+                        } else {
+                            "session_open".to_owned()
+                        };
+                        state.goal_capability = Some(SessionGoalCapability::unavailable(
+                            "unsupported",
+                            "provider_goals_unavailable",
+                        ));
+                        state.goal = None;
+                        state.goal_revision = state.goal_revision.saturating_add(1);
+                    } else {
+                        state.lifecycle = "session_open".to_owned();
+                    }
                 }
                 self.commit_startup_admission()
             })();
@@ -3789,7 +3881,16 @@ impl CodexCommandExecutor {
 
     /// Returns the calls a closed turn left pending that this attachment
     /// settled as expired.
+    #[cfg(test)]
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
+        self.attach_run_with_persistence(payload, true)
+    }
+
+    fn attach_run_with_persistence(
+        &mut self,
+        payload: &Value,
+        persist_cold_prepared: bool,
+    ) -> Result<Vec<ToolResult>, DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
         let mut next_state = self
             .state
@@ -3985,6 +4086,7 @@ impl CodexCommandExecutor {
         next_state.active_provider_result_disposition = None;
         next_state.clear_terminal_tool_rejection();
         next_state.last_agent_message = None;
+        let had_live_provider = self.provider.is_some();
         let mut attachment_accounting = Vec::new();
         let retention = if let Some(provider) = self.provider.as_mut() {
             if runtime_launch_changed || upgraded_skill_config {
@@ -4055,7 +4157,17 @@ impl CodexCommandExecutor {
             // with the rotated tool/completion authority.
             "prepared".to_owned()
         };
-        self.persist_state(&next_state)?;
+        // When run.attach immediately enters open_session() on a cold resume
+        // (no live provider shut down, no expired tool calls), begin_startup()
+        // persists this rebound state together with the pre-spawn intent fence
+        // before any process starts.
+        if persist_cold_prepared
+            || had_live_provider
+            || retained_provider
+            || !expired_tool_calls.is_empty()
+        {
+            self.persist_state(&next_state)?;
+        }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
         Ok(expired_tool_calls)
@@ -4077,10 +4189,10 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let cloud_proxy = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.config.provider == "cursor_cloud");
+        let goals_unsupported = self.state.as_ref().is_some_and(|state| {
+            matches!(state.config.provider.as_str(), "cursor_cloud" | "pi_rpc")
+        });
+        let committed_in_startup_admission = self.provider.is_none() && goals_unsupported;
         let (
             thread_id,
             provider_session_id,
@@ -4089,13 +4201,13 @@ impl CodexCommandExecutor {
             goal_probe,
             observed_model,
         ) = {
-            let provider = self.ensure_provider()?;
+            let provider = self.ensure_provider_inner(committed_in_startup_admission)?;
             (
                 provider.thread_id().to_owned(),
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if cloud_proxy {
+                if goals_unsupported {
                     None
                 } else {
                     Some(provider.get_goal())
@@ -4140,42 +4252,52 @@ impl CodexCommandExecutor {
                 }
             }
         };
-        let (provider_name, driver, provider_version, goal_revision) = {
+        let (provider_name, driver, provider_version, cwd, goal_revision) = {
             let state = self
                 .state
                 .as_mut()
                 .expect("Codex state exists after provider start");
-            state.thread_id = Some(thread_id.clone());
-            state.provider_session_id = provider_session_id.clone();
-            state.active_provider_turn_id = active_provider_turn_id.clone();
-            state.receipt_limit_diagnostic_emitted = false;
-            state.receipt_limit_interrupt_pending = false;
-            state.receipt_limit_interrupt_accepted = false;
-            state.receipt_limit_interrupt_attempts = 0;
-            state.receipt_limit_interrupt_deadline_unix_ms = None;
-            state.lifecycle = if active_provider_turn_id.is_some() {
-                "turn_active".to_owned()
-            } else {
-                "session_open".to_owned()
-            };
-            state.goal_capability = Some(goal_capability.clone());
-            state.goal = goal.clone();
-            state.goal_revision = state.goal_revision.saturating_add(1);
+            if !committed_in_startup_admission {
+                state.thread_id = Some(thread_id.clone());
+                state.provider_session_id = provider_session_id.clone();
+                state.active_provider_turn_id = active_provider_turn_id.clone();
+                state.receipt_limit_diagnostic_emitted = false;
+                state.receipt_limit_interrupt_pending = false;
+                state.receipt_limit_interrupt_accepted = false;
+                state.receipt_limit_interrupt_attempts = 0;
+                state.receipt_limit_interrupt_deadline_unix_ms = None;
+                state.lifecycle = if active_provider_turn_id.is_some() {
+                    "turn_active".to_owned()
+                } else {
+                    "session_open".to_owned()
+                };
+                state.goal_capability = Some(goal_capability.clone());
+                state.goal = goal.clone();
+                state.goal_revision = state.goal_revision.saturating_add(1);
+            }
             (
                 state.config.provider.clone(),
                 state.config.driver.clone(),
                 state.config.provider_version.clone(),
+                state.config.cwd.clone(),
                 state.goal_revision,
             )
         };
-        self.save_state()?;
+        if !committed_in_startup_admission {
+            self.save_state()?;
+        }
         Ok(CommandExecution {
             result: json!({
                 "status": if resumed { "resumed" } else { "started" },
                 "provider": provider_name,
                 "driver": driver,
                 "providerVersion": provider_version,
+                "driverSessionId": thread_id,
                 "providerSessionId": thread_id,
+                "sessionId": provider_session_id,
+                "providerAccountSessionId": provider_session_id,
+                "activeProviderTurnId": active_provider_turn_id,
+                "cwd": cwd,
                 "processId": process_id,
             }),
             events: vec![
@@ -4481,16 +4603,18 @@ impl CodexCommandExecutor {
                 .and_then(Value::as_str)
                 .ok_or_else(|| DurableRunnerError::invalid("turn.start payload.text is required"))?
         };
-        if compact
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.config.provider != "codex")
-        {
-            return Err(DurableRunnerError::invalid(
-                "on-demand context compaction requires Codex",
-            ));
-        }
+        let codex_compaction = match (
+            compact,
+            self.state.as_ref().map(|s| s.config.provider.as_str()),
+        ) {
+            (true, Some("codex")) => true,
+            (false, _) | (true, Some("pi_rpc")) => false,
+            _ => {
+                return Err(DurableRunnerError::invalid(
+                    "unsupported on-demand compaction provider",
+                ))
+            }
+        };
         let cwd = self
             .state
             .as_ref()
@@ -4526,11 +4650,11 @@ impl CodexCommandExecutor {
             rejected_accepted_turn,
         ) = {
             let provider = self.ensure_provider()?;
-            let result = if compact {
+            let result = if codex_compaction {
                 provider.start_compaction_turn()
             } else {
                 provider.start_turn_with_options_and_effort(
-                    text,
+                    (!compact).then_some(text),
                     &cwd,
                     CodexTurnOptions {
                         skills: &skills,
@@ -6484,7 +6608,7 @@ impl CommandExecutor for CodexCommandExecutor {
                             self.prepare(&command.payload)?;
                             Vec::new()
                         } else {
-                            self.attach_run(&command.payload)?
+                            self.attach_run_with_persistence(&command.payload, false)?
                         };
                     let mut execution = self.open_session()?;
                     if !expired.is_empty() {
@@ -7830,6 +7954,48 @@ done
         state.active_provider_turn_id = Some("turn-1".to_owned());
         state.lifecycle = "turn_active".to_owned();
         state
+    }
+
+    #[test]
+    fn pi_automatic_compaction_keeps_native_identity_without_claiming_manual_success() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
+            "preTokens":829905, "trigger":"automatic"});
+        let mut receive =
+            |p: &Value| normalize_provider_notification(&mut state, "thread/compacted", p).unwrap();
+        for (key, value) in [
+            ("turnId", json!("other")),
+            ("threadId", json!("other")),
+            ("trigger", json!("unknown")),
+            ("summary", json!("not public")),
+            ("preTokens", Value::Null),
+        ] {
+            let mut invalid = params.clone();
+            invalid[key] = value;
+            assert!(receive(&invalid).is_empty());
+        }
+        let events = receive(&params);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "context.compacted");
+        assert_eq!(
+            events[0].payload,
+            json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
+                "compactionId":"cmp_abc", "sameSession":true, "preTokens":829905, "postTokens":null})
+        );
+    }
+
+    #[test]
+    fn pi_compaction_notice_must_not_publish_content() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
+            "preTokens":42000, "summary":"private conversation"});
+        assert!(
+            normalize_provider_notification(&mut state, "thread/compacted", &params)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

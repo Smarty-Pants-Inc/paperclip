@@ -10,6 +10,7 @@ import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../ser
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
 import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
+import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 
 type SteeringScope = { companyId: string; issueId: string; agentId: string };
@@ -54,6 +55,12 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
     if (state.requested) void reconsiderQueuedCommentSteering(db, scope);
   });
   return state.promise;
+}
+
+/** The steering request this worker sends: an automatic one, so every locked recheck applies the automatic
+ * delivery rules (the chat fence before a run's first reply), never a person's Steer rules. */
+export function automaticSteeringInput<Input extends Omit<SteerQueuedCommentInput, "automatic">>(input: Input) {
+  return { ...input, automatic: true as const };
 }
 
 export async function steerCommittedQueuedComment(
@@ -118,7 +125,8 @@ export async function steerCommittedQueuedComment(
         entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
   } else if (entry.source?.kind === "interaction") return;
   if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
-  const input = { issue: row.issue, actor, queueId: head.queueId, revision: board.revision, targetRunId: row.run.id, commentId: head.commentId };
+  const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
+    targetRunId: row.run.id, commentId: head.commentId });
   const accepted = split
     ? await createAutomaticQueuedCommentSteering(db, isAnswer ? { automaticAnswer: true } : {})(input)
     : await createBoardQueuedCommentSteering(db, {

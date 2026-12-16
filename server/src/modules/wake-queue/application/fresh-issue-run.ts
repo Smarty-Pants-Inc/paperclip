@@ -77,6 +77,8 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The new comment that won admission over an interrupted, ordered batch. */
+  interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
   ownsReconstructionContinuation: boolean;
   conversationResetCommentId?: string | null;
@@ -181,18 +183,27 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
     });
     if (!primary) return undefined;
-    let commentIds = [...new Set([
-      ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
-      ...queuedCommentIdsFromRunContext(contextSnapshot),
-    ])];
+    const adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
     const carried = input.retryQuestionCommentIds ?? [];
-    if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
-    if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
+    if (carried.length) {
+      const current = input.interruptedFollowupCommentId;
+      if (current) {
+        // Resume can enter through the oldest saved receipt. Its trigger is
+        // already in dispatch order; only a new arrival goes to the end.
+        const merged = new Set([...carried, ...commentIds]);
+        if (!adoptedCommentIds.includes(current) && merged.delete(current)) merged.add(current);
+        commentIds = [...merged];
+      } else {
+        commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
+      }
+      Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
+    }
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();

@@ -37,6 +37,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
 import { isConversation, isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
+import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 export { isConversation, isWaitingConversation, isConversationExecutionWake, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 
 /** Recovery for an older turn must not replace a reset or an answered chat. */
@@ -175,7 +176,7 @@ export async function prepareConversationTurn(
       .takeParkedInputIntoOpening(tx as unknown as Db, issue, run, from);
     const takenByTask = issue && !isConversation(issue) ? await takeParked(context) : null;
     if (takenByTask) {
-      await tx.update(heartbeatRuns).set({ contextSnapshot: takenByTask }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(takenByTask) }).where(eq(heartbeatRuns.id, run.id));
       return { context: takenByTask, reset: false, conversation: false };
     }
     if (!isConversation(issue))
@@ -194,7 +195,7 @@ export async function prepareConversationTurn(
     // same session-generation context into the normal native runtime.
     if (isContextCompactionRun(context)) {
       const next = { ...context, conversationSessionGeneration: generation, conversationMode: true };
-      await tx.update(heartbeatRuns).set({ contextSnapshot: next }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(next) }).where(eq(heartbeatRuns.id, run.id));
       return { context: next, reset: false, conversation: true };
     }
     const commentId =
@@ -335,7 +336,7 @@ export async function prepareConversationTurn(
     };
     await tx
       .update(heartbeatRuns)
-      .set({ contextSnapshot: next })
+      .set({ contextSnapshot: runContextWithRedactionHistory(next) })
       .where(eq(heartbeatRuns.id, run.id));
     return { context: next, reset, conversation: true };
   });

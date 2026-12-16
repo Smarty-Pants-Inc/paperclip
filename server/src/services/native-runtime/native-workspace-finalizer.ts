@@ -1,7 +1,7 @@
 import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
 import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
+import { remoteWorkspaceFailureCause, remoteWorkspaceSaveMetFullDisk } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
@@ -266,6 +266,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
             metadata: { remoteWorkspace: saved } };
         } catch (error) {
           await ownership.assertHeld();
+          // Ours: a save that met the full sandbox disk marks the run, as a Runner that died on it does
+          // (native-session-executor.ts), so an exhausted save names the full disk (native-run-finalizer.ts).
+          if (remoteWorkspaceSaveMetFullDisk(error)) await input.db.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ sandboxDiskFull: { observedAt: new Date().toISOString() } })}::jsonb`,
+          }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, bound.companyId),
+            sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`)).catch(() => undefined);
           // The code keeps the retry policy. The redacted remote cause (for
           // example a full sandbox disk or the failed capture step) is named on
           // the operation; other error text stays off the record.

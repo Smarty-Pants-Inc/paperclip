@@ -8,6 +8,7 @@ import type { TranscriptEntry } from "@/adapters";
 import { errorCodes } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
+import { piStopReturnedCommentIds } from "./run-log-only-events";
 import { readTranscriptRequest } from "./read-transcript-request";
 
 const EVENT_PAGE_SIZE = 1_000;
@@ -84,7 +85,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, { status: string; full: boolean }>());
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
-  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string }>());
+  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string; stopReturned?: string[] }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
 
@@ -135,11 +136,14 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     if (!row) return;
     const cursor = sequence(runId);
     const envelope = row.payload?.prpEvent;
-    const hasTranscriptBody = envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
+    const runnerConnection = row.eventType === "native.runner_connection";
+    const hasTranscriptBody = runnerConnection
+      ? typeof row.payload?.state === "string"
+      : envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
     // Only the publisher can distinguish a stored lifecycle row from a
     // canonical row whose body was stripped. Unknown/older publishers retain
     // the history requirement; every row still participates in gap detection.
-    const hasNoTranscriptBody = event.payload.transcriptBody === false;
+    const hasNoTranscriptBody = !runnerConnection && event.payload.transcriptBody === false;
     if (!hasTranscriptBody && !hasNoTranscriptBody) cursor.requireHistory(row.seq);
     cursor.observe(row.seq);
     const ready: HeartbeatRunEvent[] = [];
@@ -404,24 +408,36 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     }
   }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
 
-  const { transcriptByRun, activityLabelByRun } = useMemo(() => {
+  const { transcriptByRun, activityLabelByRun, stopReturnedByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();
     const labels = new Map<string, string>();
+    // Pi's Stop receipt (the comments it handed back) is not drawn, but it is on
+    // the page as soon as it is recorded, long before the stopped run ends.
+    const stopReturned = new Map<string, string[]>();
     for (const run of nativeRuns) {
       const events = eventsByRun.get(run.id) ?? savedHistory.get(run.id)?.events;
       if (!events) continue;
       let cached = projectionCacheRef.current.get(run.id);
       if (!cached || cached.events !== events) {
-        cached = { events, transcript: nativeRunEventsToTranscript(events), activityLabel: nativeRunActivityLabel(events) };
+        const returned = events.flatMap(event => {
+          const envelope = event.payload?.prpEvent;
+          const payload = envelope && typeof envelope === "object" && !Array.isArray(envelope)
+            ? (envelope as Record<string, unknown>).payload : undefined;
+          return payload && typeof payload === "object" && !Array.isArray(payload)
+            ? piStopReturnedCommentIds(event.eventType, payload as Record<string, unknown>) ?? [] : [];
+        });
+        cached = { events, transcript: nativeRunEventsToTranscript(events), activityLabel: nativeRunActivityLabel(events),
+          stopReturned: returned.length ? [...new Set(returned)] : undefined };
         projectionCacheRef.current.set(run.id, cached);
       }
       transcripts.set(run.id, cached.transcript);
       if (cached.activityLabel) labels.set(run.id, cached.activityLabel);
+      if (cached.stopReturned) stopReturned.set(run.id, cached.stopReturned);
     }
     for (const id of projectionCacheRef.current.keys()) {
       if (!transcripts.has(id)) projectionCacheRef.current.delete(id);
     }
-    return { transcriptByRun: transcripts, activityLabelByRun: labels };
+    return { transcriptByRun: transcripts, activityLabelByRun: labels, stopReturnedByRun: stopReturned };
   }, [eventsByRun, nativeRuns, savedHistory]);
 
   const terminalHydratedRunIds = useMemo(() => new Set(nativeRuns
@@ -438,7 +454,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   ).map(run => run.id)), [nativeRuns, savedHistory, hydratedStatusByRun]);
   return {
     terminalFullRunIds,
-    transcriptByRun, activityLabelByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
+    transcriptByRun, activityLabelByRun, stopReturnedByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };
 }

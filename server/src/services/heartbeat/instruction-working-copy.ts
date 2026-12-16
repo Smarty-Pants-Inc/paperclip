@@ -6,7 +6,7 @@ import { adapterExecutionTargetEnablesSandboxDuplexBridge } from "@paperclipai/a
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AgentDirectoryReuseInvalidatedError, isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
-import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidance, type agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidance, REFUSED_AGENT_FILES_NOTICE, type agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { claimWarmNativeInstructionCopy, nativeSessionWorkspaceScope, reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
@@ -99,12 +99,17 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
     const storageWarning = readNonEmptyString(receipt.storageWarning);
     const state = saved.errorCode === "AGENT_FILES_CHECKPOINT_UNSTABLE" ? "pending_collection"
       : saved.state === "warm_saved" ? readNonEmptyString(receipt.checkpointState) ?? "saved" : saved.state;
+    // A refused change of a low-trust run: the copy was put back to the saved files and the refused files kept aside.
+    const refusedSave = state === "refused" ? parseObject(receipt.refusedSave) : null;
+    const refusal = refusedSave ? readNonEmptyString(refusedSave.refusal) : null;
     const payload = instructionSave = { state, entryFile: saved.entryFile,
       ...(isAgentDirectoryCopy(saved) ? { contract: "agent_files", appliedCandidateHash: saved.candidateHash, checkpointStats: receipt.checkpointStats }
-        : { revisionId: parseObject(receipt.revision).id ?? null }), storageWarning, errorCode: saved.errorCode, errorMessage: saved.errorMessage };
+        : { revisionId: parseObject(receipt.revision).id ?? null }), storageWarning, errorCode: saved.errorCode,
+      errorMessage: saved.errorMessage ?? refusal, ...(refusedSave ? { setAsideRoot: readNonEmptyString(refusedSave.setAsideRoot) } : {}) };
     await asAttempt(() => appendRunEvent(readRun(), { eventType: "instruction_save", stream: "system",
       level: !saved.errorCode && !storageWarning && ["saved", "unchanged", "resolved"].includes(state) ? "info" : "warn",
-      message: storageWarning ?? (state === "saved" ? "Agent files saved."
+      message: storageWarning ?? (refusal ? `Agent-file changes were not saved and were put back to the saved version: ${refusal}`
+        : state === "saved" ? "Agent files saved."
         : state === "unchanged" ? "Instruction working copy is unchanged."
           : saved.errorMessage ?? "Instruction edits were not saved."), payload }));
   };
@@ -227,6 +232,11 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const guidance = instructionWorkingCopyGuidance(instructionCopy);
         for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
           context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
+        }
+        // A warm copy taken over after the previous turn's change was refused and put back: tell this turn once,
+        // through the wake, which reaches a fresh and a resumed session alike.
+        if (isAgentDirectoryCopy(instructionCopy) && instructionCopy.receipt?.checkpointState === "refused") {
+          context.paperclipWake = { ...parseObject(context.paperclipWake), agentFilesNotice: REFUSED_AGENT_FILES_NOTICE };
         }
       }
     }

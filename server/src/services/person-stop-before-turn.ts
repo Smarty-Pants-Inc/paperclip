@@ -7,6 +7,7 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { logger } from "../middleware/logger.js";
+import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -206,6 +207,28 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
   });
 }
 
+/** A person's Stop of a run still waiting in line: the messages that woke it go back to them. */
+export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
+  await returnWakeComments(db, queued, stop);
+  // The run can start between the request's read and that write, which then matches no row. Settle the same
+  // press as a Stop before the first turn, in the routed Stop's lock order: issue, its queued wakes, then the run.
+  // Only a running run with no cancellation recorded qualifies. A run that something else ended (a retry took
+  // its input) or already fenced (a budget pause, even while it still runs) keeps that settlement and its input.
+  // A deadlock that PostgreSQL resolves by rolling this transaction back replays the whole transaction.
+  const issueId = queued.nativeIssueId ?? queued.issueId ?? asRecord(queued.contextSnapshot)?.issueId;
+  if (typeof issueId !== "string") return;
+  await retryTransientLockContention(() => db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, queued.companyId))).for("no key update");
+    const lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: queued.companyId, agentId: queued.agentId, issueId });
+    const [current] = await tx.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
+    const result = asRecord(current?.resultJson);
+    if (current?.status !== "running" || result?.personStop || result?.startupCancellation || result?.cancellation) return;
+    await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
+  }), 3, { shouldRetry: error => postgresErrorCode(error) === "40P01" });
+}
+
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
 export async function settleProviderReturnedStopInput(db: Db, run: Run, returnedIds: string[]) {
   const issueId = run.nativeIssueId ?? run.issueId ?? asRecord(run.contextSnapshot)?.issueId;
@@ -318,8 +341,10 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         const theirs = ordered.filter(comment => comment.authorUserId === author).map(comment => comment.id);
         const payload = withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
           issueId, wakeReason: "issue_commented", forceFreshSession: false },
+          // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's
+          // reason, as for the Pause's own hand-back (native-predispatch-input.ts).
           executionWait: deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
-            { status: "paused", reason: "paused" }) }, theirs);
+            { status: "paused", reason: "paused", savedAtPauseStop: true }) }, theirs);
         const [wake] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
           source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
           requestedByActorType: "user", requestedByActorId: author, payload,

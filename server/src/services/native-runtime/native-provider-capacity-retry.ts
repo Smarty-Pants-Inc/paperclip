@@ -35,6 +35,11 @@ type NativeRetryLane = {
   exhaustedError: string;
   context?: (run: typeof heartbeatRuns.$inferSelect) => Record<string, unknown>;
   refuseStopped?: boolean;
+  /** For a Pi run, continue the same task session: no forceFreshSession, so session preparation reuses the saved task
+   * session when nothing else resets it. Since the continuous-session option was removed (04b7909ae2),
+   * forceFreshSession alone resets the task session, so a Pi blocker continuation lost the task's conversation.
+   * Other drivers keep stock's fresh session. */
+  keepTaskSession?: boolean;
 };
 
 /** Called under the finalizer's issue/coordinator locks, in the status-effect transaction. */
@@ -75,6 +80,7 @@ export async function materializeNativeEnvironmentBlockerRetry(input: NativeRetr
     idempotencyPrefix: "native-environment-blocker",
     exhaustedError: "native_environment_blocker_retry_exhausted",
     refuseStopped: true,
+    keepTaskSession: true,
     context: run => ({
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_ENVIRONMENT_BLOCKER_CODE,
@@ -92,6 +98,7 @@ export async function materializeNativeAgentBlockerContinuation(input: NativeRet
     idempotencyPrefix: "native-agent-blocker",
     exhaustedError: "native_agent_blocker_continuation_exhausted",
     refuseStopped: true,
+    keepTaskSession: true,
     context: run => ({
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_AGENT_BLOCKER_CONTINUATION_CODE,
@@ -154,11 +161,17 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
   const retryId = randomUUID();
+  const predecessorContext = freshSessionRetryContext(run.contextSnapshot);
+  // A workspace reconstruction chain must stay fresh: its dispatch requires forceFreshSession on every run
+  // (native-workspace-reconstruction.ts validateReconstructedWorkspaceDispatch).
+  const keepTaskSession = lane.keepTaskSession === true && run.driverKind === "pi_rpc"
+    && typeof predecessorContext.workspaceReconstructionActionId !== "string";
+  if (keepTaskSession) delete predecessorContext.forceFreshSession;
   const contextSnapshot = {
-    ...freshSessionRetryContext(run.contextSnapshot),
+    ...predecessorContext,
     issueId: input.issueId,
     taskId: input.issueId,
-    forceFreshSession: true,
+    ...(keepTaskSession ? {} : { forceFreshSession: true }),
     retryOfRunId: run.id,
     retryReason: lane.reason,
     wakeReason: lane.reason,

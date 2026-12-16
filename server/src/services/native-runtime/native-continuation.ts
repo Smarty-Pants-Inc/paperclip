@@ -30,6 +30,8 @@ export function buildNativeContinuationPrompt(input: {
   // only it carries the one-time instructions notice, and the compact delta would
   // leave the conversation on its earlier copy for good.
   if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
+  // The same for the one-time notice that the agent's own agent-file change was refused and put back.
+  if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return null;
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.

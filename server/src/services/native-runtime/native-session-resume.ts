@@ -749,6 +749,9 @@ export function buildNativeExecutionWithCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
+  /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
+   * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
+  requireSameSession?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -779,6 +782,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
+        requireSameSession: input.requireSameSession,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -793,6 +797,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
+        requireSameSession: input.requireSameSession,
       })
     : null;
   if (checkpoint)
@@ -916,6 +921,9 @@ export function rebindNativeSessionCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
+  /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
+   * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
+  requireSameSession?: boolean;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
@@ -1091,7 +1099,7 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
     return null;
   }
-  const providerRecoveryPolicy = hasUnfinishedGoal
+  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
         priorContinuation.kind === "response_wake"
@@ -1108,6 +1116,7 @@ export function rebindNativeSessionCheckpoint(input: {
       agentId: current.binding.agentId,
     },
     cursor: null,
+    ...("runStartCursor" in rawCheckpoint && { runStartCursor: null }),
     semanticResult: null,
     terminal: null,
     activeTurnId: null,

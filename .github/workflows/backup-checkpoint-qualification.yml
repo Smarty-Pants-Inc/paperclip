@@ -1,6 +1,7 @@
 name: Backup checkpoint qualification
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'packages/db/**'
       - 'server/src/services/*backup*'
@@ -21,6 +22,13 @@ permissions:
   contents: read
 jobs:
   backup-checkpoint:
+    # Pull requests: CI only after review marks the exact head ready (see pr.yml).
+    # Drafts create no jobs here; ci-base/ and ci-tip/ baseline drafts keep CI.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'ready_for_review' && !github.event.pull_request.draft) ||
+      startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+      startsWith(github.event.pull_request.head.ref, 'ci-tip/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:

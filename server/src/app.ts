@@ -22,6 +22,7 @@ import { useCommitBoundDatabaseWorkSignals } from "@paperclipai/db/work-signals"
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { createLifecycleDriver } from "./services/agent-lifecycle-driver.js";
 import { startAgentLifecycle } from "./services/agent-lifecycle.js";
+import { agentLifecycleDeliveryTask } from "./modules/agent-lifecycle/index.js";
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "./middleware/idle-admission.js";
 import { databaseOperationMiddleware } from "./middleware/database-operation.js";
 import { staticUiFiles } from "./middleware/static-ui.js";
@@ -1444,12 +1445,7 @@ export async function createApp(
   });
   app.locals.deliveryWork = deliveryWork;
   if (mayOwnRuns) await scheduler.start(deliveryWork);
-  const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
-    retryMs: 1_000,
-    run: () => agentLifecycle.sweep(),
-    hasPending: () => agentLifecycle.hasPending(),
-    nextRunAt: () => agentLifecycle.nextRunAt(),
-  });
+  const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(agentLifecycle));
   agentLifecycle.setWake(agentLifecycleDelivery.wake);
   const clientMirror = startMcpClientMirrorSync(db, deliveryWork, () => mcpConfig?.origin, { authorizationOrigin: mcpConfig?.authorizationOrigin });
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });

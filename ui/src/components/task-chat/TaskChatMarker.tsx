@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { cn } from "@/lib/utils";
 import { ChevronDown, CircleDot, FoldVertical, OctagonX, Info, Flag, KeyRound } from "lucide-react";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -15,6 +15,10 @@ const VARIANT_ICON = {
   context_compacted: FoldVertical,
 } as const;
 
+// A marker can move between the thread and its run's turn (a live run's compaction divider is a
+// thread row until the run ends, then a row of its turn). Moving remounts it; it fades in once.
+const presentedMarkers = new Set<string>();
+
 /**
  * Lifecycle divider — renders a state boundary (session start, interruption,
  * turn boundary) as a recessed rule. Interruptions use a compact row without
@@ -30,6 +34,8 @@ export function TaskChatMarker({
   tryAgainPending?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [enter] = useState(() => !presentedMarkers.has(item.id));
+  useEffect(() => { presentedMarkers.add(item.id); }, [item.id]);
   const detailsId = useId();
   const streamlined = useStreamlinedTaskChatPresentation();
   const Icon = item.tone === "neutral" ? Info : VARIANT_ICON[item.variant];
@@ -48,7 +54,7 @@ export function TaskChatMarker({
     const { agentName, credentialName, deniedUser, settingsHref } = item.credentialAccess;
     return (
       <div role="alert" data-testid="task-chat-credential-access-notice"
-        className="tc-enter-marker flex w-full items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm">
+        className={cn(enter && "tc-enter-marker", "flex w-full items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm")}>
         <KeyRound className="mt-0.5 size-5 shrink-0 text-destructive" aria-hidden />
         <div className="flex min-w-0 flex-1 flex-col gap-2">
           <p className="font-semibold text-destructive">{agentName} couldn’t start</p>
@@ -70,7 +76,7 @@ export function TaskChatMarker({
   if (item.collapsible) {
     return (
       <div
-        className="tc-enter-marker flex flex-col items-start py-1 text-xs text-muted-foreground"
+        className={cn(enter && "tc-enter-marker", "flex flex-col items-start py-1 text-xs text-muted-foreground")}
         data-testid="task-chat-collapsible-marker"
       >
         <div className="flex max-w-(--pct-85) items-center gap-1.5">
@@ -157,7 +163,7 @@ export function TaskChatMarker({
 
   return (
     <div
-      className="tc-enter-marker flex items-center gap-2 py-1 text-xs text-muted-foreground"
+      className={cn(enter && "tc-enter-marker", "flex items-center gap-2 py-1 text-xs text-muted-foreground")}
       role={streamlined && item.variant !== "interrupted" ? "separator" : undefined}
       aria-label={streamlined && item.variant !== "interrupted" ? label : undefined}
     >
