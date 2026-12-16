@@ -79,7 +79,7 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
     <p className="mt-1 text-xs text-muted-foreground">
       {problem ? problem.text : steerUnavailable && value === "steer"
         ? `${agent.name}'s current reply can't take a steer, so a message waits for it to finish.`
-        : `${agent.name}'s default. The Send menu still chooses for one message.`}
+        : "Applies to every message into this chat; Interrupt stops a reply only for a person's message, others are steered in."}
     </p>
   </div>;
 }
