@@ -188,13 +188,9 @@ export const githubReviewAssessmentSchema = z
       .max(300),
   })
   .strict()
+  // A complete assessment must identify reviewed files unless the pull request has no allowed changed
+  // files. That depends on the PR, so validateGitHubReviewAssessment enforces it with the allowed-file count.
   .superRefine((value, ctx) => {
-    if (value.complete && value.coverage.reviewedPaths.length === 0)
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["coverage"],
-        message: "A complete assessment must identify reviewed files.",
-      });
     const keys = value.findings.map(
       (f) => `${f.key}:${f.path}:${f.side}:${f.line}`,
     );

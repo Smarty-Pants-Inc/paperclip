@@ -15,6 +15,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
@@ -356,6 +357,103 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
       expect(await admitted(unassessed)).toHaveLength(1);
       await expect.poll(async () => (await reviews()).map(review => review.headSha).sort(), { timeout: 10_000 })
         .toEqual([assessedHead, "e".repeat(40)]);
+    });
+
+    // A review row whose run ends without submit_review never left `running`.
+    it("settles a mention-path review row whose run ended without submit_review (R1)", async () => {
+      const f = await rev.publicationRetryFixture();
+      const rows = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const [row] = await rows();
+      expect(row).toEqual(expect.objectContaining({ state: "running", assessment: null,
+        deliveryId: `run:${f.run.id}:${f.head}` }));
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+      try {
+        await githubReviewCheckService(db, f.providerFetch).registerCheckWork(coordinator, () => true).ready;
+        await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
+        await expect.poll(async () => (await rows())[0].state, { timeout: 10_000 }).toBe("incomplete");
+        expect(errors).toEqual([]);
+      } finally { await coordinator.stop(); }
+    });
+
+    it("settles a review row whose run failed and whose check action already finished (R1b)", async () => {
+      const f = await rev.publicationRetryFixture();
+      const rows = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      await db.update(chatActions).set({ status: "processed", result: { code: "head_owned_by_other_pr" } })
+        .where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check")));
+      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+      try {
+        await githubReviewCheckService(db, f.providerFetch).registerCheckWork(coordinator, () => true).ready;
+        await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
+        await expect.poll(async () => (await rows())[0].state, { timeout: 10_000 }).toBe("error");
+        expect(errors).toEqual([]);
+      } finally { await coordinator.stop(); }
+    });
+
+    it("follows a live run to its end and settles its row with no assessment (R1c)", async () => {
+      const f = await rev.publicationRetryFixture();
+      const rows = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      await db.update(chatActions).set({ status: "processed", result: { code: "head_owned_by_other_pr" } })
+        .where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check")));
+      const errors: unknown[] = [];
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+      try {
+        await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
+        // The run is live: the row stays as it is, and the worker keeps a saved deadline to look again.
+        await expect.poll(() => coordinator.nextWakeAt(), { timeout: 5000 }).not.toBeNull();
+        expect((await rows())[0].state).toBe("running");
+        await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+        await vi.advanceTimersByTimeAsync(31_000);
+        await expect.poll(async () => (await rows())[0].state, { timeout: 10_000 }).toBe("error");
+        expect(errors).toEqual([]);
+      } finally { vi.useRealTimers(); await coordinator.stop(); }
+    });
+
+    // A closed pull request left its running review row and its task open.
+    it("supersedes unassessed review rows and ends their task when the pull request is closed (R2)", async () => {
+      const f = await rev.publicationRetryFixture();
+      const rows = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const [running] = await rows();
+      expect(running.state).toBe("running");
+      // A row that already has its assessment keeps its state.
+      const [assessed] = await db.insert(chatGitHubReviews).values({ ...running, id: randomUUID(), headSha: "c".repeat(40),
+        deliveryId: `run:${randomUUID()}:${"c".repeat(40)}`, state: "completed", assessment: f.assessment }).returning();
+      const taskId = running.issueId;
+      expect((await db.select().from(issues).where(eq(issues.id, taskId)))[0].status).not.toBe("done");
+      const closedAt = "2026-12-16T12:00:00Z";
+      const response = await f.chatService.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+        event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: {
+          action: "closed", installation: { id: 2468 },
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+          sender: { id: 42, login: "octocat" },
+          pull_request: { number: 418, title: "Review", body: "", state: "closed", merged: true, closed_at: closedAt,
+            merged_at: closedAt, draft: false, base: { sha: "a".repeat(40), ref: "master" }, head: { sha: f.head },
+            user: { id: 42, login: "octocat", type: "User" }, labels: [] } } }));
+      expect(response.status).toBeLessThan(300);
+      await expect.poll(async () => (await rows()).find(row => row.id === running.id)!.state, { timeout: 10_000 }).toBe("superseded");
+      expect((await rows()).find(row => row.id === assessed.id)!.state).toBe("completed");
+      await expect.poll(async () => (await db.select().from(issues).where(eq(issues.id, taskId)))[0].status, { timeout: 10_000 }).toBe("done");
+      const comments = (await db.select().from(issueComments).where(eq(issueComments.issueId, taskId)))
+        .filter(comment => comment.body.includes("pull request was"));
+      expect(comments).toEqual([expect.objectContaining({ authorType: "system", authorUserId: null, authorAgentId: null,
+        body: expect.stringContaining("merged at 2026-12-16T12:00:00.000Z; this review task ends.") })]);
+    });
+
+    // A pull request whose diff is empty can never get a complete review.
+    it("stores a complete review of an empty diff with no reviewed paths (R3)", async () => {
+      const f = await rev.publicationRetryFixture();
+      f.setSupplementalProviderFetch(async (input, init) => String(input).includes("/files?")
+        ? Response.json([]) : f.provider(input, init));
+      const result = await f.service.execute(f.session, "submit_review", { ...f.assessment,
+        coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] } }, "empty-diff");
+      expect(result).toMatchObject({ status: "processed" });
+      const [review] = await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      expect(review).toEqual(expect.objectContaining({ state: "completed",
+        assessment: expect.objectContaining({ complete: true, coverage: expect.objectContaining({ reviewedPaths: [] }) }) }));
     });
   });
 });
