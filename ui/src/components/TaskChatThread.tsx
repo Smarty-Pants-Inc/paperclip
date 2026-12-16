@@ -172,6 +172,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages, queuedMessageSteersIntoLiveReply } from "@/components/task-chat/TaskChatQueuedMessages";
+import { agentChatDeliveryDefault } from "@/components/task-chat/agent-chat-delivery";
 import { isRequestHeld } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
@@ -5112,6 +5113,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // step still waits its show delay.
   const statusLineStartupWords = statusLineHeldWords === RUN_STARTUP_STAGE_LABELS.starting_environment && !statusLineNamesComputerStart
     ? null : statusLineHeldWords;
+  // The working agent's own default for a message sent while it works (agent runtimeConfig.heartbeat.chatDelivery).
+  const assigneeChatDelivery = agentChatDeliveryDefault(agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? ""));
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
@@ -6555,7 +6558,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               // With no queue yet the server has nothing to probe and says temporarily_unavailable,
                               // but it steers a plain Send into this live reply by default (no countdown).
                               steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
-                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)) } : undefined}
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)),
+                              // The agent's own default for a plain Send while it works; Steer (or none saved) keeps today's choice.
+                              defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           resubmittedCommentIds={resubmittedCommentIds}
