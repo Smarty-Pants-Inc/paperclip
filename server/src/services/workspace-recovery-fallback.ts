@@ -295,6 +295,10 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
+const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
+  "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
+
 /**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
@@ -303,6 +307,7 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
  * the recovery delivery starts one continuation. Bounded and idempotent: a
  * settled hold is never revisited, and a lost race leaves the hold unchanged.
  */
+
 export async function continueFromLastSavedWorkspace(input: Source & {
   db: Db; environmentRuntime: EnvironmentRuntimeService; ownership: Ownership;
 }): Promise<RetainedSourceFallbackResult> {
@@ -377,6 +382,13 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     if (ownsBlock && !supersededReview) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+    }
+    // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
+    // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
+    // route); a newer status decision keeps its own block and route.
+    if (ownsBlock && supersededReview && issue.status === "blocked") {
+      await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
+        .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
