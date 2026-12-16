@@ -352,6 +352,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     });
     // The revision fingerprint does not see a new or revoked secret version under the same AI session
     // epoch; the cached resolved values are reused only while their consumed versions and bindings stand.
+    // A change landing after this check: the use below reads only this in-memory snapshot (resolvedConfig,
+    // secretKeys, manifest), never the secret rows again, so the turn launches with exactly the values certified
+    // here, never a mixture. That is the window a cold preparation has between resolving and launching; the next
+    // turn's check sees the change. assertConfigurationCurrent re-runs the same predicate under SHARE locks for a
+    // dispatch caller that passes it as the configuration fence.
     if (lookup.hit && !await runtimeSecretManifestIsCurrent(db, agent.companyId, lookup.snapshot.secretManifest)) {
       warmCache.invalidate(warmCacheKey);
       lookup = { hit: false, reason: "secret_manifest_changed" };
