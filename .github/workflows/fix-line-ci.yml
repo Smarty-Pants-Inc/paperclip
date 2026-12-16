@@ -10,7 +10,7 @@ name: Fix-line CI
 # changes; keep the gate job below as the only fork-specific part.
 on:
   push:
-    branches: [fix-line]
+    branches: [fix-line, future-line]
   workflow_dispatch:
 
 permissions:
