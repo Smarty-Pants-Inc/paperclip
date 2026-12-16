@@ -149,7 +149,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
-  const { entries: recentTasks, pinnedTasks, settled: recentTasksSettled } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  // Fork: Recents waits until its rows have answered (`settled`); a source that does not report
+  // `settled` (upstream's sidebar test stubs the hook without it) is treated as settled.
+  const { entries: recentTasks, pinnedTasks, settled } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  const recentTasksSettled = settled !== false;
   const { isMobile, setSidebarOpen } = useSidebar();
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
