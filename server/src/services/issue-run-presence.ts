@@ -261,6 +261,8 @@ export function issueRunPresenceService(
         id: heartbeatRuns.id,
         issueId: heartbeatRuns.issueId,
         runtimeMode: heartbeatRuns.runtimeMode,
+        runModel: runModelColumn,
+        runReasoningEffort: runReasoningEffortColumn,
         wakeupRequestId: heartbeatRuns.wakeupRequestId,
         status: heartbeatRuns.status,
         invocationSource: heartbeatRuns.invocationSource,

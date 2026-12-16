@@ -160,6 +160,9 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
   // Size and cost
   "logBytes", "lastOutputBytes", "lastOutputSeq", "lastOutputStream", "totalInputTokens", "totalOutputTokens",
   "totalCachedInputTokens", "totalCostCents",
+  // Fork run facts of the same kind as adapterType and runtimeMode above: the model and reasoning level a run used.
+  // nativeAnswerCompletions (transcript item ids of a run's answers) stays withheld.
+  "runModel", "runReasoningEffort",
 ]);
 
 /** The same for the live progress that a run row carries in `execution`. */
