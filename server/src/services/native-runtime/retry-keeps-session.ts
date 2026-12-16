@@ -1,4 +1,4 @@
-import { and, eq, gt, lt, ne, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -151,9 +151,13 @@ export async function retryKeepsSession(tx: Db, input: {
   // between it and the source (a run in between may have made progress the checkpoint does not carry).
   if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || SESSION_CANNOT_CONTINUE_CODES.has(owner.errorCode ?? "")
       || record(owner.resultJson).nativeExactResumeRefusal !== undefined) return false;
-  const [between] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+  // A run in between that did no provider work (a cancelled or unstarted attempt that never took a turn) changes nothing; one that made progress does.
+  const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
     ne(heartbeatRuns.id, savedRunId), ne(heartbeatRuns.id, source.id),
-    gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt))).limit(1);
-  return between === undefined;
+    gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt),
+    or(isNotNull(heartbeatRuns.sessionIdAfter), sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+      and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+      and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
+  return progressed === undefined;
 }
