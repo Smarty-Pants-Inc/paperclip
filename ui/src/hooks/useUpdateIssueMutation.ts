@@ -141,6 +141,7 @@ const ISSUE_UPDATE_MUTATION_KEY = ["issues", "update"] as const;
 
 /** Updates to this issue still pending, counting the one that asks. */
 export function pendingIssueUpdateCount(queryClient: QueryClient, refs: ReadonlySet<string>): number {
+  if (typeof queryClient.isMutating !== "function") return 0;
   return queryClient.isMutating({
     mutationKey: ISSUE_UPDATE_MUTATION_KEY,
     predicate: (mutation) =>
