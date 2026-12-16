@@ -15,6 +15,14 @@ import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
+/** Remote provider-pack checks that fail before the executor launches a runner (native-session-executor.ts
+ * definitelyPreSession). */
+const REMOTE_PROVIDER_PRE_LAUNCH_FAILURES: ReadonlySet<string> = new Set([
+  "runner_remote_provider_verification_unavailable",
+  "runner_remote_provider_artifact_incompatible",
+  "runner_remote_provider_launch_unprepared",
+]);
+
 /** A manual Pause stopped this run before any provider work (#23245): its Runner may have
  * started, but the provider never opened a session or took a turn, so its input was never
  * sent. A person's Stop is different: it hands the input back to the composer. */
@@ -148,6 +156,14 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       marksAdded: [...new Set([...ownAdded("marksAdded"), ...taken.filter(id => !carried.includes(id))])] } };
 }
 
+/** Whether the chat's current session began (its boundary comment) after `at`. */
+async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issues.$inferSelect, at: Date) {
+  if (!issue.conversationBoundaryCommentId) return false;
+  const [boundary] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
+    eq(issueComments.companyId, issue.companyId), eq(issueComments.id, issue.conversationBoundaryCommentId)));
+  return !boundary || boundary.createdAt > at;
+}
+
 /** Issue-release hook: settle proved Pi input, park input from a failed start, or save the
  * input of a start that a manual Pause stopped, for the Resume to send. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
@@ -179,15 +195,29 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // stock execution-evidence fence: a setup error label alone proves nothing.
     const recovery = parseObject(result.executionRecovery);
     const inheritedProcess = typeof row.run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
+    // A native run whose remote provider pack could not be verified, prepared or matched fails after its executor
+    // claimed it, so it carries no pre-dispatch record (run-completion writes one only for unclaimed runs). These
+    // checks run on the worker before any runner is launched, and the canonical proof below still holds: the executor
+    // records native.process_start_requested before any backend may spawn a runner, and runner events carry a source
+    // event ID. Its person input was never sent, so it is parked like a failed start's. Without this, a newer
+    // message's run became the task's new execution path, the failed run's hold resolved as restored, and the failed
+    // message was never answered or offered Retry.
+    const claimedNativeFailure = row.run.runtimeMode === "native" && row.run.status === "failed"
+      && REMOTE_PROVIDER_PRE_LAUNCH_FAILURES.has(row.run.errorCode ?? "");
     const preDispatch = pauseStopped || recovery.providerWorkStarted !== true &&
-      (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result)) &&
+      (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result) || claimedNativeFailure) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
       !(await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
         eq(nativeRunResults.companyId, scope.companyId), eq(nativeRunResults.runId, scope.id))).limit(1)).length;
+    // A run the Pause stopped while still queued never reached preparation, which records its chat session
+    // generation. It belongs to the chat's current session unless a new one began after the run was created.
+    const generation = contextSnapshot.conversationSessionGeneration
+      ?? (pauseStopped && !row.run.startedAt && !await chatSessionBeganAfter(tx, issue, row.run.createdAt)
+        ? issue.conversationSessionGeneration : undefined);
     if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
-        contextSnapshot.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
+        generation !== issue.conversationSessionGeneration)) return;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
     if (parseObject(result.personStop).requestedAt !== undefined) return;
     // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
@@ -211,7 +241,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
         .map(([id]) => id),
       ...inheritedIds,
     ])].filter(id => !answered.has(id));
-    const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload })
+    const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload, requestedAt: agentWakeupRequests.requestedAt })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
         eq(agentWakeupRequests.id, row.run.wakeupRequestId))) : [];
     ids = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), contextSnapshot.wakeCommentId,
@@ -265,11 +295,15 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       // Pause's input waits as the receipt of a message the paused agent
       // refused: the Resume sends it once (resumeDeferredExecutionReceipts).
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
+        // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's reason.
         ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
-          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused" }) }
+          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
           : { preDispatchInputOnly: true }),
         preDispatchSourceRunId: scope.id }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
+      // A Pause's handback stands for the stopped run's own request, so it keeps that request's
+      // place in dispatch order: a message sent while the run was starting still comes after it.
+      ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
       idempotencyKey: `continuous-unanswered:${scope.id}` });
   });
 }

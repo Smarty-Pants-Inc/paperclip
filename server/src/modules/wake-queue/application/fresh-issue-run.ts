@@ -73,12 +73,16 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The new comment that won admission over an interrupted, ordered batch. */
+  interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
   ownsReconstructionContinuation: boolean;
   conversationResetCommentId?: string | null;
   contextSnapshot: Record<string, unknown>;
   resolveSessionIdBefore(): Promise<string | null>;
   continuationAttempt: number;
+  /** A model correction repeats the saved turn, not newly queued input. */
+  retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
@@ -124,7 +128,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
+      receiptScope: !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
         ? { kind: "all" }
         : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
@@ -143,7 +147,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
@@ -152,18 +156,27 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
     });
     if (!primary) return undefined;
-    let commentIds = [...new Set([
-      ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
-      ...queuedCommentIdsFromRunContext(contextSnapshot),
-    ])];
+    const adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
     const carried = input.retryQuestionCommentIds ?? [];
-    if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
-    if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
+    if (carried.length) {
+      const current = input.interruptedFollowupCommentId;
+      if (current) {
+        // Resume can enter through the oldest saved receipt. Its trigger is
+        // already in dispatch order; only a new arrival goes to the end.
+        const merged = new Set([...carried, ...commentIds]);
+        if (!adoptedCommentIds.includes(current) && merged.delete(current)) merged.add(current);
+        commentIds = [...merged];
+      } else {
+        commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
+      }
+      Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
+    }
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();

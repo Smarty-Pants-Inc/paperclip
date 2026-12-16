@@ -12,12 +12,12 @@ import {
   type WorkspaceFileContent,
   type WorkspaceFileListResponse,
 } from "@paperclipai/shared";
-import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
+import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { workspaceFileResourceService } from "../services/workspace-file-resources.js";
 import type { PreparedWorkspaceFileDownload } from "../services/workspace-file-resources.js";
 import type { RemoteWorkspaceFiles } from "../services/remote-workspace-files.js";
-import { assertBoard, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, BOARD_ACCESS_REQUIRED_CODE, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { logActivity } from "../services/activity-log.js";
 import {
   isWorkspaceGitScanError,
@@ -137,6 +137,32 @@ export function createFileResourceAvailabilityLimiter(opts: {
     requestLimitMessage: "Too many workspace file availability requests",
     concurrencyLimitMessage: "Too many concurrent workspace file availability requests",
   });
+}
+
+/**
+ * Agents get a file another task made from that task's documents, never from a
+ * person. The generic user-only denial tells an agent to stop and ask the person,
+ * and a reviewer did exactly that for a file the worker had written.
+ */
+const WORKSPACE_FILE_AGENT_REMEDIATION =
+  "These routes are for people viewing workspace files in the Paperclip web app, and this denial is final. " +
+  "Each task's runs work in that task's own workspace, so another task's files are never on your computer. " +
+  "For your own task's files, use your workspace tools. " +
+  "For another task's file, read what that task published: its documents " +
+  "(GET /api/issues/{issueId}/documents and /documents/{key}, or the list_task_documents and read_task_document tools) " +
+  "and its comments (GET /api/issues/{issueId}/comments). " +
+  "If the file is not there, ask that task's assignee, not a person, to publish it as a task document: " +
+  "comment on that task, or say so in your own task's result. " +
+  "Do not ask a person for the contents of a file an agent wrote.";
+
+function assertWorkspaceFileReader(req: Request) {
+  if (req.actor.type === "agent") {
+    throw forbidden("User access required", {
+      code: BOARD_ACCESS_REQUIRED_CODE,
+      remediation: WORKSPACE_FILE_AGENT_REMEDIATION,
+    });
+  }
+  assertBoard(req);
 }
 
 function limiterKey(companyId: string, actorId: string, issueId: string) {
@@ -473,7 +499,7 @@ export function fileResourceRoutes(db: Db, opts: {
   router.post("/issues/:issueId/file-resources/availability", async (req, res) => {
     const requestedCount = safeAvailabilityRequestCount(req.body);
     try {
-      assertBoard(req);
+      assertWorkspaceFileReader(req);
     } catch (error) {
       if (req.actor.type === "agent" && req.actor.companyId) {
         await logAvailabilityAttempt({
@@ -550,7 +576,7 @@ export function fileResourceRoutes(db: Db, opts: {
     const auditQuery = safeListAuditQuery(req.query);
     const auditTarget = safeAuditTarget(req.query);
     try {
-      assertBoard(req);
+      assertWorkspaceFileReader(req);
     } catch (error) {
       if (req.actor.type === "agent" && req.actor.companyId) {
         await logListDeniedAttempt({
@@ -681,7 +707,7 @@ export function fileResourceRoutes(db: Db, opts: {
   router.get("/issues/:issueId/file-resources/resolve", async (req, res) => {
     const auditTarget = safeAuditTarget(req.query);
     try {
-      assertBoard(req);
+      assertWorkspaceFileReader(req);
     } catch (error) {
       if (req.actor.type === "agent" && req.actor.companyId) {
         await logDeniedAttempt({
@@ -794,7 +820,7 @@ export function fileResourceRoutes(db: Db, opts: {
   router.get("/issues/:issueId/file-resources/content", async (req, res) => {
     const auditTarget = safeAuditTarget(req.query);
     try {
-      assertBoard(req);
+      assertWorkspaceFileReader(req);
     } catch (error) {
       if (req.actor.type === "agent" && req.actor.companyId) {
         await logDeniedAttempt({

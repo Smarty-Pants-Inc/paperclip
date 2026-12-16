@@ -713,6 +713,36 @@ fn pi_context_usage(params: &Value) -> Option<Value> {
     Some(json!({"usedTokens": used, "windowTokens": window}))
 }
 
+// The generic Codex mapper fabricates a thread:turn id. For Pi, never
+// promote an unbound, malformed or content-bearing notification to a divider.
+fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
+    // The original four-field notification is reserved for confirmed manual RPCs.
+    let reason = match (params.as_object()?.len(), params.get("trigger")) {
+        (4, None) => "manual",
+        (5, Some(trigger)) if trigger == "automatic" => "context_window",
+        _ => return None,
+    };
+    let id = params.get("compactionId")?.as_str()?;
+    let suffix = id.strip_prefix("cmp_")?;
+    let before = params.get("preTokens")?.as_u64()?;
+    if suffix.is_empty()
+        || id.len() > 128
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || before > 9_007_199_254_740_991
+    {
+        return None;
+    }
+    Some(NormalizedProviderEvent {
+        event_type: "context.compacted".into(),
+        priority: EventPriority::P1,
+        // Pi's post-compact estimate isn't a provider measurement.
+        payload: json!({"schema":"paperclip.context.compacted.v1", "reason":reason,
+            "compactionId":id, "sameSession":true, "preTokens":before, "postTokens":null}),
+    })
+}
+
 fn normalize_provider_notification(
     state: &mut CodexProviderState,
     method: &str,
@@ -849,10 +879,44 @@ fn normalize_provider_notification(
     }
     if method != "paperclip/runResult" {
         let provider = state.config.provider.as_str();
+        let bound_pi_turn = provider == "pi_rpc"
+            && state.lifecycle == "turn_active"
+            && state
+                .thread_id
+                .as_ref()
+                .is_some_and(|id| params["threadId"] == *id)
+            && state
+                .active_provider_turn_id
+                .as_ref()
+                .is_some_and(|id| params["turnId"] == *id);
+        if provider == "pi_rpc" && method == "thread/compacted" {
+            return Ok(if bound_pi_turn {
+                pi_compaction(params).into_iter().collect()
+            } else {
+                vec![]
+            });
+        }
         return Ok(
             normalize_codex_notification_in(method, params, Some(&state.config.cwd))
                 .into_iter()
                 .map(|mut event| {
+                    if bound_pi_turn
+                        && method == "warning"
+                        && event.event_type == "provider.notice.recorded"
+                    {
+                        if let Some(
+                            code @ ("pi_compact_declined"
+                            | "pi_compact_failed"
+                            | "pi_compact_unconfirmed"
+                            | "pi_compact_stopped"
+                            | "pi_compact_native_unavailable"),
+                        ) = params["code"].as_str()
+                        {
+                            event.payload["category"] = json!(code);
+                            event.payload["summary"] =
+                                json!("Pi did not confirm context compaction.");
+                        }
+                    }
                     if provider == "pi_rpc" && event.event_type == "usage.reported" {
                         if let Some(context) = pi_context_usage(params) {
                             event.payload["context"] = context;
@@ -2066,6 +2130,100 @@ struct NormalizationTrace {
     emitted_event_ids: Vec<String>,
 }
 
+/// Answer and open reasoning item ids kept per turn. Past this the turn's
+/// items are not all known, so no delta is corrected until the next turn.
+const MAX_TRACKED_ANSWER_IDS: usize = 256;
+/// Item ids are compared and kept at the normalizer's own item-id bound.
+const MAX_TRACKED_ID_CHARS: usize = 160;
+
+fn tracked_id(id: &str) -> String {
+    id.chars().take(MAX_TRACKED_ID_CHARS).collect()
+}
+
+/// Codex sends a reasoning summary that streams while an answer is written
+/// under the answer's item id. A reasoning delta never belongs to an answer:
+/// with exactly one reasoning item open in the turn, it is that item's text.
+#[derive(Debug, Default)]
+struct CodexReasoningOwners {
+    answers: std::collections::BTreeSet<String>,
+    open_reasoning: std::collections::BTreeSet<String>,
+    overflowed: bool,
+}
+
+impl CodexReasoningOwners {
+    /// Records the item this notification announces; returns corrected
+    /// params only for a reasoning delta tagged with an answer's id.
+    fn observe(&mut self, method: &str, params: &Value) -> Option<Value> {
+        match method {
+            "turn/started" | "turn/completed" => {
+                self.answers.clear();
+                self.open_reasoning.clear();
+                self.overflowed = false;
+                None
+            }
+            "item/started" | "item/completed" => {
+                let item = params.get("item")?;
+                let id = tracked_id(item.get("id")?.as_str()?);
+                match item.get("type")?.as_str()? {
+                    "agentMessage" => self.record_answer(id),
+                    "reasoning" if method == "item/started" => self.record_open_reasoning(id),
+                    "reasoning" => {
+                        self.open_reasoning.remove(&id);
+                    }
+                    _ => {}
+                }
+                None
+            }
+            "item/agentMessage/delta" => {
+                self.record_answer(tracked_id(params.get("itemId")?.as_str()?));
+                None
+            }
+            "item/reasoning/summaryTextDelta"
+            | "item/reasoning/summaryPartAdded"
+            | "item/reasoning/textDelta" => {
+                let id = tracked_id(params.get("itemId")?.as_str()?);
+                if self.overflowed || !self.answers.contains(&id) || self.open_reasoning.len() != 1
+                {
+                    return None;
+                }
+                let mut params = params.clone();
+                params["itemId"] = json!(self.open_reasoning.first()?);
+                Some(params)
+            }
+            _ => None,
+        }
+    }
+
+    fn record_answer(&mut self, id: String) {
+        if self.overflowed || self.answers.contains(&id) {
+            return;
+        }
+        if self.answers.len() >= MAX_TRACKED_ANSWER_IDS {
+            self.overflow();
+            return;
+        }
+        self.answers.insert(id);
+    }
+
+    fn record_open_reasoning(&mut self, id: String) {
+        if self.overflowed || self.open_reasoning.contains(&id) {
+            return;
+        }
+        if self.open_reasoning.len() >= MAX_TRACKED_ANSWER_IDS {
+            self.overflow();
+            return;
+        }
+        self.open_reasoning.insert(id);
+    }
+
+    /// Stops recording and correcting until the next turn.
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.answers.clear();
+        self.open_reasoning.clear();
+    }
+}
+
 pub struct CodexCommandExecutor {
     state_dir: PathBuf,
     state: Option<CodexProviderState>,
@@ -2090,6 +2248,8 @@ pub struct CodexCommandExecutor {
     /// recognizes every event in it.
     unsaved_acknowledgement: std::cell::Cell<bool>,
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
+    /// Turn-local and rebuilt from the stream, so it is never saved.
+    reasoning_owners: CodexReasoningOwners,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2114,6 +2274,7 @@ impl CodexCommandExecutor {
             unsaved_frame_state: std::cell::Cell::new(false),
             unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
+            reasoning_owners: CodexReasoningOwners::default(),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -4384,16 +4545,18 @@ impl CodexCommandExecutor {
                 .and_then(Value::as_str)
                 .ok_or_else(|| DurableRunnerError::invalid("turn.start payload.text is required"))?
         };
-        if compact
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.config.provider != "codex")
-        {
-            return Err(DurableRunnerError::invalid(
-                "on-demand context compaction requires Codex",
-            ));
-        }
+        let codex_compaction = match (
+            compact,
+            self.state.as_ref().map(|s| s.config.provider.as_str()),
+        ) {
+            (true, Some("codex")) => true,
+            (false, _) | (true, Some("pi_rpc")) => false,
+            _ => {
+                return Err(DurableRunnerError::invalid(
+                    "unsupported on-demand compaction provider",
+                ))
+            }
+        };
         let cwd = self
             .state
             .as_ref()
@@ -4429,11 +4592,11 @@ impl CodexCommandExecutor {
             rejected_accepted_turn,
         ) = {
             let provider = self.ensure_provider()?;
-            let result = if compact {
+            let result = if codex_compaction {
                 provider.start_compaction_turn()
             } else {
                 provider.start_turn_with_options_and_effort(
-                    text,
+                    (!compact).then_some(text),
                     &cwd,
                     CodexTurnOptions {
                         skills: &skills,
@@ -5948,6 +6111,10 @@ impl CodexCommandExecutor {
                             })?;
                         }
                     }
+                    let corrected = (state.config.provider == "codex")
+                        .then(|| self.reasoning_owners.observe(&method, &params))
+                        .flatten();
+                    let params = corrected.unwrap_or(params);
                     let normalized = normalize_provider_notification(state, &method, &params)?;
                     let normalized_event_count = normalized.len();
                     let mut terminal_goal_events = Vec::new();
@@ -7729,6 +7896,48 @@ done
         state.active_provider_turn_id = Some("turn-1".to_owned());
         state.lifecycle = "turn_active".to_owned();
         state
+    }
+
+    #[test]
+    fn pi_automatic_compaction_keeps_native_identity_without_claiming_manual_success() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
+            "preTokens":829905, "trigger":"automatic"});
+        let mut receive =
+            |p: &Value| normalize_provider_notification(&mut state, "thread/compacted", p).unwrap();
+        for (key, value) in [
+            ("turnId", json!("other")),
+            ("threadId", json!("other")),
+            ("trigger", json!("unknown")),
+            ("summary", json!("not public")),
+            ("preTokens", Value::Null),
+        ] {
+            let mut invalid = params.clone();
+            invalid[key] = value;
+            assert!(receive(&invalid).is_empty());
+        }
+        let events = receive(&params);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "context.compacted");
+        assert_eq!(
+            events[0].payload,
+            json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
+                "compactionId":"cmp_abc", "sameSession":true, "preTokens":829905, "postTokens":null})
+        );
+    }
+
+    #[test]
+    fn pi_compaction_notice_must_not_publish_content() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"cmp_abc",
+            "preTokens":42000, "summary":"private conversation"});
+        assert!(
+            normalize_provider_notification(&mut state, "thread/compacted", &params)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

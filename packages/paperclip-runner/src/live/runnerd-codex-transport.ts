@@ -1,5 +1,7 @@
 import { providerTurnStartBefore, providerTurnToolCallSourceSeq } from "./provider-turn-tool-order.js";
 import type { RunnerAttachmentDownloadGrant } from "../contracts/harness-driver.js";
+import type { FromSchema } from "json-schema-to-ts";
+import type { usageSchema } from "../protocol/generated/schema-bundle.js";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
 import { isSandboxDiskFullFailure } from "../contracts/sandbox-disk-full.js";
 import { confirmAntigravityProbeNativeRetirement } from "../drivers/acpx/antigravity-probe-retirement.js";
@@ -90,6 +92,7 @@ import {
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
+  attachRoundTripSpans,
   durableRecoveryInternals,
   inspectWarmRunTransition,
   isRunnerRecoveryMaintenanceCommand,
@@ -124,6 +127,7 @@ import {
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
 import { crashPoint } from "../crash-point.js";
+import { safeProcessGroupTarget } from "../process-group-signal.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
 // URL directory conversion preserves a trailing separator while path-derived
@@ -2159,7 +2163,8 @@ export function resolveRunnerdSessionIdentity(input: unknown): {
       ? undefined
       : started.providerSessionId);
   return {
-    processId: typeof processId === "number" ? processId : null,
+    // A provider pid is a real child process: never 0 or 1, never a fraction.
+    processId: typeof processId === "number" && Number.isSafeInteger(processId) && processId > 1 ? processId : null,
     threadId:
       typeof threadId === "string" && threadId.length > 0 ? threadId : null,
     sessionId:
@@ -2251,11 +2256,11 @@ const COMPACTION_TURN = "paperclipCompactionTurn";
 
 /**
  * Compaction runs as a provider turn so it keeps the normal turn binding.
- * Codex compacts through app-server `thread/compact/start`; Claude's ACP agent
- * compacts when prompted with its `/compact` command.
+ * Codex uses `thread/compact/start`. Pi also requires a typed control so an
+ * older runner cannot turn the request into a prompt. Only Claude uses text.
  */
 export function runnerdCompactionTurnPayload(provider: string): Record<string, unknown> {
-  if (provider === "codex") return { compact: true };
+  if (provider === "pi_rpc" || provider === "codex") return { compact: true };
   if (provider === "acpx") return { text: "/compact" };
   throw new Error(`Context compaction is not supported by the ${provider} provider`);
 }
@@ -2490,9 +2495,23 @@ export function rehydrateRunnerdUsageNotification(
       // durable replay cannot certify an incomplete delta as a free receipt.
       runDeltaComplete: rawParams.runDeltaAvailable === true,
       ...runnerdContextUsage(rawParams.context),
+      ...runnerdReasoningEffort(rawParams.reasoningEffort),
       ...runnerdUpstreamUsage(rawParams),
     },
   };
+}
+
+type ReasoningEffort = FromSchema<typeof usageSchema.properties.reasoningEffort>;
+
+function runnerdReasoningEffort(value: unknown): { reasoningEffort?: ReasoningEffort } {
+  const effort = record(value);
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+  const served = effort.served === "none" || (typeof effort.served === "number" && Number.isSafeInteger(effort.served) && effort.served > 0)
+    ? effort.served : levels.find(level => level === effort.served);
+  const configured = levels.find(level => level === effort.configured);
+  if (served === undefined || configured !== effort.configured || configured === served
+    || Object.keys(effort).some(key => key !== "served" && key !== "configured")) return {};
+  return { reasoningEffort: { served, ...(configured ? { configured } : {}) } };
 }
 
 function runnerdUpstreamUsage(rawParams: Record<string, unknown>): { upstreamProvider?: string; providerRequestId?: string } {
@@ -3544,7 +3563,8 @@ async function settleRetainedRunnerdSessionOwned(
           .map(([pid]) => pid);
         for (const signal of ["SIGTERM", "SIGKILL"] as const) {
           for (const pid of owned) {
-            if (!maintenanceProcessAbsent(pid)) {
+            if (!maintenanceProcessAbsent(pid)
+              && safeProcessGroupTarget(pid, "runnerd-codex-transport:settleRetainedRunnerdSession")) {
               try {
                 process.kill(-pid, signal);
               } catch {
@@ -5103,8 +5123,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // generic command timeout and replace an otherwise healthy warm runner.
     const reconnectGraceMs = Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
       this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
+    // Independent evidence of an idle warm return: no pending command and no Runner event for 2 s.
+    const core = this.#core, quietSince = core?.committedEventProgressAt() ?? null;
+    const settledBefore = core !== null && quietSince !== null && Date.now() - quietSince >= 2_000
+      && !core.store.state.commands.some(command => command.status === "pending");
     await waitForWarmAttachmentReadiness({
       graceMs: reconnectGraceMs,
+      settledBefore,
       waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(deadline),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
@@ -5445,6 +5470,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
+    try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
     if (earlyClaim) {
       await earlyClaim;
       if (this.#releaseEpisode && Date.now() >= this.#releaseEpisode.deadline!) {
@@ -5556,6 +5582,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
+      if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
@@ -5572,6 +5599,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
+      const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
@@ -7593,10 +7622,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    if (this.options.adoptExistingRunner) {
+    if (this.options.adoptExistingRunner || this.options.withdrawOwedRunnerClose) {
       const withdrawn = core.withdrawUndeliveredTerminalCommands();
       if (withdrawn.length > 0) {
-        this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before reattaching the live runner`);
+        this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before ${this.options.adoptExistingRunner
+          ? "reattaching the live runner" : "relaunching the gone runner"}`);
       }
     }
     this.#carriedCommandCount = Math.max(

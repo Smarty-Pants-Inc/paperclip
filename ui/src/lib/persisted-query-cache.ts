@@ -83,7 +83,10 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
       return rest.length === 2 && rest[0] === "batch" && Array.isArray(rest[1]) ? ref : null;
     case "runs": return tail("recent-window") ? ref : null;
     case "documents": return tail("plan") ? ref : null;
-    case "interactions": case "attachments": case "live-runs": case "active-run": case "work-products": return rest.length === 0 ? ref : null;
+    // The pause state decides whether the first frame may draw the composer and
+    // a pending card's actions at all, so it is saved with them.
+    case "interactions": case "attachments": case "live-runs": case "active-run": case "work-products":
+    case "tree-control-state": return rest.length === 0 ? ref : null;
     default: return null;
   }
 }

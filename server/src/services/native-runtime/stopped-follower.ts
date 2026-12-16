@@ -15,13 +15,14 @@ export const PROVIDER_WORK_EVENT_TYPES = ["harness.ready", "session.started", "s
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-/** The follower's own journal. Warm: a completed run.attach from the inherited
+/** The follower's own journal. Warm, taking over the live Runner: a completed run.attach from the inherited
  * run to this one (the decoder has checked its receipt against the completed
- * command), then no work command and a completed suspend. Per-turn: its own
- * fresh Runner, stopped and suspended before any turn (runnerdStateSuspendedBeforeTurn). */
+ * command), then no work command and a completed suspend. Per-turn, or warm after the warm session had
+ * already closed (no hand-over: the follow-up restored the saved session into its own fresh Runner): that
+ * Runner, stopped and suspended before any turn (runnerdStateSuspendedBeforeTurn). */
 function handedOverThenSuspended(journal: DurablePrpCheckpoint, runId: string, inherited: string, perTurn: boolean): boolean {
   const state = object(object(JSON.parse(journal.records.get("header") ?? "null")).state);
-  if (perTurn) {
+  if (perTurn || state.completedWarmTransition == null) {
     if (object(state.identity).runId !== runId || journal.predecessor !== null) return false;
     const seqs = (prefix: string) => [...journal.records.keys()].filter(part => part.startsWith(prefix))
       .map(part => Number(part.slice(prefix.length))).sort((a, b) => a - b);
@@ -29,14 +30,26 @@ function handedOverThenSuspended(journal: DurablePrpCheckpoint, runId: string, i
       commands: seqs("command:").map(seq => JSON.parse(journal.records.get(`command:${seq}`)!)),
       committedEvents: seqs("event:").map(seq => JSON.parse(journal.records.get(`event:${seq}`)!)) });
   }
-  const handover = object(state.completedWarmTransition), receipt = object(handover.receipt);
-  if (object(state.identity).runId !== runId || object(handover.command).type !== "run.attach"
-    || object(receipt.oldIdentity).runId !== inherited || object(receipt.newIdentity).runId !== runId
-    || journal.workCommandIds.length > 0) return false;
+  return handedOverWithoutWork(journal, runId, inherited) && journalSuspendCompleted(journal);
+}
+
+/** The journal holds a completed runner.suspend: the Runner settled suspended under this run. */
+export function journalSuspendCompleted(journal: DurablePrpCheckpoint): boolean {
   return [...journal.records].some(([part, value]) => {
     const command = part.startsWith("command:") ? object(JSON.parse(value)) : {};
     return command.type === "runner.suspend" && command.status === "completed";
   });
+}
+
+/** A warm follower's own journal: the completed run.attach that handed the live Runner over from the inherited run
+ * to this one (the decoder has checked its receipt against the completed command), then no work command. The
+ * controller journals each turn command before it sends it, so no turn of this run reached the Runner. */
+export function handedOverWithoutWork(journal: DurablePrpCheckpoint, runId: string, inherited: string): boolean {
+  const state = object(object(JSON.parse(journal.records.get("header") ?? "null")).state);
+  const handover = object(state.completedWarmTransition), receipt = object(handover.receipt);
+  return object(state.identity).runId === runId && object(handover.command).type === "run.attach"
+    && object(receipt.oldIdentity).runId === inherited && object(receipt.newIdentity).runId === runId
+    && journal.workCommandIds.length === 0;
 }
 
 export type StoppedFollower = { issueId: string; inheritedFromRunId: string };
@@ -47,7 +60,8 @@ export type StoppedFollower = { issueId: string; inheritedFromRunId: string };
  * provider-session or turn event, no result, its rebound checkpoint without a
  * turn, and its own complete controller journal. A warm follow-up's journal
  * shows the completed handover from the inherited run, then only the Stop's
- * maintenance ending in a completed suspend. A per-turn follow-up's shows its
+ * maintenance ending in a completed suspend. A per-turn follow-up's, or a warm
+ * follow-up's that found its session already closed and restored it, shows its
  * own fresh Runner, stopped and suspended before any turn. Any missing or
  * contrary evidence, or a failed read, answers null: today's handling stays.
  */

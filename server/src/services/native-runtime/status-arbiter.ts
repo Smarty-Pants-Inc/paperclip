@@ -1,3 +1,4 @@
+import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
@@ -9,11 +10,32 @@ import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
 
+/** A review request card's prompt limit (requestConfirmationPayloadSchema). */
+export const REVIEW_PROMPT_MAX_CHARS = 1_000;
+/** A review request card's details limit (requestConfirmationPayloadSchema.detailsMarkdown). */
+export const REVIEW_DETAILS_MAX_CHARS = 20_000;
+
+/**
+ * The review card for one attention request, masked as the run's events are. The question is the prompt when it fits
+ * the card's 1,000 characters once masked. Otherwise the prompt is a short instruction and the whole masked question
+ * leads the details, ahead of the run's summary, as a renewed review places its questions (native-review-renewal.ts).
+ */
+function attentionReviewCard(question: string, runSummary: string | null | undefined) {
+  const masked = redactNativeReplyText(question);
+  if (masked.length <= REVIEW_PROMPT_MAX_CHARS) return { prompt: masked, detailsMarkdown: runSummary ?? null };
+  return {
+    prompt: "Answer the question in the details, then review the latest submitted work on this task.",
+    detailsMarkdown: boundMaskedText([masked, ...(runSummary ? [runSummary] : [])].join("\n\n"), REVIEW_DETAILS_MAX_CHARS),
+  };
+}
 export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
 export const NATIVE_RUN_FAILED_RETRY_CAUSE = "native_run_failed";
 export const NATIVE_RESPONSE_WAKE_WAITING_REASON = "response_wake_waiting_for_input";
+/** The continuation key of a server-settled "ended without an accepted finish" result; never a model's report. */
+export const NATIVE_FINISH_REFUSED_KEY_PREFIX = "native-finish-refused:";
+export const nativeFinishRefusedContinuationKey = (runId: string) => `${NATIVE_FINISH_REFUSED_KEY_PREFIX}${runId}`;
 export const EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST = "external_chat_response_wait_authorization_lost";
 export const NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE = "native_blocker_superseded_by_queued_request";
 export const NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION =
@@ -241,6 +263,7 @@ export function arbitrateNativeStatus(input: {
   /** A Plan-mode run settled with no unanswered plan revision to review. */
   planNotProduced?: boolean;
   monitorWaitAuthorized?: boolean;
+  monitorWaitCleared?: boolean;
   caseHandoffAuthorized?: boolean;
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
@@ -256,6 +279,11 @@ export function arbitrateNativeStatus(input: {
   /** Review decisions own task state; a reviewer's finish report cannot override them. */
   nativeReviewOutcome?: "resolved" | "pending" | "stale";
   toolCallLoopContinuation?: boolean;
+  /**
+   * The turn saved a reply but every completion report it made was refused, and the server settled it as
+   * "ended without an accepted finish" (native-finish-refused.ts).
+   */
+  finishRefusedReply?: boolean;
   /**
    * This run, as the configured participant, recorded the approval that
    * completed the task's final execution-policy stage. That durable decision is
@@ -333,6 +361,16 @@ export function arbitrateNativeStatus(input: {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: "preserve", toStatus: input.priorIssueStatus,
     reasonCode: "case_handoff_waiting_for_release", unblockDescriptor: null,
+    effects: [{ kind: "release_checkout" }],
+  };
+  // The agent replied but the completion contract refused every report it made, so the turn ended without
+  // an accepted finish. That is not a failure: the task keeps its status and waits for the next input, as after a
+  // person's Stop (native-run-finalizer.ts), and the session is kept. No retry, no continuation, no recovery run.
+  // A review run keeps its own path below: its pending review owns recovery (native_review_unresolved).
+  if (input.finishRefusedReply && input.terminalState === "succeeded" && input.nativeReviewOutcome === undefined) return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: input.priorIssueStatus === "in_progress" ? "in_progress" : "preserve", toStatus: input.priorIssueStatus,
+    reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
   if (input.providerModelRejected && input.terminalState === "failed" &&
@@ -524,7 +562,8 @@ export function arbitrateNativeStatus(input: {
     input.assessment.continuation?.kind === "response_wake" &&
     input.assessment.hasBlockingRemainingWork;
   const authorizedMonitorWait = input.assessment.reportedDisposition === "yielded" && input.assessment.continuation?.kind === "monitor" &&
-    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved);
+    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved ||
+      (input.monitorWaitCleared && !input.hasActivePauseHold));
   if (
     input.hasUnresolvedIssueBlockers === true &&
     (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
@@ -641,8 +680,7 @@ export function arbitrateNativeStatus(input: {
       effects: input.assessment.attentionRequests.map((request, index) => ({
         kind: "bind_reviewer",
         requestKey: `attention-${index}`,
-        prompt: request.summary.slice(0, 1_000),
-        detailsMarkdown: input.assessment.summary,
+        ...attentionReviewCard(request.summary, input.assessment.summary),
         ownerUserId: request.ownerClass === "agent" ? null : (input.reviewOwnerUserId ?? null),
         ownerAgentId: request.ownerClass === "agent" ? request.targetAgentId : null,
       })),
@@ -797,6 +835,14 @@ export function arbitrateNativeStatus(input: {
         toStatus: input.publishedExternalReview ? "in_review" : input.priorIssueStatus,
         reasonCode: "scheduled_monitor_waiting", unblockDescriptor: null,
         // The persisted timer owns delivery, never enqueue an immediate wake.
+        effects: [{ kind: "release_checkout" }],
+      };
+    }
+    if (input.monitorWaitCleared && !input.hasActivePauseHold) {
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: "scheduled_monitor_cleared", unblockDescriptor: null,
         effects: [{ kind: "release_checkout" }],
       };
     }

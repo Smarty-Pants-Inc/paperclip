@@ -109,6 +109,7 @@ import {
   prependIssueBrief,
   providerActivityKey,
   settledCompactionMarkers,
+  compactionMarkerFromWorkMark,
   settledRunChildren,
   splitTranscriptAtAnchors,
   steeringDeliveryPoints,
@@ -164,7 +165,7 @@ import {
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
-import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import { TaskChatComposer, type ChatModelRetryControl } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
   RunnerGoalWidget,
@@ -201,6 +202,8 @@ import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
+import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
+import { hasStoppedCommentDraft } from "@/lib/composer-draft";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -456,6 +459,38 @@ function threadOwnsPlanPreview(
   return runnerTurnOwnsPlanPreview(interaction, renderedRunIds, tailRunId);
 }
 
+type RunnerTimeSegment = ReturnType<typeof splitTranscriptAtAnchors>[number];
+
+/**
+ * A runner turn also splits at the run's own saved notes, so the activity written before a note stays above it and
+ * the rest below it, live and settled alike (#26942). A note splits only where the turn has activity on both sides
+ * of it and before the turn's final, so a slot's last part always holds its final and its saved replies.
+ * `slotOf` keeps each part's steering slot (every slot-keyed lookup reads it); `idSuffix` names a part before a note.
+ */
+function splitRunnerAtOwnNotes(slotSegments: readonly RunnerTimeSegment[], noteMs: readonly number[]) {
+  const segments: RunnerTimeSegment[] = [];
+  const slotOf: number[] = [];
+  const idSuffix: string[] = [];
+  for (const [slot, segment] of slotSegments.entries()) {
+    const at = (entry: TranscriptEntry) => Date.parse(entry.ts);
+    const times = segment.entries.map(at).filter(Number.isFinite);
+    const finalMs = Math.min(...segment.entries.filter(entry => entry.kind === "assistant" && entry.channel === "final")
+      .map(at).filter(Number.isFinite));
+    const inside = noteMs.filter(ms => ms > segment.startMs && ms < segment.endMs && ms < finalMs &&
+      times.some(time => time < ms) && times.some(time => time > ms));
+    const parts = inside.length ? splitTranscriptAtAnchors(segment.entries, segment.startMs, inside) : [segment];
+    const kept = parts.filter((part, index) => index === 0 || part.entries.length > 0);
+    for (const [index, part] of kept.entries()) {
+      // A part after a note sorts just after that note.
+      segments.push({ ...part, startMs: index === 0 ? part.startMs : part.startMs + 1,
+        endMs: index + 1 < kept.length ? kept[index + 1]!.startMs : segment.endMs });
+      slotOf.push(slot);
+      idSuffix.push(index + 1 < kept.length ? `:before-note:${index}` : "");
+    }
+  }
+  return { segments, slotOf, idSuffix };
+}
+
 function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined): string | null | undefined {
   return comment?.runId ?? comment?.createdByRunId ?? comment?.derivedCreatedByRunId;
 }
@@ -482,6 +517,15 @@ function savedReplyEndMs(runId: string, status: string, comment: TaskChatThreadP
       !(comment.createdByRunId === runId || comment.clientRequestId?.startsWith(`native-final:${runId}:`))) return;
   const endMs = toMs(comment.createdAt);
   return endMs > 0 ? endMs : undefined;
+}
+
+const NO_STOP_RECEIPTS: ReadonlyMap<string, string[]> = new Map();
+
+/** When the person pressed Stop on this run (server time); NaN while unknown. A stopped turn ends here. */
+function personStopPressedAtMs(meta: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined): number {
+  const at = (meta?.resultJson?.personStop as { requestedAt?: unknown } | undefined)?.requestedAt;
+  const ms = typeof at === "string" ? toMs(at) : NaN;
+  return ms > 0 ? ms : NaN;
 }
 
 function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownIds: ReadonlySet<string>) {
@@ -679,6 +723,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onFailureNoticeChange?: (runId: string | null) => void;
   /** The page's own task Retry for the failed run it names. The thread may draw it beside that run's saved notice. */
   taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void; onDrawn?: (runId: string) => void } | null;
+  modelRetryControl?: ChatModelRetryControl | null;
   /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
@@ -802,7 +847,7 @@ function sameProjection(a: unknown, b: unknown): boolean {
     Object.prototype.hasOwnProperty.call(right, key) && sameProjection(left[key], right[key]));
 }
 
-const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, footerNotice, footerRetry, onRuntimeRequestDecision }: {
+const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation, agentName, agentIcon, agent, personStopped, footerNotice, footerRetry, stopReturnNotice, onRuntimeRequestDecision }: {
   presentation: Omit<ComponentProps<typeof TaskChatRunnerTurn>, "header" | "onRuntimeRequestDecision">;
   agentName: ComponentProps<typeof TaskChatRunnerTurn>["agentName"];
   agentIcon: ComponentProps<typeof TaskChatRunnerTurn>["agentIcon"];
@@ -810,19 +855,22 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   personStopped: boolean;
   footerNotice?: ComponentProps<typeof TaskChatRunnerTurn>["footerNotice"];
   footerRetry?: ReactNode;
+  stopReturnNotice?: string | null;
   onRuntimeRequestDecision: ComponentProps<typeof TaskChatRunnerTurn>["onRuntimeRequestDecision"];
 }) {
-  const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim());
+  const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim()) ||
+    Boolean(presentation.workHistory?.label);
   return <TaskChatShimmerScope runId={presentation.runId} items={presentation.items}>
     {presentation.items.length > 0 || !presentation.preparationLabel
       ? <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={agentName} agentIcon={agentIcon} agent={agent}
           header={<TaskChatRunnerHeader hasContent={hasContent} {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
-          personStopped={personStopped} footerNotice={footerNotice} footerRetry={footerRetry}
+          personStopped={personStopped} footerNotice={footerNotice} footerRetry={footerRetry} stopReturnNotice={stopReturnNotice}
           onRuntimeRequestDecision={onRuntimeRequestDecision} />
       : <TaskChatRunnerHeader hasContent={hasContent} {...presentation} agentName={agentName} agentIcon={agentIcon} agent={agent} personStopped={personStopped} />}
   </TaskChatShimmerScope>;
 }, (previous, next) => previous.agentName === next.agentName && previous.agentIcon === next.agentIcon &&
   previous.personStopped === next.personStopped && previous.footerNotice === next.footerNotice && previous.footerRetry === next.footerRetry &&
+  previous.stopReturnNotice === next.stopReturnNotice &&
   previous.onRuntimeRequestDecision === next.onRuntimeRequestDecision &&
   sameProjection(previous.agent, next.agent) && sameProjection(previous.presentation, next.presentation));
 
@@ -1116,7 +1164,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : effectiveComposerAssignee.startsWith("agent:")
       ? effectiveComposerAssignee.slice("agent:".length) || null
       : null;
-  const runnerGoal = useRunnerGoalControl(issueId, effectiveGoalAgentId);
+  const runnerGoal = useRunnerGoalControl(issueId, effectiveGoalAgentId, companyId);
 
   useEffect(() => {
     setPendingComposerAssignee(null);
@@ -1147,6 +1195,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
   const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, browserSteerDelayMs == null ? null : queuedMessageQueue);
   const hasBacklog = Boolean(queuedMessageQueue?.entries.length || queuedMessageQueue?.pendingQueue?.entries.length);
+  const resubmittedCommentIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!conversationMode || !currentUserId) return ids;
+    for (const comment of comments) {
+      if (comment.companyId !== companyId || comment.issueId !== issueId || comment.authorType !== "user" ||
+        comment.authorUserId !== currentUserId || !comment.clientRequestId || comment.id.startsWith("optimistic-")) continue;
+      for (const id of comment.metadata?.resubmittedCommentIds ?? []) ids.add(id);
+    }
+    for (const event of props.creationActivity ?? []) {
+      if (event.companyId !== companyId || event.entityType !== "issue" || event.entityId !== issueId ||
+        event.actorType !== "user" || event.actorId !== currentUserId || event.action !== "issue.comment_added") continue;
+      const resent = event.details?.resubmittedCommentIds;
+      if (Array.isArray(resent)) for (const id of resent) if (typeof id === "string") ids.add(id);
+    }
+    return ids;
+  }, [conversationMode, currentUserId, companyId, issueId, comments, props.creationActivity]);
   const returnedCommentIds = useMemo(() => new Set((linkedRuns ?? []).flatMap(run => {
     const stop = run.resultJson?.personStop as { returned?: unknown } | undefined;
     return Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
@@ -1330,6 +1394,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const run of linkedRuns ?? []) map.set(run.runId, run);
     return map;
   }, [linkedRuns]);
+  // A saved answer ends where its native answer ended: the runner's emit time of the item.completed
+  // that produced it, which the run window projects by saved reply. The live transcript reads the
+  // same event, so every view of an answer has one clock.
+  const nativeAnswerEnds = useMemo(() => {
+    const byComment = new Map<string, number>();
+    for (const run of linkedRuns ?? []) {
+      for (const completion of run.nativeAnswerCompletions ?? []) {
+        const ms = toMs(completion.emittedAt);
+        if (ms > 0 && completion.commentId) byComment.set(completion.commentId, ms);
+      }
+    }
+    return { byComment };
+  }, [linkedRuns]);
+  // A native saved answer ends only at the time the server recorded for that saved reply, in every
+  // view: never a transcript final matched by text (a run can repeat a text), never its save time.
+  // Until the run has recorded it (a read between the reply's save and its decision, or a skewed
+  // clock the server left out), the footer shows no number rather than a guess that could change.
+  const savedAnswerEnd = (native: boolean, commentId: string | undefined): Pick<TaskChatMessageItem, "completedAtMs" | "nativeEndPending"> => {
+    if (!native) return {};
+    const endMs = commentId ? nativeAnswerEnds.byComment.get(commentId) : undefined;
+    return endMs != null ? { completedAtMs: endMs, nativeEndPending: undefined } : { completedAtMs: undefined, nativeEndPending: true };
+  };
 
   const statusRelevance = useMemo(
     () => taskChatStatusRelevance(issueStatus, [
@@ -1636,27 +1722,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? new Map(observedRunChains).set(retainedSource.run.id, retainedSource.chain)
     : observedRunChains, [observedRunChains, retainedSource]);
 
-  // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
-  // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
-  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
-  // author's devices restores too.
-  const restoredStopCommentIds = useRef(new Set<string>());
-  useLayoutEffect(() => {
-    const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
-    for (const meta of linkedRunMetaById.values()) {
-      const stop = meta.resultJson?.personStop as { returned?: unknown } | undefined;
-      if (!onRestoreStoppedMessages || !currentUserId) continue;
-      const orderedIds = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
-      const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
-      if (!returned.length) continue;
-      // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
-      const keys = returned.map(id => `${issueId}:${id}`);
-      keys.forEach(key => restoredStopCommentIds.current.add(key));
-      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
-        if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
-      }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
-    }
-  }, [issueId, linkedRunMetaById, comments, currentUserId, onRestoreStoppedMessages]);
   const liveSeenRef = useRef<Set<string>>(new Set());
   const openedAt = useMemo(() => Date.now(), [issueId]);
   const scrollNavigation = useTaskChatScrollNavigation();
@@ -1768,8 +1833,90 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedRunIds: hydratedNativeRunIds,
     terminalHydratedRunIds,
     terminalFullRunIds,
+    stopReturnedByRun: nativeStopReturnedByRun = NO_STOP_RECEIPTS,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
+  // The messages a person's Stop returned, in Pi's order, per stopped run: only the server's saved
+  // receipt (personStop.returned). Pi's raw receipt is not enough: the server settles it after
+  // publishing it, applies its own rule (the stopper's messages sent before the press), and a task
+  // Pause gets the same receipt but keeps the messages for its Resume.
+  const stopReturnedByRun = useMemo(() => {
+    const returned = new Map<string, string[]>();
+    for (const [runId, meta] of linkedRunMetaById) {
+      const stop = meta.resultJson?.personStop as { returned?: unknown } | undefined;
+      const ids = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
+      if (ids.length) returned.set(runId, ids);
+    }
+    return returned;
+  }, [linkedRunMetaById]);
+  // The page reads the run again only when it ends, seconds after the receipt. When Pi's receipt
+  // lands, read the run history again (and on the run's next events while the saved receipt is
+  // still missing, a few times at most), so the box fills when the server has settled it.
+  const stopReceiptReads = useRef(new Map<string, { count: number; at: number }>());
+  useEffect(() => {
+    if (!issueId) return;
+    for (const [runId, receiptIds] of nativeStopReturnedByRun) {
+      // A saved receipt can list an earlier part only: read again until it covers this one.
+      const saved = new Set(stopReturnedByRun.get(runId) ?? []);
+      if (receiptIds.every(id => saved.has(id))) continue;
+      const events = nativeTranscriptByRun.get(runId)?.length ?? 0;
+      const reads = stopReceiptReads.current.get(runId);
+      if (reads && (reads.count >= 3 || reads.at === events)) continue;
+      stopReceiptReads.current.set(runId, { count: (reads?.count ?? 0) + 1, at: events });
+      // The page may key this task's run history by its id or by its identifier: read each key
+      // whose rows hold this run, never another task's.
+      const refs = new Set([issueId, ...queryClient.getQueryCache().findAll({ queryKey: ["issues", "runs"] }).flatMap(query => {
+        const ref = query.queryKey[2];
+        const data = query.state.data as { runs?: { runId?: string }[] } | { runId?: string }[] | undefined;
+        const rows = Array.isArray(data) ? data : data?.runs;
+        return typeof ref === "string" && rows?.some(row => row?.runId === runId) ? [ref] : [];
+      })]);
+      for (const ref of refs) void rereadRunHistory(queryClient, ref);
+    }
+  }, [issueId, nativeStopReturnedByRun, nativeTranscriptByRun, stopReturnedByRun, queryClient]);
+  // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
+  // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
+  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
+  // author's devices restores too.
+  const restoredStopCommentIds = useRef(new Set<string>());
+  // The returned messages this screen itself put back in its box (the one line below reads them).
+  const [restoredHere, setRestoredHere] = useState<ReadonlySet<string>>(new Set());
+  useLayoutEffect(() => {
+    const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
+    for (const orderedIds of stopReturnedByRun.values()) {
+      if (!onRestoreStoppedMessages || !currentUserId) continue;
+      const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
+      if (!returned.length) continue;
+      // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
+      const keys = returned.map(id => `${issueId}:${id}`);
+      keys.forEach(key => restoredStopCommentIds.current.add(key));
+      setRestoredHere(current => new Set([...current, ...returned]));
+      const forget = () => {
+        keys.forEach(key => restoredStopCommentIds.current.delete(key));
+        setRestoredHere(current => new Set([...current].filter(id => !returned.includes(id))));
+      };
+      void onRestoreStoppedMessages(returned, orderedIds).then(done => { if (!done) forget(); }, forget);
+    }
+  }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
+  // The one line that says so, for the person they went back to. It is drawn in the same paint as
+  // this screen's box refill and the bubbles leaving (the page hides a message only once its box
+  // took it), never before; after a reload, for messages this browser's box took (its durable record).
+  // Returned messages this screen saw in its thread: if one leaves without this screen putting it in
+  // its box (another screen took it), this screen's box does not have it, so no line here.
+  const seenLiveReturns = useRef(new Set<string>());
+  const stopReturnNoticeByRun = useMemo(() => {
+    const notices = new Map<string, string>();
+    const live = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
+    for (const ids of stopReturnedByRun.values()) for (const id of ids) if (live.has(id)) seenLiveReturns.current.add(id);
+    for (const [runId, ids] of stopReturnedByRun) {
+      const stop = linkedRunMetaById.get(runId)?.resultJson?.personStop as { userId?: unknown } | undefined;
+      if (!currentUserId || stop?.userId !== currentUserId || !ids.every(id => restoredHere.has(id)
+        ? !live.has(id) || hiddenThreadCommentIds?.has(id)
+        : !live.has(id) && !seenLiveReturns.current.has(id) && draftKey != null && hasStoppedCommentDraft(draftKey, id))) continue;
+      notices.set(runId, ids.length === 1 ? "Your message went back to the input box" : `Your ${ids.length} messages went back to the input box`);
+    }
+    return notices;
+  }, [stopReturnedByRun, comments, restoredHere, hiddenThreadCommentIds, linkedRunMetaById, currentUserId, draftKey]);
   const providerRefusalByRun = useMemo(() => {
     const refusals = new Map<string, TranscriptEntry>();
     for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
@@ -1988,16 +2135,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setTerminalStatuses((current) => new Map(current).set(runId, status));
   });
   // Recovery owns status, never a predecessor's saved activity or reply.
-  const coveredAttemptIds = useMemo(() => {
+  // The attempts whose ending belongs to the recovery or to the retry that followed, whatever of
+  // their history is loaded (opening an attempt's work never adds a second ending to its request).
+  const endingOwnedElsewhereIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
     if (props.interruption?.responsibility === "system" &&
       ["working", "retry_scheduled", "failed"].includes(props.interruption.state)) {
       for (const id of props.interruption.sourceRunIds) covered.add(id);
     }
     return new Set(runs.filter(run => covered.has(run.id) && !isUserStop(run.id) &&
-      !transcriptToTaskChatItems(transcriptByRun.get(run.id) ?? [], { runId: run.id, running: false }).length &&
       ["failed", "cancelled", "timed_out", "interrupted"].includes(terminalStatuses.get(run.id) ?? run.status)).map(run => run.id));
-  }, [runChainIdsById, props.interruption, runs, isUserStop, terminalStatuses, transcriptByRun]);
+  }, [runChainIdsById, props.interruption, runs, isUserStop, terminalStatuses]);
+  const coveredAttemptIds = useMemo(() => new Set([...endingOwnedElsewhereIds].filter(id =>
+    !transcriptToTaskChatItems(transcriptByRun.get(id) ?? [], { runId: id, running: false }).length)),
+  [endingOwnedElsewhereIds, transcriptByRun]);
   const stoppingReply = !!liveRun && !isTerminalRunStatus(linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) &&
     (stoppingRunId === liveRun.id || (stopPending && stoppedRunIds.has(liveRun.id)) || Boolean(linkedRunMetaById.get(liveRun.id)?.resultJson?.personStop));
 
@@ -2273,7 +2424,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
-      if (runId && finishedUnknownRunIds.has(runId)) continue;
+      const afterStop = queuedMessageQueue?.afterStopCommentIds?.has(comment.id);
+      if (!afterStop && runId && finishedUnknownRunIds.has(runId)) continue;
       const openingRunId = comment.consumedByRunId;
       const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
         openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
@@ -2283,7 +2435,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         toMs(comment.createdAt) > toMs(run.createdAt);
       // An admission (or a newer send with no run yet) is not its own receipt.
       // Until heard, later inputs join the same send-ordered pending tail.
-      if (midRun || olderUnheard) {
+      if (afterStop || midRun || olderUnheard) {
         pinned.add(comment.id);
         olderUnheard = true;
       }
@@ -2459,6 +2611,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [linkedRuns, steeringSlotByQuestionId, steeringSlotsByRun, nativeReplyKeysByCommentId, transcriptByRun, projectedComments,
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
+  // The run's own saved notes: its agent comments that are not a reply to the person (no native reply key or
+  // placement, not the text of an authored final). They split its turn (splitRunnerAtOwnNotes).
+  const ownNoteMs = useCallback((runId: string, runEntries: readonly TranscriptEntry[]) => {
+    const finals = new Set(runEntries.flatMap(entry => entry.kind === "assistant" && entry.channel === "final"
+      ? [normalizedMessageText(entry.text)] : []));
+    return (replyCommentsByRun.get(runId) ?? []).filter(comment => !replyPlacementByCommentId.has(comment.id) &&
+      !nativeReplyKeysByCommentId.has(comment.id) && !comment.clientRequestId?.startsWith(`native-final:${runId}:`) &&
+      !finals.has(normalizedMessageText(comment.body)))
+      .map(comment => toMs(comment.createdAt)).filter(Number.isFinite).sort((a, b) => a - b);
+  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId]);
+
   // Execution time belongs to the run, not to any message or steering segment.
   const runClocksById = useMemo(() => new Map(runs.flatMap(run => {
     const meta = linkedRunMetaById.get(run.id);
@@ -2596,8 +2759,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
     const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
-    const commentOrderKey = (sequence?: number) =>
-      1 + Math.min(sequence ?? 0, 999) / 1000;
     const deletedCommentIds = new Set(
       projectedComments
         .filter((comment) => Boolean(comment.deletedAt))
@@ -2606,24 +2767,45 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
+    // One placement rule for a comment, used by its own entry and by its fast-response receipt, so the
+    // receipt always sits directly after its message (#26328). Person input keeps send order (J87).
+    const commentAnchor = (comment: (typeof visibleComments)[number], item: (typeof commentItems)[number] | undefined) => {
+      const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
+      const useSavedAnchor = (item?.kind === "marker" && item.variant === "session_start") ||
+        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
+      return {
+        ms: item?.kind === "message" && isUnrecoveredFilesNotice(item)
+          ? toMs(comment.createdAt)
+          : !isInput && replyPlacementByCommentId.has(comment.id)
+          ? replyPlacementByCommentId.get(comment.id)!.atMs
+          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
+            ? toMs(comment.conversationAnchorAt)
+            : toMs(comment.createdAt),
+        // A standalone opening reply can share its request's exact send time.
+        // Input wins that tie even when the saved reply has no sequence yet.
+        order: 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
+          replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+      };
+    };
     const sourceAnchorByCommentId = new Map<
       string,
       { ms: number; order: number }
     >();
-    for (const comment of visibleComments) {
-      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id))
-        continue;
-      sourceAnchorByCommentId.set(comment.id, {
-        ms: comment.conversationAnchorAt
-          ? toMs(comment.conversationAnchorAt)
-          : toMs(comment.createdAt),
-        order: commentOrderKey(comment.conversationAnchorSequence),
-      });
-    }
+    visibleComments.forEach((comment, index) => {
+      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id)) return;
+      sourceAnchorByCommentId.set(comment.id, commentAnchor(comment, commentItems[index]));
+    });
     visibleComments.forEach((comment, index) => {
       // Run membership does not mean a turn draws this reply: a resumed run's
       // transcript may contain only its newest turn. Dedupe after assembling
       // the turns, by the saved replies actually selected as their finals.
+      // The live or settling runner lane draws its final from the transcript, which selects no saved
+      // reply: keep the just-saved copy of that same final out of the backbone (#26311). Only an
+      // identical text is that copy; a resumed run's earlier replies differ and stay.
+      if (heldPaperclipRunnerRunId && heldPaperclipRunnerFinalText &&
+        normalizedMessageText(comment.body) === normalizedMessageText(heldPaperclipRunnerFinalText) &&
+        isRunnerResponseComment({ comment, runId: heldPaperclipRunnerRunId, runStartedAtMs: tailOwnerStartedAtMs,
+          finalText: heldPaperclipRunnerFinalText })) return;
       if (
         comment.origin === "fast_response" &&
         comment.fastResponseSourceCommentId &&
@@ -2637,31 +2819,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // The generation stamp can arrive before the consuming run. Never draw that divider at send time.
       if (conversationMode && item.kind === "marker" && item.variant === "session_start" &&
         comment.authorType === "user" && !comment.conversationAnchorAt) return;
-      const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
-      const useSavedAnchor = (item.kind === "marker" && item.variant === "session_start") ||
-        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
       const sourceAnchor =
         comment.origin === "fast_response" && comment.fastResponseSourceCommentId
           ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
           : undefined;
+      const anchor = commentAnchor(comment, item);
       entries.push({
         // A fast-response receipt always renders immediately after its source comment (upstream).
         // Otherwise: steering input keeps send order. Session reads split output only.
-        ms: sourceAnchor
-          ? sourceAnchor.ms
-          : item.kind === "message" && isUnrecoveredFilesNotice(item)
-          ? toMs(comment.createdAt)
-          : !isInput && replyPlacementByCommentId.has(comment.id)
-          ? replyPlacementByCommentId.get(comment.id)!.atMs
-          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
-            ? toMs(comment.conversationAnchorAt)
-            : toMs(comment.createdAt),
-        // A standalone opening reply can share its request's exact send time.
-        // Input wins that tie even when the saved reply has no sequence yet.
-        order: sourceAnchor
-          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
-          : 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
-            replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+        ms: sourceAnchor ? sourceAnchor.ms : anchor.ms,
+        order: sourceAnchor ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET : anchor.order,
         id: comment.clientId ?? item.id,
         item,
       });
@@ -2870,6 +3037,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     steeringAnchorByCommentId,
     replyPlacementByCommentId,
     returnedCommentIds,
+    heldPaperclipRunnerRunId,
+    heldPaperclipRunnerFinalText,
+    tailOwnerStartedAtMs,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
@@ -3010,6 +3180,32 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const emptyStoppedRunIds = new Set<string>();
     const sourceRunByItemId = new Map<string, string>();
     const commentsById = new Map(projectedComments.map(comment => [comment.id, comment]));
+    // A run's saved reply never sorts after the person message that opened the next run. Without a
+    // transcript (a compact read after a reload) the reply's only time is its save, which can come
+    // after that message even though the reply was written, and drawn live, before it.
+    const nextRunInputMsByRun = new Map<string, number>();
+    {
+      const ordered = [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      const savedMsByRun = new Map<string, number[]>();
+      for (const comment of projectedComments) {
+        const runId = comment.authorType === "agent" && !comment.deletedAt ? replyRunId(comment) : null;
+        if (runId) savedMsByRun.set(runId, [...(savedMsByRun.get(runId) ?? []), toMs(comment.createdAt)]);
+      }
+      for (const [index, run] of ordered.entries()) {
+        const next = ordered[index + 1];
+        // Where that message is drawn: a queued follow-up sits at its consuming run's start, like its own entry.
+        const sent = [...(next ? openingInputsByRun.get(next.id)?.questionIds ?? [] : [])]
+          .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user")
+          .map(comment => toMs(conversationMode && comment!.followUpRequested && comment!.consumedByRunId &&
+            !comment!.steeredIntoRunId && comment!.conversationAnchorAt ? comment!.conversationAnchorAt : comment!.createdAt))
+          .filter(Number.isFinite);
+        const cap = Math.min(...sent) - 1;
+        // A note this run saved after that message (any save but its last) means its final came later too.
+        const noteSavedAfter = [...savedMsByRun.get(run.id) ?? []].sort((a, b) => a - b).slice(0, -1).some(at => at >= cap);
+        if (sent.length && !noteSavedAfter) nextRunInputMsByRun.set(run.id, cap);
+      }
+    }
+    const beforeNextRunInput = (runId: string, ms: number) => Math.min(ms, nextRunInputMsByRun.get(runId) ?? Infinity);
     for (const { item } of orderedEntries) {
       if (item.kind !== "message" || item.author !== "agent") continue;
       const comment = commentsById.get(item.id);
@@ -3053,9 +3249,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
     for (const source of runs) {
+      // Recovery (or the retry that followed) owns a covered attempt's status. If the attempt did work
+      // that the compact read left out, its work stays openable on its own, without an ending.
+      const coveredWork = coveredAttemptIds.has(source.id) && isNativePaperclipRunnerRun(source) &&
+        compactNativeRunIds.has(source.id) && (linkedRunMetaById.get(source.id)?.workPreview?.length ?? 0) > 0;
       if (coveredAttemptIds.has(source.id)) {
         settledRunIds.add(source.id);
-        continue;
+        if (!coveredWork) continue;
       }
       // Keep the same segment owner while activeRun disappears ahead of the
       // terminal summary; otherwise a second settling tail bypasses dedupe.
@@ -3107,7 +3307,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           !paperclipRunnerFinalResponse(parsedSource, { runId: source.id, fallbackSummary: acceptedSummary })) {
         settledRunIds.add(source.id);
         emptyStoppedRunIds.add(source.id);
-        // The empty answer still owns a terminal footer. Keep assembling it.
+        const openingIds = openingInputsByRun.get(source.id)?.questionIds;
+        const returned = (meta?.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
+        if (source.status === "cancelled" && meta?.startedAt && openingIds?.size && Array.isArray(returned) &&
+            !meta.firstTurnCommentIds?.length && !meta.workPreview?.length &&
+            entries.every(entry => !entry.steeringEvent && (entry.kind === "system" || entry.kind === "stderr"))) {
+          const returnedIds = new Set(returned);
+          if ([...openingIds].every(id => returnedIds.has(id))) continue;
+        }
       }
       // A workspace admission attempt never started provider work. Its live
       // successor owns the waiting indicator; retain this attempt in the run log.
@@ -3250,7 +3457,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           source.status === "interrupted");
       if (sourceHasNativeStop && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
         const hasRetrySuccessor = [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id));
-        const keepFailure = parsedSource.length > 0 && (!historical || hasRetrySuccessor);
+        // Whether the run did work comes from the run (its work preview), not from which of its rows are
+        // loaded: a compact read after a reload leaves its tool rows out, and must draw the same ending.
+        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0) && (!historical || hasRetrySuccessor);
         settledRunIds.add(source.id);
         const code =
           meta?.errorCode ??
@@ -3293,7 +3502,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : code === "native_provider_model_rejected"
                 ? `${props.interruption?.observedRunId === source.id && props.interruption.rejectedModel
                     ? `The provider rejected the model "${props.interruption.rejectedModel}".`
-                    : meta?.error || "The provider rejected the selected model."} Choose a supported model or clear the task's model override, then retry.`
+                    : meta?.error || "The provider rejected the selected model."} ${props.modelRetryControl?.runId === source.id
+                  ? "Choose a different model below, then press Retry to send the original message again."
+                  : "Choose a supported model or clear the task's model override, then retry."}`
                 : code === "antigravity_swarm_unavailable" && source.status === "failed"
                   // The swarm route's own plain sentence; never the code.
                   ? meta?.error?.trim() || "Swarm did not start, and nothing was changed. Send /swarm again to try once more."
@@ -3316,7 +3527,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
         const duplicateHistoricalRefusal = historical && source.status === "failed" && !credentialAccess && !failure &&
           (code === "native_run_failed" || !meta?.errorCode) && providerRefusalByRun.has(source.id);
-        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        // An attempt whose ending the recovery or the retry that followed owns draws no generated ending of its own.
+        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && !endingOwnedElsewhereIds.has(source.id) &&
+          (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -3421,8 +3634,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A compact open can show the saved answer before it reads this run's activity.
       const hasFinalTranscript = entries.some(entry => entry.kind === "assistant" &&
         entry.channel === "final" && !entry.delta && Boolean(entry.text.trim()));
-      const inspectableHistory = sourceIsPaperclipRunner && !sourceYielded &&
-        (source.status === "succeeded" || hasFinalTranscript) &&
+      // A finished run that did work keeps that work openable after a reload, even when it failed
+      // or has no answer: the compact read leaves its tool activity out.
+      const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
+      // A run that yielded to a card (it asked the person) without writing to the person still did its
+      // work; that work stays openable. A yielded run that wrote anything (an answer, or a sentence
+      // between its steps) keeps its own drawing: its words are never folded away.
+      const answerlessYield = sourceYielded && source.status === "succeeded" &&
+        !sourceYieldedResponse && !sourceHasPresentationComment &&
+        !entries.some(entry => entry.kind === "assistant" && entry.text.trim().length > 0);
+      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || answerlessYield && finishedWithWork) &&
+        (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
         (logErrorsByRun?.has(source.id) || hydratedLogRunIds?.has(source.id));
@@ -3441,13 +3663,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A cold Stop can retain setup logs until reload without ever producing a display item.
       const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
         emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
-      if ((entries.length === 0 || stoppedBeforeOutput) && !deferredAnswer &&
+      if ((entries.length === 0 || stoppedBeforeOutput || coveredWork) && !deferredAnswer &&
         !(sourceIsPaperclipRunner && (openSegments || steeringAnchorsByRun.has(source.id) || handoffs.length))) {
         if (sourceIsPaperclipRunner && sourceYielded) {
           settledRunIds.add(source.id);
           continue;
         }
         if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker) continue;
+        // A message stopped before its run started leaves no trace once its text went back to a composer.
+        // Input still shown (another person's message on a shared task) keeps one "Stopped · not sent" row.
+        const stoppedBeforeStart = source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment;
+        // The whole wake batch counts: one person's Stop returns only that person's messages.
+        const stoppedInputIds = stoppedBeforeStart ? [...(openingInputsByRun.get(source.id)?.questionIds ?? []),
+          ...(meta?.wakeCommentIds ?? []), meta?.wakeCommentId, meta?.contextCommentId] : [];
+        const notSent = stoppedInputIds.some((id) => {
+          const input = id ? commentsById.get(id) : undefined;
+          return input != null && input.authorType === "user" && !input.deletedAt && !returnedCommentIds.has(input.id);
+        });
+        if (stoppedBeforeStart && !notSent) {
+          settledRunIds.add(source.id);
+          continue;
+        }
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
         if (
           (sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) &&
@@ -3462,14 +3698,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const startedAtMs = toMs(sourceIsPaperclipRunner ? meta?.startedAt : meta?.startedAt ?? meta?.createdAt);
           const finishedAtMs = toMs(!sourcePresentationIsStopMarker && source.status === "succeeded" && sourcePresentationItem?.createdAtIso
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
-          const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment ? savedSealMs : finishedAtMs;
+          // The saved reply's native completion once the run has recorded it; no number before then.
+          const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment
+            ? sourcePresentationCommentId ? nativeAnswerEnds.byComment.get(sourcePresentationCommentId) : undefined : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
           const cancelled = failed && source.status === "cancelled";
-          const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
+          // A saved reply seals its turn at once: the run's later finish
+          // (post-answer saving) neither delays nor changes its "Worked for".
+          const sealedByReply = useFinalRunClock && savedSealMs !== undefined;
+          const runStartMs = finalRunClock?.startedAtMs ?? startedAtMs;
           const durationMs = replyEndMs !== undefined && replyEndMs > 0
-            ? finalRunClock?.finishedAtMs != null
-              ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
-              : !awaitingRunFinish && startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
+            ? sealedByReply
+              ? runStartMs > 0 ? Math.max(0, replyEndMs - runStartMs) : undefined
+              : finalRunClock?.finishedAtMs != null
+                ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
+                : startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
             : undefined;
           const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, 0) : `${source.id}:turn`;
           // Keep the response shell and its MCP views even when activity is
@@ -3503,16 +3746,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : undefined,
               standaloneHeader: true,
               finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
-              awaitingRunFinish,
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
-              finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
+              // A failed run has no answer to carry its work: the turn offers it on its own.
+              workOnly: coveredWork || endingOwnedElsewhereIds.has(source.id) || undefined,
+              workHistory: (failed || coveredWork) && workHistory ? {
+                ...workHistory,
+                label: compactWorkLabel(meta?.workPreview, -Infinity, Infinity),
+                compact: compactReasoningByRun.get(source.id) &&
+                  { ...compactReasoningByRun.get(source.id)!, startMs: -Infinity, endMs: Infinity },
+              } : undefined,
+              // A saved native reply without a proven end keeps its time and Copy, without "Worked for".
+              finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment
+                ? sourcePresentationItem && savedReplyCanSeal && replyEndMs === undefined
+                  ? { ...sourcePresentationItem, nativeEndPending: true } : sourcePresentationItem
+                : paperclipRunnerFinalResponse([], {
                 runId: source.id,
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
               }),
-              summary: buildTurnSummary(entries, { durationMs, failed, cancelled, personStopped }),
+              summary: buildTurnSummary(entries, { durationMs, failed, cancelled, personStopped, notSent }),
             },
             anchorCommentId: null,
             startMs: Math.max(
@@ -3521,7 +3775,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // Ordinary saved comments retain send order; only native reply
               // receipts can assign a different opening/question slot.
               sourceIsPaperclipRunner && sourcePresentationItem && !replyPlacementByCommentId.has(sourcePresentationItem.id)
-                ? toMs(sourcePresentationItem.createdAtIso) : 0,
+                ? beforeNextRunInput(source.id, toMs(sourcePresentationItem.createdAtIso)) : 0,
             ),
           });
           settledRunIds.add(source.id);
@@ -3584,14 +3838,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const timelineAnchors = sourceIsPaperclipRunner
         ? (steeringAnchorsByRun.get(source.id) ?? [])
         : (legacyTimelineAnchorsByRun.get(source.id) ?? []);
-      const segments = splitTranscriptAtAnchors(
+      const slotSegments = splitTranscriptAtAnchors(
         entries,
         startSlotMs,
         timelineAnchors,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       );
+      const { segments, slotOf, idSuffix } = sourceIsPaperclipRunner
+        ? splitRunnerAtOwnNotes(slotSegments, ownNoteMs(source.id, entries))
+        : { segments: slotSegments, slotOf: slotSegments.map((_, index) => index), idSuffix: slotSegments.map(() => "") };
+      const firstOfSlot = (index: number) => index === 0 || slotOf[index - 1] !== slotOf[index];
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
-        segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
+        segment.entries.some(entry => entry.kind !== "run_terminal") ||
+        (index === segments.length - 1 || slotOf[index + 1] !== slotOf[index]) &&
+          continuousReplyPlacements.get(source.id)?.bySegment.has(slotOf[index]!)));
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
       });
@@ -3664,6 +3924,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         paperclipRunnerFinalResponse(parsed, { ...yieldedOptions, yielded: sourceYielded }));
       const authoredFinalEntries = authoredFinals.map((final, index) =>
         final?.transcriptIndex == null ? undefined : segments[index]!.entries[final.transcriptIndex]);
+      // A slot's last part holds its final and owns its saved replies.
+      const ownsSlotReplies = (index: number) => idSuffix[index] === "";
+      const slotReplies = (index: number) => ownsSlotReplies(index)
+        ? continuousReplyPlacements.get(source.id)?.bySegment.get(slotOf[index]!) : undefined;
       const nativeStopMarkers = sourceIsPaperclipRunner ? authoredFinalEntries.map(entry => nativeStopMarker(entry, entries)) : [];
       // The compact run receipt needs the selected native completion. It is
       // not interchangeable with a layout match or a native reply key.
@@ -3714,12 +3978,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       let combinedBoardFinalId: string | undefined;
       let combinedBoardCommentAnchor: string | undefined;
+      const keepsCommentAnchor = (id: string) => {
+        const comment = commentsById.get(id);
+        return Boolean(comment && messageItemsById.has(id) && (comment.clientId ?? comment.id) === comment.id);
+      };
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
       ): TaskChatMessageItem | undefined => {
         if (!sourceIsPaperclipRunner) return undefined;
-        const mappedReplyId = continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.at(-1);
+        const mappedReplyId = slotReplies(segmentIndex)?.at(-1);
         const mappedReply = mappedReplyId ? messageItemsById.get(mappedReplyId) : undefined;
         const final = authoredFinals[segmentIndex];
         const finalEntry = authoredFinalEntries[segmentIndex];
@@ -3727,13 +3995,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const ownedItem = finalItemId ? savedReplyForNativeItem(finalItemId) : undefined;
         // Placement uses the question slot; the response clock still ends at
         // completion, never at that slot's opening timestamp.
-        if (ownedItem) return { ...ownedItem, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
+        // A saved answer ends at its saved time in every view: a compact or cold read has no
+        // transcript, so the native completion would give the same answer a second clock.
+        if (ownedItem) return { ...ownedItem, nativeItemId: finalItemId,
+          ...savedAnswerEnd(sourceIsPaperclipRunner, ownedItem.id),
+          atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
         // The server's reply map owns the saved answer even with empty/partial
         // history. A recovered transcript item uses that same question slot.
         if (mappedReply) {
-          return { ...mappedReply, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
+          const nativeItemId = nativeReplyKeysByCommentId.get(mappedReply.id)?.itemId ?? finalItemId;
+          return { ...mappedReply, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, mappedReply.id),
+            atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
         }
-        if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem;
+        if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem &&
+          { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.id) };
         if (openSegments && !final) return undefined;
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
         // A Board response-wake can save the completed final and accepted summary
@@ -3762,7 +4037,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               combinedBoardFinalId = final.id;
               // A standalone row retained under a different client key keeps its anchor.
               if ((comment.clientId ?? saved.id) === saved.id) combinedBoardCommentAnchor = saved.id;
-              return { ...saved, completedAtMs: final.completedAtMs, atMs: final.atMs ?? toMs(saved.createdAtIso) };
+              return { ...saved, nativeItemId: final.nativeItemId,
+                ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
+                atMs: final.atMs ?? toMs(saved.createdAtIso) };
             }
           }
         }
@@ -3774,13 +4051,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const reply = (final ? repliesByText.get(normalizedMessageText(final.text)) ?? [] : sourceReplies).filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
             comment.presentation?.kind !== "system_notice" && replyRunId(comment) === source.id &&
             !progressCommentIds.has(comment.id) &&
-            (!replyPlacementByCommentId.has(comment.id) || replyPlacementByCommentId.get(comment.id)!.segmentIndex === segmentIndex) &&
+            (!replyPlacementByCommentId.has(comment.id) || ownsSlotReplies(segmentIndex) &&
+              replyPlacementByCommentId.get(comment.id)!.segmentIndex === slotOf[segmentIndex]) &&
             (final ? sameText(comment.body) : !authoredFinalTexts.has(normalizedMessageText(comment.body)) &&
               (replyPlacementByCommentId.has(comment.id) ||
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
-          return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          // A steering anchor puts an accepted response wake here too. With no saved reply and no
+          // authored final, its whole-run answer below must still render (#26319).
+          if (saved || final || !sourceAcceptedResponseWake) {
+            const nativeItemId = final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved?.id ?? "")?.itemId;
+            return saved ? { ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
+              atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          }
         }
         if (sourceYielded) {
           if (!sourceYieldedResponse) return undefined;
@@ -3789,7 +4073,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? paperclipRunnerFinalResponse(parsed, yieldedOptions)
             : undefined;
         }
-        if (sourceHasPresentationComment) return lastSegment ? sourcePresentationItem : undefined;
+        if (sourceHasPresentationComment) return lastSegment && sourcePresentationItem
+          ? { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.id) } : undefined;
         // A steering anchor may split acceptance from its terminal. Keep the
         // whole-run proof and render its answer exactly once.
         if (sourceAcceptedResponseWake) {
@@ -3811,7 +4096,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
-        const questionSlot = steeringSlotsByRun.get(source.id)?.[segmentIndex - 1];
+        const questionSlot = firstOfSlot(segmentIndex) ? steeringSlotsByRun.get(source.id)?.[slotOf[segmentIndex]! - 1] : undefined;
         const finalResponse = segmentFinalResponses[segmentIndex];
         const savedFinalIsStopMarker = Boolean(finalResponse && stopMarkerCommentIds.has(finalResponse.id));
         const personStopped = (isUserStop(source.id) || savedFinalIsStopMarker) && segmentIndex === activeSegmentIndex;
@@ -3821,6 +4106,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // catches up. This is display-only and needs that run's terminal entry.
         const markerEnd = personStopped && (nativeStopMarkerId || savedFinalIsStopMarker)
           ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
+        // "Stopped after N" is fixed at the press, not at the run's later end.
+        const stoppedAtMs = personStopped ? personStopPressedAtMs(meta) : NaN;
         const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const cancelled = failed && source.status === "cancelled";
         const stableRunnerSegment = sourceIsPaperclipRunner;
@@ -3853,12 +4140,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         settledRunIds.add(source.id);
         if (finalResponse) settledReplyRunIds.add(source.id);
         const segmented = sourceIsPaperclipRunner || timelineAnchors.length > 0;
-        const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, segmentIndex)
+        // The part that owns the slot's replies keeps the slot's id; a part before one of the run's notes is its own.
+        const turnId = sourceIsPaperclipRunner ? `${runnerSegmentId(source.id, slotOf[segmentIndex]!)}${idSuffix[segmentIndex]}`
           : segmented ? `${source.id}:turn:${segmentIndex}` : `${source.id}:turn`;
         const answerComplete = finalResponse && !finalStreaming;
         // A successful answer owns its end. A failed/stopped run ends only
         // after its remaining items, not at an earlier saved answer's clock.
-        const segmentFinishedMs = sourceIsPaperclipRunner && !failed
+        const segmentFinishedMs = Number.isFinite(stoppedAtMs) ? stoppedAtMs : sourceIsPaperclipRunner && !failed
           // Prefer the completed authored item. Only an ended run's own saved
           // reply can stand in when that receipt is unavailable.
           ? !answerComplete
@@ -3872,7 +4160,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               ?? finalResponse.atMs
             : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : Number.isFinite(finished) ? finished :
               markerEnd ? toMs(markerEnd.ts) : NaN);
-        const answerStartMs = answerClocksByRun.get(source.id)?.[segmentIndex]?.startedAtMs ?? NaN;
+        const answerStartMs = ownsSlotReplies(segmentIndex) ? answerClocksByRun.get(source.id)?.[slotOf[segmentIndex]!]?.startedAtMs ?? NaN : NaN;
         const segmentDurationMs =
           Number.isFinite(answerStartMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - answerStartMs)
@@ -3881,12 +4169,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const preview = compactReasoningByRun.get(source.id);
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
-        const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
+        // The run's compactions in this segment split its folded work, so a compact read draws each
+        // divider where it happened, as the full read does.
+        const segmentCompactions = (meta?.workPreview ?? []).flatMap(mark => mark.kind === "compaction" &&
+          Date.parse(mark.at) >= startMs && Date.parse(mark.at) < endMs ? [mark] : []);
+        const spanBounds = [startMs, ...segmentCompactions.map(mark => Date.parse(mark.at)), endMs];
+        // A failed run, or one that yielded to a card without an answer, has no answer to carry its
+        // work: its last segment offers the work on its own.
+        const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
+        const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
+        const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+          workHistory ? {
           ...workHistory,
+          ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
+          ...(segmentCompactions.length ? {
+            spans: spanBounds.slice(0, -1).map((start, index) => ({
+              label: compactWorkLabel(meta?.workPreview, start, spanBounds[index + 1]),
+              divider: segmentCompactions[index] && compactionMarkerFromWorkMark(segmentCompactions[index]!,
+                `${source.id}:compaction:preview:${segmentCompactions[index]!.eventSeq ?? index}`),
+            })),
+          } : {}),
         } : undefined;
-        const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 &&
+        const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 && firstOfSlot(segmentIndex) &&
           !completedSegmentFinals[segmentIndex - 1] &&
           Boolean(questionSlot);
         if (stableRunnerSegment) runnerSegmentsById.set(turnId, {
@@ -3896,16 +4203,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           finalResponse: finalResponse ?? null,
           savedFinalIsStopMarker,
           nativeStopMarkerId,
-          savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
-          finalCommentAnchorId: combinedBoardCommentAnchor,
-          savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
+          savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
+          // A saved reply drawn here leaves the standalone thread (responseIds
+          // below), and with it its comment permalink; the turn keeps the
+          // anchor unless a row under a different client key still has it.
+          finalCommentAnchorId: combinedBoardCommentAnchor ??
+            (savedFinal && keepsCommentAnchor(finalResponse.id) ? finalResponse.id : undefined),
+          savedResponseAnchorIds: (slotReplies(segmentIndex) ?? [])
+            .filter(keepsCommentAnchor),
+          savedResponses: (slotReplies(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
-            const itemId = nativeReplyKeysByCommentId.get(id)?.itemId;
-            const sealed = itemId ? entries.findLast(entry => entry.kind === "assistant" &&
-              entry.itemId === itemId && !entry.delta) : undefined;
-            const completedAtMs = sealed?.kind === "assistant" ? toMs(sealed.completedAt ?? sealed.ts) : undefined;
-            return saved ? [{ ...saved, completedAtMs, authoredAtMs: atMs }] : [];
+            const nativeItemId = nativeReplyKeysByCommentId.get(id)?.itemId;
+            return saved ? [{ ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, id),
+              authoredAtMs: atMs }] : [];
           }),
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
@@ -3916,10 +4227,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           pendingWaitLabel: sourcePendingWait,
           startedAtMs: Number.isFinite(answerStartMs) ? answerStartMs : null,
           finishedAtMs: Number.isFinite(segmentFinishedMs) ? segmentFinishedMs : null,
-          // Earlier answers keep their own clocks, even after the run ends.
-          finalRunClock: segmentIndex === activeSegmentIndex && !failed && !personStopped && !sourceWaitLabel
+          // Every answer of the run counts from the run's start: an answer must not change its
+          // number when a later steer makes it an earlier answer.
+          finalRunClock: !failed && !personStopped && !sourceWaitLabel
             ? runClocksById.get(source.id) : undefined,
           continuedAfterSteering,
+          endingOwnedElsewhere: endingOwnedElsewhereIds.has(source.id) || undefined,
           allowSummaryFallback: sourceAllowSummaryFallback,
           awaitingContinuation: sourceYielded,
           continuationLabel: sourceWaitLabel,
@@ -3974,7 +4287,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // Provider startup must not move an admitted slot past newer input.
           // Later slots follow the question's send, independently of late ACKs.
           startMs: sourceIsPaperclipRunner
-            ? Math.max(openingMs, segmentIndex === 0 ? openingMs : questionSlot?.atMs ??
+            ? Math.max(openingMs, segmentIndex === 0 ? openingMs : !firstOfSlot(segmentIndex) ? segment.startMs : questionSlot?.atMs ??
               (finalResponse ? replyPlacementByCommentId.get(finalResponse.id)?.atMs : undefined) ?? openingMs,
               // A tool-authored saved comment has its own send position. It is
               // not a native-final receipt and must not inherit the run's
@@ -3982,9 +4295,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A completion reply is saved after its run ends, seconds after
               // its final was drawn: keep it where the final was authored, not
               // below a question sent in that gap.
-              savedFinal && !replyPlacementByCommentId.has(finalResponse.id)
-                ? Math.min(toMs(finalResponse.createdAtIso), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
-                  ? toMs(finalEntry.firstSeenAt ?? finalEntry.ts) || Infinity : Infinity) : 0)
+              // A Stop ends the turn where it already stands: its reply never moves the turn below later items.
+              // A loaded transcript's authored time is the truth; only without it is the save capped.
+              savedFinal && !personStopped && !replyPlacementByCommentId.has(finalResponse.id)
+                ? finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown && toMs(finalEntry.firstSeenAt ?? finalEntry.ts)
+                  ? Math.min(toMs(finalResponse.createdAtIso), toMs(finalEntry.firstSeenAt ?? finalEntry.ts))
+                  : beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)) : 0)
             : segment.startMs,
         });
       }
@@ -4027,6 +4343,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
+    // A compaction divider is drawn once, in the turn where it happened: a run's turn that already
+    // draws it as one of its rows owns it, and the thread does not draw it a second time.
+    const turnDrawnCompactionIds = new Set([...runnerSegmentsById.values()].flatMap(segment =>
+      segment.items.flatMap(item => item.kind === "marker" && item.variant === "context_compacted" ? [item.id] : [])));
     // Dedupe by the rendered reply, not by a live/settling run's comment
     // ownership: that run may also have authored earlier replies and progress.
     // A segment owns every saved native answer it still draws, not just its
@@ -4042,7 +4362,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     const out = assembleThreadItems(
-      entriesWithFailures.filter((entry) => !responseIds.has(entry.id)),
+      entriesWithFailures.filter((entry) => !responseIds.has(entry.id) && !turnDrawnCompactionIds.has(entry.id)),
       turnsByAnchor,
       unanchored,
     );
@@ -4138,6 +4458,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     taskHandoffItems,
     nativeTaskCardsByRun,
     coveredAttemptIds,
+    endingOwnedElsewhereIds,
     failureNoticeIds,
     isUserStop,
     compactNativeRunIds,
@@ -4160,6 +4481,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     taskHandoffs.handoffs,
     liveHandoffIds,
     props.interruption,
+    props.modelRetryControl?.runId,
     statusRelevance,
     canRetryFailedRun,
     retryRefusedRunIds,
@@ -4187,6 +4509,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     runClocksById,
     openingInputsByRun,
     runnerSegmentId,
+    ownNoteMs,
     continuousReplyPlacements,
     replyPlacementByCommentId,
     nativeReplyKeysByCommentId,
@@ -4201,6 +4524,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agentMap,
     currentUserId,
     userLabelMap,
+    returnedCommentIds,
   ]);
 
   // Hand off once the settled turn or its reply comment is in the thread; a
@@ -4328,21 +4652,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? (steeringAnchorsByRun.get(tailRunId) ?? [])
       : (legacyTimelineAnchorsByRun.get(tailRunId) ?? [])
     : [];
-  const tailSegments = splitTranscriptAtAnchors(tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : [],
+  const tailSlotSegments = splitTranscriptAtAnchors(tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : [],
     (paperclipRunnerTail ? openingInputsByRun.get(tailRunId ?? "")?.atMs : undefined) ??
       toMs(linkedRunMetaById.get(tailRunId ?? "")?.startedAt ?? tailRunSource?.createdAt), tailTimelineAnchors,
     steeringSlotsByRun.get(tailRunId ?? "")?.map(slot => slot.afterEventSeq));
+  // The same parts as the settled turn: split at the run's own notes too (#26942).
+  const { segments: tailSegments, slotOf: tailSlotOf, idSuffix: tailIdSuffix } = paperclipRunnerTail
+    ? splitRunnerAtOwnNotes(tailSlotSegments, ownNoteMs(tailRunId ?? "", transcriptByRun.get(tailRunId ?? "") ?? []))
+    : { segments: tailSlotSegments, slotOf: tailSlotSegments.map((_, index) => index), idSuffix: tailSlotSegments.map(() => "") };
+  const tailPartId = (index: number) => `${runnerSegmentId(tailRunId ?? "", tailSlotOf[index] ?? index)}${tailIdSuffix[index] ?? ""}`;
   const tailSegmentIndex = Math.max(0, tailSegments.findLastIndex((segment, index) =>
-    segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(tailRunId ?? "")?.bySegment.has(index)));
+    segment.entries.some(entry => entry.kind !== "run_terminal") ||
+    tailIdSuffix[index] === "" && continuousReplyPlacements.get(tailRunId ?? "")?.bySegment.has(tailSlotOf[index]!)));
   const tailSegment = tailSegments[tailSegmentIndex]!;
   const tailSegmentSettled = (paperclipRunnerTail && threadItems.some(item =>
-    item.kind === "turn" && item.id === runnerSegmentId(tailRunId ?? "", tailSegmentIndex))) ||
+    item.kind === "turn" && item.id === tailPartId(tailSegmentIndex))) ||
     emptyStoppedRunIds.has(tailRunId ?? "");
   const tailEntries = paperclipRunnerTail ? tailSegment.entries : (tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : []);
   const tailContinued = paperclipRunnerTail && tailSegmentIndex > 0 &&
-    !messageItemsById.has(runnerSegmentsById.get(runnerSegmentId(tailRunId ?? "", tailSegmentIndex - 1))?.finalResponse?.id ?? "") &&
+    tailIdSuffix[tailSegmentIndex - 1] === "" &&
+    !messageItemsById.has(runnerSegmentsById.get(tailPartId(tailSegmentIndex - 1))?.finalResponse?.id ?? "") &&
     !tailSegments[tailSegmentIndex - 1]?.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
-  const tailSegmentKey = paperclipRunnerTail ? runnerSegmentId(tailRunId ?? "", tailSegmentIndex) : tailRunId;
+  const tailSegmentKey = paperclipRunnerTail ? tailPartId(tailSegmentIndex) : tailRunId;
   // A reply that has ended (its terminal event is in) is finishing, not stoppable.
   // The interruption projection can still say "working" for a run whose end the page
   // already has (its status event or its terminal entry); that run is not starting again.
@@ -4503,7 +4834,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           .map((item) => item.kind === "message" ? { ...item, channel: "progress" as const, interstitial: true } : item),
       ));
       const tailCardSource = runnerSegmentsById.has(tailSegmentKey ?? "") ? tailSegments.flatMap((_, index) =>
-        runnerSegmentsById.get(runnerSegmentId(tailRunId, index))?.items ?? []) : threadItems;
+        runnerSegmentsById.get(tailPartId(index))?.items ?? []) : threadItems;
       const cardSegments = embedTaskHandoffsAtCreateBoundaries(
         tailSegments.map((segment, index) => index === tailSegmentIndex || !paperclipRunnerTail
           ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, running: false })),
@@ -4580,7 +4911,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     tailTerminal?.runState ?? (tailHasFinalResponse ? "succeeded" : tailRunStatus);
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailCompletedAnswer = tailEntries.findLast(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
-  const tailFinishedAtMs = tailStatus === "succeeded"
+  // A stopped reply's clock ends at the press: the run's own end comes seconds later.
+  const tailStoppedAtMs = isUserStop(tailRunId ?? "") ? personStopPressedAtMs(linkedRunMetaById.get(tailRunId ?? "")) : NaN;
+  const tailFinishedAtMs = Number.isFinite(tailStoppedAtMs) && isTerminalRunStatus(tailStatus) ? tailStoppedAtMs : tailStatus === "succeeded"
     ? !tailHasFinalResponse
       ? !tailFinalResponse && !tailFinalRef.current.item && isTerminalRunStatus(tailRunStatus) ? tailRunFinishedAtMs : null
       : tailCompletedAnswer ? toMs(tailCompletedAnswer.completedAt ?? tailCompletedAnswer.ts)
@@ -4603,7 +4936,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // an answered turn must never light the working line.
   // The session dock owns live feedback. An exact saved Stop marker retires
   // only its own run's stale line, without changing execution or tail routing.
-  const statusLineRun = liveRun && !stopMarkerRunIds.has(liveRun.id) && !tailEnded &&
+  const waitingAfterStop = latestUserComment && latestUserComment.authorUserId === currentUserId &&
+    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
+    queuedMessageQueue?.afterStopCommentIds?.has(latestUserComment.id) &&
+    (!liveRun || queuedMessageQueue.targetRunId === liveRun.id);
+  const statusLineRun = liveRun && !waitingAfterStop && !stopMarkerRunIds.has(liveRun.id) && !tailEnded &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
@@ -4689,13 +5026,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
     clockScope={stoppingTurnClock ? "turn" : "run"}
-    startedAtMs={statusLineClock?.startedAtMs ?? null}
+    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply
+      ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
+      // A steered message is already in this reply; the agent reads it after its current step.
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
-        statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
+        statusLineInputAt > toMs(statusLineRun.createdAt)
+        ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
+          : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
+        : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
@@ -4790,7 +5132,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const renderRunnerSegment = (item: TaskChatTurnItem) => {
     const segment = runnerSegmentsById.get(item.id);
     if (!segment) return undefined;
-    const current = segment.runId === tailRunId && item.id === runnerSegmentId(tailRunId ?? "", tailSegmentIndex);
+    const current = segment.runId === tailRunId && item.id === tailPartId(tailSegmentIndex);
     const presentation = current ? {
       ...segment,
       items: item.finalResponse && !tailFinalResponse ? segment.items : tailItems,
@@ -4817,6 +5159,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
       <TaskChatRunnerSegment presentation={presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
         personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry ?? renderStoppedRunPause(item)}
+        stopReturnNotice={item.summary.personStopped === true ? stopReturnNoticeByRun.get(segment.runId ?? "") : undefined}
         onRuntimeRequestDecision={handleRuntimeRequestDecision} />
     </div>;
   };
@@ -5115,9 +5458,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Another device has no local submission. Only the server's admission for
   // this person's exact saved message can own the runless line. A comment by
   // itself is not a promise to start, and a named hold owns its notice instead.
-  const admittedStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
+  const admittedStatusPending = !statusLineRun && (!liveRun || waitingAfterStop) && latestUserComment != null &&
     currentUserId != null && latestUserComment.authorUserId === currentUserId &&
-    hasAgentAssignee && !startupBlocked && !requestAnswered &&
+    hasAgentAssignee && !startupBlocked && (!requestAnswered || waitingAfterStop) &&
     !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
     queuedMessageQueue != null && ["queued", "deferred", "first_turn_pending"].includes(queuedMessageQueue.state ?? "") &&
     !queuedMessageQueue.executionWait &&
@@ -5141,8 +5484,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       atMs: toMs(statusComment.serverCreatedAt ?? statusComment.createdAt), agentId: issueAssigneeAgentId } : null;
   const statusInputRunId = (statusComment ? requestRun?.id ?? statusComment.consumedByRunId ??
     statusComment.steeredIntoRunId ?? inputRunIds.get(statusComment.id) : undefined) ??
+    // A run that is newer than this send is still not its run when another message started it (for
+    // example the earlier message's run that a Resume created after this send).
     (localStatusSend && statusInput?.key === localStatusSend.clientRequestId ? runs.findLast(run =>
-      !localStatusSend.runIds.has(run.id) && linkedRunMetaById.get(run.id)?.agentId === localStatusSend.agentId)?.id : undefined);
+      !localStatusSend.runIds.has(run.id) && linkedRunMetaById.get(run.id)?.agentId === localStatusSend.agentId &&
+      (!requestCommentByRun.get(run.id) || requestCommentByRun.get(run.id) === statusComment?.id))?.id : undefined);
   const statusInputHeard = statusComment ? inputHeardPoints.get(statusComment.id) : undefined;
   const statusInputOpening = statusComment && statusInputRunId && openingInputsByRun.get(statusInputRunId)?.questionIds.has(statusComment.id);
   const statusInputAnswered = (statusLineRun && statusLineRun.id === statusInputRunId && statusLineFinished) ||
@@ -5153,9 +5499,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
       (statusInputOpening ? toMs(entry.firstSeenAt ?? entry.ts) >= toMs(statusComment.createdAt)
         : statusInputHeard && !authoredBeforeHeard(toMs(entry.firstSeenAt ?? entry.ts), transcriptAuthoredCursor(entry), statusInputHeard))))));
-  const sealedStatusInput = useRef<{ scope: typeof historyKey; key: string } | null>(null);
-  if (statusInput && statusInputAnswered) sealedStatusInput.current = { scope: historyKey, key: statusInput.key };
-  const statusInputSealed = statusInput && sealedStatusInput.current?.scope === historyKey && sealedStatusInput.current.key === statusInput.key;
+  // The seal names the run that answered, so an answer bound to one run never hides another run's status.
+  const sealedStatusInput = useRef<{ scope: typeof historyKey; key: string; runId: string | undefined } | null>(null);
+  if (statusInput && statusInputAnswered) sealedStatusInput.current = { scope: historyKey, key: statusInput.key, runId: statusInputRunId };
+  const statusInputSealed = statusInput && sealedStatusInput.current?.scope === historyKey && sealedStatusInput.current.key === statusInput.key &&
+    (!sealedStatusInput.current.runId || sealedStatusInput.current.runId === statusInputRunId);
   // An answered input can close its own run's strip, or a successor already
   // present at its answer while the next input catches up. A later automatic
   // run has no new person input, but must still show its working status.
@@ -5166,11 +5514,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const answeredInputOwnsStatus = statusInputSealed && !runnerSubmissionPending && statusLineRun &&
     (statusLineRun.id === statusInputRunId ||
       (statusInputAnswerAt != null && toMs(statusLineRun.createdAt) <= statusInputAnswerAt));
-  const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending ? <TaskChatStatusLine
+  const queuedBehindFinish = conversationMode && tailEnded && liveRun && !isUserStop(liveRun.id) &&
+    queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId && queuedMessageQueue.targetRunId === liveRun.id &&
+    !queuedMessageQueue.executionWait && !composerPause && issueStatus !== "blocked" && hasAgentAssignee && !startupBlocked &&
+    latestUserComment && currentUserId && latestUserComment.authorUserId === currentUserId &&
+    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId && !statusInputSealed &&
+    toMs(latestUserComment.serverCreatedAt ?? latestUserComment.createdAt) > toMs(liveRun.createdAt) &&
+    queuedMessageQueue.entries.some(entry => !entry.source && entry.comment.id === latestUserComment.id);
+  const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending || queuedBehindFinish ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
+    state={{ label: waitingAfterStop && liveRun ? "Waiting for the previous run to stop"
+      : queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
   /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${retryStartRef.current?.atMs ?? null}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={null}
@@ -5815,8 +6171,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
                           </div>
                         ) : null}
-                        <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
+                        {/* Only a first load says it is loading. Once this chat's
+                            history has settled, a new task's reads (a fresh chat's first
+                            send) keep the empty state until the message itself arrives. */}
+                        <div role={historyPending && !historySettled ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
+                          {historyPending && !historySettled ? "Loading task history…" : emptyMessage}
                         </div>
                         {bottomBlockerLinks ? (
                           <div
@@ -5917,6 +6276,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         terminalHydratedRunIds.has(tailRunId ?? "") ||
                                         tailEntries.some((entry) => entry.kind === "run_terminal")}
                                       personStopped={isUserStop(tailRunId ?? "")}
+                                      stopReturnNotice={isUserStop(tailRunId ?? "") ? stopReturnNoticeByRun.get(tailRunId ?? "") : undefined}
                                       status={
                                         optimisticRunnerStartup
                                           ? "queued"
@@ -5924,7 +6284,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       }
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
-                                      finalRunClock={tailStatus === "succeeded" && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
+                                      finalRunClock={(tailStatus === "succeeded" || !isTerminalRunStatus(tailStatus)) && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
                                       activityUnavailable={tailActivityUnavailable}
                                       awaitingContinuation={
                                         paperclipRunnerTailAwaitingContinuation
@@ -6024,6 +6384,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
+                          joinsLiveReply={conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
+                            queuedMessageQueue?.targetRunId === liveRun.id}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
                           heldRequest={heldRequestVisible}
@@ -6094,10 +6456,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
+                          modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
+                              // With no queue yet the server has nothing to probe and says temporarily_unavailable,
+                              // but it steers a plain Send into this live reply by default (no countdown).
+                              steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)) } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
+                          resubmittedCommentIds={resubmittedCommentIds}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")

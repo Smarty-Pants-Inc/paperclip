@@ -26,6 +26,13 @@ export interface ExecutionBlocker {
     stage: "verifying_stop" | "restoring_files" | "saving_receipts";
     canRetry: boolean;
     message: string;
+    /** While queued or recovering: when the recovery's retry window ends (ISO time). */
+    waitUntil?: string;
+    /** While queued or recovering: the retry window has already ended (no time is given then). */
+    overdue?: true;
+    /** While queued or recovering: the saved-work recovery generation the window belongs to (a person's later
+     * request starts another, with its own window). */
+    generationId?: string;
   };
 }
 
@@ -167,8 +174,12 @@ export interface TaskInterruptionPresentation {
   };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
+  /** This saved Agent Chat turn can be retried with a different model, not unchanged. */
+  canRetryWithModel?: true;
   /** A persisted Retry admission wait, normalized to public text by the server. */
   retryWait?: { reason: string; message: string };
+  /** Retry is refused by code under a board hold (a paused subtree, e.g. a custody hold); the same words as the API's 409. */
+  retryRefusal?: { code: "task_retry_held" | "task_retry_saved_files_restored"; message: string };
   intentId: string | null;
   responsibility: "system" | "user";
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";

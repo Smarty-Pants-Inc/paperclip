@@ -4,10 +4,12 @@ import { isUuidLike } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
+import { chatReadReceiptDue, observeThreadLayout, watchOpenChat } from "@/lib/open-chat-reading";
 
 type Seen = { id: string; at: number };
 const READ_RETRY_DELAYS = [500, 1_500];
 const ChatReadContext = createContext<((message: Seen) => void) | null>(null);
+const ChatViewportContext = createContext<((viewport: HTMLElement) => void) | null>(null);
 
 export function AgentChatReadProvider({ issueId, companyId, userId, children }: {
   issueId?: string; companyId: string; userId: string | null; children: ReactNode;
@@ -85,15 +87,28 @@ export function AgentChatReadProvider({ issueId, companyId, userId, children }: 
     if (scope.exhausted) { scope.exhausted = false; scope.failures = 0; setError(false); }
     if (!scope.busy && scope.retryTimer === null) queueMicrotask(() => { void flush(); });
   }, [issueId, scope, flush]);
+  // Unread counts leave this chat out exactly while its read receipt is due.
+  const [viewport, setViewport] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!issueId || !viewport) return;
+    return watchOpenChat(issueId, viewport);
+  }, [issueId, viewport]);
   return <ChatReadContext.Provider value={issueId ? seen : null}>
-    {error && <p role="alert" className="text-sm text-destructive">Couldn’t mark this chat read.</p>}
-    {children}
+    <ChatViewportContext.Provider value={issueId ? setViewport : null}>
+      {error && <p role="alert" className="text-sm text-destructive">Couldn’t mark this chat read.</p>}
+      {children}
+    </ChatViewportContext.Provider>
   </ChatReadContext.Provider>;
 }
 
 export function useAgentChatRead(id: string, createdAt: string | undefined, enabled: boolean) {
   const seen = useContext(ChatReadContext);
+  const registerViewport = useContext(ChatViewportContext);
   const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const viewport = ref.current?.closest<HTMLElement>(".task-chat-scroll-viewport");
+    if (viewport) registerViewport?.(viewport);
+  }, [registerViewport]);
   useEffect(() => {
     const element = ref.current;
     if (!seen || !enabled || !element || !isUuidLike(id) || !createdAt) return;
@@ -101,19 +116,20 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     if (!Number.isFinite(at)) return;
     const viewport = element.closest<HTMLElement>(".task-chat-scroll-viewport");
     const check = () => {
-      if (document.visibilityState !== "visible" || !document.hasFocus() || !viewport) return;
-      if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) return;
+      if (!viewport || !chatReadReceiptDue(viewport)) return;
       const message = element.getBoundingClientRect(), bounds = viewport.getBoundingClientRect();
       if (message.height > 0 && message.bottom <= bounds.bottom + 1 && message.bottom > bounds.top) seen({ id, at });
     };
     const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(check, { root: viewport });
     observer?.observe(element);
     viewport?.addEventListener("scroll", check, { passive: true });
+    // A reply that already intersects can become fully visible by a resize alone.
+    const unobserve = viewport ? observeThreadLayout(viewport, check) : () => {};
     document.addEventListener("visibilitychange", check);
     window.addEventListener("focus", check);
     const frame = requestAnimationFrame(check);
     return () => {
-      cancelAnimationFrame(frame); observer?.disconnect();
+      cancelAnimationFrame(frame); observer?.disconnect(); unobserve();
       viewport?.removeEventListener("scroll", check);
       document.removeEventListener("visibilitychange", check); window.removeEventListener("focus", check);
     };

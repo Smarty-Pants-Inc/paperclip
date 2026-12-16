@@ -1,12 +1,68 @@
-import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { activityLog, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
+
+/** Validate the whole saved queue, preserving order and original authors.
+ * Call again under the task lock before adopting IDs into a new run.
+ */
+export async function undeliveredLegacyUserCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+): Promise<string[]> {
+  if (!commentIds.length) return [];
+  const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
+    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+    sql`nullif(trim(${issueComments.body}), '') is not null`,
+    sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
+  ));
+  const valid = new Set(comments.map(comment => comment.id));
+  const previous = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    // A queued turn cancelled before dispatch has not consumed input, whatever
+    // cancelled it (pause, stale assignment, or rejected admission). Reserved
+    // native identity/process metadata is not proof that its prompt was sent.
+    // Admission separately verifies process termination before a new turn.
+    sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)`,
+    // A claimed turn parked for a busy workspace stopped before provider
+    // dispatch; the host records that it sent no prompt.
+    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
+      and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
+      and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
+    sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
+    // A run a manual Pause stopped before provider work sent no prompt: its input waits on the
+    // Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
+    // receipt by its identity, not its wait reason: a later admission may rewrite the reason.
+    sql`not exists (select 1 from ${agentWakeupRequests} pause_handback
+      where pause_handback.company_id = heartbeat_runs.company_id
+        and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
+        and pause_handback.status = 'deferred_issue_execution'
+        and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)`,
+    or(...commentIds.map(id => or(
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
+      sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
+    ))),
+  ));
+  for (const { context } of previous) {
+    if (typeof context?.wakeCommentId === "string") valid.delete(context.wakeCommentId);
+    if (Array.isArray(context?.wakeCommentIds)) {
+      for (const id of context.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+    }
+  }
+  // An accepted first turn that took a queued message consumed it too.
+  const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
+  const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
+    commentIds: [...valid].filter(id => !firstTurn.has(id)) });
+  return commentIds.filter(id => valid.has(id) && !firstTurn.has(id) && !historyRead.has(id));
+}
 
 /**
  * Per-comment consumption (work-intent outbox, invariant 4). A succeeded run
@@ -213,10 +269,29 @@ export async function historyReadDeliveredCommentIds(tx: Pick<Db, "select">, inp
 
 export const COMMENT_EVIDENCE_REF_PREFIX = "comment:";
 
+/** A person's comment arrived after `startedAt`: it was created then, or the person edited its text then (a
+ * saved message's edit; a metadata change is not new input). The same rule decides what a turn is told
+ * arrived during it (commentsArrivedDuringRun), so what it is asked to cite and what a citation credits match. */
+function arrivedAfterSql(companyId: string | SQLWrapper, startedAt: SQLWrapper) {
+  return sql`(${issueComments.createdAt} > ${startedAt}
+    or exists (select 1 from ${activityLog} edited where edited.company_id = ${companyId}
+      and edited.entity_id = ${issueComments.issueId}::text and edited.action = 'issue.queued_comment_edited'
+      and edited.details->>'commentId' = ${issueComments.id}::text and edited.created_at > ${startedAt}
+      -- The current revision itself is newer than the start: only a text change writes it (a save that keeps
+      -- the text leaves the revision as it was).
+      and ${issueComments.updatedAt} > ${startedAt}))`;
+}
+
+/** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the
+ * run was working counts: the run found it in its task history and handled it there. A request the run
+ * started with, or one saved before it, is answered by a reply, never by being cited. */
 function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
   return sql`exists (select 1 from ${heartbeatRunEvents} handled
         where handled.company_id = ${companyId} and handled.run_id = ${runId}
           and handled.event_type = 'run.result.accepted'
+          and exists (select 1 from ${heartbeatRuns} citing_run where citing_run.company_id = ${companyId}
+            and citing_run.id = ${runId} and citing_run.started_at is not null
+            and ${arrivedAfterSql(companyId, sql`citing_run.started_at`)})
           and (jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))
             or jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
@@ -291,8 +366,18 @@ export async function commentsArrivedDuringRun(db: Pick<Db, "select">, input: {
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const startedAt = run?.startedAt;
   if (!startedAt) return [];
-  return input.comments.filter(comment => comment.authorAgentId !== input.agentId
-    && Math.max(comment.createdAt.getTime(), comment.updatedAt.getTime()) > startedAt.getTime()).map(comment => comment.id);
+  // Created after the turn started, or its text edited after then (arrivedAfterSql): a metadata change is not new input.
+  const others = input.comments.filter(comment => comment.authorAgentId !== input.agentId);
+  // An edit counts only when the revision this read returned is itself newer than the start, so a later edit
+  // committed after the read never makes an earlier text look new, and a save that kept the text counts for nothing.
+  const recent = others.filter(comment => comment.updatedAt.getTime() > startedAt.getTime());
+  const edited = new Set(recent.length === 0 ? [] : (await db.select({ details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.action, "issue.queued_comment_edited"),
+    sql`${activityLog.createdAt} > ${startedAt.toISOString()}::timestamptz`,
+    inArray(sql`${activityLog.details}->>'commentId'`, recent.map(comment => comment.id)))))
+    .map(row => String((row.details as Record<string, unknown> | null)?.commentId)));
+  return others.filter(comment => comment.createdAt.getTime() > startedAt.getTime()
+    || (comment.updatedAt.getTime() > startedAt.getTime() && edited.has(comment.id))).map(comment => comment.id);
 }
 
 export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {

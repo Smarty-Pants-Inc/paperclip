@@ -5,6 +5,7 @@ import type {
   HeartbeatRun,
   HeartbeatRunEvent,
   RunModel,
+  RunReasoningEffort,
   WorkspaceOperation,
   ProviderTraceFrame,
   ProviderTraceMetadata,
@@ -24,6 +25,7 @@ export interface ActiveRunForIssue {
   resultJson?: HeartbeatRun["resultJson"];
   execution?: HeartbeatRun["execution"];
   runModel: RunModel | null;
+  runReasoningEffort?: RunReasoningEffort | null;
   id: string;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -63,6 +65,7 @@ export interface LiveRunForIssue {
   resultJson?: HeartbeatRun["resultJson"];
   execution?: HeartbeatRun["execution"];
   runModel?: RunModel | null;
+  runReasoningEffort?: RunReasoningEffort | null;
   id: string;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -266,8 +269,8 @@ export const heartbeatsApi = {
       reason: input.reason ?? null,
       snoozedUntil: input.snoozedUntil ?? null,
     }),
-  liveRunsForIssue: (issueId: string) =>
-    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
+  liveRunsForIssue: (issueId: string, options?: RequestOptions) =>
+    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`, options),
   activeRunForIssue: (issueId: string) =>
     api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
   liveRunsForCompany: (

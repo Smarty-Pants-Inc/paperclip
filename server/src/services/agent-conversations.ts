@@ -5,7 +5,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
-import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
+import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND, type AgentOrgChainHealth } from "@paperclipai/shared";
 import {
   persistActivity,
   publishActivity,
@@ -36,6 +36,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
 import { isConversation, isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
+import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 export { isConversation, isWaitingConversation, isConversationExecutionWake, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 
 /** Recovery for an older turn must not replace a reset or an answered chat. */
@@ -174,7 +175,7 @@ export async function prepareConversationTurn(
       .takeParkedInputIntoOpening(tx as unknown as Db, issue, run, from);
     const takenByTask = issue && !isConversation(issue) ? await takeParked(context) : null;
     if (takenByTask) {
-      await tx.update(heartbeatRuns).set({ contextSnapshot: takenByTask }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(takenByTask) }).where(eq(heartbeatRuns.id, run.id));
       return { context: takenByTask, reset: false, conversation: false };
     }
     if (!isConversation(issue))
@@ -193,7 +194,7 @@ export async function prepareConversationTurn(
     // same session-generation context into the normal native runtime.
     if (isContextCompactionRun(context)) {
       const next = { ...context, conversationSessionGeneration: generation, conversationMode: true };
-      await tx.update(heartbeatRuns).set({ contextSnapshot: next }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(next) }).where(eq(heartbeatRuns.id, run.id));
       return { context: next, reset: false, conversation: true };
     }
     const commentId =
@@ -333,7 +334,7 @@ export async function prepareConversationTurn(
     };
     await tx
       .update(heartbeatRuns)
-      .set({ contextSnapshot: next })
+      .set({ contextSnapshot: runContextWithRedactionHistory(next) })
       .where(eq(heartbeatRuns.id, run.id));
     return { context: next, reset, conversation: true };
   });
@@ -647,7 +648,7 @@ export async function resumeConversationForReset(db: Db, comment: typeof issueCo
 }
 
 /** Why the conversation outbox holds a person's message, and when the hold lifts. */
-export type ConversationDeliveryHold = { reason: string; message: string; retryAt: number };
+export type ConversationDeliveryHold = { reason: string; cause: string; message: string; retryAt: number };
 
 /**
  * The agent's daily run or cost limit holds a chat message, as queue
@@ -665,11 +666,32 @@ export async function conversationDeliveryHold(
   return {
     reason: cap.reason,
     retryAt: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1),
+    cause: `${agent.name} reached its ${limit}.`,
     message: `${agent.name} reached its ${limit}. Your message is saved and sends automatically when the limit resets at 00:00 UTC.`,
   };
 }
 
-/** Owed chat messages held by a daily limit, so the chat can show them as saved and waiting. */
+/**
+ * A broken reporting chain (a terminated, missing or looping manager above the
+ * agent) holds a chat message, as queue admission would. A Reports-to repair
+ * re-checks every task, which then sends the message.
+ */
+export async function conversationChainHold(
+  db: Db,
+  agent: typeof agents.$inferSelect,
+): Promise<{ reason: string; cause: string; message: string } | null> {
+  const invokability = await evaluateAgentInvokabilityFromDb(db, isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
+  if (invokability.invokable || !invokability.invalidOrgChain) return null;
+  const ancestor = (invokability.details.orgChainHealth as AgentOrgChainHealth | undefined)?.firstInvalidAncestor;
+  const cause = ancestor?.status === "terminated" ? `${agent.name} reports through ${ancestor.name}, which is terminated.`
+    : ancestor?.status === "missing" ? `${agent.name}'s reporting chain names a manager that no longer exists.`
+    : ancestor?.status === "cycle" ? `${agent.name}'s reporting chain loops back at ${ancestor.name}.`
+    : `${agent.name}'s reporting chain is invalid.`;
+  return { reason: invokability.reason, cause,
+    message: `${cause} Your message is saved and sends automatically once ${agent.name} reports through active managers again.` };
+}
+
+/** Owed chat messages held by a broken reporting chain or a daily limit, so the chat can show them as saved and waiting. */
 export async function heldConversationComments(
   db: Db,
   issue: { id: string; companyId: string; conversationAgentId?: string | null },
@@ -679,7 +701,12 @@ export async function heldConversationComments(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
-  const hold = await conversationDeliveryHold(db, agent);
+  // The chain first: a daily limit that resets still leaves it unable to run.
+  // When both hold the message, the person is told both conditions.
+  const chain = await conversationChainHold(db, agent);
+  const limit = await conversationDeliveryHold(db, agent);
+  const hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
+    + ` automatically once ${agent.name} reports through active managers again and the limit resets at 00:00 UTC.` } : chain ?? limit;
   if (!hold) return null;
   const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
   return comments.length ? { hold, comments } : null;

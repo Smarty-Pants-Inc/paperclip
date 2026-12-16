@@ -443,6 +443,34 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
     )).limit(1);
     if (!source) throw new Error("Fresh retry source changed");
     if (intent.strategy !== "fresh_isolated_workspace") {
+      // The fresh-continuation fallback already fenced the source's workspace at
+      // a new epoch (remote_epoch): the task continues in that same workspace,
+      // restored from its last committed snapshot with the unsaved root kept
+      // aside. A Retry delivered as that continuation's saved input runs there,
+      // never in a new empty workspace that would drop the saved files.
+      const [fencedHold] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${source.id}`,
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}' = 'remote_epoch'`)).limit(1);
+      const fenced = (fencedHold?.evidence.freshContinuation as { workspace?: { workspaceId?: unknown } } | undefined)?.workspace;
+      if (fenced && typeof fenced.workspaceId === "string") {
+        const [bound] = await db.select({ id: executionWorkspaces.id, cwd: executionWorkspaces.cwd }).from(issues)
+          .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
+            eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+          .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
+        if (bound?.id === fenced.workspaceId) {
+          const readiness: ContinuationReadiness = { mode: "reuse_issue_workspace", retryIntentId: wake.id,
+            sourceRunId: source.id, workspaceId: bound.id, cwd: bound.cwd };
+          const changed = await db.update(agentWakeupRequests).set({
+            payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
+          }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),
+            sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`)).returning({ id: agentWakeupRequests.id });
+          if (changed.length) await persistActivity(db, { companyId: run.companyId,
+            actorType: "system", actorId: "task-recovery", action: "issue.retry_workspace_reused",
+            entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
+          return readiness;
+        }
+      }
       const stoppedWorkspace = await stoppedNativeContinuationWorkspace(db, source, { runId: run.id, issueId, retryIntentId: wake.id });
       if (stoppedWorkspace) return stoppedWorkspace;
       const preservationReceiptId = await verifiedWorkspaceRepairReceipt(db, source);

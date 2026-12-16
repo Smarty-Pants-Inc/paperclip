@@ -229,6 +229,7 @@ import {
 } from "./durable-chat-wakeup.js";
 import {
   authorizeNativeChatReviewPresentation,
+  nativeChatReviewResponseText,
   retryNativeChatReviewPresentation,
 } from "./native-runtime/native-chat-review-presentation.js";
 import {
@@ -13421,26 +13422,24 @@ export function issueService(db: Db) {
       if (!latest) throw notFound("Issue not found");
       const resolvedLatest = await resolveOwnership(latest);
       if (resolvedLatest.ownership) return resolvedLatest.ownership;
-      if (resolvedLatest.latest) {
-        throw conflict("Issue run ownership conflict", {
-          issueId: resolvedLatest.latest.id,
-          status: resolvedLatest.latest.status,
-          assigneeAgentId: resolvedLatest.latest.assigneeAgentId,
-          checkoutRunId: resolvedLatest.latest.checkoutRunId,
-          executionRunId: resolvedLatest.latest.executionRunId,
-          actorAgentId,
-          actorRunId,
-        });
-      }
-
+      const refused = resolvedLatest.latest ?? latest;
+      // Name the run the ownership check compared (the checkout lock), else the
+      // execution lock. The caller's change was not applied; that run may or
+      // may not take a similar step, so the caller re-reads.
+      const ownerRunId = [refused.checkoutRunId, refused.executionRunId]
+        .find((runId) => runId && runId !== actorRunId) ?? null;
       throw conflict("Issue run ownership conflict", {
-        issueId: latest.id,
-        status: latest.status,
-        assigneeAgentId: latest.assigneeAgentId,
-        checkoutRunId: latest.checkoutRunId,
-        executionRunId: latest.executionRunId,
+        issueId: refused.id,
+        status: refused.status,
+        assigneeAgentId: refused.assigneeAgentId,
+        checkoutRunId: refused.checkoutRunId,
+        executionRunId: refused.executionRunId,
         actorAgentId,
         actorRunId,
+        ...(ownerRunId ? {
+          remediation: `This change was not applied: run ${ownerRunId} holds this task. `
+            + "That run may take the same step on its own, so read the task again before you report the outcome.",
+        } : {}),
       });
     },
 
@@ -14148,7 +14147,10 @@ export function issueService(db: Db) {
         if (
           presentationRun?.resultJson?.finalizationReasonCode ===
             "governed_response_waiting" &&
-          (parseObject(presentationRun.resultJson.nativeResult).summary !== body ||
+          // The response is the whole accepted summary, masked; a response saved before that is the run's stored copy.
+          (![parseObject(presentationRun.resultJson.nativeResult).summary,
+            await nativeChatReviewResponseText(dbOrTx, { companyId: issue.companyId, runId: createdByRunId,
+              resultJson: presentationRun.resultJson })].includes(body) ||
             !(await authorizeNativeChatReviewPresentation(
               dbOrTx,
               {

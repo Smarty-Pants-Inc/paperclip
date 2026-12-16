@@ -9,6 +9,7 @@ import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -75,6 +76,10 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       await ensureManager(existing.companyId, data.reportsTo);
     }
     await assertNoCycle(id, data.reportsTo);
+    // A new manager can make this agent's reports invokable again (or not)
+    // without writing any of their tasks, so recovery re-checks every task:
+    // a chat message held for a broken reporting chain is then delivered.
+    if (data.reportsTo !== existing.reportsTo) await notifyIssueRecovery(db, { companyId: existing.companyId, everyTask: true });
   }
 
   if (data.name !== undefined) {

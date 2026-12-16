@@ -38,6 +38,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       repository_disabled: "Destination is not enabled in Paperclip",
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
       fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
+      head_already_assessed: "This commit already has an assessment, so marking the pull request ready starts no second review. Mention the bot to request a new one.",
     };
     await db.transaction(async (tx) => {
       const current = await runtimeCallbackEndpoint(tx, endpoint.id, runtimeContext, ["verifying", "active"]);
@@ -122,6 +123,13 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     if (request.headers.get("x-github-event") === "pull_request") {
       const event = githubAutomaticReviewEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
+      // Marking a pull request ready does not change its code. When this exact
+      // head is already assessed, its review and check stand as they are.
+      if (event.event === "ready_for_review" &&
+        await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
+        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
+        return new Response("ignored", { status: 200 });
+      }
       const admission = await githubAutomaticAdmission(db, endpoint, event);
       if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
       if (!admission?.allowed) {

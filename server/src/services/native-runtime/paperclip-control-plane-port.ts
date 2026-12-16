@@ -5,7 +5,8 @@ import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { applyNativeAcceptedOutcome, deriveNativeAcceptedOutcome, NATIVE_ACCEPTED_OUTCOME_KEY } from "./native-accepted-outcome.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
-import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEventExemptions, protectedResultExemptions } from "../agent-identity-redaction.js";
+import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -38,6 +39,7 @@ import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeart
   type AppendHeartbeatRunEventResult, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { REASONING_EFFORT_LABELS } from "../heartbeat/run-model.js";
 import { createFreshSessionStartNotice } from "./fresh-session-start.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -107,6 +109,30 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+}
+
+const reasoningEffortLabels: ReadonlySet<unknown> = new Set(REASONING_EFFORT_LABELS);
+
+/**
+ * The runner's served-effort measurement on a usage report (`usage.reported`
+ * payload.reasoningEffort, or an `item.completed` usage item's
+ * payload.usage.reasoningEffort). `served` is an effort label or a positive
+ * thinking-token budget, kept as the number; `configured` is a label and only
+ * present on a difference. Anything else is not a measurement, so the run keeps
+ * whatever it had, and a run that never measured reads unknown.
+ */
+export function providerReasoningEffortReport(event: Pick<PrpEvent, "eventType" | "payload">):
+  { served: string | number; configured?: string } | null {
+  const payload = record(event.payload);
+  const raw = event.eventType === "usage.reported" ? payload.reasoningEffort
+    : event.eventType === "item.completed" && payload.kind === "usage" ? record(payload.usage).reasoningEffort : undefined;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const { served, configured } = raw as Record<string, unknown>;
+  const label = typeof served === "string" && reasoningEffortLabels.has(served);
+  const budget = typeof served === "number" && Number.isSafeInteger(served) && served > 0;
+  if (!label && !budget) return null;
+  if (configured !== undefined && !(typeof configured === "string" && reasoningEffortLabels.has(configured))) return null;
+  return { served: served as string | number, ...(configured === undefined ? {} : { configured: configured as string }) };
 }
 
 function assertTerminal(value: unknown): asserts value is PrpTerminalState {
@@ -200,7 +226,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#db = db;
     this.#assertControllerActive = options.assertControllerActive;
     this.#assertRunAdmissionActive = options.assertRunAdmissionActive ?? options.assertControllerActive;
-    this.#identityRedactor = createAgentIdentityRedactor(options.privateKeyPem, options.secrets, { maskResumedSuffixes: true });
+    this.#identityRedactor = attachRunOutputRedactor(binding.runId,
+      createAgentIdentityRedactor(options.privateKeyPem, options.secrets, { maskResumedSuffixes: true }));
     this.#binding = structuredClone(binding);
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#onEventPersistence = options.onEventPersistence;
@@ -322,7 +349,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
-    snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot));
+    snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot)));
     const identity = snapshot.identity;
     if (
       identity.companyId !== this.#binding.companyId
@@ -453,7 +480,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (!isPrpEvent(value)) throw new Error("native_legacy_event_not_supported");
     const validated = validatePrpEvent(value);
     if (!validated.ok) throw new Error(`native_event_schema_invalid:${validated.issues[0]?.path ?? "/"} ${validated.issues[0]?.message ?? "unknown"} (${String((value as { eventType?: unknown }).eventType ?? "unknown")})`);
-    let event = this.#identityRedactor.redact(validated.event);
+    let event = this.#identityRedactor.redact(validated.event, undefined, protectedEventExemptions(validated.event.eventType, ["payload"], validated.event.payload));
     if (event.runId !== this.#binding.runId || (this.#sessionId && event.normalizedSessionId !== this.#sessionId)) {
       throw new Error("native_event_binding_mismatch");
     }
@@ -469,7 +496,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     )) throw new Error("native_deferred_observer_terminal_required");
     const terminalItem = /^item\.(completed|failed|cancelled)$/.test(event.eventType);
     const terminalTurn = /^(turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType);
-    if ((event.eventType === "item.delta" || terminalItem || terminalTurn) && (this.#identityRedactor.values.length > 0 || this.#identityRedactor.secretValues.length > 0)) {
+    if ((event.eventType === "item.delta" || terminalItem || terminalTurn) && (this.#identityRedactor.values.length > 0 || this.#identityRedactor.secretValues.length > 0
+      || this.#identityRedactor.protectedValues.length > 0)) {
       const key = `${event.sourceInstanceId}:${event.sourceEventId}`;
       const cached = this.#redactedDeltas.get(key);
       const originalSha = nativeSha256(validated.event);
@@ -552,6 +580,25 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         sql`case when ${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,sourceInstanceId}' = ${event.sourceInstanceId}
           then coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,sourceSeq}')::bigint, -1) < ${event.sourceSeq}::bigint
           else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
+      ));
+    }
+    const effort = event.sourceKind === "runner" ? providerReasoningEffortReport(event) : null;
+    if (effort) {
+      // Served effort is the runner's own measurement, never launch configuration.
+      // A report without one leaves the run's value as it was, so a run that
+      // never measured reads unknown. Same order and replay repair as the model.
+      const report = { ...effort, sourceInstanceId: event.sourceInstanceId, sourceSeq: event.sourceSeq, eventSeq: persisted.row.seq };
+      this.#assertActive(options);
+      await this.#db.update(heartbeatRuns).set({
+        runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
+          '{providerReasoningEffort}', ${JSON.stringify(report)}::jsonb)`,
+      }).where(and(
+        eq(heartbeatRuns.id, this.#binding.runId),
+        eq(heartbeatRuns.companyId, this.#binding.companyId),
+        eq(heartbeatRuns.agentId, this.#binding.agentId),
+        sql`case when ${heartbeatRuns.runnerProfileJson} #>> '{providerReasoningEffort,sourceInstanceId}' = ${event.sourceInstanceId}
+          then coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerReasoningEffort,sourceSeq}')::bigint, -1) < ${event.sourceSeq}::bigint
+          else coalesce((${heartbeatRuns.runnerProfileJson} #>> '{providerReasoningEffort,eventSeq}')::bigint, -1) < ${persisted.row.seq}::bigint end`,
       ));
     }
     if (event.eventType === "session.started") {
@@ -666,6 +713,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     committedAtMs: number,
   ): Promise<void> {
     try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    // A reader can fetch the run or remove a restored comment as soon as we publish.
+    // Commit the Stop handback first, outside the append's run-row lock. A replay or
+    // late clear_queue still needs the same click-time check, even after finalization.
+    if (event.eventType === "provider.notice.recorded" && event.payload.category === "pi_stop_returned_input") {
+      const details = Array.isArray(event.payload.details) ? event.payload.details : [];
+      const ids = details.filter(detail => record(detail).name === "returnedCommentIds")
+        .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim());
+      const [run] = await this.#db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
+      if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
+    }
     if (persisted.disposition === "committed") {
       recordRunEventCommitted(event.emittedAt, committedAtMs);
       try {
@@ -714,17 +772,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // embedding runtime refresh observational state before appendEvent
       // returns to its synchronous governed-wait boundary.
       await this.#onDuplicateEvent?.(event, persisted.row.seq);
-    }
-    // A provider can flush clear_queue after settlement, or replay its notice.
-    // Apply the same click-time filter outside the append's run-row lock; do
-    // not rely solely on the finalizer having seen the notice in time.
-    if (event.eventType === "provider.notice.recorded" && event.payload.category === "pi_stop_returned_input") {
-      const details = Array.isArray(event.payload.details) ? event.payload.details : [];
-      const ids = details.filter(detail => record(detail).name === "returnedCommentIds")
-        .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim());
-      const [run] = await this.#db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
-      if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
     }
   }
 
@@ -867,7 +914,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
-    value = redactRunnerApiPayloads(this.#identityRedactor.redact(value));
+    value = redactRunnerApiPayloads(this.#identityRedactor.redact(value, undefined, protectedResultExemptions(["result"], (value as { result?: unknown }).result)));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
     // Capture compatibility diagnostics before canonical validation removes
     // legacy/non-actionable attention payloads. They are operator evidence,

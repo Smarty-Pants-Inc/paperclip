@@ -3,10 +3,19 @@ name: Docker fix-line
 on:
   push:
     branches: [fix-line]
+  # Build a CI image for a branch before it merges. Dispatch only works for a
+  # workflow file on the default branch, so this file lives there too. The push
+  # trigger above is read from the pushed branch's own copy and is unchanged.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit SHA to build; the image is tagged with the full SHA it resolves to
+        type: string
+        required: true
 
 jobs:
   build-and-push:
-    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.ref == 'refs/heads/fix-line'
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix-line')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -16,8 +25,19 @@ jobs:
       - name: Checkout event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
+
+      # The full SHA of what was checked out: the pushed commit on a push, the
+      # resolved dispatch ref otherwise. Everything below tags and labels with it.
+      - name: Resolve source commit
+        id: source
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve a full commit SHA."; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Compute tool cache epoch
         id: tools-epoch
@@ -26,24 +46,46 @@ jobs:
       - name: Free runner disk
         run: |
           set -euo pipefail
-          echo "Disk before cleanup:"
-          df -h
+          # The full cold build is estimated at 86.5 GiB. Keep headroom for
+          # BuildKit and stop reclaiming space once the Docker disk has 96 GiB.
+          docker_root="$(docker info --format '{{.DockerRootDir}}')" || docker_root=
+          minimum=$((96 * 1024 * 1024 * 1024))
+          can_measure=true
+          enough_space() {
+            # A failed probe disables early stopping, not the remaining cleanup.
+            [[ "$can_measure" == true ]] || return 1
+            if [[ "$docker_root" != /* ]] ||
+              ! available="$(sudo df -B1 --output=avail -- "$docker_root" | tail -n 1)" ||
+              [[ ! "$available" =~ ^[[:space:]]*[0-9]+$ ]]; then
+              echo '::warning::Could not measure Docker disk space; continuing best-effort cleanup before the build.'
+              can_measure=false
+              return 1
+            fi
+            printf 'Docker disk free: %s bytes\n' "${available// /}"
+            (( available >= minimum ))
+          }
+          reclaim() {
+            if ! "$@"; then
+              printf '::warning::Runner disk cleanup failed: %s\n' "$*"
+            fi
+          }
 
-          sudo apt-get clean || true
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/share/swift \
-            /usr/local/lib/android \
-            /usr/local/share/boost \
-            /usr/local/share/powershell \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /opt/hostedtoolcache/PyPy \
-            /opt/hostedtoolcache/Ruby || true
-          docker system prune -af || true
-
-          echo "Disk after cleanup:"
-          df -h
+          if enough_space; then exit 0; fi
+          for path in /usr/local/lib/android /usr/share/swift /usr/share/dotnet \
+            /usr/local/share/boost /usr/local/share/powershell /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby; do
+            [[ -e "$path" ]] || continue
+            echo "Removing unused runner toolchain: $path"
+            reclaim sudo rm -rf -- "$path"
+            if enough_space; then exit 0; fi
+          done
+          reclaim sudo apt-get clean
+          if enough_space; then exit 0; fi
+          reclaim docker system prune -af
+          if enough_space; then exit 0; fi
+          if [[ "$can_measure" == true ]]; then
+            echo '::warning::Docker disk still has less than the 96 GiB cleanup target; the build may run out of space.'
+          fi
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
@@ -55,37 +97,77 @@ jobs:
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
       - name: Set up Docker Buildx
+        id: builder
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
         with:
           buildkitd-config-inline: |
+            [worker.oci]
+              gc = false
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
 
+      # Even a cache-only export can unpack the compiler and Cargo layers.
+      # Limit that work to native changes, or an unavailable push base. This
+      # only selects the extra export; BuildKit checks all inputs on every build.
+      - name: Check native Runner inputs
+        id: native
+        if: github.event_name == 'push'
+        env:
+          BASE: ${{ github.event.before }}
+        run: |
+          if ! git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore \
+            packages/paperclip-runner/{runner,rust-toolchain.toml,acpx-profiles.json,antigravity-distributions.json} \
+            packages/paperclip-runner/protocol/{schemas,fixtures/replay} \
+            'packages/paperclip-runner/protocol/fixtures/conformance-*.json'; then
+            echo 'export=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      # Share the native build without waiting for the application image. Keep
+      # its manifest separate so a full cache export cannot overwrite it.
+      - name: Export native Runner cache
+        if: steps.native.outputs.export == 'true'
+        background: true
+        uses: &build-action docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        continue-on-error: true
+        env: &cache-env
+          DOCKER_BUILD_SUMMARY: 'false'
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          builder: &build-instance ${{ steps.builder.outputs.name }}
+          context: &build-context .
+          target: runner-artifacts-runnerd
+          platforms: &build-platforms linux/amd64
+          cache-from: &cache-import |
+            type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache-runnerd
+            type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
+          outputs: type=cacheonly
+          provenance: false
+          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache-runnerd,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+
       - name: Build and push
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: *build-action
         with:
-          context: .
-          target: production
-          platforms: linux/amd64
-          build-args: |
-            PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
+          builder: *build-instance
+          context: *build-context
+          target: &build-target production
+          platforms: *build-platforms
+          build-args: &build-args |
+            PAPERCLIP_BUILD_COMMIT=${{ steps.source.outputs.sha }}
             CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
           push: true
-          tags: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:${{ github.sha }}
-          labels: |
+          tags: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:${{ steps.source.outputs.sha }}
+          labels: &build-labels |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          # The last completed cache export replaces this manifest. It cannot change a release tag.
-          # A cache export failure must not prevent verification of a successfully pushed image.
-          cache-from: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
-          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+          cache-from: *cache-import
 
       - name: Verify and report published image
         shell: bash
         env:
           IMAGE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
           DIGEST: ${{ steps.build.outputs.digest }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
 
@@ -95,7 +177,27 @@ jobs:
           }
 
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Build digest is missing or invalid.'
-          published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$GITHUB_SHA")" || fail 'Could not inspect the full-SHA tag.'
+          published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$SOURCE_SHA")" || fail 'Could not inspect the full-SHA tag.'
           [[ "$published_digest" == "$DIGEST" ]] || fail 'Full-SHA tag does not match the build digest.'
 
-          printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$GITHUB_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$SOURCE_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          printf '::notice title=Fix-line image verified::%s %s\n' "$SOURCE_SHA" "$DIGEST"
+
+      # Reuse the same builder and inputs after verification; export no release image.
+      # Push builds only: a dispatched branch never writes the shared cache.
+      - name: Export build cache
+        if: github.event_name == 'push'
+        uses: *build-action
+        continue-on-error: true
+        env: *cache-env
+        with:
+          builder: *build-instance
+          context: *build-context
+          target: *build-target
+          platforms: *build-platforms
+          build-args: *build-args
+          labels: *build-labels
+          cache-from: *cache-import
+          outputs: type=cacheonly
+          provenance: false
+          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true

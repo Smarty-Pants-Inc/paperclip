@@ -1,4 +1,5 @@
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
+import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
@@ -107,6 +108,7 @@ import type {
 import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
+import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -544,6 +546,11 @@ export function createPostgresRunDispatchAdapter(
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
       && typeof (preparationWait as Record<string, unknown>).kind === "string");
+    // A person's comment that admission ran in the reply-only scope keeps that scope and its wake
+    // reason through its workspace-busy retry (heartbeat/retries.ts finalizeWorkspaceBusyDeferral).
+    const commentRetryAdmitted = Boolean(readiness && !readiness.isDependencyReady
+      && retryReason === WORKSPACE_BUSY_RETRY_REASON && input.contextSnapshot.dependencyBlockedInteraction === true
+      && allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
     const monitorAdmitted = readiness && !readiness.isDependencyReady
       ? await verifyIssueMonitorWake(dbOrTx, {
           companyId: input.companyId,
@@ -555,7 +562,7 @@ export function createPostgresRunDispatchAdapter(
       : false;
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !commentRetryAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
@@ -1263,6 +1270,9 @@ export function createPostgresRunDispatchAdapter(
       // `expectedStatus`: the caller's staleness decision lost the race, so
       // this write must not overwrite whatever status won it.
       if (!row) return { outcome: "lost_race" };
+      // A running run that ends here wakes its workspace-busy waiters after
+      // the caller's transaction commits, never under this run lock.
+      if (expectedStatus === "running") wakeWorkspaceWaitersAfterCommit(db, run.id);
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
@@ -1419,7 +1429,7 @@ export function createPostgresRunDispatchAdapter(
         status: "scheduled_retry",
         scheduledRetryAt,
         updatedAt: now,
-        contextSnapshot: { ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() },
+        contextSnapshot: runContextWithRedactionHistory({ ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() }),
         resultJson: { ...parseObject(run.resultJson), executionWait },
       })
       .where(and(

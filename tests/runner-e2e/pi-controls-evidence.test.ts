@@ -189,7 +189,7 @@ describe("Pi controls catalog admission", () => {
     // Extended v3 states the strict file oracle's task-wide Bash limit.
     // Pi 1.7.0 changes the qualification ID, so 1.0.0 evidence does not carry over.
     const pi = runnerMatrix.find(c => c.profile.qualificationCandidate === "pi")!.profile;
-    expect(pi.modelQualification?.qualificationId).toBe("pi:0.0.33:1.7.0:openrouter");
+    expect(pi.modelQualification?.qualificationId).toBe("pi:0.0.33:1.10.0-snapshot.50c8fb1c0bd2:openrouter");
     expect(runnerSuites.find(s => s.id === "pi-native")!.definitionMetadata).toMatchObject({ version: 23, remoteProcExit: "separately-confirmed-absence-after-read-failure", taskCreation: "explicit-title-and-creation-response-id", agentMemoryParent: "public-managed-file-seed-before-admission", incompleteTerminalCleanup: "retirement-retained-with-failed-watch", profileVersion: 37, agentMemoryContent: "utf8-nonce-plus-final-lf", agentMemoryPrompt: "single-json-write-and-content-bound-native-read-both-runs", agentMemoryReadAuthority: "local-withheld-or-exact-remote-agent-run-file", taskPromptTransport: "fenced-markdown-paste-and-multiline-literal-escapes", nativeFinish: "current-contract-objective-evidence-refs", providerFaultExecutable: "stable-preinstalled-runner-link-and-snapshot-node-inode-with-held-bootstrap-fd-3-or-7" });
     expect(runnerSuites.find(s => s.id === "pi-controls")!.definitionMetadata).toMatchObject({ version: 10, remoteProcExit: "separately-confirmed-absence-after-read-failure", taskCreation: "explicit-title-and-creation-response-id", profileVersion: 37,
       remoteProcessIdentity: "observer-pid-startTicks-bootId",
@@ -201,10 +201,10 @@ describe("Pi controls catalog admission", () => {
     }
     const hashes = Object.fromEntries(runnerSuites.filter(s => ["pi-native", "native-active-stop", "extended-harnesses", "rich-acp-warm-continuity"].includes(s.id)).map(s => [s.id, suiteDefinitionHash(s)]));
     expect(hashes).toEqual({
-      "pi-native": "03dabff0ffeb29915deb0f495df6c1d8691d9de523b37d4c00ad335be01a93d3",
+      "pi-native": "e3ec531141c13ff07e9a984f52d81a3f10ab33cb96fd11f6aae18ab73f6273ab",
       "native-active-stop": "4654a2169bff96cf8377fdd62441f5cabea5c613f447e518830f6b1efd82c051",
-      "rich-acp-warm-continuity": "22881efc16bc99eb61d0f77d7d7c36f916be33948f5751c13f36aa7db12622ee",
-      "extended-harnesses": "50452ec70c01388f6571df50c1b98b8262747a7dee7520ae63087d51f5791ef6",
+      "rich-acp-warm-continuity": "8509019015f87b88ca186e4ecc3283c7d0296f728c8a7994d3624f28c366ddde",
+      "extended-harnesses": "9b05eacc09b00dd5ccfb1a185f48e8b0c1ee5c61f429c14bf5f0071b0cbc6de8",
     });
     expect(runnerMatrix.filter(c => c.profile.qualificationCandidate === "pi" && c.suite.id !== "pi-controls")).toHaveLength(22);
   });

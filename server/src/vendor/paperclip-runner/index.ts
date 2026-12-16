@@ -95,6 +95,7 @@ const sourceUrl = new URL(
 );
 const runner = (await import(sourceUrl.href)) as RunnerModule;
 export const taskDocumentKeySchema = runner.taskDocumentKeySchema;
+export const protocolEnumValues = runner.protocolEnumValues;
 
 export const CURSOR_CLOUD_DEFAULT_TIMEOUT_MS = runner.CURSOR_CLOUD_DEFAULT_TIMEOUT_MS;
 export const RUNNER_TOOL_SCOPE_TOKEN_HEADER = runner.RUNNER_TOOL_SCOPE_TOKEN_HEADER;
@@ -188,6 +189,7 @@ export const drainRetainedRunnerdMaintenanceOperations =
   runner.drainRetainedRunnerdMaintenanceOperations;
 export const nativeRuntimePromptDigest = runner.nativeRuntimePromptDigest;
 export const normalizePrpResultSignals = runner.normalizePrpResultSignals;
+export const PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL = runner.PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL;
 export const parseCodexTurnDiff = runner.parseCodexTurnDiff;
 export const parseHarnessRuntimeRequestResolution =
   runner.parseHarnessRuntimeRequestResolution;

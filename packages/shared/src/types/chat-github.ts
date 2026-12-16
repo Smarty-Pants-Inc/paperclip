@@ -15,6 +15,11 @@ export interface GitHubReviewPolicy {
   /** Opt-in issue intake; older saved policies leave this disabled. */
   issueOpened?: boolean;
   issueOpenedInstructions?: string;
+  /**
+   * Opt-in: return this repository's published review failures to the
+   * pull request's registered writer task, as untrusted data. Absent means off.
+   */
+  returnFailuresToRegisteredTask?: boolean;
   reviewDrafts: boolean;
   reviewBotAuthors: boolean;
   includeAuthors: string[];
@@ -33,6 +38,28 @@ export interface GitHubReviewPolicy {
   allowApprove: boolean;
   allowRequestChanges: boolean;
   ratingThreshold: 1 | 2 | 3 | 4 | 5 | null;
+  /**
+   * Native release step. Absent means `off`: Paperclip Review behaves exactly
+   * as without it. Set only on a repository's own policy.
+   */
+  release?: GitHubReviewReleasePolicy;
+}
+
+export const GITHUB_REVIEW_RELEASE_MODES = ["off", "watch", "release"] as const;
+export type GitHubReviewReleaseMode = (typeof GITHUB_REVIEW_RELEASE_MODES)[number];
+
+export interface GitHubReviewReleasePolicy {
+  mode: GitHubReviewReleaseMode;
+  /** Relative path of the release-policy projection on the default branch. */
+  policyFile: string;
+  /** The (base, path) entries the step is switched on for. Required non-empty for `release`. */
+  paths: Array<{ base: string; path: string }>;
+  /**
+   * Ready and draft marks are sent only when this is true. Until the App's
+   * current grant is shown to mark a draft ready, a release stands on its
+   * record, check run and labels alone.
+   */
+  readyMarks?: boolean;
 }
 
 export type GitHubAllowedPerson = {
@@ -127,6 +154,29 @@ export interface GitHubReviewAssessment {
 export type GitHubReviewConclusion =
   "success" | "failure" | "neutral" | "action_required";
 
+/**
+ * The model and reasoning level behind one review, read from the run whose
+ * session submitted it. `requested` is the run's frozen dispatch input, not the
+ * agent's current configuration. No provider-measured value reaches a review,
+ * so `served` stays unknown rather than repeating the requested values.
+ */
+export interface GitHubReviewModelEvidence {
+  status:
+    | "requested_only"
+    | "not_submitted"
+    | "caller_mismatch"
+    | "run_unavailable"
+    | "no_dispatch_input";
+  caller: { agentId: string; runId: string } | null;
+  requested: {
+    provider: string;
+    model: string | null;
+    level: string | null;
+    levelField: string | null;
+  } | null;
+  served: { status: "unknown"; model: null; level: null };
+}
+
 /** Stored evidence attached to a task/run. Never independently scheduled. */
 export interface GitHubTaskReview {
   id: string;
@@ -152,6 +202,8 @@ export interface GitHubTaskReview {
   conclusion: GitHubReviewConclusion | null;
   checkUrl: string | null;
   summaryUrl: string | null;
+  /** Present on single-review reads. */
+  modelEvidence?: GitHubReviewModelEvidence;
   createdAt: string;
   updatedAt: string;
 }

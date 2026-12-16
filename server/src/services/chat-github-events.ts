@@ -340,6 +340,7 @@ export async function githubPreviousAssessment(
   endpoint: typeof chatEndpoints.$inferSelect,
   repositoryId: string,
   pullNumber: number,
+  headSha?: string,
 ) {
   const [review] = await db
     .select()
@@ -350,6 +351,7 @@ export async function githubPreviousAssessment(
         eq(chatGitHubReviews.endpointId, endpoint.id),
         eq(chatGitHubReviews.repositoryId, repositoryId),
         eq(chatGitHubReviews.pullNumber, pullNumber),
+        ...(headSha ? [eq(chatGitHubReviews.headSha, headSha)] : []),
         isNotNull(chatGitHubReviews.assessment),
       ),
     )

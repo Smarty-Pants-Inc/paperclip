@@ -713,11 +713,19 @@ export const retryWorkspaceExportSchema = z.object({
   repairNote: z.string().trim().min(20).max(12000),
 }).strict();
 
+export const taskRetryModelCorrectionSchema = z.object({
+  model: z.string().min(1).max(200).regex(/^[^/\s]+(?:\/\S+)?$/),
+  effort: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).nullable(),
+}).strict();
+export type TaskRetryModelCorrection = z.infer<typeof taskRetryModelCorrectionSchema>;
+
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),
   observedRunId: z.string().guid().nullable(),
   retryAction: z.literal("move_forward").optional(),
-}).strict();
+  modelCorrection: taskRetryModelCorrectionSchema.optional(),
+}).strict().refine(input => !input.modelCorrection || (input.observedRunId !== null && !input.retryAction),
+  "A model correction must name a failed run and cannot move the task forward.");
 
 export const recoverWorkspaceSchema = z.object({
   actionId: z.string().guid(),
@@ -1253,9 +1261,12 @@ export const issueCommentMetadataSectionSchema = z
   })
   .strict();
 
+const resubmittedCommentIdsSchema = z.array(z.string().uuid()).min(1).max(500);
+
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
+    resubmittedCommentIds: resubmittedCommentIdsSchema.optional(),
     chatMessage: z.object({
       sourceTaskId: z.uuid(),
       sourceTaskIdentifier: z.string().min(1).max(80),
@@ -1293,7 +1304,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1314,6 +1325,7 @@ export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optiona
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
+  resubmittedCommentIds: resubmittedCommentIdsSchema.optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
   kvLabels: issueKvLabelsSchema.optional(),
@@ -1331,6 +1343,12 @@ export const addIssueCommentSchema = z.object({
    */
   nativeCommand: z.literal("swarm").optional(),
   chatDelivery: chatDeliveryChoiceSchema.optional(),
+  /**
+   * The body is exactly what the person entered in the board composer. The
+   * route stores it as sent, without the legacy recovery that turns a literal
+   * `\n` in a single-line body into a line break (`printf '%s\n' x`, `C:\new`).
+   */
+  literalBody: z.literal(true).optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;

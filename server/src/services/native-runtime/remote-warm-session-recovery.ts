@@ -2,57 +2,44 @@ import { and, eq } from "drizzle-orm";
 import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
-import { currentNativeControllerIdentity, evaluateNativeControllerTakeover, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
+import {
+  currentNativeControllerIdentity,
+  evaluateNativeControllerTakeover,
+  liveWarmSessionOwnerRetryAt,
+  persistedWarmLifecyclePolicy,
+  recordLegacyHostFallbackProof,
+  WARM_OWNER_RECHECK_MS,
+} from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
-import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { currentControllerBootId } from "../controller-process-identity.js";
-import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
 
-export const WARM_OWNER_RECHECK_MS = 5_000;
-const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
-
-export async function liveWarmSessionOwnerRetryAt(input: {
-  owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
-    | "controllerProcessStartedAt" | "updatedAt">;
-  finishedAt: Date | null;
-  idleTimeoutMs: number | null;
-  now?: Date;
-}): Promise<Date | null> {
-  const { owner } = input;
-  const now = input.now ?? new Date();
-  if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
-  const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
-  const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
-  if (closesBy <= now.getTime()) return null;
-  const proof = await proveOwnerGone({
-    kind: "local", scope: "native_warm_session", generation: null, host: null,
-    processSpace: owner.controllerHostHash, processSpaceUnrecorded: owner.controllerHostHash == null,
-    bootId: owner.controllerBootId, pid: owner.controllerPid,
-    processStartedAt: owner.controllerProcessStartedAt?.toISOString() ?? null,
-    touchedAt: owner.updatedAt.toISOString(),
-  }, { ...currentProcessProbe(), readOnly: true });
-  if (proof.verdict !== "alive") return null;
-  return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
-}
+export { liveWarmSessionOwnerRetryAt, WARM_OWNER_RECHECK_MS };
 
 export async function waitForLiveWarmSessionOwner(input: {
   db: Db;
   execution: NativeExecutionInput;
   priorRunId: string;
   checkpointedAt: () => Promise<Date | null>;
+  now?: Date;
 }): Promise<void> {
   const { binding } = input.execution;
   const [owner] = await input.db.select().from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.priorRunId), eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
   if (!owner) return;
-  const [prior] = await input.db.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+  const [prior] = await input.db.select({
+    finishedAt: heartbeatRuns.finishedAt,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson,
+  }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, input.priorRunId), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId))).limit(1);
+  // Share the exact same persisted warm lifecycle and idle-timeout bound as claimNativeRestartRecoveries:
+  // a released per_turn predecessor has no warm owner, and a warm predecessor is bounded by A's own idleTimeoutMs.
+  const priorWarm = persistedWarmLifecyclePolicy(prior?.runnerProfileJson);
+  if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
   const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
-    idleTimeoutMs: input.execution.session.lifecyclePolicy.idleTimeoutMs ?? null });
+    idleTimeoutMs: priorWarm.idleTimeoutMs, now: input.now });
   if (!retryAt || !owner.controllerBootId) return;
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
@@ -107,6 +94,38 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
     return !((command.status === "failed" || command.status === "rejected") &&
       !RUNNER_LIFECYCLE_COMMAND_TYPES.has(String(command.type)));
   });
+}
+
+/** The journal without a close that no Runner has answered yet: a trailing runner.drain and/or
+ * runner.suspend, each pending with no result, queued in order after the session's other commands.
+ * The controller queues them when it closes a warm session whose sandbox stopped under it, and that
+ * Runner cannot receive them until the sandbox runs again. Only that Runner can act on them, and only
+ * under proof: adoption proves the process alive and of the same generation, then withdraws the
+ * undelivered suspend before reattaching (withdrawUndeliveredTerminalCommands); a gone Runner is
+ * relaunched only after the exited-idle proof, then suspended and saved. Anything else in the
+ * journal, or any other shape of these commands, is returned unchanged. */
+export function withoutOwedRunnerClose(control: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(control.commands)) return control;
+  const commands = control.commands.map(record);
+  let start = commands.length;
+  while (start > 0) {
+    const command = commands[start - 1]!;
+    if (command.status !== "pending" || command.result != null
+      || (command.type !== "runner.drain" && command.type !== "runner.suspend")) break;
+    start -= 1;
+  }
+  const owed = commands.slice(start);
+  if (owed.length === 0 || start === 0) return control;
+  if (owed.filter(command => command.type === "runner.drain").length > 1
+    || owed.filter(command => command.type === "runner.suspend").length > 1) return control;
+  const before = Number(commands[start - 1]!.controllerSeq);
+  const lastCompletedTurnStart = Math.max(-1, ...commands
+    .filter(command => command.type === "turn.start" && command.status === "completed")
+    .map(command => Number(command.controllerSeq)));
+  if (!Number.isSafeInteger(before) || lastCompletedTurnStart < 0
+    || owed.some((command, index) => Number(command.controllerSeq) !== before + index + 1
+      || Number(command.controllerSeq) <= lastCompletedTurnStart)) return control;
+  return { ...control, commands: commands.slice(0, start) };
 }
 
 export function isSettledRemoteWarmControlState(control: Record<string, unknown>, identity: Record<string, unknown>,
@@ -231,8 +250,10 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
-  const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
-    idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
+  const liveOwnerRetryAt = previous.session?.lifecyclePolicy?.mode === "warm"
+    ? await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
+        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null })
+    : null;
   if (liveOwnerRetryAt) {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
   }
@@ -246,7 +267,14 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   const control = input.readControlState();
   // A finalized Pi conversation has a server terminal but may lack a Runner terminal.
   const completedPiConversation = previous.provider?.kind === "pi_rpc" && previous.provider.conversationMode === true;
-  if (!isSettledRemoteWarmControlState(control, identity, completedPiConversation)) return deny("journal_unsettled");
+  // A close the stopped sandbox never received is owed by the Runner, not unsettled work: the adoption
+  // or exited-idle proof below decides who completes it.
+  const settledControl = withoutOwedRunnerClose(control);
+  if (!isSettledRemoteWarmControlState(settledControl, identity, completedPiConversation)) {
+    return deny("journal_unsettled");
+  }
+  // The owed close is completed before any turn: the Runner is suspended and saved, then resumed.
+  const owedClose = settledControl !== control;
   const assertPriorStopped = async () => {
     const persistedRecovery = readNativeControllerRecovery(prior.run.runnerProfileJson?.nativeControllerRecovery,
       prior.run.runnerProfileJson?.sessionCheckpoint);
@@ -268,7 +296,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: !owedClose && input.canReuseProcess(previous),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {

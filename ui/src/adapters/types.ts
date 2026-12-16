@@ -23,6 +23,8 @@ export type TranscriptEntry = SharedTranscriptEntry & {
   eventSeq?: number;
   steeringEvent?: { kind: "ack" | "input" | "end"; turnId: string | null; commentId?: string; inputId?: string; command?: boolean };
   providerPolicyRefusal?: true;
+  /** A native tool result can be interrupted even when the turn succeeds. */
+  toolInterrupted?: true;
 };
 export type { StdoutLineParser, CreateConfigValues } from "@paperclipai/adapter-utils";
 

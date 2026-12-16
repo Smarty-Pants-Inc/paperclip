@@ -187,11 +187,12 @@ against the managed gateway connection's OpenAI-compatible `/v1/models` list.
 The connection's own URL and authentication are used, not model hints saved in
 its configuration. A model absent from a successfully loaded list returns 422
 before any settings, comments, or audit records are saved. Lists are cached in
-memory for five minutes per gateway URL; concurrent checks share a request.
-The request has a three-second deadline. If the gateway is unavailable or its
-list is invalid, saving remains available (fail open), with one warning per
-cached outage. Unmanaged providers and router-owned model selection retain
-their existing validation.
+memory for five minutes per connection and URL. Chat open and active use warm the
+list in the background. Explicit settings writes can wait for a shared refresh
+outside the write transaction, with a three-second gateway request deadline.
+Sending a message never waits for a refresh: a missing or expired list allows
+the send. An unavailable or invalid list allows both operations and logs a warning.
+Unmanaged providers and router-owned model selection retain their existing validation.
 
 Agent configuration uses the same section layout across adapters: model and
 provider belong to **Adapter**, environment variables have their own section,
@@ -419,6 +420,17 @@ keeps that exact identity; compatibility is a fresh-launch selection rule.
 Older packs without the declaration retain content verification until the image
 is updated. Selected ACPX agent profile checks remain in force.
 Daytona detects gzip/zstd headers and skips redundant transport compression.
+
+### Managed Pi chat selection
+
+A managed Pi pack can seal each gateway protocol's chat models and their
+reasoning levels. The `pi_rpc` model list returns them, and the chat picker
+offers only the model's own levels. When the chat binds one pack, PATCH and every
+message's comment POST refuse, before saving or enqueuing, a level the model does
+not offer and, in a chat without runs, a model the pack does not list. Send makes
+no gateway call; it checks the gateway list only from a fresh cache. A retry of an
+accepted message keeps its receipt; while the chat is paused, it leaves the
+message owed. Otherwise Pi owns any refusal after Send.
 
 ### Daytona duplex close receipts
 

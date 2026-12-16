@@ -71,6 +71,8 @@ export const DELIVERY_QUEUES = {
   executionContinuation: "execution-continuation",
   executionStatus: "execution-status",
   executionDisposition: "execution-disposition",
+  /** A person's input continued a backed-off task: settle and deliver it now, on the owning controller. */
+  executionPersonInput: "execution-person-input",
   environmentCleanup: "environment-cleanup",
   approvalQueueSeeding: "approval-queue-seeding",
   attentionRetention: "attention-retention",
@@ -112,6 +114,7 @@ export const DELIVERY_QUEUES = {
   chatGitHubPublications: "chat-github-publications",
   chatGitHubReviewProjection: "chat-github-review-projection",
   chatGitHubReviewChecks: "chat-github-review-checks",
+  chatGitHubReleases: "chat-github-releases",
   chatGitHubTerminalResponses: "chat-github-terminal-responses",
   chatGitHubAcknowledgements: "chat-github-acknowledgements",
   chatFailedRunRetries: "chat-failed-run-retries",

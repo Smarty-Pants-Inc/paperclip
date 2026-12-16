@@ -1,9 +1,11 @@
-import { and, asc, eq, gt, ne, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueTreeHolds, issues, type Db } from "@paperclipai/db";
 import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, issueTreeControlService } from "./issue-tree-control.js";
 
 type ResumeActor = {
@@ -48,6 +50,11 @@ function activity(db: Db, companyId: string, actor: ResumeActor, action: string,
   });
 }
 
+/** A run the pause cancelled, or one whose live turn the pause stopped (it ends through its result). */
+function resumableRunStatus() {
+  return or(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson} ? 'treeHoldTurnStop'`);
+}
+
 /** Compare-and-set the run's resume record. Only the writer that wins dispatches. */
 async function setResumeState(db: Db, input: {
   companyId: string; runId: string; next: Record<string, unknown>; expectedClaimedAt?: string | null;
@@ -62,7 +69,7 @@ async function setResumeState(db: Db, input: {
     const [row] = await tx.update(heartbeatRuns).set({
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ treeHoldResume: input.next })}::jsonb`,
     }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
-      eq(heartbeatRuns.status, "cancelled"), guard)).returning({ id: heartbeatRuns.id });
+      resumableRunStatus(), guard)).returning({ id: heartbeatRuns.id });
     return Boolean(row);
   });
 }
@@ -80,16 +87,25 @@ async function dispatch(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; holdId: string;
   claimedAt: string; rootIssueId: string | null; actor: ResumeActor; wakeup: Wakeup;
 }) {
+  // The messages a task Pause's turn stop held (person-stop-before-turn.ts) go with this restart, once.
+  const [interrupted] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  const heldIds = Array.isArray(interrupted?.resultJson?.treeHoldReturned)
+    ? (interrupted.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  const delivered = heldIds.length ? await deliveredQueuedCommentIds(db, { companyId: input.companyId, issueId: input.issueId,
+    agentId: input.agentId, commentIds: heldIds }) : new Set<string>();
+  const carried = heldIds.filter(id => !delivered.has(id));
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
     reason: "issue_tree_resumed",
-    payload: { issueId: input.issueId, rootIssueId: input.rootIssueId, holdId: input.holdId, interruptedRunId: input.runId },
+    payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, rootIssueId: input.rootIssueId, holdId: input.holdId,
+      interruptedRunId: input.runId }, carried, { preserveSource: true }),
     requestedByActorType: input.actor.actorType,
     requestedByActorId: input.actor.actorId,
     // The saved wake request is the durable receipt the recovery sweep checks.
     idempotencyKey: pauseResumeWakeKey(input.runId),
-    contextSnapshot: {
+    contextSnapshot: withQueuedCommentIdsInRunContext({
       issueId: input.issueId,
       taskId: input.issueId,
       wakeReason: "issue_tree_resumed",
@@ -97,7 +113,7 @@ async function dispatch(db: Db, input: {
       rootIssueId: input.rootIssueId,
       holdId: input.holdId,
       interruptedRunId: input.runId,
-    },
+    }, carried),
   }).then((run) => run ? "saved" as const : "not_admitted" as const, (error: unknown) => {
     // Another dispatcher already saved this run's resume wake; it owns the work.
     if (isUniqueViolation(error, PAUSE_RESUME_WAKE_INDEX)) return "duplicate" as const;
@@ -139,6 +155,13 @@ export async function resumePauseInterruptedWork(
     try {
       const target = await treeControl.findOwedPauseResume(input.companyId, issueId);
       if (!target) continue;
+      if (target.unfinished) {
+        // A turn-stopped run still finishing: claim it now. Its executor's end, or the
+        // sweep once the run is terminal, sends the one restart (resumeTurnStoppedRun).
+        await setResumeState(db, { companyId: input.companyId, runId: target.interruptedRunId,
+          next: { holdId: target.holdId, state: "pending", claimedAt: new Date().toISOString() } });
+        continue;
+      }
       const blocker = await getExecutionBlocker(db, input.companyId, issueId);
       if (blocker) {
         await activity(db, input.companyId, input.actor, "issue.tree_resume_wake_skipped", issueId, {
@@ -196,7 +219,7 @@ export async function resumeIfPauseAlreadyReleased(db: Db, input: {
 }
 
 function pendingResumePredicate(staleBefore: Date) {
-  return and(eq(heartbeatRuns.status, "cancelled"),
+  return and(resumableRunStatus(),
     sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`,
     sql`(${heartbeatRuns.resultJson}->'treeHoldResume'->>'claimedAt')::timestamptz <= ${staleBefore.toISOString()}::timestamptz`);
 }
@@ -204,7 +227,7 @@ function pendingResumePredicate(staleBefore: Date) {
 /** True while a claimed resume has no durable receipt yet. */
 export async function hasPendingPauseResume(db: Db) {
   const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(sql`${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`)
+    .where(and(resumableRunStatus(), sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`))
     .limit(1);
   return Boolean(row);
 }
@@ -222,7 +245,7 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
   let after: string | null = null;
   for (;;) {
     const rows: PendingResumeRow[] = await db.select({
-      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
       createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
       issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     }).from(heartbeatRuns)
@@ -236,7 +259,7 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
 }
 
 type PendingResumeRow = {
-  id: string; companyId: string; agentId: string; createdAt: Date;
+  id: string; companyId: string; agentId: string; status: string; createdAt: Date;
   resultJson: Record<string, unknown> | null; issueId: string | null;
 };
 
@@ -244,6 +267,8 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
   for (const run of rows) {
     const claim = run.resultJson?.treeHoldResume as { holdId?: unknown; claimedAt?: unknown } | undefined;
     if (typeof claim?.claimedAt !== "string" || typeof claim.holdId !== "string" || !run.issueId) continue;
+    // A turn-stopped run is restarted only once it has finished through its result.
+    if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) continue;
     const finish = (state: "delivered" | "abandoned", reason?: string) => setResumeState(db, {
       companyId: run.companyId, runId: run.id, expectedClaimedAt: claim.claimedAt as string,
       next: { holdId: claim.holdId, state, claimedAt: claim.claimedAt, settledAt: now.toISOString(), ...(reason ? { reason } : {}) },
@@ -277,4 +302,33 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
         { error: error instanceof Error ? error.message : String(error), interruptedRunId: run.id })).catch(() => null);
     }
   }
+}
+
+/**
+ * The executor's end of a run whose live turn a task Pause stopped. A Resume that came while the run
+ * was still finishing left a pending claim (or, before any Resume, nothing is owed yet). Send the one
+ * restart now. A release that woke its tasks explicitly ("Wake affected agents") already restarted it.
+ */
+export async function resumeTurnStoppedRun(db: Db, runId: string, wakeup: Wakeup) {
+  const [run] = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
+    issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const holdId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;
+  if (!run?.issueId || typeof holdId !== "string"
+    || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return;
+  // A release that woke its tasks ("Wake affected agents") saved a wake for this task. While that wake
+  // still waits it is the restart; one that merged into this finishing run was spent with it.
+  const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${run.issueId}`, isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution')`,
+    sql`${agentWakeupRequests.createdAt} >= ${run.createdAt.toISOString()}::timestamptz`)).limit(1);
+  if (waiting) return;
+  if ((run.resultJson?.treeHoldResume as { state?: unknown } | undefined)?.state === "pending") {
+    await deliverPendingPage(db, wakeup, new Date(), [run]);
+    return;
+  }
+  await resumePauseInterruptedWork(db, { companyId: run.companyId, issueIds: [run.issueId], actor: SYSTEM_ACTOR, wakeup });
 }

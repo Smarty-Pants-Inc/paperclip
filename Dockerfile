@@ -190,7 +190,11 @@ FROM runner-artifacts-toolchain AS runner-artifacts-runnerd
 WORKDIR /workspace/packages/paperclip-runner
 COPY --from=runner-artifacts-context /packages/paperclip-runner/rust-toolchain.toml ./
 COPY --from=runner-artifacts-context /packages/paperclip-runner/runner ./runner
-COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol ./protocol
+# Keep the crate's include_str! paths, not the protocol manifest or evals.
+# The stamped Runner build below still receives the complete protocol tree.
+COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol/schemas ./protocol/schemas
+COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol/fixtures/replay ./protocol/fixtures/replay
+COPY --from=runner-artifacts-context /packages/paperclip-runner/protocol/fixtures/conformance-minimal-run.json /packages/paperclip-runner/protocol/fixtures/conformance-expected-output.json ./protocol/fixtures/
 COPY --from=runner-artifacts-context /packages/paperclip-runner/acpx-profiles.json /packages/paperclip-runner/antigravity-distributions.json ./
 # Cargo fingerprints source mtimes. Normalize them here and in the build
 # below so a fresh checkout cannot invalidate unchanged inputs.
@@ -425,7 +429,9 @@ RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
 # Prepare and check the provider pack without waiting for the app build or
 # unpacking the app dependencies into the production stage first.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
+# Link the app too, so BuildKit need not unpack cached dependencies to copy it.
+# A linked copy cannot look up node in the destination's passwd and group files.
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --from=build /app /app
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
 # Declare per-build metadata after the stable RUN layers. Docker includes
