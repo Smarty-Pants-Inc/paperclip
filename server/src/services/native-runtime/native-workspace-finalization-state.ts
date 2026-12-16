@@ -126,7 +126,24 @@ export function nativeWorkspaceExportSources(db: Db, lease: WorkspaceSourceLease
     eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))).leftJoin(executionWorkspaces, and(
       eq(executionWorkspaces.companyId, heartbeatRuns.companyId),
       sql`${executionWorkspaces.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'`,
-    )).where(and(eq(environmentLeases.provider, lease.provider!), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!)));
+    )).where(and(eq(environmentLeases.provider, lease.provider!), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+      canStillHoldUnsavedFiles()));
+}
+
+/**
+ * The cheap necessary condition of both ways a source can still be pending (matchPreparedRemoteWorkspaceSource and
+ * nativeWorkspaceSourcePending), so the rest of each run's large profile is read only for rows that can still say yes:
+ * - a remote workspace reference still `prepared` (matchPreparedRemoteWorkspaceSource needs exactly that);
+ * - a native workspace sync descriptor still `prepared` (nativeWorkspaceSourcePending needs exactly that);
+ * - a failed run that has a remote workspace reference at all (observedRemoteWorkspace; its finalization row is checked in the projection).
+ * A row that fails all three cannot make either function return true, so leaving it out cannot change the answer.
+ */
+function canStillHoldUnsavedFiles() {
+  // One jsonpath call reads the profile once (every `->` of the same column decompresses the whole value again). Lax mode: a missing key,
+  // or a value that is not an object, makes the predicate unknown, which is not true.
+  return sql`jsonb_path_exists(${heartbeatRuns.runnerProfileJson},
+    '$ ? (@.remoteWorkspace.state == "prepared" || @.nativeWorkspaceSync.state == "prepared" || ($failed == 1 && @.remoteWorkspace != null))',
+    jsonb_build_object('failed', (${heartbeatRuns.status} = 'failed')::int))`;
 }
 
 export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {

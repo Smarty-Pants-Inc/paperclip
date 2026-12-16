@@ -39,8 +39,17 @@ describe("native workspace export sources of one sandbox", () => {
         metadata: { agentId, remoteCwd: "/work" } }).returning();
       return { row: row!, runId };
     };
+    const custom = async (runStatus: string, profile: Record<string, unknown>) => {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+        status: runStatus as "succeeded", finishedAt: new Date(), runnerProfileJson: profile });
+      const [row] = await db.insert(environmentLeases).values({ companyId, environmentId: environment!.id, heartbeatRunId: runId, issueId,
+        provider: "fake", providerLeaseId, leasePolicy: "reuse_by_environment", status: "expired", cleanupStatus: "success",
+        metadata: { agentId, remoteCwd: "/work" } }).returning();
+      return { row: row!, runId };
+    };
     for (let message = 0; message < history; message++) await lease(message % 2 ? "finalized" : null, "expired");
-    return { companyId, lease, newest: () => lease(null, "retained") };
+    return { companyId, lease, custom, newest: () => lease(null, "retained") };
   }
 
   it("reads only the rows that can still hold unsaved files, not every message the sandbox ever served", async () => {
@@ -57,5 +66,29 @@ describe("native workspace export sources of one sandbox", () => {
     const next = await f.newest();
     expect(await nativeWorkspaceExportSources(db, next.row)).toEqual([]);
     expect(await nativeWorkspaceExportPendingForResource(db, next.row, next.runId)).toBe(false);
+  });
+
+  // The read leaves a row out only when neither matchPreparedRemoteWorkspaceSource nor nativeWorkspaceSourcePending can say yes for it:
+  // a remote reference or a native descriptor still `prepared`, or a failed run that has a remote reference at all.
+  it.each([
+    ["succeeded", {}, false],
+    ["succeeded", { remoteWorkspace: { state: "saved" } }, false],
+    ["succeeded", { remoteWorkspace: { state: "prepared" } }, true],
+    ["succeeded", { nativeWorkspaceSync: { state: "finalized" } }, false],
+    ["succeeded", { nativeWorkspaceSync: { state: "prepared" } }, true],
+    ["failed", { remoteWorkspace: { state: "saved" } }, true],
+    ["failed", { remoteWorkspace: null }, false],
+    ["failed", {}, false],
+    ["failed", { nativeWorkspaceSync: { state: "finalized" } }, false],
+    ["cancelled", { remoteWorkspace: { state: "saved" } }, false],
+    ["succeeded", { remoteWorkspace: "prepared" }, false],
+    ["succeeded", { nativeWorkspaceSync: ["prepared"] }, false],
+    ["succeeded", { remoteWorkspace: { state: "prepared" }, nativeWorkspaceSync: { state: "finalized" } }, true],
+  ] as const)("a %s run with profile %j is %s the read", async (status, profile, included) => {
+    const f = await sandboxHistory(0);
+    const row = await f.custom(status, profile as Record<string, unknown>);
+    const next = await f.newest();
+    const ids = (await nativeWorkspaceExportSources(db, next.row)).map(source => source.lease.id);
+    expect(ids).toEqual(included ? [row.row.id] : []);
   });
 });
