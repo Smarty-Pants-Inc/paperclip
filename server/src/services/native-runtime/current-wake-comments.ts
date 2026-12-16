@@ -79,7 +79,7 @@ type CurrentWakeAttachmentOmission = {
 export const READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION = Object.freeze({
   name: READ_CURRENT_WAKE_COMMENTS_TOOL_NAME,
   description:
-    "Read only the complete, server-bound comments accepted for this external-chat turn. Start without a cursor, then pass each returned nextCursor until complete is true before answering.",
+    "Read only the complete, server-bound comments accepted for this external-chat turn. Start without a cursor, then pass each returned nextCursor until complete is true before answering. In any other run it fails with paperclip_runner_current_wake_comments_unavailable; use get_task_history for the task's comments.",
   inputSchema: {
     type: "object",
     properties: {
