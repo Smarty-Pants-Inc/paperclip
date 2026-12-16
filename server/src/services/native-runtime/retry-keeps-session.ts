@@ -1,5 +1,5 @@
-import { and, asc, desc, eq, isNotNull, or, sql } from "drizzle-orm";
-import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
+import { and, asc, eq, isNotNull, or, sql } from "drizzle-orm";
+import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
@@ -34,9 +34,21 @@ const INTERVAL_PAGE_LIMIT = 200;
  * sandbox binding, and a turn the provider refused at startup for its model (which rotated the Runner's authority, and no resume takes a refused attach back). */
 async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
   return SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
+    // The provider ended the session terminally: Paperclip's own selection treats that as an unresumable barrier (native-session-resume.ts), EXCEPT a run the executor
+    // itself judged resumable (its recovery plan is exact_checkpoint_resume: a lost box, not a provider-side end). Every other veto still applies to it.
+    || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !await exactCheckpointResumePlan(tx, run)
     || record(run.resultJson).nativeExactResumeRefusal !== undefined
     || currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING
     || isPiChatStartupModelRejection(run, run.driverKind, await readPiChatTerminalAttempt(tx, run));
+}
+
+const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
+
+/** The executor's own verdict, kept on the run's coordinator row: this stopped run's saved checkpoint is exactly resumable. */
+async function exactCheckpointResumePlan(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const [row] = await tx.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  return record(row?.detail).recoveryMode === "exact_checkpoint_resume";
 }
 
 /** The kept-session stamp counts only on a context that did not also ask for a fresh session: a run that starts fresh did not resume, so it spent nothing. One
@@ -100,7 +112,7 @@ export async function continuationKeepsSession(tx: Db, input: { companyId: strin
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   if (!agent || !source) return false;
   const context = record(source.context);
-  if (spentKeptStamp(context) || typeof context.workspaceReconstructionActionId === "string") return false;
+  if (typeof context.workspaceReconstructionActionId === "string") return false;
   return retryKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, adapterType: agent.adapterType,
     sourceRunId: input.sourceRunId });
 }
@@ -131,14 +143,16 @@ export async function retryKeepsSession(tx: Db, input: {
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
   // A follow-up killed before it did any provider work (nativeRunHasNoProviderWork) leaves its session intact in the checkpoint of an earlier run: it either
   // carries that checkpoint as it inherited it (identity.runId names the earlier run), or Paperclip rebound the checkpoint to the follow-up while the task's saved
-  // session pointer still names the earlier run (a retryable failure returns before the failure upsert). The earlier run is the one Paperclip's OWN session
-  // selection resumes in that case: it skips an unstarted failed follow-up back to its inherited source (findNativeSessionResumeRun).
+  // session pointer still names the earlier run (a retryable failure returns before the failure upsert). The run whose checkpoint a resume loads is the one
+  // Paperclip's OWN session selection returns (findNativeSessionResumeRun: the SAME function runtime selection and controller recovery call, so the run checked
+  // here is the run executed). It skips unstarted failed follow-ups back to their source, however many there are. When it returns no earlier run (none, the
+  // follow-up itself, or a barrier that is not a succeeded run) the ancestry is unproven and the keep is declined.
   const noWork = checkpoint.sessionId === sessionId && await nativeRunHasNoProviderWork(tx,
     { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true });
   const selected = noWork ? await findNativeSessionResumeRun(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
     normalizedSessionId: sessionId, beforeCreatedAt: new Date(Date.now() + 60_000) }) : null;
   const inheritedFrom = noWork && checkpoint.runId !== source.id && typeof checkpoint.runId === "string" ? checkpoint.runId : null;
-  const predecessor = selected && selected.id !== source.id ? selected.id : null;
+  if (noWork && (selected === null || selected.id === source.id)) return false;
   if ((checkpoint.runId !== source.id && inheritedFrom === null) || checkpoint.sessionId !== sessionId) return false;
   // A turn the provider refused at startup for its model left its own failure as the session pointer's run
   // (run-completion's failure upsert), but its reopen had already rotated the Runner's authority to it, and no resume
@@ -148,7 +162,10 @@ export async function retryKeepsSession(tx: Db, input: {
   // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
-  if (keptSessionOnRetry(source.contextSnapshot)) return false;
+  // A kept-session stamp is spent only by a run that took the session up: a stamped continuation that failed before any provider work (noWork: the resume was
+  // never attempted) leaves the chain's one resume unspent. A person's Retry marker always counts.
+  const context = record(source.contextSnapshot);
+  if (keptSessionOnRetry(context) && !(noWork && spentKeptStamp(context) && typeof context.taskRetryRequestId !== "string")) return false;
   if (await isFailedTurnContinuationRun(tx, source, input.issueId)
       && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
   // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
@@ -162,35 +179,22 @@ export async function retryKeepsSession(tx: Db, input: {
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
   const savedRunId = saved?.lastRunId ?? null;
   if (savedRunId === null || record(saved?.params).sessionId !== sessionId) return false;
-  // The run whose checkpoint a resume would load, when it is not the source: the run Paperclip's own selection skips an unstarted follow-up back to. Its
-  // refusal, failure and ordering are checked whatever run the saved pointer names.
-  let checkpointOwner = noWork ? (predecessor ?? inheritedFrom) : null;
-  if (noWork && checkpointOwner === null) {
-    // The selector looks at a bounded window of runs, so a window used up by harmless attempts returns this follow-up as its own barrier. Resolve the owner BEYOND
-    // the window: the newest earlier run of the session (by the same (created_at, id) order) that made provider progress or succeeded. The same rules then
-    // apply to it. When none exists the follow-up has no completed turn to protect and the keep is declined.
-    const sourceKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${source.id}::uuid)`;
-    const [resolved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`,
-      or(eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.sessionIdAfter),
-        sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
-          and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`)))
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    if (!resolved) return false;
-    checkpointOwner = resolved.id;
-  }
+  // The run whose checkpoint a resume would load, when it is not the source (the selector's run). Its refusal, failure and ordering are checked whatever run the
+  // saved pointer names.
+  const checkpointOwner = noWork ? selected!.id : null;
   // "Settled": strictly EARLIER than the source, succeeded, unrefused, and no run of the session between it and the source made provider progress (a
   // cancelled or unstarted attempt that never took a turn changes nothing).
   const settled = async (runId: string) => {
     const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
-    if (!owner || owner.status !== "succeeded" || await sessionVetoed(tx, owner)) return false;
+    // The owner ended well, or ended terminally on a lost box with the executor's own exact-resume verdict (the same exemption sessionVetoed makes).
+    const ended = owner?.status === "succeeded" || (owner?.status === "failed" && owner.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && await exactCheckpointResumePlan(tx, owner));
+    if (!owner || !ended || await sessionVetoed(tx, owner)) return false;
     // Every bound is taken from the rows themselves, at the database's own precision (never through a JS Date, which keeps milliseconds), and as the same
     // (created_at, id) tuple the paging cursor and the selector use: the owner must be strictly earlier than the source, and the interval is the open range between
     // their tuples (a run with exactly the source's timestamp and a lower id is inside it).
-    const ownerKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${runId}::uuid)`;
-    const sourceKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${source.id}::uuid)`;
-    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+    const ownerKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${runId}::uuid and hr.company_id = ${input.companyId}::uuid)`;
+    const sourceKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${source.id}::uuid and hr.company_id = ${input.companyId}::uuid)`;
+    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`)).limit(1);
     if (!earlier) return false;
     // The WHOLE interval: progress in one SQL test, vetoes page by page in (created_at, id) order to the end. An interval too long to finish is not trusted.
@@ -204,7 +208,7 @@ export async function retryKeepsSession(tx: Db, input: {
     let lastId: string | null = null;
     for (let page = 0; page < INTERVAL_PAGE_LIMIT; page++) {
       const rows: Array<typeof heartbeatRuns.$inferSelect> = await tx.select().from(heartbeatRuns).where(lastId ? and(interval,
-        sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${lastId}::uuid)`) : interval)
+        sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${lastId}::uuid and hr.company_id = ${input.companyId}::uuid)`) : interval)
         .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(INTERVAL_PAGE_SIZE);
       for (const run of rows) if (await sessionVetoed(tx, run)) return false;
       if (rows.length < INTERVAL_PAGE_SIZE) return true;

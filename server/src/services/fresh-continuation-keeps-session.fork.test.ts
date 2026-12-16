@@ -50,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number; pointerOnSource?: boolean; subMs?: boolean; sameMsFillers?: number; sourceProgress?: boolean; tie?: boolean } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number; pointerOnSource?: boolean; finalization?: { failureCode: string; failureDetail?: Record<string, unknown> }; subMs?: boolean; sameMsFillers?: number; sourceProgress?: boolean; tie?: boolean; terminalBlocker?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -65,8 +65,9 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     await db.insert(nativeRunFinalizations).values(options.retryable
       // The original shape: a same-run resume is scheduled (retryable_failure, due) and nothing claimed it.
       ? { runId, companyId, issueId, phase: "retryable_failure", attempt: 1, recoveryState: "resuming_session", nextAttemptAt: new Date(Date.now() - 120_000),
-        failureCode: "native_session_interrupted", failureDetail: { recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true, checkpointExists: true }, leaseOwner: null }
-      : { runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+        failureCode: "native_session_interrupted", failureDetail: { replacementDenied: "operator_reconciled", recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true, checkpointExists: true }, leaseOwner: null }
+      : { runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked", failureCode: options.finalization?.failureCode ?? "native_continuation_requires_reconciliation",
+        ...(options.finalization?.failureDetail ? { failureDetail: options.finalization.failureDetail } : {}), leaseOwner: null });
     // The source took at least one turn (the completed turns the keep protects), except in a chain where it is the no-work follow-up.
     if (!options.chain || options.sourceProgress) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "turn.completed", seq: 1 });
     let pointerRunId = runId;
@@ -92,6 +93,11 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
         nativeSessionId: sessionId, createdAt: new Date(finishedAt.getTime() - 31 * 60_000), startedAt: new Date(finishedAt.getTime() - 30 * 60_000),
         finishedAt: new Date(finishedAt.getTime() - 20 * 60_000), contextSnapshot: { issueId }, runnerProfileJson: checkpoint(earlier) });
+      // A run the provider ended terminally (no turn event, no session after: Paperclip's selection still treats it as an unresumable barrier) between the settled
+      // run and the harmless attempts.
+      if (options.terminalBlocker) await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "failed",
+        driverKind: "pi_rpc", nativeSessionId: sessionId, errorCode: "native_provider_terminal_failed", createdAt: new Date(finishedAt.getTime() - 30 * 60_000),
+        finishedAt: new Date(finishedAt.getTime() - 30 * 60_000), contextSnapshot: { issueId }, runnerProfileJson: checkpoint(randomUUID()) });
       // Many harmless no-work attempts earlier in the interval: the veto must be found over the WHOLE interval, not in the first window.
       if (options.fillers) await db.insert(heartbeatRuns).values(Array.from({ length: options.fillers }, (_, index) => ({ companyId, agentId, issueId, nativeIssueId: issueId,
         runtimeMode: "native" as const, status: "cancelled", driverKind: "pi_rpc", nativeSessionId: sessionId, errorCode: "workspace_busy",
@@ -217,6 +223,54 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     const context = await continuationOf(await failedPiRun({ chain: true, pointerOnSource: true, fillers, errorCode: "native_continuation_requires_reconciliation" }));
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
     expect(context.forceFreshSession).toBeUndefined();
+  }, 120_000);
+
+  // A lost box mid-turn ends the run terminal (native_provider_terminal_failed) while the executor's own verdict on its checkpoint is exact_checkpoint_resume: the
+  // session is resumable, so the successor keeps it. The same code WITHOUT that verdict is a provider-side end and stays a barrier.
+  const lostBox = { failureCode: "native_provider_terminal_failed", failureDetail: { replacementDenied: "operator_reconciled", recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true, checkpointExists: true } };
+  it("keeps the session after a terminal failure whose recovery plan was exact_checkpoint_resume (a lost box)", async () => {
+    const context = await continuationOf(await failedPiRun({ errorCode: "native_provider_terminal_failed", finalization: lostBox }));
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
+    expect(context.forceFreshSession).toBeUndefined();
+  }, 60_000);
+  // Road's red10: the lost box ends B terminal with exact_checkpoint_resume; its restored continuation (hop 1) keeps the session, then fails BEFORE any provider work (the
+  // box is stopped); the continuation of THAT run (hop 2) keeps the session too: a run that never took the session up has not spent the chain's one resume.
+  it("keeps the session across both hops after a lost box: the continuation that failed before any provider work spent nothing", async () => {
+    const f = await failedPiRun({ errorCode: "native_provider_terminal_failed", finalization: lostBox });
+    const hop1Context = await continuationOf(f);
+    expect(hop1Context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
+    const [hop1] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    await db.update(heartbeatRuns).set({ nativeIssueId: f.issueId, nativeSessionId: f.sessionId, runtimeMode: "native", driverKind: "pi_rpc", status: "failed", errorCode: "adapter_failed",
+      startedAt: new Date(), finishedAt: new Date(), runnerProfileJson: { sessionCheckpoint: { sessionId: f.sessionId, identity: { companyId, issueId: f.issueId, runId: hop1!.id, agentId, sessionId: f.sessionId } } } })
+      .where(eq(heartbeatRuns.id, hop1!.id));
+    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: hop1!.id })).toBe(true);
+    // The chain still spends its one resume: a continuation that DID take the session up (it has a turn) is spent.
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: hop1!.id, agentId, eventType: "turn.started", seq: 1 });
+    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: hop1!.id })).toBe(false);
+  }, 60_000);
+
+  // Every lookup of a run is scoped by company: a run of ANOTHER company with the same session and task id strings inside the interval does not count.
+  it("a refusal recorded by another company with the same session and task ids does not count", async () => {
+    const f = await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation" });
+    const otherCompany = randomUUID(), otherAgent = randomUUID();
+    await db.insert(companies).values({ id: otherCompany, name: "Other", issuePrefix: `O${otherCompany.replaceAll("-", "").slice(0, 8)}` });
+    await db.insert(agents).values({ id: otherAgent, companyId: otherCompany, name: "Other agent" });
+    await db.insert(heartbeatRuns).values({ companyId: otherCompany, agentId: otherAgent, issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native", status: "failed", driverKind: "pi_rpc",
+      nativeSessionId: f.sessionId, errorCode: "native_checkpoint_resume_refused", createdAt: new Date(Date.now() - 80 * 60_000), contextSnapshot: {}, runnerProfileJson: {} });
+    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId })).toBe(true);
+  }, 60_000);
+
+  it("starts a new session after a terminal failure with no exact_checkpoint_resume plan", async () => {
+    const context = await continuationOf(await failedPiRun({ errorCode: "native_provider_terminal_failed", finalization: { failureCode: "native_provider_terminal_failed", failureDetail: { replacementDenied: "operator_reconciled" } } }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+  }, 60_000);
+
+  // Paperclip's own barrier list: a provider-terminal run between the settled run and many harmless attempts ends the session's use, beyond the window too.
+  it.each([3, 40])("starts a new session when a provider-terminal run lies behind %i harmless no-work attempts", async fillers => {
+    const context = await continuationOf(await failedPiRun({ chain: true, pointerOnSource: true, fillers, terminalBlocker: true, errorCode: "native_continuation_requires_reconciliation" }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 120_000);
 
   // Equal timestamps at the END of the interval: a refusal with exactly the source's created_at and a lower id is inside the interval, as in the selector's order.
