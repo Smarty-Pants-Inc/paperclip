@@ -37,7 +37,7 @@ suite("streamed output split across deltas", () => {
   /** Streams `chunks` as one item's deltas through the real port, then completes the item; reads back what is stored,
    * what the events route serves and what the run log writes. */
   async function stream(chunks: string[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
-    protectedTexts: string[] = []) {
+    protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
       nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId, completionContractSha256: "stream",
@@ -53,8 +53,11 @@ suite("streamed output split across deltas", () => {
       emittedAt: new Date().toISOString(), payload });
     let seq = 0;
     for (const text of chunks) await port.appendEvent(event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text }));
+    // The runner's own held end of the item, as it settles it (an outputTails entry on the terminal event).
+    const tails = runnerTail === undefined ? {}
+      : { outputTails: [{ itemId: "item-1", payload: { itemId: "item-1", kind: "commandExecution", text: runnerTail } }] };
     if (end === "item") await port.appendEvent(event(++seq, "item.completed", { itemId: "item-1", kind: "commandExecution",
-      item: { id: "item-1", type: "commandExecution", status: "completed" } }));
+      item: { id: "item-1", type: "commandExecution", status: "completed" }, ...tails }));
     else await port.appendEvent({ ...event(++seq, end === "interrupted" ? "turn.interrupted" : "turn.cancelled", {}), itemId: undefined });
     const rows = (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId)))
       .sort((left, right) => Number(left.seq) - Number(right.seq));
@@ -167,7 +170,28 @@ suite("streamed output split across deltas", () => {
       expect(copy).not.toContain("eyJzdWIiOiJTWU5USCJ9");
       expect(copy).not.toContain("SIGsynth");
     }
-    expect(read.stored).toBe("Authorization:***REDACTED***\nNext line.\n");
+    expect(read.stored).toBe("Authorization:***REDACTED*** trailing\nNext line.\n");
+  }, 60_000);
+
+  // Past the bound only the value is dropped: the rest of a long line (minified JSON or JavaScript) streams as usual.
+  it.each([
+    ["an ordinary hint-word field", '{"tokenCount": 12, ', '{"tokenCount":***REDACTED***, '],
+    // The marker stands for the value and its opening quote.
+    ["a password field", '{"password": "hunterSYNTH2", ', '{"password":***REDACTED***", '],
+  ])("keeps the rest of a line past the bound after %s", async (_case, head, masked) => {
+    const fields = Array.from({ length: 1_200 }, (_, index) => `"field${index}": "value${index}"`).join(", ");
+    const line = `${head}${fields}, "end": "kept"}\n`;
+    expect(line.length).toBeGreaterThan(17_000);
+    const pieces = Array.from({ length: Math.ceil(line.length / 4_000) }, (_, index) => line.slice(index * 4_000, (index + 1) * 4_000));
+    const read = await stream([...pieces, "Next.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("hunterSYNTH2");
+    expect(read.stored).toBe(`${masked}${fields}, "end": "kept"}\nNext.\n`);
+  }, 60_000);
+
+  // The server's held end comes from text it received before the runner's own held end of the same item.
+  it("puts the server's held end before the runner's own tail", async () => {
+    const read = await stream(["Checked the config_value"], [], "item", [], " and the runner's end");
+    expect(read.stored).toBe("Checked the config_value and the runner's end");
   }, 60_000);
 
   // A short secret inside a long minified JSON line (one run of non-space characters) is held from its name.
