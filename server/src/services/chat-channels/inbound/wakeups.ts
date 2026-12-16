@@ -5,7 +5,7 @@ import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { enqueueFastResponse } from "../../fast-responses.js";
-import { and, asc, eq, gt, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { retryChatControlAdmission } from "../../chat-control-admission-retry.js";
 import type { Db } from "@paperclipai/db";
 import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
@@ -471,7 +471,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     }, tx);
   }
   async function recentClosedTaskChatWakes(scope: { companyId: string; agentId: string; issueId: string },
-    action: typeof chatActions.$inferSelect, closedAt: Date | null) {
+    action: typeof chatActions.$inferSelect) {
     const rows = await db.select({ receipt: agentWakeupRequests, action: chatActions }).from(agentWakeupRequests)
       .innerJoin(chatActions, and(eq(chatActions.companyId, agentWakeupRequests.companyId), eq(chatActions.id, agentWakeupRequests.id)))
       .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
@@ -479,7 +479,6 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
         sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
         gte(agentWakeupRequests.createdAt, new Date(Date.now() - CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS)),
-        closedAt ? gt(agentWakeupRequests.createdAt, closedAt) : undefined,
         eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed"),
         action.conversationId ? eq(chatActions.conversationId, action.conversationId) : isNull(chatActions.conversationId),
         sql`${chatActions.payload}->>'issueId' = ${scope.issueId}`, sql`${chatActions.payload}->>'agentId' = ${scope.agentId}`))
@@ -503,24 +502,26 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         source.payload.issueId !== scope.issueId) return sweep ? { settle: "source_missing" } : undefined;
     if (await recoverGitHubSteeredWake(db, source)) return;
     let closed = false;
-    let closedAt: Date | null = null;
+    const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+      cancelledAt: issues.cancelledAt }).from(issues)
+      .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
+    // A message saved before the task was cancelled neither reopens nor runs
+    // it: the cancel came later. Releasing the run that held it cancels it too;
+    // outside the sweep it stays saved, and the sweep settles it. A done task
+    // still reopens for a message saved before the done.
+    const savedBeforeCancel = task?.status === "cancelled" && task.cancelledAt !== null &&
+      receipt.createdAt.getTime() <= task.cancelledAt.getTime();
     if (sweep) {
-      const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
-        completedAt: issues.completedAt, cancelledAt: issues.cancelledAt }).from(issues)
-        .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
       if (!task) return { settle: "task_missing" };
       if (task.assigneeAgentId !== scope.agentId) return { settle: "task_reassigned" };
       if (task.status === "backlog") return { retry: "task_backlog" };
       closed = task.status === "done" || task.status === "cancelled";
       if (closed && receipt.createdAt.getTime() < Date.now() - CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS) return { settle: "task_closed" };
-      // Only a message that arrived after the task was closed reopens it. One
-      // saved before the close stays behind it: the person closed the task later.
-      closedAt = closed ? (task.status === "done" ? task.completedAt : task.cancelledAt) : null;
-      if (closedAt && receipt.createdAt.getTime() <= closedAt.getTime()) return { settle: "task_closed" };
-    }
+      if (savedBeforeCancel) return { settle: "task_closed" };
+    } else if (savedBeforeCancel) return;
     const candidates: Awaited<ReturnType<typeof recentClosedTaskChatWakes>> = [];
     if (closed) {
-      for (const candidate of await recentClosedTaskChatWakes(scope, source, closedAt)) {
+      for (const candidate of await recentClosedTaskChatWakes(scope, source)) {
         if (candidate.receipt.id !== receipt.id && !(await recoverGitHubSteeredWake(db, candidate.action))) candidates.push(candidate);
       }
     }
