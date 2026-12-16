@@ -6408,7 +6408,38 @@ impl CodexCommandExecutor {
                         .provider
                         .as_mut()
                         .map(|provider| provider.recent_stderr_tail());
+                    let unusable_frame = self
+                        .provider
+                        .as_ref()
+                        .is_some_and(CodexProvider::ended_on_unusable_frame);
                     self.provider = None;
+                    if !success && unusable_frame {
+                        // Ours: the provider ended on a stdout frame the Runner
+                        // could not use (cut off at EOF, or not JSON-RPC). Treat
+                        // it as process loss, as a Runner restart would: record
+                        // the exit, keep the lifecycle, and let the next poll
+                        // restore the same conversation and report its lost turn.
+                        let state = self
+                            .state
+                            .as_mut()
+                            .expect("Codex state remains available while polling");
+                        let _ = state.push_event(NormalizedProviderEvent {
+                            event_type: "harness.diagnostic".to_owned(),
+                            priority: EventPriority::P0,
+                            payload: json!({
+                                "provider": state.config.provider,
+                                "code": "provider_process_exited",
+                                "exitCode": exit_code,
+                                "signal": signal,
+                                "lastOutputAgeMs": last_output_age_ms,
+                                "stderrTail": stderr_tail,
+                                "processGeneration": process_generation,
+                                "unusableStdoutFrame": true,
+                            }),
+                        });
+                        self.save_state()?;
+                        break;
+                    }
                     if !success {
                         let state = self
                             .state

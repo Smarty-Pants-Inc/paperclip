@@ -909,6 +909,8 @@ pub struct CodexProvider {
     notification_identity_diagnostics: usize,
     rejected_accepted_turn: Option<RejectedAcceptedTurn>,
     quarantined: bool,
+    /// Ours: this process was stopped for a stdout frame that was not valid JSON-RPC.
+    invalid_frame: bool,
     trace: Option<ProviderTraceSink>,
     last_trace_frame_id: Option<u64>,
     held_courtesy_responses: Option<Vec<Value>>,
@@ -1372,6 +1374,7 @@ impl CodexProvider {
             notification_identity_diagnostics: 0,
             rejected_accepted_turn: None,
             quarantined: false,
+            invalid_frame: false,
             trace: ProviderTraceSink::from_environment(),
             last_trace_frame_id: None,
             held_courtesy_responses: None,
@@ -2882,6 +2885,25 @@ impl CodexProvider {
     /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
     /// The provider's own stderr buffer is the one this provider fills; after an
     /// exit, read the lines still queued (bounded wait, ends at stderr close).
+    /// Ours: whether this process ended on a stdout frame the Runner could not
+    /// use: one cut off at EOF (the reader's note) or one that was not valid
+    /// JSON-RPC. Such an exit is treated as process loss, not a provider verdict.
+    pub(crate) fn ended_on_unusable_frame(&self) -> bool {
+        let note = crate::process_supervisor::UNTERMINATED_STDOUT_FRAME_NOTE;
+        self.invalid_frame
+            || self
+                .process
+                .recent_stderr()
+                .iter()
+                .any(|line| line.starts_with(note))
+            || self
+                .stderr_tail
+                .snapshot()
+                .lines
+                .iter()
+                .any(|line| line.starts_with(note))
+    }
+
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
         // Ours: the reader's note for a frame cut off at EOF was consumed by the
@@ -3118,6 +3140,7 @@ impl CodexProvider {
                         "[harness stdout frame of {} bytes was not valid JSON-RPC: {error}]",
                         line.len()
                     )));
+                    self.invalid_frame = true;
                     let exit = self.process.terminate_group()?;
                     return Ok(Some(self.exit_event(exit, true)));
                 }
