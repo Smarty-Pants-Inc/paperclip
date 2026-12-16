@@ -51,7 +51,7 @@ import { notifyChatResponseAvailability } from "../chat-response-availability.js
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
-  retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+  hasRetryParkedByHold, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -4136,6 +4136,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         };
       }
     }
+
+    // Resume's plain wake for a task whose person's Retry a hold parked yields to it: releasing the hold starts that
+    // Retry itself, once. The plain wake would win admission and retire the Retry as superseded.
+    if (reason === "issue_tree_resumed" && issueId && isUuidLike(issueId)
+      && await hasRetryParkedByHold(db, { companyId: agent.companyId, issueId })) return null;
 
     /**
      * A user's wake folded into a usage wait rechecks it now instead of at its

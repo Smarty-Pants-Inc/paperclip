@@ -206,6 +206,9 @@ export function decideQueuedCommentAction(
   return { kind: "proceed" };
 }
 
+/** The reason saved on a deferred wake that an active pause cancelled at a run's queue drain. */
+export const PAUSE_HOLD_DEFERRED_WAKE_CANCEL_REASON = "Deferred wake suppressed by active subtree pause hold";
+
 export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWakeOutcomeDecision {
   const { agent, pauseHold } = facts;
 

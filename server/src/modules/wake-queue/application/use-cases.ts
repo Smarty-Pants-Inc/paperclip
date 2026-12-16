@@ -1,7 +1,7 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
-import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
+import { PAUSE_HOLD_DEFERRED_WAKE_CANCEL_REASON, QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
   decideQueuedCommentAction,
   decideReleaseRecovery,
@@ -383,7 +383,7 @@ async function runReleaseDrain(
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId,
         wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
-        reason: "Deferred wake suppressed by active subtree pause hold",
+        reason: PAUSE_HOLD_DEFERRED_WAKE_CANCEL_REASON,
         now: input.now,
       });
       continue;

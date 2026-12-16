@@ -5,6 +5,8 @@ import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
+import { PAUSE_HOLD_DEFERRED_WAKE_CANCEL_REASON } from "../domain/policy.js";
+import { recordPauseCancelledRetry } from "../../../services/pause-cancelled-retry.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -415,7 +417,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
           ),
         )
-        .returning({ id: agentWakeupRequests.id });
+        .returning({ id: agentWakeupRequests.id, wakeReason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload });
+      // A person's parked Retry that the pause cancels is recorded as cancelled and the person is told, in this transaction.
+      // The wake diagnostics read the activity from its row, so no live event is published here.
+      for (const row of rows) {
+        if (reason === PAUSE_HOLD_DEFERRED_WAKE_CANCEL_REASON && row.wakeReason === "task_retry")
+          await recordPauseCancelledRetry(tx as unknown as Db, { id: row.id, companyId, agentId, payload: row.payload });
+      }
       return rows.length > 0;
     },
 

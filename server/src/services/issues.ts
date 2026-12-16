@@ -359,6 +359,7 @@ const ISSUE_CREATE_IDEMPOTENCY_KEY_CLEANUP_BATCH_SIZE = 500;
 const DELETED_ISSUE_COMMENT_BODY = "";
 const ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS = [
   "issue.tree_hold_wakeup_deferred",
+  "issue.tree_hold_wakeup_cancelled",
 ] as const;
 
 export type IssuePostCommitAction = {

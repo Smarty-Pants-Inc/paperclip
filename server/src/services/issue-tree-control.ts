@@ -37,6 +37,11 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { recordPauseCancelledRetry } from "./pause-cancelled-retry.js";
+import { publishActivity, type ActivityPublication } from "./activity-log.js";
+
+/** The reason saved on every unclaimed wake that creating a subtree pause cancels. */
+export const SUBTREE_PAUSE_WAKE_CANCEL_REASON = "Cancelled because an active subtree pause hold was created";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -1345,7 +1350,8 @@ export function issueTreeControlService(db: Db) {
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
     const now = new Date();
-    return db.transaction(async tx => {
+    const publications: ActivityPublication[] = [];
+    const cancelled = await db.transaction(async tx => {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
@@ -1364,7 +1370,7 @@ export function issueTreeControlService(db: Db) {
       }
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
-      return tx
+      const rows = await tx
         .update(agentWakeupRequests)
         .set({
           status: "cancelled",
@@ -1379,7 +1385,19 @@ export function issueTreeControlService(db: Db) {
           reason: agentWakeupRequests.reason,
           payload: agentWakeupRequests.payload,
         });
+      // A person's parked Retry that this pause cancels is recorded as cancelled and the person is told, in this transaction.
+      if (reason === SUBTREE_PAUSE_WAKE_CANCEL_REASON) {
+        for (const wake of rows) {
+          if (wake.reason !== "task_retry") continue;
+          const publication = await recordPauseCancelledRetry(tx as unknown as Db, { id: wake.id, companyId, agentId: wake.agentId,
+            payload: wake.payload }, { rootIssueId });
+          if (publication) publications.push(publication);
+        }
+      }
+      return rows;
     });
+    for (const publication of publications) publishActivity(publication);
+    return cancelled;
   }
 
   return {

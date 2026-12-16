@@ -1621,7 +1621,7 @@ function projectIssueWakeRequest(
 }
 
 function wakeDiagnosticActivityAction(action: string) {
-  return action === "issue.tree_hold_wakeup_deferred" ? action : "other";
+  return action === "issue.tree_hold_wakeup_deferred" || action === "issue.tree_hold_wakeup_cancelled" ? action : "other";
 }
 
 function wakeDiagnosticActivityEntityType(entityType: string) {
@@ -1678,7 +1678,9 @@ function projectIssueWakeActivityRecord(
     summary:
       action === "issue.tree_hold_wakeup_deferred"
         ? "Wake was deferred because an active issue-tree hold was present."
-        : "Wake-related activity was recorded.",
+        : action === "issue.tree_hold_wakeup_cancelled"
+          ? "Wake was cancelled because an active issue-tree hold was present."
+          : "Wake-related activity was recorded.",
   };
 }
 
@@ -1717,6 +1719,14 @@ function buildIssueWakeDiagnosis(input: {
     return `The most recent wake-related activity for ${blockerDiagnosticLabel(
       input.issue,
     )} was deferred by an active issue-tree hold.`;
+  }
+  if (
+    latest?.kind === "activity" &&
+    latest.action === "issue.tree_hold_wakeup_cancelled"
+  ) {
+    return `The most recent wake-related activity for ${blockerDiagnosticLabel(
+      input.issue,
+    )} was cancelled by an active issue-tree hold.`;
   }
   if (latest?.kind === "wake_request") {
     if (latest.status === "deferred_issue_execution") {

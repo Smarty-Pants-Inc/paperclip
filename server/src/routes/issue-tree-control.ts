@@ -8,7 +8,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
 import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
-import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
+import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, SUBTREE_PAUSE_WAKE_CANCEL_REASON } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
 import {
   createIssueTreeHoldSchema,
@@ -254,10 +254,12 @@ export function issueTreeControlRoutes(
         root.companyId,
         root.id,
         result.hold.mode === "pause"
-          ? "Cancelled because an active subtree pause hold was created"
+          ? SUBTREE_PAUSE_WAKE_CANCEL_REASON
           : "Cancelled because a subtree cancel operation was applied",
       );
       for (const wakeup of cancelledWakeups) {
+        // A parked Retry that a pause cancelled is recorded as cancelled, with its notice, by the cancel itself.
+        if (result.hold.mode === "pause" && wakeup.reason === "task_retry") continue;
         await logActivity(db, {
           companyId: root.companyId,
           actorType: actor.actorType,

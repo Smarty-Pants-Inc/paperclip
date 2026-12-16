@@ -244,6 +244,18 @@ export async function retireSupersededTaskRetry(db: Db, input: {
   return retired.length > 0;
 }
 
+/** A person's Retry that a hold parked and that has not become a run. Releasing the hold starts it, once
+ * (`tree_hold_released`), so a plain wake for the same task would only retire it as superseded. */
+export async function hasRetryParkedByHold(db: Db, input: { companyId: string; issueId: string }) {
+  const parked = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.reason, "task_retry"),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'issue_tree_hold_active'`));
+  return parked.length > 0;
+}
+
 export async function retireTaskRetriesContinuedBy(db: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
 }) {
