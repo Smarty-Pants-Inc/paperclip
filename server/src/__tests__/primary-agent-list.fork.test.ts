@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, userCompanyPreferences } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -100,6 +100,24 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
       { userId: "plain", userName: "Pia Plain", agentId: plain.id },
     ]));
     expect(JSON.stringify(listed.body)).not.toContain("@");
+  });
+
+  it("leaves out the caller's own agent when another person picked it too, and lists a shared agent once per owner", async () => {
+    const c = await company([["user-b", "active"], ["user-c", "active"], ["user-d", "active"]]);
+    for (const [id, name] of [["user-a", "Ann Archer"], ["user-b", "Bea Burns"], ["user-c", "Cy Cole"], ["user-d", "Dee Dunn"]] as const) await person(id, name);
+    const mine = await create(c, "A-main", "user-a"), shared = await create(c, "Shared-main", "user-b");
+    // user-b also picked the caller's agent; user-c and user-d both picked the agent user-b made.
+    await db.insert(userCompanyPreferences).values([
+      { companyId: c, userId: "user-c", primaryAgentId: shared.id, primaryAgentInitialized: true },
+      { companyId: c, userId: "user-d", primaryAgentId: shared.id, primaryAgentInitialized: true },
+    ]);
+    await db.update(userCompanyPreferences).set({ primaryAgentId: mine.id }).where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, "user-b")));
+    const listed = await list(c).expect(200);
+    expect(JSON.stringify(listed.body)).not.toContain(mine.id);
+    expect(listed.body).toEqual([
+      { userId: "user-c", userName: "Cy Cole", agentId: shared.id },
+      { userId: "user-d", userName: "Dee Dunn", agentId: shared.id },
+    ]);
   });
 
   it("refuses a restricted integration identity (a scoped board key) the team directory", async () => {

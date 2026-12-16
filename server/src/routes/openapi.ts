@@ -1604,6 +1604,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/primary-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
@@ -7734,6 +7735,24 @@ for (const method of ["get", "put"] as const) {
     },
   });
 }
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/primary-agents",
+  tags: ["agents"],
+  summary: "List other people's primary agents",
+  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. Same audience as the company user directory: a signed-in company member; a scoped or restricted key and agent credentials are refused.",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(z.array(z.object({
+      userId: z.string(),
+      userName: z.string().nullable(),
+      agentId: z.string().uuid(),
+    }))),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
 
 // ─── Announcements ───────────────────────────────────────────────────────────
 

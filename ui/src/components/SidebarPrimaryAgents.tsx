@@ -75,11 +75,13 @@ function ReadOnlyAgentRow({ agent, owner }: { agent: Agent; owner: string | null
 
 /** Other people's main agents in this company; shared by the section and by Recents. */
 export function useOtherPrimaryAgents(companyId: string | null, userId: string | null) {
-  return useQuery({
+  const query = useQuery({
     queryKey: queryKeys.primaryAgent.others(companyId ?? "__none__", userId ?? "__none__"),
     queryFn: () => primaryAgentApi.listOthers(companyId!),
     enabled: !!companyId && !!userId,
   });
+  // After a refusal or failure, rows kept from an earlier success could be people the server no longer lists: show none.
+  return query.isError ? { ...query, data: undefined } : query;
 }
 
 /**
@@ -96,7 +98,7 @@ export function SidebarPrimaryAgents({ companyId, userId, agents }: { companyId:
     const byId = new Map(agents.map(agent => [agent.id, agent]));
     return (others.data ?? []).flatMap(entry => {
       const agent = byId.get(entry.agentId);
-      return agent && agent.status !== "terminated" ? [{ agent, owner: entry.userName }] : [];
+      return agent && agent.status !== "terminated" ? [{ userId: entry.userId, agent, owner: entry.userName }] : [];
     });
   }, [agents, others.data]);
   const own = primary?.primaryAgent ?? null;
@@ -113,7 +115,7 @@ export function SidebarPrimaryAgents({ companyId, userId, agents }: { companyId:
       <span className="min-w-0 flex-1">Couldn't load other Smarties.</span>
       <button type="button" onClick={() => { void others.refetch(); }} disabled={others.isFetching} className="rounded px-1.5 py-1 pointer-coarse:min-h-11 text-foreground underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring">Retry</button>
     </div> : null}
-    {shown.map(({ agent, owner }) => <ReadOnlyAgentRow key={agent.id} agent={agent} owner={owner} />)}
+    {shown.map(({ userId: ownerId, agent, owner }) => <ReadOnlyAgentRow key={ownerId} agent={agent} owner={owner} />)}
     {rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
       className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
       {expanded ? <ChevronDown className="size-4 shrink-0" aria-hidden /> : <ChevronRight className="size-4 shrink-0" aria-hidden />}

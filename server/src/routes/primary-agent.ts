@@ -53,6 +53,8 @@ export function primaryAgentRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    // Two people can pick the same agent: leave out the caller's own agent, not only the caller's own row.
+    const mine = req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
     const rows = await db.select({
       userId: userCompanyPreferences.userId, userName: authUsers.name, userEmail: authUsers.email, agentId: agents.id,
     }).from(userCompanyPreferences)
@@ -62,8 +64,9 @@ export function primaryAgentRoutes(db: Db) {
         eq(companyMemberships.status, "active")))
       .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
       .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
-        ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? "")))
-      .orderBy(agents.name);
+        ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? ""),
+        mine?.primaryAgentId ? ne(agents.id, mine.primaryAgentId) : undefined))
+      .orderBy(agents.name, userCompanyPreferences.userId);
     const visible: Array<{ userId: string; userName: string | null; agentId: string }> = [];
     for (const row of rows) {
       const decision = await access.decide({ actor: req.actor, action: "agent:read",
