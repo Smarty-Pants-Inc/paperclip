@@ -111,6 +111,32 @@ type IssuesListNavEntry =
   | { type: "group"; key: string; collapsed: boolean }
   | { type: "issue"; issue: Issue; hasChildren: boolean; expanded: boolean; budgetOrdinal: number };
 
+type ExecutionWorkspaceRow = {
+  name: string;
+  mode: "shared_workspace" | "isolated_workspace" | "operator_branch" | "adapter_managed" | "cloud_sandbox";
+  projectWorkspaceId: string | null;
+  projectId: string | null;
+};
+
+function addExecutionWorkspaceRows(
+  map: Map<string, ExecutionWorkspaceRow>,
+  workspaces: ReadonlyArray<import("@paperclipai/shared").ExecutionWorkspaceSummary>,
+  projectWorkspaceById: ReadonlyMap<string, { projectId: string }>,
+) {
+  for (const workspace of workspaces) {
+    const projectWorkspace = workspace.projectWorkspaceId
+      ? projectWorkspaceById.get(workspace.projectWorkspaceId) ?? null
+      : null;
+    map.set(workspace.id, {
+      name: workspace.name,
+      mode: workspace.mode,
+      projectWorkspaceId: workspace.projectWorkspaceId ?? null,
+      projectId: projectWorkspace?.projectId ?? null,
+    });
+  }
+  return map;
+}
+
 function issuesListNavEntryKey(entry: IssuesListNavEntry): string {
   return entry.type === "group" ? `group:${entry.key}` : `issue:${entry.issue.id}`;
 }
@@ -960,26 +986,10 @@ export function IssuesList({
     [defaultProjectWorkspaceIdByProjectId],
   );
 
-  const executionWorkspaceById = useMemo(() => {
-    const map = new Map<string, {
-      name: string;
-      mode: "shared_workspace" | "isolated_workspace" | "operator_branch" | "adapter_managed" | "cloud_sandbox";
-      projectWorkspaceId: string | null;
-      projectId: string | null;
-    }>();
-    for (const workspace of executionWorkspaces) {
-      const projectWorkspace = workspace.projectWorkspaceId
-        ? projectWorkspaceById.get(workspace.projectWorkspaceId) ?? null
-        : null;
-      map.set(workspace.id, {
-        name: workspace.name,
-        mode: workspace.mode,
-        projectWorkspaceId: workspace.projectWorkspaceId ?? null,
-        projectId: projectWorkspace?.projectId ?? null,
-      });
-    }
-    return map;
-  }, [executionWorkspaces, projectWorkspaceById]);
+  const executionWorkspaceById = useMemo(
+    () => addExecutionWorkspaceRows(new Map(), executionWorkspaces, projectWorkspaceById),
+    [executionWorkspaces, projectWorkspaceById],
+  );
   const issueFilterWorkspaceContext = useMemo(() => ({
     executionWorkspaceById,
     defaultProjectWorkspaceIdByProjectId,
@@ -1266,6 +1276,33 @@ export function IssuesList({
     hierarchyEnabled,
     hierarchyRowBudget,
   );
+  // Rows the hierarchy adds (a matched task's parents and children) can reference workspaces no page row does.
+  // Read just those, so such a row shows its workspace name and filter button.
+  const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
+  const hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchyEnabled ? hierarchy.issues : [])
+    .filter((id) => !pageWorkspaceIds.has(id));
+  const hierarchyOnlyWorkspaceIdsKey = hierarchyOnlyWorkspaceIds.join(",");
+  const hierarchyWorkspaceLookupEnabled =
+    !!selectedCompanyId && isolatedWorkspacesEnabled && hierarchyOnlyWorkspaceIds.length > 0;
+  const { data: hierarchyExecutionWorkspaces } = useQuery({
+    queryKey: queryKeys.executionWorkspaces.summaryList(selectedCompanyId ?? "__disabled__", {
+      ids: hierarchyOnlyWorkspaceIdsKey,
+    }),
+    queryFn: () => executionWorkspacesApi.listSummariesByIds(selectedCompanyId!, hierarchyOnlyWorkspaceIds),
+    enabled: hierarchyWorkspaceLookupEnabled,
+    placeholderData: (previous, previousQuery) =>
+      hierarchyWorkspaceLookupEnabled && previousQuery?.queryKey[1] === selectedCompanyId ? previous : undefined,
+  });
+  const rowExecutionWorkspaceById = useMemo(
+    () => hierarchyWorkspaceLookupEnabled && hierarchyExecutionWorkspaces?.length
+      ? addExecutionWorkspaceRows(new Map(executionWorkspaceById), hierarchyExecutionWorkspaces, projectWorkspaceById)
+      : executionWorkspaceById,
+    [executionWorkspaceById, hierarchyExecutionWorkspaces, hierarchyWorkspaceLookupEnabled, projectWorkspaceById],
+  );
+  const rowWorkspaceContext = useMemo(() => ({
+    executionWorkspaceById: rowExecutionWorkspaceById,
+    defaultProjectWorkspaceIdByProjectId,
+  }), [defaultProjectWorkspaceIdByProjectId, rowExecutionWorkspaceById]);
   useWarmTaskDetailCode(!isLoading && !error && (!hierarchyEnabled || !hierarchy.isLoading) && filtered.length > 0);
   const baseGroupedContent = useMemo(() => {
     if (viewState.groupBy === "none") {
@@ -2289,9 +2326,9 @@ export function IssuesList({
                               columns={visibleTrailingIssueColumns}
                               projectName={issueProject?.name ?? null}
                               projectColor={issueProject?.color ?? null}
-                              workspaceId={resolveIssueFilterWorkspaceId(issue, issueFilterWorkspaceContext)}
+                              workspaceId={resolveIssueFilterWorkspaceId(issue, rowWorkspaceContext)}
                               workspaceName={resolveIssueWorkspaceName(issue, {
-                                executionWorkspaceById,
+                                executionWorkspaceById: rowExecutionWorkspaceById,
                                 projectWorkspaceById,
                                 defaultProjectWorkspaceIdByProjectId,
                               })}
