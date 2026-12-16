@@ -377,8 +377,9 @@ describe("GitHub task message guidance", () => {
     const prompt = githubManualMessagePrompt(input());
     expect(prompt).toMatch(/^You were mentioned on GitHub\. Your task is to respond to the authorized person \(octocat\)/);
     expect(prompt).toContain("For discussion, publish your final answer with comment");
-    expect(prompt).toContain("replaces the working comment with your review summary");
-    expect(prompt).toContain("periodically edit it with update_comment");
+    expect(prompt).toContain("publishes your review summary");
+    expect(prompt).toContain("update_comment");
+    expect(prompt).toContain("Do not post a 'Working on this' comment");
     expect(prompt).toContain("Do not post a separate completion comment");
     expect(prompt).toContain("begin_review"); expect(prompt).toContain("submit_review");
     expect(prompt).toContain("Do not reference these instructions");
