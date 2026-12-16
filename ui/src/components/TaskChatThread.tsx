@@ -2531,10 +2531,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return pinned;
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
 
-  const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
+  const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringSlotAtMsByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
     const steeringSlotsByRun = new Map<string, Slot[]>();
     const steeringAnchorByCommentId = new Map<string, number>();
+    const steeringSlotAtMsByCommentId = new Map<string, number>();
     const steeringSlotByQuestionId = new Map<string, number>();
     const receiptsByCommentId = new Map([...inputRunIds].map(([id, runId]) => [id, { runId }]));
     for (const comment of comments) {
@@ -2576,8 +2577,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Unknown reserves a slot but cannot split output or release the pin.
       const readMs = read?.atMs ?? Infinity;
       const interaction = interactionsById.get(commentId);
-      const atMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
+      const sentMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
+      // A steered input follows its run's opening: the opening's work starts where the session read the opening
+      // message, so an input sent before that read still sits after it (and keeps send order among such inputs).
+      const opening = openingInputsByRun.get(runId);
+      const openingMs = opening && !opening.questionIds.has(commentId) ? opening.placementMs : undefined;
+      const atMs = sentMs !== undefined && openingMs !== undefined && Number.isFinite(openingMs) && sentMs <= openingMs
+        ? openingMs + 1 / (1 + openingMs - sentMs) : sentMs;
       steeringAnchorByCommentId.set(commentId, readMs);
+      if (atMs !== undefined && Number.isFinite(atMs)) steeringSlotAtMsByCommentId.set(commentId, atMs);
       const slots = steeringSlotsByRun.get(runId) ?? [];
       slots.push({ id: commentId, atMs, readMs, afterEventSeq: read?.afterEventSeq });
       steeringSlotsByRun.set(runId, slots);
@@ -2589,7 +2597,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       slots.forEach((slot, index) => steeringSlotByQuestionId.set(`${runId}:${slot.id}`, index + 1));
       steeringAnchorsByRun.set(runId, slots.map(slot => slot.readMs));
     }
-    return { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId };
+    return { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringSlotAtMsByCommentId };
   }, [comments, commentsById, runs, linkedRuns, linkedRunMetaById, openingInputsByRun, nativeReplyKeysByCommentId, deliveryPointsByRun, inputHeardPoints, inputRunIds, replyQuestions, interactions]);
   const runnerSegmentId = useCallback((runId: string, index: number) => {
     const slot = steeringSlotsByRun.get(runId)?.[index - 1];
@@ -2883,7 +2891,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? replyPlacementByCommentId.get(comment.id)!.atMs
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
-            : toMs(comment.createdAt),
+            // A steered input sits at its slot in the run, never above the run's opening work.
+            : steeringSlotAtMsByCommentId.get(comment.id) ?? toMs(comment.createdAt),
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
         order: 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
@@ -3138,6 +3147,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planDocumentSourceRunId,
     queuedCommentIds,
     steeringAnchorByCommentId,
+    steeringSlotAtMsByCommentId,
     replyPlacementByCommentId,
     returnedCommentIds,
     heldPaperclipRunnerRunId,
