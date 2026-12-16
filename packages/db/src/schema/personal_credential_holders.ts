@@ -2,9 +2,10 @@ import { pgTable, primaryKey, text, timestamp, uuid } from "drizzle-orm/pg-core"
 import { companies } from "./companies.js";
 
 /**
- * Ours. Everyone who ever held a person-owned credential in a company: a user-scope secret or a user-kind connection
- * grant. Database triggers on those two tables fill it in the writing transaction, for every insert and every delete
- * (cascades included), so a credential removed later still names its holder. Append-only; it goes only with its company.
+ * Ours. Everyone who ever held a person-owned credential in a company: a user-scope secret, a user-kind connection
+ * grant, or a place in the audience of an organization grant limited to named people. Database triggers on those three
+ * tables fill it in the writing transaction, for every insert and every delete (cascades included), so a credential
+ * removed later still names its holder. Append-only; it goes only with its company.
  */
 export const personalCredentialHolders = pgTable("personal_credential_holders", {
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),

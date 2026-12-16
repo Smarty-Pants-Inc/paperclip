@@ -469,4 +469,49 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
       expect(observed).toEqual({ persons: ["carol", "dave"], daveContinues: true, carolContinues: false });
     });
   });
+  describe("round 4: an organization grant limited to named people is as private as a personal one", () => {
+    /** An organization grant on a data connection, its audience set through Connections -> Audience (grants.ts). */
+    const audienceGrant = async (company: string, members: string[]) => {
+      const [app] = await db.insert(toolApplications).values({ companyId: company, name: "Notion", type: "mcp_http" }).returning();
+      const [connection] = await db.insert(toolConnections).values({ companyId: company, applicationId: app!.id, name: "Notion", uid: `notion-${randomUUID().slice(0, 8)}`,
+        status: "active", enabled: true, transport: "mcp_remote", authKind: "api_key", credentialPolicy: "shared", config: {} }).returning();
+      const [grant] = await db.insert(connectionGrants).values({ companyId: company, connectionId: connection!.id, kind: "organization", credentialSecretRefs: [] }).returning();
+      await toolAccessService(db).replaceConnectionGrantMembers(connection!.id, grant!.id, members);
+      return { connectionId: connection!.id, grantId: grant!.id };
+    };
+    const carolThenDave = async (setUp: (company: string) => Promise<unknown>) => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      await setUp(company);
+      const published = await publishedBy({ company, agent, person: "carol", runtime: c });
+      return { daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company),
+        carolContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, c, "carol", company) };
+    };
+
+    it("a member of a limited audience: the next person must start a new conversation; a grant limited to someone else does not stop it", async () => {
+      const observed = {
+        carolInAudience: await carolThenDave(company => audienceGrant(company, ["carol"])),
+        erinOnly: await carolThenDave(company => audienceGrant(company, ["erin"])),
+      };
+      console.log("OBS audience", JSON.stringify(observed));
+      expect(observed).toEqual({ carolInAudience: { daveContinues: false, carolContinues: true },
+        erinOnly: { daveContinues: true, carolContinues: true } });
+    });
+
+    it("removed from the audience (the replacement deletes the row) or the grant deleted with its audience: the next person is still kept out", async () => {
+      const observed = {
+        replaced: await carolThenDave(async company => {
+          const grant = await audienceGrant(company, ["carol"]);
+          await toolAccessService(db).replaceConnectionGrantMembers(grant.connectionId, grant.grantId, ["erin"]);
+        }),
+        connectionDeleted: await carolThenDave(async company => {
+          const grant = await audienceGrant(company, ["carol"]);
+          await db.delete(toolConnections).where(eq(toolConnections.id, grant.connectionId));
+        }),
+      };
+      console.log("OBS audience-removed", JSON.stringify(observed));
+      expect(observed).toEqual({ replaced: { daveContinues: false, carolContinues: true },
+        connectionDeleted: { daveContinues: false, carolContinues: true } });
+    });
+  });
 });

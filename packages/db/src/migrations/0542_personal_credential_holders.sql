@@ -1,4 +1,4 @@
--- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on company_secrets and connection_grants that only insert into it for a user-scope secret or a user-kind grant and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the brief CREATE TRIGGER table locks.
+-- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on company_secrets, connection_grants and connection_grant_members that only insert into it for a user-scope secret, a user-kind grant or a person in a grant's audience and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the brief CREATE TRIGGER table locks.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE "personal_credential_holders" (
 	"company_id" uuid NOT NULL,
@@ -9,8 +9,9 @@ CREATE TABLE "personal_credential_holders" (
 );
 --> statement-breakpoint
 ALTER TABLE "personal_credential_holders" ADD CONSTRAINT "personal_credential_holders_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
--- Everyone who ever held a person-owned credential in a company: a user-scope secret or a user-kind connection grant.
--- Written in the writing transaction for every insert, ownership change and delete, cascades included, so a
+-- Everyone who ever held a person-owned credential in a company: a user-scope secret, a user-kind connection grant, or
+-- a place in the audience of an organization grant limited to named people (as private as a personal grant). Written
+-- in the writing transaction for every insert, ownership change and delete, cascades included, so a
 -- credential removed later still names its holder. A row whose company is being deleted is skipped: the company and
 -- this table's rows for it go together.
 CREATE OR REPLACE FUNCTION paperclip_personal_credential_holder() RETURNS trigger
@@ -24,6 +25,9 @@ BEGIN
 	IF TG_TABLE_NAME = 'company_secrets' THEN
 		IF removed THEN company := OLD.company_id; holder := OLD.owner_user_id; personal := OLD.scope = 'user';
 		ELSE company := NEW.company_id; holder := NEW.owner_user_id; personal := NEW.scope = 'user'; END IF;
+	ELSIF TG_TABLE_NAME = 'connection_grant_members' THEN
+		IF removed THEN company := OLD.company_id; holder := OLD.subject_id; personal := OLD.subject_type = 'user';
+		ELSE company := NEW.company_id; holder := NEW.subject_id; personal := NEW.subject_type = 'user'; END IF;
 	ELSE
 		IF removed THEN company := OLD.company_id; holder := OLD.subject_user_id; personal := OLD.kind = 'user';
 		ELSE company := NEW.company_id; holder := NEW.subject_user_id; personal := NEW.kind = 'user'; END IF;
@@ -45,11 +49,22 @@ CREATE TRIGGER paperclip_personal_credential_holder AFTER INSERT OR DELETE OR UP
 DROP TRIGGER IF EXISTS paperclip_personal_credential_holder ON connection_grants;--> statement-breakpoint
 CREATE TRIGGER paperclip_personal_credential_holder AFTER INSERT OR DELETE OR UPDATE OF kind, subject_user_id ON connection_grants
 	FOR EACH ROW EXECUTE FUNCTION paperclip_personal_credential_holder();--> statement-breakpoint
--- Everyone who holds one now (a soft-deleted secret and a revoked grant keep their rows). A credential already
--- physically deleted before this migration has no record; such history is never shared, because a conversation is
--- shared only on a record this release wrote.
+DROP TRIGGER IF EXISTS paperclip_personal_credential_holder ON connection_grant_members;--> statement-breakpoint
+CREATE TRIGGER paperclip_personal_credential_holder AFTER INSERT OR DELETE OR UPDATE OF subject_type, subject_id ON connection_grant_members
+	FOR EACH ROW EXECUTE FUNCTION paperclip_personal_credential_holder();--> statement-breakpoint
+-- Everyone who holds one now (a soft-deleted secret and a revoked grant keep their rows), and everyone an audience
+-- replacement ever named (its audit event lists the new audience; the old rows were deleted). A credential already
+-- physically deleted before this migration with no such event has no record; such history is never shared, because a
+-- conversation is shared only on a record this release wrote.
 INSERT INTO personal_credential_holders (company_id, user_id)
 SELECT company_id, owner_user_id FROM company_secrets WHERE scope = 'user' AND owner_user_id IS NOT NULL AND owner_user_id <> ''
 UNION
 SELECT company_id, subject_user_id FROM connection_grants WHERE kind = 'user' AND subject_user_id IS NOT NULL AND subject_user_id <> ''
+UNION
+SELECT company_id, subject_id FROM connection_grant_members WHERE subject_type = 'user' AND subject_id <> ''
+UNION
+SELECT event.company_id, member.user_id FROM tool_access_audit_events event
+	CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(event.details->'memberUserIds') = 'array'
+		THEN event.details->'memberUserIds' ELSE '[]'::jsonb END) AS member(user_id)
+	WHERE event.action = 'connection_grant.audience_replaced' AND member.user_id <> ''
 ON CONFLICT (company_id, user_id) DO NOTHING;

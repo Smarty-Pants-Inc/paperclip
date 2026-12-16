@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
-  type Db, companySecrets, connectionGrants, heartbeatRuns, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
+  type Db, companySecrets, connectionGrantMembers, connectionGrants, heartbeatRuns, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
   toolConnectionAppSyncs, toolConnections,
 } from "@paperclipai/db";
 import { managedAiSessionIdentityCompatible } from "./ai-connection-session.js";
@@ -45,8 +45,11 @@ export function readSharedAudience(params: unknown, lastRunId: string | null | u
  * - a user-kind connection grant, in any status (a personal GitHub App or OAuth grant, Notion, Vercel, Google, a
  *   personal AI account; a revoked grant keeps its row);
  * - a user-scope secret, deleted or not (the Arcade discovery key is one);
- * - personal_credential_holders, which database triggers fill for every insert and delete of either, in the writing
- *   transaction and through every cascade, so a credential removed later still names its holder;
+ * - a place in the audience of an organization grant limited to named people (connection_grant_members): only they
+ *   may use it, so it is as private as a personal grant;
+ * - personal_credential_holders, which database triggers fill for every insert and delete of any of these, in the
+ *   writing transaction and through every cascade (an audience replacement deletes the old rows), so a credential
+ *   removed later still names its holder;
  * - stored per-person account data a run can read: the person's account inventories and syncs, and an account-sync
  *   setting naming them.
  */
@@ -60,6 +63,9 @@ export async function peopleWhoEverHeldPersonalCredentials(db: Db, companyId: st
     eq(connectionGrants.companyId, companyId), eq(connectionGrants.kind, "user"), inArray(connectionGrants.subjectUserId, people))));
   add(await db.selectDistinct({ userId: companySecrets.ownerUserId }).from(companySecrets).where(and(
     eq(companySecrets.companyId, companyId), eq(companySecrets.scope, "user"), inArray(companySecrets.ownerUserId, people))));
+  add(await db.selectDistinct({ userId: connectionGrantMembers.subjectId }).from(connectionGrantMembers).where(and(
+    eq(connectionGrantMembers.companyId, companyId), eq(connectionGrantMembers.subjectType, "user"),
+    inArray(connectionGrantMembers.subjectId, people))));
   add(await db.selectDistinct({ userId: personalCredentialHolders.userId }).from(personalCredentialHolders).where(and(
     eq(personalCredentialHolders.companyId, companyId), inArray(personalCredentialHolders.userId, people))));
   add(await db.selectDistinct({ userId: toolConnectionAppSnapshots.userId }).from(toolConnectionAppSnapshots).where(and(
