@@ -1284,9 +1284,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : Promise.resolve(undefined),
       prefetchedAgent && !run.startedAt ? canStartNewExternalBotWork(prefetchedAgent) : Promise.resolve(undefined),
       prefetchedAgent
-        ? budgets.getInvocationBlock(run.companyId, run.agentId, { issueId: initialIssueId, projectId: initialProjectId,
-          // A configuration-superseded run is the same admitted wake: its own budget admission still holds.
-          ...(parseObject(run.resultJson?.configurationSupersession).state === "ready" ? { runId: run.id } : {}) })
+        // The run being admitted never counts its own attempted-run slot: a run put back in line (a worker
+        // wait, a configuration supersession) is the same admitted wake, so its own admission still holds.
+        ? budgets.getInvocationBlock(run.companyId, run.agentId, { issueId: initialIssueId, projectId: initialProjectId, runId: run.id })
         : Promise.resolve(undefined),
       prefetchedAgent
         ? getHeartbeatDailyCapBlock(prefetchedAgent, parseHeartbeatPolicy(prefetchedAgent), {
@@ -1341,8 +1341,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? Promise.resolve(evaluateAgentInvokability(toAgentOrgRow(agent!), companyAgents))
             : getAgentInvokability(agent!),
           !run.startedAt ? canStartNewExternalBotWork(agent!) : Promise.resolve(true),
-          budgets.getInvocationBlock(run.companyId, run.agentId, { issueId, projectId,
-            ...(parseObject(run.resultJson?.configurationSupersession).state === "ready" ? { runId: run.id } : {}) }),
+          budgets.getInvocationBlock(run.companyId, run.agentId, { issueId, projectId, runId: run.id }),
           getHeartbeatDailyCapBlock(agent!, parseHeartbeatPolicy(agent!), {
             excludeRunId: run.id,
             checkRunCap: true,

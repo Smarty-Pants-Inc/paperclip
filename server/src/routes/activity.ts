@@ -429,7 +429,8 @@ export function activityRoutes(db: Db) {
         typeof req.query.requestCommentIds === "string" ? req.query.requestCommentIds.split(",") : null,
       );
       if (!parsed.success) throw badRequest("requestCommentIds must contain 1 to 100 UUIDs");
-      res.json(await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, undefined, { requestCommentIds: parsed.data }));
+      const requested = await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, undefined, { requestCommentIds: parsed.data });
+      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, requested, run => run.runId));
       return;
     }
     const result = await (req.query.view === "recent"

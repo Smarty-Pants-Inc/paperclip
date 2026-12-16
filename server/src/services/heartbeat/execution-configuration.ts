@@ -361,8 +361,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       const cached = lookup.snapshot;
       const identityRedactor = attachRunOutputRedactor(run.id, createAgentIdentityRedactor());
       identityRedactor.values.push(...cached.identityRedactorValues);
-      onIdentityRedactorPrepared(identityRedactor);
       const secretKeys = new Set<string>(cached.secretKeys);
+      // The cache restores `.values` only; rebuild the environment secret masks
+      // (secretSources) as cold preparation does, with or without a managed AI binding.
+      identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, secretKeys));
+      onIdentityRedactorPrepared(identityRedactor);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
       const observabilityPromise = cached.observabilityEnabled

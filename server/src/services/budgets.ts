@@ -2084,6 +2084,15 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       // Serialize concurrent admissions for this company so a burst across
       // multiple agents cannot observe the same pre-insert count and exceed cap.
       await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_run_attempt:${companyId}`}, 0))`);
+      // Admitting a run again (the same run put back in line) is the same attempt: its recorded slot
+      // already counts, so it neither checks the cap again nor takes a second slot. A refused attempt
+      // is not counted and is checked again.
+      if (input.heartbeatRunId) {
+        const [recorded] = await db.select({ outcome: budgetRunAttempts.outcome }).from(budgetRunAttempts)
+          .where(and(eq(budgetRunAttempts.companyId, companyId), eq(budgetRunAttempts.heartbeatRunId, input.heartbeatRunId)))
+          .limit(1);
+        if (recorded && recorded.outcome !== "blocked") return { allowed: true as const, block: null };
+      }
       const runCapPolicies = await db
         .select()
         .from(budgetPolicies)

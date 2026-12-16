@@ -4,7 +4,7 @@ import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
 import { markdownToPlainText } from "chat";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { chatPreviewRegistryLateral, createRunSecretRedactionRegistry, type ChatPreviewRegistryRead } from "./run-secret-redaction.js";
 
 export type ConversationReadStateFields = {
   isUnreadForMe: boolean;
@@ -82,7 +82,10 @@ function buildConversationCommentLaterals(
     .limit(1)
     .as("newest_message");
 
-  return { latestExternalComment, unreadMessages, newestMessage };
+  // The preview's secret registries come with the same read: a preview costs no statement of its own.
+  const previewRegistry = chatPreviewRegistryLateral(db, companyId, issueIdColumn as SQL | typeof issues.id);
+
+  return { latestExternalComment, unreadMessages, newestMessage, previewRegistry };
 }
 
 // Stock's notification order: exact registry values on the untouched body, then the username mask;
@@ -91,9 +94,9 @@ function buildConversationCommentLaterals(
 async function maskLatestMessagePreviews(
   db: Db,
   companyId: string,
-  rows: Array<{ issueId: string; body: string | null | undefined }>,
+  rows: Array<{ issueId: string; body: string | null | undefined; registry: ChatPreviewRegistryRead }>,
 ): Promise<Map<string, string | null>> {
-  const withBody = rows.filter((row): row is { issueId: string; body: string } => typeof row.body === "string");
+  const withBody = rows.filter((row): row is { issueId: string; body: string; registry: ChatPreviewRegistryRead } => typeof row.body === "string");
   if (!withBody.length) return new Map();
   // Settled once; a failed settings read only omits previews (inside the fail-closed try below).
   const general = instanceSettingsService(db).getGeneral().then(settings => settings, () => null);
@@ -102,7 +105,7 @@ async function maskLatestMessagePreviews(
     try {
       const settings = await general;
       if (!settings) return [row.issueId, null] as const;
-      const redacted = await redactions.redactForChatPreview(companyId, row.issueId, row.body);
+      const redacted = await redactions.redactForChatPreviewFromRegistry(row.registry, row.body);
       const masked = redactCurrentUserText(redacted, { enabled: settings.censorUsernameInLogs });
       const plain = markdownToPlainText(masked).replace(/\s+/g, " ").trim();
       return [row.issueId, [...plain].slice(0, 240).join("")] as const;
@@ -142,7 +145,7 @@ export async function withConversationReadState<T extends { id: string }>(
 ): Promise<Array<T & ConversationReadStateFields>> {
   if (!conversations.length) return [];
   const uniqueIds = [...new Set(conversations.map((chat) => chat.id))];
-  const { latestExternalComment, unreadMessages, newestMessage } = buildConversationCommentLaterals(
+  const { latestExternalComment, unreadMessages, newestMessage, previewRegistry } = buildConversationCommentLaterals(
     db,
     companyId,
     issues.id,
@@ -154,6 +157,8 @@ export async function withConversationReadState<T extends { id: string }>(
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
       lastReadAt: issueReadStates.lastReadAt,
       latestMessageBody: newestMessage.body,
+      previewRegistryRunCount: previewRegistry.runCount,
+      previewRegistrySnapshots: previewRegistry.snapshots,
     })
     .from(issues)
     .leftJoin(
@@ -167,10 +172,12 @@ export async function withConversationReadState<T extends { id: string }>(
     .leftJoinLateral(latestExternalComment, sql`true`)
     .leftJoinLateral(unreadMessages, sql`true`)
     .leftJoinLateral(newestMessage, sql`true`)
+    .leftJoinLateral(previewRegistry, sql`true`)
     .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIds)));
   const byId = new Map(rows.map((row) => [row.issueId, row]));
   const previews = await maskLatestMessagePreviews(db, companyId,
-    rows.map((row) => ({ issueId: row.issueId, body: row.latestMessageBody })));
+    rows.map((row) => ({ issueId: row.issueId, body: row.latestMessageBody,
+      registry: { runCount: row.previewRegistryRunCount, snapshots: row.previewRegistrySnapshots } })));
   return conversations.map((chat) => {
     const state = byId.get(chat.id);
     return attachReadState(chat, state?.latest ?? null, state?.unreadMessageCount ?? 0, state?.lastReadAt ?? null,
@@ -187,7 +194,7 @@ export async function listConversationsWithReadState(
   },
 ): Promise<Array<IssueRow & ConversationReadStateFields>> {
   const { companyId, userId, readCondition } = input;
-  const { latestExternalComment, unreadMessages, newestMessage } = buildConversationCommentLaterals(
+  const { latestExternalComment, unreadMessages, newestMessage, previewRegistry } = buildConversationCommentLaterals(
     db,
     companyId,
     issues.id,
@@ -199,6 +206,8 @@ export async function listConversationsWithReadState(
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
       lastReadAt: issueReadStates.lastReadAt,
       latestMessageBody: newestMessage.body,
+      previewRegistryRunCount: previewRegistry.runCount,
+      previewRegistrySnapshots: previewRegistry.snapshots,
     })
     .from(issues)
     .leftJoin(
@@ -212,6 +221,7 @@ export async function listConversationsWithReadState(
     .leftJoinLateral(latestExternalComment, sql`true`)
     .leftJoinLateral(unreadMessages, sql`true`)
     .leftJoinLateral(newestMessage, sql`true`)
+    .leftJoinLateral(previewRegistry, sql`true`)
     .where(
       and(
         eq(issues.companyId, companyId),
@@ -223,7 +233,8 @@ export async function listConversationsWithReadState(
     .orderBy(desc(issues.updatedAt), asc(issues.id));
 
   const previews = await maskLatestMessagePreviews(db, companyId,
-    rows.map((row) => ({ issueId: row.issue.id, body: row.latestMessageBody })));
+    rows.map((row) => ({ issueId: row.issue.id, body: row.latestMessageBody,
+      registry: { runCount: row.previewRegistryRunCount, snapshots: row.previewRegistrySnapshots } })));
   return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt,
     previews.get(row.issue.id) ?? null));
 }
@@ -291,7 +302,7 @@ export async function getConversationByAgentRefWithReadState(
           .limit(2),
   );
 
-  const { latestExternalComment, unreadMessages, newestMessage } = buildConversationCommentLaterals(
+  const { latestExternalComment, unreadMessages, newestMessage, previewRegistry } = buildConversationCommentLaterals(
     db,
     companyId,
     issues.id,
@@ -313,6 +324,8 @@ export async function getConversationByAgentRefWithReadState(
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
       lastReadAt: issueReadStates.lastReadAt,
       latestMessageBody: newestMessage.body,
+      previewRegistryRunCount: previewRegistry.runCount,
+      previewRegistrySnapshots: previewRegistry.snapshots,
     })
     .from(matchedAgents)
     .leftJoin(
@@ -334,7 +347,8 @@ export async function getConversationByAgentRefWithReadState(
     )
     .leftJoinLateral(latestExternalComment, sql`true`)
     .leftJoinLateral(unreadMessages, sql`true`)
-    .leftJoinLateral(newestMessage, sql`true`);
+    .leftJoinLateral(newestMessage, sql`true`)
+    .leftJoinLateral(previewRegistry, sql`true`);
 
   if (rows.length === 0) return { status: "not_found" };
   if (rows.length > 1) return { status: "ambiguous" };
@@ -347,7 +361,8 @@ export async function getConversationByAgentRefWithReadState(
   }
 
   const previews = row.readable
-    ? await maskLatestMessagePreviews(db, companyId, [{ issueId: row.issue.id, body: row.latestMessageBody }])
+    ? await maskLatestMessagePreviews(db, companyId, [{ issueId: row.issue.id, body: row.latestMessageBody,
+      registry: { runCount: row.previewRegistryRunCount, snapshots: row.previewRegistrySnapshots } }])
     : new Map<string, string | null>();
   return {
     status: "found",
