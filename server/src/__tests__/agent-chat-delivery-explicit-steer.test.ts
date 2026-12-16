@@ -1,10 +1,21 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
-import { agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { afterEach, expect, it, vi } from "vitest";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { steerCommittedQueuedComment } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
+
+// The live reply's provider session is not run here. Its two calls are the stand-in the upstream GitHub steering suite
+// uses: the session's steering state, and its steer call, which acknowledges the message (onAcknowledged) and names the
+// turn it joined. Everything between (the queue, the lock, the turn binding, the acknowledgement record) is the product's.
+const steer = vi.hoisted(() => vi.fn());
+const steeringState = vi.hoisted(() => vi.fn());
+vi.mock("../services/native-runtime/native-session-executor.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>(),
+  steerNativeSession: steer, getNativeSessionSteeringState: steeringState,
+}));
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 // A person's explicit Steer of one chat message at Send beats the agent's 'queue' default: the request is accepted, the
@@ -13,6 +24,7 @@ import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbe
 // chat Send route and the real conversation delivery; PARTIAL: no live provider session (delivery itself is not run).
 describeEmbeddedPostgres("a person's explicit Steer against the agent's default", () => {
   const ctx = useEmbeddedPostgres("paperclip-agent-chat-explicit-steer-");
+  afterEach(() => { steer.mockReset(); steeringState.mockReset(); });
 
   /** A chat whose Runner agent has `runtimeConfig`, with a reply running that no message woke (so later messages are steerable). */
   async function seed(runtimeConfig: Record<string, unknown>) {
@@ -40,14 +52,38 @@ describeEmbeddedPostgres("a person's explicit Steer against the agent's default"
     const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const head = await findAutomaticSteeringHead(ctx.db, issue!, run!, false);
     return { status: res.status, rows: saved.length, intent: saved[0]?.chatDeliveryIntent ?? null,
-      steered: Boolean(saved[0]) && head?.commentId === saved[0]!.id };
+      steered: Boolean(saved[0]) && head?.commentId === saved[0]!.id, id: saved[0]?.id ?? null };
   }
 
   it("an explicit Steer at Send is steered into the running reply although the agent's default is queue", async () => {
     const f = await seed({ heartbeat: { chatDelivery: "queue" } });
     const observed = await send(f, { chatDelivery: { mode: "steer", runId: f.runId } });
     process.stdout.write(`EXPLICIT_STEER_QUEUE ${JSON.stringify(observed)}\n`);
-    expect(observed).toEqual({ status: 201, rows: 1, intent: null, steered: true });
+    expect(observed).toMatchObject({ status: 201, rows: 1, intent: null, steered: true });
+  }, 60_000);
+
+  // The live run's acknowledgement: the automatic steering worker (steerCommittedQueuedComment, as the Send's delivery wakes
+  // it) steers the explicitly steered message into the running reply's turn, and the run records its acknowledgement.
+  it("the running reply acknowledges an explicit Steer although the agent's default is queue", async () => {
+    const f = await seed({ heartbeat: { chatDelivery: "queue" } });
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1,
+      eventType: "turn.started", payload: { prpEvent: { turnId: "reply-turn" } } });
+    steeringState.mockResolvedValue({ disposition: "available", activeTurnId: "reply-turn" });
+    steer.mockImplementation(async (input: { onAcknowledged?: () => Promise<void> }) => {
+      await input.onAcknowledged?.();
+      return { turnId: "reply-turn" };
+    });
+    const sent = await send(f, { chatDelivery: { mode: "steer", runId: f.runId } });
+    await steerCommittedQueuedComment(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId }).catch(() => undefined);
+    const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const acknowledgements = ((run!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements as Record<string, { status?: string; turnId?: string }> | undefined;
+    const observed = { status: sent.status, rows: sent.rows, intent: sent.intent,
+      acknowledged: sent.id ? acknowledgements?.[sent.id] ?? null : null,
+      steeredInto: steer.mock.calls.filter(([input]) => (input as { correlationId?: string }).correlationId === sent.id)
+        .map(([input]) => (input as { runId?: string; expectedTurnId?: string })).map(input => ({ runId: input.runId, expectedTurnId: input.expectedTurnId })) };
+    process.stdout.write(`EXPLICIT_STEER_ACK ${JSON.stringify(observed)}\n`);
+    expect(observed).toMatchObject({ status: 201, rows: 1, intent: null, acknowledged: { status: "acknowledged", turnId: "reply-turn" } });
+    expect(observed.steeredInto).toEqual([{ runId: f.runId, expectedTurnId: "reply-turn" }]);
   }, 60_000);
 
   // What must still work: under 'interrupt' an explicit Steer also goes into the reply; a plain Send under 'queue' is held.
@@ -57,7 +93,7 @@ describeEmbeddedPostgres("a person's explicit Steer against the agent's default"
     const queuing = await seed({ heartbeat: { chatDelivery: "queue" } });
     const plain = await send(queuing);
     process.stdout.write(`EXPLICIT_STEER_PINS ${JSON.stringify({ steered, plain })}\n`);
-    expect(steered).toEqual({ status: 201, rows: 1, intent: null, steered: true });
+    expect(steered).toMatchObject({ status: 201, rows: 1, intent: null, steered: true });
     expect(plain).toMatchObject({ status: 201, rows: 1, intent: { mode: "queue", runId: queuing.runId }, steered: false });
   }, 60_000);
 });
