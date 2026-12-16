@@ -49,6 +49,7 @@ import {
   sha256Digest,
 } from "./feedback-redaction.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { withoutHeldOutput } from "../redaction.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { readRunSpanEvents, runSpanEventSnapshotColumns } from "./heartbeat/run-span-events.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
@@ -1632,7 +1633,8 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        redactRun(events),
+        // A stored native event's held output is the control plane's recovery state, never bundled.
+        redactRun(withoutHeldOutput(events)),
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,
