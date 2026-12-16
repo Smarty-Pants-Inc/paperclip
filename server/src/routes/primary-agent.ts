@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { agents, companies, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { agents, authUsers, companies, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { and, eq, isNotNull, ne } from "drizzle-orm";
 import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
@@ -36,6 +36,28 @@ export function primaryAgentRoutes(db: Db) {
       if (!decision.allowed) preference.primaryAgentId = null;
     }
     res.json(preference);
+  });
+  // Other people's main Smarties, for the sidebar's read-only list. Only the agent and its owner's display
+  // name; an agent the actor may not read is left out, so the list never reveals more than the roster does.
+  router.get("/companies/:companyId/primary-agents", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    if (!hasCompanyAccess(req, companyId)) throw forbidden("User does not have access to this company");
+    const rows = await db.select({
+      userId: userCompanyPreferences.userId, userName: authUsers.name, agentId: agents.id, updatedAt: userCompanyPreferences.updatedAt,
+    }).from(userCompanyPreferences)
+      .innerJoin(agents, and(eq(agents.id, userCompanyPreferences.primaryAgentId), eq(agents.companyId, userCompanyPreferences.companyId)))
+      .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+      .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
+        ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? "")))
+      .orderBy(agents.name);
+    const visible: Array<{ userId: string; userName: string | null; agentId: string }> = [];
+    for (const row of rows) {
+      const decision = await access.decide({ actor: req.actor, action: "agent:read",
+        resource: { type: "agent", companyId, agentId: row.agentId } });
+      if (decision.allowed) visible.push({ userId: row.userId, userName: row.userName ?? null, agentId: row.agentId });
+    }
+    res.json(visible);
   });
   router.put("/companies/:companyId/primary-agent/me", validate(updatePrimaryAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
