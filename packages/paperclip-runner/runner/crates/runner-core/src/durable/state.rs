@@ -2761,8 +2761,12 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             && (name_start == 0 || bytes[name_start - 1].is_ascii_whitespace());
         // Only a snake_case name (DB_PASSWORD) is a compound field. A CamelCase or product
         // name in prose ("1Password write actions", "GitHubToken scopes") is not: its
-        // value still masks when it is opaque, quoted, assigned, or follows a flag.
+        // value still masks when it looks like a value (see camel_case_value), is
+        // assigned, or follows a flag.
         let is_compound_field = key_is_compound && full_name.contains('_');
+        let is_camel_case_field = key_is_compound
+            && !is_compound_field
+            && full_name.chars().any(|value| value.is_ascii_uppercase());
         // Opaque values in diagnostic key/value pairs remain masked. Plain
         // words such as "secret manager" do not establish an assignment.
         let (candidate_start, candidate_quote) = quoted_value_start(separator);
@@ -2777,10 +2781,19 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                     && bytes[candidate_start..candidate_end].iter().any(|value| {
                         value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
                     })));
+        // After a CamelCase name a quoted value, or one of 8+ characters with a digit or a
+        // symbol, masks whatever its case ("MyToken AbCdEf123456"); a plain word does not.
+        let camel_case_value = is_camel_case_field
+            && (candidate_quote.is_some()
+                || (candidate_end.saturating_sub(candidate_start) >= 8
+                    && bytes[candidate_start..candidate_end].iter().any(|value| {
+                        value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
+                    })));
         let has_whitespace_separator = separator > whitespace_start
             && (is_compound_field
                 || is_cli_key
                 || opaque_value
+                || camel_case_value
                 || (key == "authorization" && has_authorization_scheme));
         if !has_assignment_separator && !has_whitespace_separator {
             continue;
@@ -4362,6 +4375,9 @@ mod tests {
             ("--password hunter2", "hunter2"),
             ("MyToken=abc", "abc"),
             ("MyToken abcdef123456", "abcdef123456"),
+            ("MyToken AbCdEf123456", "AbCdEf123456"),
+            ("MyToken 'AbC'", "AbC"),
+            ("GitHubToken ya29.a0AfB_byC", "ya29.a0AfB_byC"),
             ("1Password hunter2xyz", "hunter2xyz"),
             ("DB_PASSWORD hunter2xyz", "hunter2xyz"),
         ] {
