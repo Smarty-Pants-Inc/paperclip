@@ -198,6 +198,7 @@
     "server/src/__tests__/chat-channels/github-review-release.integration.test.ts": 15595,
     "server/src/__tests__/chat-channels/github-review-return-read.integration.test.ts": 20000,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
+    "server/src/__tests__/chat-channels/github-review-status-settlement.integration.test.ts": 12000,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,

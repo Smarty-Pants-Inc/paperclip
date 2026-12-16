@@ -405,9 +405,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           await lease.commit(async tx => {
             await tx.update(chatActions).set({
               status: "processed",
-              result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
+              result: { ...existing.result, final: true, statusNotice: false, code: "status_superseded", versionAt: versionAt.toISOString() },
               updatedAt: new Date(),
-            }).where(and(eq(chatActions.id, existing.id), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            }).where(and(eq(chatActions.id, existing.id), sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true'
+              or (${chatActions.result}->>'versionAt')::timestamptz < ${versionAt.toISOString()}::timestamptz)`));
             await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
               companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
               conversationId: source.conversation.id, deliveryId: source.delivery.id,
