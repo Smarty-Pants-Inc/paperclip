@@ -2340,6 +2340,10 @@ pub(crate) fn redact_agent_identity_text(input: &str) -> String {
     result
 }
 
+/// Product names that end in a sensitive word. In prose they name the product, so a
+/// plain lowercase word after one ("1Password write actions") is not taken as its value.
+const SENSITIVE_PRODUCT_NAMES: &[&str] = &["1Password"];
+
 pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
     let identity_redacted = redact_agent_identity_text(input);
     let input = identity_redacted.as_str();
@@ -2776,8 +2780,20 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                     && bytes[candidate_start..candidate_end].iter().any(|value| {
                         value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
                     })));
+        // After a product name, only an unquoted word of lowercase ASCII letters stays
+        // visible ("1Password write actions"). Anything else after it still masks: a quoted
+        // value, or one with a digit, an uppercase letter or a symbol. `bytes` is
+        // lowercased, so the letter case is read from `input`.
+        let product_name_in_prose = SENSITIVE_PRODUCT_NAMES
+            .iter()
+            .any(|name| full_name.eq_ignore_ascii_case(name))
+            && candidate_quote.is_none()
+            && candidate_end > candidate_start
+            && input.as_bytes()[candidate_start..candidate_end]
+                .iter()
+                .all(|value| value.is_ascii_lowercase());
         let has_whitespace_separator = separator > whitespace_start
-            && (is_compound_field
+            && ((is_compound_field && !product_name_in_prose)
                 || is_cli_key
                 || opaque_value
                 || (key == "authorization" && has_authorization_scheme));
@@ -2896,6 +2912,10 @@ fn current_timestamp() -> Result<String, DurableRunnerError> {
         duration.subsec_millis()
     ))
 }
+
+#[cfg(test)]
+#[path = "state_fork_tests.rs"]
+mod fork_tests;
 
 #[cfg(test)]
 mod tests {
