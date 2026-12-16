@@ -6606,6 +6606,19 @@ export function agentRoutes(
           res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", reason: (error as HttpError).message } });
           return;
         }
+      } else if (stopPending) {
+        // The Board's retirement committed too, and its Stops are recorded for their owners: record it once, naming them.
+        const pending = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          inArray(heartbeatRuns.agentId, [id, ...invalidOrgChainDescendantIds]), inArray(heartbeatRuns.status, ["queued", "running"]),
+          sql`${heartbeatRuns.resultJson}->'nativeCancellation'->>'dispatchState' = 'pending'`));
+        await logActivity(db, {
+          companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
+          action: "agent.terminated", entityType: "agent", entityId: agent.id,
+          details: { invalidOrgChain, cancellation: { state: "stop_pending", runIds: pending.map(run => run.id),
+            reason: "409 native_stop_pending" } },
+        });
+        res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", reason: (error as HttpError).message } });
+        return;
       }
       throw error;
     }

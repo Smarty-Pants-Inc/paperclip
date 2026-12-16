@@ -463,6 +463,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(stop).toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
   }, 90_000);
 
+  // Only a Pause records its native Stops without waiting; a terminate waits for the owner as Paperclip's Stop does.
   it("terminating an agent whose native Stop stays pending still answers native_stop_pending for that run", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const companyId = await newCompany();
@@ -476,7 +477,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     // Still the 409 native_stop_pending that terminate answers with 202.
     expect(stop).toMatchObject({ status: 409, details: { code: "native_stop_pending", runId: pendingRunId } });
-    expect(elapsedMs).toBeLessThan(20_000);
+    expect(elapsedMs).toBeGreaterThanOrEqual(19_000);
   }, 90_000);
 
   it("a stop of several agents reaches every agent and its queued wakes when one agent's run cannot stop", async () => {

@@ -95,6 +95,8 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",
+            // A pause records each native Stop without waiting for its owner; this stop repeats until it is proven.
+            ...(agent.lifecycleState === "pausing" ? { nativeAckWaitMs: 0 } : {}),
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
       }

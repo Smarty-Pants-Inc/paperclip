@@ -5400,7 +5400,7 @@ export function heartbeatService(
      * Live Pi turns whose Pause it defers to their accepted result are added to turnDeferred.
      */
     cancelActiveForAgent: (agentId: string, reason?: string, turnDeferred?: string[]) =>
-      cancelActiveForAgentInternal(agentId, reason, "agent_paused", {}, turnDeferred),
+      cancelActiveForAgentInternal(agentId, reason, "agent_paused", { nativeAckWaitMs: 0 }, turnDeferred),
 
     cancelInvocationsForAgents: (agentIds: string[], reason: string) =>
       cancelInvocationsForAgentsInternal(agentIds, reason),

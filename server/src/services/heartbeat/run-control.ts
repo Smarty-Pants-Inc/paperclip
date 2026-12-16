@@ -201,7 +201,10 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
 
 /** `preservePauseDeferred`: the stop comes from a pause, which keeps the
  * messages it deferred for delivery once the pause lifts. */
-export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
+export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string;
+  /** A pause passes 0: each native Stop is recorded without waiting for its owner's acknowledgement.
+   * Any other stop waits as Paperclip's single-run Stop does. */
+  nativeAckWaitMs?: number };
 
 const nativeStopPending = (candidate: unknown) => candidate instanceof HttpError && candidate.status === 409
   && (candidate.details as { code?: unknown } | undefined)?.code === "native_stop_pending";
@@ -2065,13 +2068,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
 
     // One run that cannot take its Stop must not keep the agent's later runs working.
-    // A native Stop records its intent without waiting for its owner's acknowledgement.
     let failure: { error: unknown } | null = null;
     for (const run of runs) {
       try {
         if (await deferManualPauseForAcceptedResult(db, run.id, reason)) { turnDeferred.push(run.id); continue; }
         if (await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
-        await cancelRunInternal(run.id, reason, { errorCode, nativeAckWaitMs: 0 });
+        await cancelRunInternal(run.id, reason, { errorCode,
+          ...(stop.nativeAckWaitMs !== undefined ? { nativeAckWaitMs: stop.nativeAckWaitMs } : {}) });
       } catch (error) {
         failure = keepStopFailure(failure, error);
       }
