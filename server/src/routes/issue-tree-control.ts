@@ -545,7 +545,9 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped) {
+            // So is one whose run this pause stopped before its turn: the restart carries the messages it cancelled.
+            const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id);
+            if (owed?.turnStopped || owed?.stoppedBeforeDispatch) {
               turnStopMembers.push(issue.id);
               continue;
             }
