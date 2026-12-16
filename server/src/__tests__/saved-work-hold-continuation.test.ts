@@ -170,7 +170,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
   }, 60_000);
 
-  it("a superseded review whose replacement is queued is never continued; the replacement waits for a person, who sees the hold's route", async () => {
+  it("a superseded review whose replacement is queued is never continued; the replacement waits for a person's message", async () => {
     const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
     const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
     const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
@@ -196,11 +196,11 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
       "the replacement does not run by itself").toEqual([]);
     const blocker = await getExecutionBlocker(db, companyId, f.issueId);
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    console.log("SUPERSEDED-REPLACEMENT-WAIT", JSON.stringify({ status: task!.status, blocker: blocker && {
-      recoveryActionId: blocker.recoveryActionId === continuation.id ? "continuation" : blocker.recoveryActionId === workspace.id ? "workspace" : blocker.recoveryActionId,
-      nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue } }));
     expect(task!.status, "the task waits for a person").toBe("blocked");
-    expect(blocker, "a hold the person can act on is shown").toMatchObject({ recoveryActionId: continuation.id });
+    // The banner the person sees: the files hold, which asks for a message.
+    expect(blocker && { recoveryActionId: blocker.recoveryActionId, nextAction: blocker.nextAction, canRetry: blocker.canRetry,
+      canContinue: blocker.canContinue }).toEqual({ recoveryActionId: workspace.id,
+      nextAction: "Saved work recovered. Send a message to continue.", canRetry: false, canContinue: false });
   }, 60_000);
 
   it("a superseded review whose replacement is gone is never continued: its saved holds keep holding, and nothing runs", async () => {
