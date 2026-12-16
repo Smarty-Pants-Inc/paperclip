@@ -11,7 +11,6 @@ import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
 import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
-import { queryKeys } from "@/lib/queryKeys";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";

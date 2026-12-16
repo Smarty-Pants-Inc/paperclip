@@ -1818,7 +1818,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
   }, [transcriptRuns, deferredTranscriptRunIds]);
   // Use the standard event and log readers in Full, without expanding the comment window.
-  const compactRunHistory = props.compactHistory && !fullToolDisplay;
+  const compactRunHistory = props.compactHistory === true && !fullToolDisplay;
   const compactNativeRunIds = useMemo(() => new Set(runs.filter(run =>
     compactRunHistory && run.runtimeMode === "native" && !placedWorkRunIds.has(run.id) &&
     !inspectedRunIds.has(run.id) && (!run.createdAt || toMs(run.createdAt) <= openedAt),
