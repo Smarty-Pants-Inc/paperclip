@@ -38,10 +38,50 @@ const SYNONYMS: Record<string, string> = {
 // happens to say "for" or "the" outrank the operation a query names.
 const SEARCH_FUNCTION_WORDS = new Set(["a", "an", "the", "for", "of", "to", "in", "on", "at", "by", "with", "and", "or", "from"]);
 
-function words(text: string): string[] {
+// Plural endings fold to one stem so "companies" finds "company" and "issues"
+// finds "issue". Synonyms widen a query only: applied to catalog text they let
+// every route that says "task" outrank the route that says "issue".
+function stem(word: string): string {
+  if (word.length > 4 && word.endsWith("ies")) return `${word.slice(0, -3)}y`;
+  return word.length > 3 && word.endsWith("s") ? word.slice(0, -1) : word;
+}
+
+function words(text: string, options: { expandSynonyms?: boolean } = {}): string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 0 && !SEARCH_FUNCTION_WORDS.has(word))
-    .flatMap((word) => [word, ...(SYNONYMS[word] ? [SYNONYMS[word]] : [])])
-    .map((word) => word.length > 3 && word.endsWith("s") ? word.slice(0, -1) : word);
+    .flatMap((word) => [word, ...(options.expandSynonyms && SYNONYMS[word] ? [SYNONYMS[word]] : [])])
+    .map(stem);
+}
+
+const SHORT_DESCRIPTION_LIMIT = 240;
+
+function trimDescription(text: string): string {
+  return text.length > SHORT_DESCRIPTION_LIMIT ? `${text.slice(0, SHORT_DESCRIPTION_LIMIT - 1).trimEnd()}\u2026` : text;
+}
+
+function requestBodyFieldNames(requestBody: Json | undefined): string[] {
+  const names = new Set<string>();
+  function collect(schema: any, depth = 0): void {
+    if (!schema || typeof schema !== "object" || depth > 3) return;
+    for (const name of Object.keys(schema.properties ?? {})) names.add(name);
+    for (const part of [...(schema.allOf ?? []), ...(schema.anyOf ?? []), ...(schema.oneOf ?? [])]) collect(part, depth + 1);
+  }
+  for (const media of Object.values<Json>(requestBody?.content ?? {})) collect(media?.schema);
+  return [...names];
+}
+
+/** A search hit: enough to pick an operation. The full schemas come from an exact operationId search. */
+export function runnerApiShortHit(entry: RunnerApiOperation) {
+  return {
+    operationId: entry.operationId,
+    method: entry.method,
+    path: entry.path,
+    summary: entry.summary,
+    description: trimDescription(entry.description),
+    dedicatedTools: entry.dedicatedTools,
+    allowedModes: entry.allowedModes,
+    parameterNames: entry.parameters.map((parameter) => parameter?.name).filter((name): name is string => typeof name === "string"),
+    requestBodyFields: requestBodyFieldNames(entry.requestBody),
+  };
 }
 
 function dedicatedTools(method: string, path: string): string[] {
@@ -178,7 +218,17 @@ export function withCompanyPagePaths<T>(value: T, prefix: string | null | undefi
 }
 
 export const runnerApiSearchSchema = z.object({ query: z.string().trim().min(1).max(500), limit: z.number().int().min(1).max(10).default(5), cursor: z.string().max(200).optional() }).strict();
-export function searchRunnerApi(value: unknown) {
+// A plain search returns short hits and an exact operationId returns the full
+// operation. Callers and the existing tests read an exact result's schemas
+// through this type, so it stays the full operation type.
+export type RunnerApiSearchHit = RunnerApiOperation & { detail?: "full" };
+export interface RunnerApiSearchResult {
+  results: RunnerApiSearchHit[];
+  total: number;
+  nextCursor: string | null;
+  guidance: string;
+}
+export function searchRunnerApi(value: unknown): RunnerApiSearchResult {
   const parsed = runnerApiSearchSchema.safeParse(value);
   if (!parsed.success) throw badRequest("Invalid API search query or limit");
   const input = parsed.data;
@@ -194,16 +244,16 @@ export function searchRunnerApi(value: unknown) {
     if (!Number.isSafeInteger(offset)) throw badRequest("Invalid search cursor");
   }
   const exact = catalog.find((entry) => entry.operationId.toLowerCase() === query.trim().toLowerCase());
-  const terms = [...new Set(words(query))];
+  const terms = [...new Set(words(query, { expandSynonyms: true }))];
   const matches = exact ? [exact] : catalog.map((entry) => {
     const title = new Set(words(`${entry.method} ${entry.path} ${entry.summary}`));
     const description = new Set(words(`${entry.description} ${entry.skillReference?.description ?? ""} ${entry.skillReference?.section ?? ""}`));
     return { entry, score: terms.reduce((sum, word) => sum + (title.has(word) ? 5 : description.has(word) ? 1 : 0), 0) };
   }).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || a.entry.operationId.localeCompare(b.entry.operationId)).map(({ entry }) => entry);
-  const results = matches.slice(offset, offset + limit);
+  const results = (exact ? [{ ...exact, detail: "full" as const }] : matches.slice(offset, offset + limit).map(runnerApiShortHit)) as RunnerApiSearchHit[];
   return {
     results, total: matches.length,
     nextCursor: offset + limit < matches.length ? `${fingerprint}:${offset + limit}` : null,
-    guidance: "Prefer an available dedicated tool when it supports the required operation and parameters. API permissions still apply. Protocol endpoints require their existing clients. Ask and Plan permit reads and active-task title updates; Plan also permits conversational confirmation recording. Check each operation's allowedModes.",
+    guidance: "Prefer an available dedicated tool when it supports the required operation and parameters. API permissions still apply. Protocol endpoints require their existing clients. Ask and Plan permit reads and active-task title updates; Plan also permits conversational confirmation recording. Check each operation's allowedModes. Hits are short; search an exact operationId to get the full schema.",
   };
 }
