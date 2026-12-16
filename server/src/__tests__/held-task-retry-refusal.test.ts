@@ -76,17 +76,14 @@ describeDatabase("Retry on a held task", () => {
           .then(() => null, (error: Error) => error.message);
         expect(refused).toContain(": 409 ");
         expect(refused).toContain("\"code\":\"task_retry_held\"");
-        // A parent's hold is named only generically: its reason and placer belong to that task.
-        if (where === "task") expect(refused).toContain("Custody hold for the review");
-        else { expect(refused).toContain("under a hold on a parent task"); expect(refused).not.toContain("Custody hold for the review"); }
+        expect(refused).toContain("Custody hold for the review");
         expect(refused).toContain(`"holdId":"${taskHold.hold.id}"`);
         expect(refused).toContain(`"rootIssueId":"${holdRoot.id}"`);
         const [parked] = await fixture.$client`select count(*)::integer as count from agent_wakeup_requests where company_id=${company.id} and reason='task_retry'`;
         expect(parked!.count).toBe(0);
         const view = await server.api<{ interruption: { canRetry: boolean; retryRefusal?: { code: string; message: string } } | null }>("GET", `/issues/${task!.id}`);
         expect(view.interruption).toMatchObject({ canRetry: false, retryRefusal: { code: "task_retry_held" } });
-        expect(view.interruption!.retryRefusal!.message).toContain(where === "task" ? "Custody hold for the review" : "under a hold on a parent task");
-        if (where === "parent") expect(JSON.stringify(view)).not.toContain("Custody hold for the review");
+        expect(view.interruption!.retryRefusal!.message).toContain("Custody hold for the review");
 
         await server.api("POST", `/issues/${holdRoot.id}/tree-holds/${taskHold.hold.id}/release`, { reason: "Review done", metadata: { wakeAgents: false } });
         const retry = await server.api<{ accepted: boolean; requestId: string }>("POST", `/issues/${task!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() });

@@ -14,19 +14,12 @@ const clip = (text: string | null | undefined) => {
   return trimmed ? (trimmed.length > 200 ? `${trimmed.slice(0, 199)}…` : trimmed) : null;
 };
 
-/** One sentence naming the hold, who placed it and why, and the way on. A hold
- * placed on another task (a parent) is named only generically: its reason, placer
- * and identifier belong to that task, which this task's reader may not see. */
+/** One sentence naming the hold, who placed it and why, and the way on. */
 export function taskRetryHoldMessage(hold: TaskRetryHold): string {
-  if (!hold.ownTask) return "Retry is unavailable. This task is under a hold on a parent task. Release that hold to retry.";
   const reason = clip(hold.reason);
-  return `Retry is unavailable. This task is on hold${hold.placedBy ? `, placed by ${hold.placedBy}` : ""}`
+  const where = hold.ownTask ? "This task is on hold" : `This task is under the hold on ${hold.rootIdentifier ?? "a parent task"}`;
+  return `Retry is unavailable. ${where}${hold.placedBy ? `, placed by ${hold.placedBy}` : ""}`
     + `${reason ? ` (reason: ${reason})` : ""}. Release the hold to retry.`;
-}
-
-/** The hold details this task's reader may see: a parent's hold keeps only its ids. */
-export function visibleTaskRetryHold(hold: TaskRetryHold): TaskRetryHold {
-  return hold.ownTask ? hold : { ...hold, rootIdentifier: null, reason: null, placedBy: null };
 }
 
 /** Names of the people or agents who placed these tree holds. */
