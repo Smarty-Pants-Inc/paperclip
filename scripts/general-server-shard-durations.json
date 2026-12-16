@@ -1397,6 +1397,7 @@
     "server/src/services/native-runtime/antigravity-runner-credentials.test.ts": 8153,
     "server/src/services/native-runtime/artifact-transfer.test.ts": 4632,
     "server/src/services/native-runtime/assigned-mcp-tools.test.ts": 24895,
+    "server/src/services/native-runtime/cancelled-follower-workspace.fork.integration.test.ts": 25000,
     "server/src/services/native-runtime/case-context-projection.test.ts": 6463,
     "server/src/services/native-runtime/chat-attachment-read.test.ts": 21215,
     "server/src/services/native-runtime/chat-attachment-reuse.test.ts": 8668,
