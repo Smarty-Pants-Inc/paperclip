@@ -172,6 +172,20 @@ describe.skipIf(!support.supported)("the server line under a shared server run l
     expect(await running(f.other.id)).toBe(2);
   }, 120_000);
 
+  it("does not give way to a run whose agent is already at its own limit", async () => {
+    const f = await twoCompanies({ burstRunning: 3 });
+    // The other company's only waiting run belongs to an agent that runs all it allows.
+    const [first] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.otherRuns[0]!.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, first!.agentId));
+    await db.insert(heartbeatRuns).values({ companyId: f.other.id, agentId: first!.agentId, status: "running",
+      invocationSource: "automation", triggerDetail: "system", startedAt: earlierBy(5), createdAt: earlierBy(50) });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.otherRuns[1]!.id));
+    const freed = await finishBurstRuns(f, 1);
+    // The finishing agent's own pass keeps the slot at once; nothing ahead could take it.
+    expect(freed.afterOwnPasses).toBe(3);
+    expect(await serverRunning()).toBe(4);
+  }, 120_000);
+
   it("a turn in the line admits one claim: the line is read again before the next slot", async () => {
     const f = await twoCompanies({ burstRunning: 1 });
     // Equal running counts (1 and 1) with two slots free. The burst's backlog is older, so it is
