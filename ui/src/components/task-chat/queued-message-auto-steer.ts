@@ -44,6 +44,7 @@ export function queuedMessageAutoSteerEligible(input: {
     && Boolean(queue.queueId && queue.targetRunId)
     && queue.protocol === "paperclip_runner_v1"
     && !entry.steeringPending
+    && !entry.automaticHold
     && !entry.comment.chatDeliveryIntent?.mode
     && entry.canEdit
     && input.holdsSend

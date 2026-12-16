@@ -2,7 +2,6 @@ import { logger } from "../middleware/logger.js";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 
 const CATALOG_TTL_MS = 5 * 60_000;
-const REFRESH_AHEAD_MS = 60_000;
 const CATALOG_TIMEOUT_MS = 3_000;
 const MAX_CACHED_GATEWAYS = 128;
 type Models = ReadonlySet<string> | null;
@@ -63,23 +62,13 @@ function refreshCatalog(url: string, key: string, headers: () => Promise<Record<
   return entry.pending;
 }
 
-/** Serve only fresh observations. Active use keeps the catalog warm without
- * idle polling; a cold, expired or failed refresh never holds up a send/save.
+/** A Send's read-only view: a fresh observation or null, never a gateway call.
+ * Chat open and settings writes refresh the list (listGatewayModels).
  * Separate authenticated connections can advertise different models at one URL.
  */
-export function cachedGatewayModels(
-  baseUrl: string,
-  connectionId: string,
-  headers: () => Promise<Record<string, string>>,
-): Models {
-  const url = gatewayCatalogUrl(baseUrl);
-  const key = gatewayCatalogKey(url, connectionId);
-  const cached = catalogs.get(key);
-  const now = Date.now();
-  if (!cached || cached.until <= now || (cached.models && cached.until - now <= REFRESH_AHEAD_MS)) {
-    void refreshCatalog(url, key, headers, cached);
-  }
-  return cached && cached.until > now ? cached.models : null;
+export function peekGatewayModels(baseUrl: string, connectionId: string): Models {
+  const cached = catalogs.get(gatewayCatalogKey(gatewayCatalogUrl(baseUrl), connectionId));
+  return cached && cached.until > Date.now() ? cached.models : null;
 }
 
 function gatewayCatalogKey(url: string, connectionId?: string) {

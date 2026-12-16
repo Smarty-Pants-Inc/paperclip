@@ -147,6 +147,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { projectGitAuthorizationService } from "../project-git-authorization.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
@@ -7250,6 +7251,9 @@ export function recoveryService(
       return { terminalized: false, status: current?.status ?? run.status };
     }
 
+    // The run left running without writeRunStatus: wake its workspace-busy
+    // waiters now that the end has committed.
+    await wakeWorkspaceWaitersAfterRunEnded(db, run.id);
     // Telemetry is best-effort background work; it must not delay clearing
     // the stale lock below, so fire it and do not await it.
     void emitAgentTaskRun(db, updated);

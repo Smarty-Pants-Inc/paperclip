@@ -139,6 +139,9 @@ export async function workspaceArchive(input: {
     if (/^[a-z]:[\/\\]/iu.test(value)) return false;
     return /^(?:[a-z0-9._-]+@)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[^\s]+$/iu.test(value);
   };
+  // A partial-clone filter on a remote the copy leaves out. Git still treats that
+  // remote as a promisor, so objects it never downloaded may be missing from the copy.
+  const omittedFilters = new Map([] as [string, string][]);
   const portableGitSettings = async (repo: string) => {
     // Read only the repository's own allowlisted values. Includes, execution
     // hooks, filters, credential helpers, and machine-specific paths stay out.
@@ -188,7 +191,10 @@ export async function workspaceArchive(input: {
     const retained: Array<{ key: string; value: string }> = [];
     for (const setting of settings) {
       if (setting.remote) {
-        if (!remotes.has(setting.remote[1]!)) continue;
+        if (!remotes.has(setting.remote[1]!)) {
+          if (setting.remote[2] === "partialclonefilter") omittedFilters.set(repo, setting.key);
+          continue;
+        }
         if (setting.remote[2] === "promisor") setting.value = boolean(setting.key, setting.value);
         if (setting.remote[2] === "partialclonefilter") {
           if (!promisors.has(setting.remote[1]!)) refuse(setting.key, "filter_without_promisor");
@@ -720,7 +726,13 @@ export async function workspaceArchive(input: {
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
-          await verifyGitObjects(restoredRepo);
+          // Missing objects (exit 2) promised by a left-out remote's filter cannot be
+          // supplied by any retry. Name that setting instead of an unexplained failure.
+          await verifyGitObjects(restoredRepo).catch((error: { code?: unknown }) => {
+            const filter = omittedFilters.get(repo);
+            if (filter && error?.code === 2) failGitSetting(repo, filter, "promisor_remote_url_not_portable");
+            throw error;
+          });
           if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }
