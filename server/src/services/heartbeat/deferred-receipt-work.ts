@@ -67,10 +67,12 @@ export function registerDeferredReceiptWork(
           chatRetryAt: sql<string | null>`${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`}`,
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
+          executionWait: sql<unknown>`${agentWakeupRequests.payload}->'executionWait'`,
           interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
             where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
               and r.runtime_mode = 'legacy' and r.status = 'cancelled'
               and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+          queuedCommentInterrupt: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
         };
         const eligible = and(
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
@@ -96,6 +98,9 @@ export function registerDeferredReceiptWork(
               sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
                 and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+              // A failed turn's retry saved behind its run's lock: released or closed out once the hold that run's
+              // release opened settles (resumeDeferredExecutionReceipts, the settled-hold pass).
+              sql`${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'`,
             )),
         );
         const prioritized = kind === "deferred" && !cursor
@@ -113,7 +118,9 @@ export function registerDeferredReceiptWork(
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
           const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
-            : kind === "deferred" && row.delayed && !row.interruptedLegacy ? Math.max(row.updatedAt.getTime() + 30_000, chatRetryAt || 0)
+            : kind === "deferred" && row.delayed && !row.interruptedLegacy
+              && !(!row.queuedCommentInterrupt && expeditedSinceLastUpdate(row.executionWait, row.updatedAt))
+              ? Math.max(row.updatedAt.getTime() + 30_000, chatRetryAt || 0)
             : Number.isFinite(chatRetryAt) ? chatRetryAt
             : null;
           const immediate = deadline === null || deadline <= now;
@@ -139,7 +146,8 @@ export function registerDeferredReceiptWork(
             ? current.claimedAt.getTime() + 60_000
             : kind === "native" && current.status === "queued" && current.error ? current.updatedAt.getTime() + 30_000
               : kind === "deferred" && current.status === "deferred_issue_execution" && !current.interruptedLegacy
-                && (current.payload?.queuedCommentInterrupt || current.payload?.executionWait)
+                && (current.payload?.queuedCommentInterrupt
+                  || (current.payload?.executionWait && !expeditedSinceLastUpdate(current.payload.executionWait, current.updatedAt)))
                 ? current.updatedAt.getTime() + 30_000 : null;
           const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
@@ -168,4 +176,11 @@ export function registerDeferredReceiptWork(
   return { ready: Promise.all(workers.map(worker => worker.ready)),
     wake() { for (const worker of workers) worker.invalidate(); },
     async stop() { await Promise.all(workers.map(worker => worker.stop())); } };
+}
+
+/** A wait whose hold was settled for a person's input is due at once, for the
+ * one pass after it was marked; any later update brings the spacing back. */
+function expeditedSinceLastUpdate(wait: unknown, updatedAt: Date) {
+  const expediteAt = wait && typeof wait === "object" ? (wait as { expediteAt?: unknown }).expediteAt : undefined;
+  return typeof expediteAt === "number" && expediteAt >= updatedAt.getTime();
 }

@@ -481,31 +481,33 @@ function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, 
 }
 
 type RecordPatch = {
-  readonly set?: ReadonlyArray<readonly [string, string]>;
+  readonly set?: ReadonlyArray<readonly [string, CheckpointRecord]>;
   readonly removed?: readonly string[];
 };
 
 const VERSIONED_MAP_COMPACT_LIMIT = 256;
+/** The command section is rebuilt, not patched, when a capture replaces at least 1/4 of its entries. */
+const COMMAND_SECTION_REBASE_SHARE = 4;
 
 class VersionedRecordMap {
-  readonly #base: ReadonlyMap<string, string>;
+  readonly #base: ReadonlyMap<string, CheckpointRecord>;
   readonly #patches: RecordPatch[];
   readonly #patchEnd: number;
   readonly size: number;
-  #materialized?: Map<string, string>;
+  #materialized?: Map<string, CheckpointRecord>;
 
-  private constructor(base: ReadonlyMap<string, string>, patches: RecordPatch[], patchEnd: number, size: number) {
+  private constructor(base: ReadonlyMap<string, CheckpointRecord>, patches: RecordPatch[], patchEnd: number, size: number) {
     this.#base = base;
     this.#patches = patches;
     this.#patchEnd = patchEnd;
     this.size = size;
   }
 
-  static fromMap(entries: Map<string, string>): VersionedRecordMap {
+  static fromMap(entries: Map<string, CheckpointRecord>): VersionedRecordMap {
     return new VersionedRecordMap(entries, [], 0, entries.size);
   }
 
-  apply(set: ReadonlyArray<readonly [string, string]>, removed: readonly string[], nextSize: number): VersionedRecordMap {
+  apply(set: ReadonlyArray<readonly [string, CheckpointRecord]>, removed: readonly string[], nextSize: number): VersionedRecordMap {
     if (set.length === 0 && removed.length === 0) return this;
     if (this.#patchEnd === this.#patches.length && this.#patches.length < VERSIONED_MAP_COMPACT_LIMIT) {
       const patch: RecordPatch = {
@@ -521,7 +523,7 @@ class VersionedRecordMap {
     return VersionedRecordMap.fromMap(next);
   }
 
-  materialize(): ReadonlyMap<string, string> {
+  materialize(): ReadonlyMap<string, CheckpointRecord> {
     if (this.#materialized !== undefined) return this.#materialized;
     if (this.#patchEnd === 0) return this.#base;
     const map = new Map(this.#base);
@@ -534,11 +536,11 @@ class VersionedRecordMap {
     return map;
   }
 
-  materializeCopy(): Map<string, string> {
+  materializeCopy(): Map<string, CheckpointRecord> {
     return new Map(this.materialize());
   }
 
-  get(key: string): string | undefined {
+  get(key: string): CheckpointRecord | undefined {
     if (this.#materialized !== undefined) return this.#materialized.get(key);
     for (let i = this.#patchEnd - 1; i >= 0; i -= 1) {
       const patch = this.#patches[i]!;
@@ -552,21 +554,24 @@ class VersionedRecordMap {
     return this.#base.get(key);
   }
 
-  diffFrom(previous: VersionedRecordMap, changed: Map<string, string>, removed: string[]): boolean {
+  diffFrom(previous: VersionedRecordMap, changed: Map<string, string>, removed: string[], written: CheckpointRecord[]): boolean {
     if (this === previous) return true;
     if (this.#patches === previous.#patches && this.#patchEnd >= previous.#patchEnd) {
-      const touched = new Map<string, string | null>();
+      const touched = new Map<string, CheckpointRecord | null>();
       for (let i = previous.#patchEnd; i < this.#patchEnd; i += 1) {
         const patch = this.#patches[i]!;
         if (patch.removed) for (const key of patch.removed) touched.set(key, null);
-        if (patch.set) for (const [key, value] of patch.set) touched.set(key, value);
+        if (patch.set) for (const [key, entry] of patch.set) touched.set(key, entry);
       }
-      for (const [key, value] of touched) {
-        if (value === null) {
+      // Only the final version of each key is persisted. An entry a later patch
+      // superseded was never written, so it keeps its text.
+      for (const [key, entry] of touched) {
+        if (entry === null) {
           if (previous.get(key) !== undefined) removed.push(key);
-        } else if (previous.get(key) !== value) {
-          changed.set(key, value);
+          continue;
         }
+        if (entry.json !== undefined) written.push(entry);
+        if (!sameRecordText(previous.get(key), entry)) changed.set(key, recordText(entry));
       }
       return true;
     }
@@ -584,7 +589,7 @@ interface IncrementalCheckpointSnapshot {
   readonly runId: string;
   readonly stagedTemplateJson: string | undefined;
   readonly commands: VersionedRecordMap;
-  readonly commandEntries: readonly { readonly key: string; readonly json: string }[];
+  readonly commandEntries: readonly CheckpointRecord[];
   readonly events: VersionedRecordMap;
   readonly latestUsage: DurableRecoveryCommittedEvent | undefined;
   readonly maxEventSourceSeq: number;
@@ -595,27 +600,34 @@ interface IncrementalCheckpointSnapshot {
   readonly recoveryEvidence: DurablePrpCheckpoint["recoveryEvidence"];
   readonly predecessor: DurablePrpCheckpoint["predecessor"];
   readonly workCommandIds: readonly string[];
-  materializedRecords?: Map<string, string>;
 }
 
-function materializeSnapshotRecords(snapshot: IncrementalCheckpointSnapshot): Map<string, string> {
-  if (snapshot.materializedRecords !== undefined) return snapshot.materializedRecords;
+/** The section maps hold record entries, so the text is built here, for this checkpoint only. */
+function materializeSnapshotRecords(snapshot: IncrementalCheckpointSnapshot, written?: CheckpointRecord[]): Map<string, string> {
   const records = new Map<string, string>();
   if (snapshot.stagedTemplateJson !== undefined) {
     records.set("staged-attachment-template", snapshot.stagedTemplateJson);
   }
-  for (const [key, value] of snapshot.commands.materialize()) records.set(key, value);
-  for (const [key, value] of snapshot.events.materialize()) records.set(key, value);
+  for (const [key, entry] of snapshot.commands.materialize()) {
+    records.set(key, recordText(entry));
+    if (written !== undefined && entry.json !== undefined) written.push(entry);
+  }
+  for (const [key, entry] of snapshot.events.materialize()) {
+    records.set(key, recordText(entry));
+    if (written !== undefined && entry.json !== undefined) written.push(entry);
+  }
   records.set("header", snapshot.headerJson);
   records.set("cursor", snapshot.cursorJson);
-  snapshot.materializedRecords = records;
   return records;
 }
 
-function diffSectionMaps(previous: ReadonlyMap<string, string>, current: ReadonlyMap<string, string>,
-  changed: Map<string, string>, removed: string[]): void {
-  for (const [key, value] of current) {
-    if (previous.get(key) !== value) changed.set(key, value);
+function diffSectionMaps(previous: ReadonlyMap<string, CheckpointRecord>, current: ReadonlyMap<string, CheckpointRecord>,
+  changed: Map<string, string>, removed: string[], written: CheckpointRecord[]): void {
+  for (const [key, entry] of current) {
+    const prior = previous.get(key);
+    if (prior === entry) continue;
+    if (entry.json !== undefined) written.push(entry);
+    if (!sameRecordText(prior, entry)) changed.set(key, recordText(entry));
   }
   for (const key of previous.keys()) {
     if (!current.has(key)) removed.push(key);
@@ -626,10 +638,14 @@ function computeSnapshotDelta(current: IncrementalCheckpointSnapshot, previous?:
   changedRecords: Map<string, string>;
   removedRecords: string[];
   reset: boolean;
+  records?: Map<string, string>;
+  written: CheckpointRecord[];
 } {
   const reset = !previous || previous.runId !== current.runId;
+  const written: CheckpointRecord[] = [];
   if (reset) {
-    return { changedRecords: new Map(materializeSnapshotRecords(current)), removedRecords: [], reset: true };
+    const records = materializeSnapshotRecords(current, written);
+    return { changedRecords: new Map(records), removedRecords: [], reset: true, records, written };
   }
   const changedRecords = new Map<string, string>();
   const removedRecords: string[] = [];
@@ -637,28 +653,34 @@ function computeSnapshotDelta(current: IncrementalCheckpointSnapshot, previous?:
     if (current.stagedTemplateJson !== undefined) changedRecords.set("staged-attachment-template", current.stagedTemplateJson);
     else removedRecords.push("staged-attachment-template");
   }
-  if (!current.commands.diffFrom(previous.commands, changedRecords, removedRecords)) {
-    diffSectionMaps(previous.commands.materialize(), current.commands.materialize(), changedRecords, removedRecords);
+  if (!current.commands.diffFrom(previous.commands, changedRecords, removedRecords, written)) {
+    diffSectionMaps(previous.commands.materialize(), current.commands.materialize(), changedRecords, removedRecords, written);
   }
-  if (!current.events.diffFrom(previous.events, changedRecords, removedRecords)) {
-    diffSectionMaps(previous.events.materialize(), current.events.materialize(), changedRecords, removedRecords);
+  if (!current.events.diffFrom(previous.events, changedRecords, removedRecords, written)) {
+    diffSectionMaps(previous.events.materialize(), current.events.materialize(), changedRecords, removedRecords, written);
   }
   if (current.headerJson !== previous.headerJson) changedRecords.set("header", current.headerJson);
   if (current.cursorJson !== previous.cursorJson) changedRecords.set("cursor", current.cursorJson);
-  return { changedRecords, removedRecords, reset: false };
+  return { changedRecords, removedRecords, reset: false, written };
 }
 
+/**
+ * `written` lists the entries whose text this checkpoint makes durable. Drop
+ * their text only once it is persisted; `records` then rebuilds the same text.
+ */
 function buildCheckpointWithDelta(
   snapshot: IncrementalCheckpointSnapshot,
   previous?: IncrementalCheckpointSnapshot,
-): DurablePrpCheckpoint {
+): { checkpoint: DurablePrpCheckpoint; written: readonly CheckpointRecord[] } {
   const delta = computeSnapshotDelta(snapshot, previous);
-  return {
+  let records = delta.records;
+  const materialized = () => records ??= materializeSnapshotRecords(snapshot);
+  const checkpoint: DurablePrpCheckpoint = {
     runnerVersion: snapshot.runnerVersion,
     runnerDigest: snapshot.runnerDigest,
     runId: snapshot.runId,
     get records(): ReadonlyMap<string, string> {
-      return materializeSnapshotRecords(snapshot);
+      return materialized();
     },
     changedRecords: delta.changedRecords,
     removedRecords: delta.removedRecords,
@@ -672,9 +694,10 @@ function buildCheckpointWithDelta(
       const directory = resolve(root, "control-plane");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(directory);
-      atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(checkpointState(materializeSnapshotRecords(snapshot)).state));
+      atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(checkpointState(materialized()).state));
     },
   };
+  return { checkpoint, written: delta.written };
 }
 
 function sameHeaderMetadata(previous: StoredCoreState, candidate: StoredCoreState): boolean {
@@ -760,13 +783,73 @@ class CheckpointRecordCache {
     if (entry && sameRecordFields(value, entry.fields)) return entry;
     const fields: unknown[] = [];
     for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
-    const created = { key: `${prefix}${sequence}`, json: JSON.stringify(value), fields };
+    const created: CheckpointRecord = { key: `${prefix}${sequence}`, json: JSON.stringify(value), fields };
     this.#entries.set(value, created);
     return created;
   }
 }
 
-type CheckpointRecord = { readonly key: string; readonly json: string; readonly fields: readonly unknown[] };
+/**
+ * One record's version: a new entry exactly when its top-level fields change.
+ * `json` is dropped once a persisted checkpoint holds it; `fields` keeps the
+ * top-level values it was built from, so `recordText` can rebuild it.
+ */
+type CheckpointRecord = { readonly key: string; json: string | undefined; readonly fields: readonly unknown[] };
+
+function recordText(entry: CheckpointRecord): string {
+  if (entry.json !== undefined) return entry.json;
+  const value: Record<string, unknown> = Object.create(null);
+  for (let index = 0; index < entry.fields.length; index += 2) value[entry.fields[index] as string] = entry.fields[index + 1];
+  return JSON.stringify(value);
+}
+
+/**
+ * Text equality, as the persisted bytes compare. Identity first; then the captured
+ * fields, compared as plain data; text is built only when neither settles it.
+ */
+function sameRecordText(previous: CheckpointRecord | undefined, current: CheckpointRecord): boolean {
+  if (previous === current) return true;
+  if (previous === undefined) return false;
+  return sameJsonFields(previous.fields, current.fields) || recordText(previous) === recordText(current);
+}
+
+/** True only if both field lists serialize to the same text. A false answer is not a difference. */
+function sameJsonFields(previous: readonly unknown[], current: readonly unknown[]): boolean {
+  if (previous.length !== current.length) return false;
+  for (let index = 0; index < previous.length; index += 2) {
+    if (previous[index] !== current[index] || !sameJsonData(previous[index + 1], current[index + 1], 0)) return false;
+  }
+  return true;
+}
+
+/**
+ * Structural equality of plain JSON data: arrays, and objects with the default or no
+ * prototype, same keys in the same order, equal primitives. Anything else (a class
+ * instance, `toJSON`, a deep or cyclic value) answers false and falls back to text.
+ */
+function sameJsonData(previous: unknown, current: unknown, depth: number): boolean {
+  if (previous === current) return true;
+  if (typeof previous !== "object" || typeof current !== "object" || previous === null || current === null || depth > 64) return false;
+  const prototype = Object.getPrototypeOf(previous) as unknown;
+  if (prototype !== Object.getPrototypeOf(current)) return false;
+  if (prototype === Array.prototype) {
+    const left = previous as readonly unknown[], right = current as readonly unknown[];
+    if (left.length !== right.length || "toJSON" in left || "toJSON" in right) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!sameJsonData(left[index], right[index], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const leftKeys = Object.keys(previous), rightKeys = Object.keys(current);
+  if (leftKeys.length !== rightKeys.length || "toJSON" in previous || "toJSON" in current) return false;
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index]!;
+    if (key !== rightKeys[index]) return false;
+    if (!sameJsonData((previous as Record<string, unknown>)[key], (current as Record<string, unknown>)[key], depth + 1)) return false;
+  }
+  return true;
+}
 
 function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
   let index = 0;
@@ -777,8 +860,13 @@ function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
   return index === fields.length;
 }
 
-function uncachedRecord(prefix: "command:" | "event:", sequence: number, value: object): Omit<CheckpointRecord, "fields"> {
+function uncachedRecord(prefix: "command:" | "event:", sequence: number, value: object): { key: string; json: string } {
   return { key: `${prefix}${sequence}`, json: JSON.stringify(value) };
+}
+
+function cachedRecord(cache: CheckpointRecordCache, prefix: "command:" | "event:", sequence: number, value: object): { key: string; json: string } {
+  const entry = cache.record(prefix, sequence, value);
+  return { key: entry.key, json: recordText(entry) };
 }
 
 function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runnerDigest: string,
@@ -799,7 +887,7 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
   const workCommandIds: string[] = [];
   for (let i = 0; i < commands.length; i += 1) {
     const command = commands[i]!;
-    const { key, json } = cache ? cache.record("command:", command.controllerSeq, command) : uncachedRecord("command:", command.controllerSeq, command);
+    const { key, json } = cache ? cachedRecord(cache, "command:", command.controllerSeq, command) : uncachedRecord("command:", command.controllerSeq, command);
     records.set(key, json);
     if (!maintenanceCommandTypes.has(command.type)) workCommandIds.push(command.commandId);
   }
@@ -809,7 +897,7 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
     const event = committedEvents[i]!;
     if (event.sourceSeq > highestRecordedSourceSeq) highestRecordedSourceSeq = event.sourceSeq;
     if (!isStreamingEvent(event) || event === latestUsage) {
-      const { key, json } = cache ? cache.record("event:", event.sourceSeq, event) : uncachedRecord("event:", event.sourceSeq, event);
+      const { key, json } = cache ? cachedRecord(cache, "event:", event.sourceSeq, event) : uncachedRecord("event:", event.sourceSeq, event);
       records.set(key, json);
       recoveryEventCount += 1;
     }
@@ -2791,7 +2879,7 @@ export class DurablePrpControlPlane {
   #publishedState?: StoredCoreState;
   #publishedStore?: DurablePrpControlPlaneStore;
   #publicationHeader?: { record: string; state: CheckpointHeader["state"] };
-  #publicationCommands = new Map<string, { record: string; command: DurableRecoveryCoreCommand }>();
+  #publicationCommands = new Map<string, { entry: CheckpointRecord; command: DurableRecoveryCoreCommand }>();
   #publicationCommandVersion?: VersionedRecordMap;
   #publicationCommandList: DurableRecoveryCoreCommand[] = [];
   #visibleStateCache?: { working: StoredCoreState; published: StoredCoreState; revision: number; state: StoredCoreState };
@@ -2907,14 +2995,14 @@ export class DurablePrpControlPlane {
         break;
       }
     }
-    const eventMap = new Map<string, string>();
+    const eventMap = new Map<string, CheckpointRecord>();
     let maxEventSourceSeq = 0;
     for (let i = 0; i < committedEvents.length; i += 1) {
       const event = committedEvents[i]!;
       if (event.sourceSeq > maxEventSourceSeq) maxEventSourceSeq = event.sourceSeq;
       if (!isStreamingEvent(event) || event === latestUsage) {
-        const { key, json } = this.#checkpointRecords.record("event:", event.sourceSeq, event);
-        eventMap.set(key, json);
+        const entry = this.#checkpointRecords.record("event:", event.sourceSeq, event);
+        eventMap.set(entry.key, entry);
       }
     }
     return { events: VersionedRecordMap.fromMap(eventMap), latestUsage, maxEventSourceSeq };
@@ -2925,20 +3013,19 @@ export class DurablePrpControlPlane {
     previous?: IncrementalCheckpointSnapshot,
   ): {
     commands: VersionedRecordMap;
-    commandEntries: readonly { readonly key: string; readonly json: string }[];
+    commandEntries: readonly CheckpointRecord[];
     workCommandIds: readonly string[];
   } {
-    const commandEntries: Array<{ readonly key: string; readonly json: string }> = new Array(commands.length);
+    const commandEntries: CheckpointRecord[] = new Array(commands.length);
     const workCommandIds: string[] = [];
     for (let i = 0; i < commands.length; i += 1) {
       const command = commands[i]!;
-      const { key, json } = this.#checkpointRecords.record("command:", command.controllerSeq, command);
-      commandEntries[i] = { key, json };
+      commandEntries[i] = this.#checkpointRecords.record("command:", command.controllerSeq, command);
       if (!maintenanceCommandTypes.has(command.type)) workCommandIds.push(command.commandId);
     }
     if (previous && commandEntries.length >= previous.commandEntries.length) {
       let prefixKeysMatch = true;
-      const changed: Array<readonly [string, string]> = [];
+      const changed: Array<readonly [string, CheckpointRecord]> = [];
       for (let i = 0; i < previous.commandEntries.length; i += 1) {
         const prevEntry = previous.commandEntries[i]!;
         const nextEntry = commandEntries[i]!;
@@ -2946,12 +3033,17 @@ export class DurablePrpControlPlane {
           prefixKeysMatch = false;
           break;
         }
-        if (prevEntry.json !== nextEntry.json) changed.push([nextEntry.key, nextEntry.json]);
+        if (prevEntry !== nextEntry) changed.push([nextEntry.key, nextEntry]);
       }
+      // A capture that replaces a large share of the existing entries, such as a
+      // whole-state clone, rebuilds the section instead of logging a patch: a patch
+      // would keep every replaced entry, and the values it holds, until compaction.
+      if (prefixKeysMatch && changed.length * COMMAND_SECTION_REBASE_SHARE >= previous.commandEntries.length
+        && changed.length > 0) prefixKeysMatch = false;
       if (prefixKeysMatch) {
         for (let i = previous.commandEntries.length; i < commandEntries.length; i += 1) {
           const entry = commandEntries[i]!;
-          changed.push([entry.key, entry.json]);
+          changed.push([entry.key, entry]);
         }
         return {
           commands: previous.commands.apply(changed, [], commandEntries.length),
@@ -2960,10 +3052,10 @@ export class DurablePrpControlPlane {
         };
       }
     }
-    const commandMap = new Map<string, string>();
+    const commandMap = new Map<string, CheckpointRecord>();
     for (let i = 0; i < commandEntries.length; i += 1) {
       const entry = commandEntries[i]!;
-      commandMap.set(entry.key, entry.json);
+      commandMap.set(entry.key, entry);
     }
     return { commands: VersionedRecordMap.fromMap(commandMap), commandEntries, workCommandIds };
   }
@@ -3064,7 +3156,7 @@ export class DurablePrpControlPlane {
       let nextLatestUsage = prev.latestUsage;
       let nextMaxSeq = prev.maxEventSourceSeq;
       let nextEventCount = prev.events.size;
-      const batchSet = new Map<string, string>();
+      const batchSet = new Map<string, CheckpointRecord>();
       const newInBatch = new Set<string>();
       const batchRemoved = new Set<string>();
       let needFullRebuild = false;
@@ -3098,13 +3190,13 @@ export class DurablePrpControlPlane {
             nextLatestUsage = added;
             const rec = this.#checkpointRecords.record("event:", added.sourceSeq, added);
             batchRemoved.delete(rec.key);
-            batchSet.set(rec.key, rec.json);
+            batchSet.set(rec.key, rec);
             newInBatch.add(rec.key);
             nextEventCount += 1;
           } else if (!isStreamingEvent(added)) {
             const rec = this.#checkpointRecords.record("event:", added.sourceSeq, added);
             batchRemoved.delete(rec.key);
-            batchSet.set(rec.key, rec.json);
+            batchSet.set(rec.key, rec);
             newInBatch.add(rec.key);
             nextEventCount += 1;
           }
@@ -3114,7 +3206,7 @@ export class DurablePrpControlPlane {
           if (!isStreamingEvent(delta.updated) || isLatest) {
             const rec = this.#checkpointRecords.record("event:", delta.updated.sourceSeq, delta.updated);
             batchRemoved.delete(rec.key);
-            batchSet.set(rec.key, rec.json);
+            batchSet.set(rec.key, rec);
           }
         }
       }
@@ -3184,13 +3276,13 @@ export class DurablePrpControlPlane {
     }
     let publishedCommands = this.#publicationCommandList;
     if (this.#publicationCommandVersion !== snapshot.commands) {
-      const cached = new Map<string, { record: string; command: DurableRecoveryCoreCommand }>();
+      const cached = new Map<string, { entry: CheckpointRecord; command: DurableRecoveryCoreCommand }>();
       const list: DurableRecoveryCoreCommand[] = new Array(snapshot.commandEntries.length);
       for (let i = 0; i < snapshot.commandEntries.length; i += 1) {
         const entry = snapshot.commandEntries[i]!;
         const prior = this.#publicationCommands.get(entry.key);
-        const item = prior?.record === entry.json
-          ? prior : { record: entry.json, command: JSON.parse(entry.json) as DurableRecoveryCoreCommand };
+        const item = prior?.entry === entry
+          ? prior : { entry, command: JSON.parse(recordText(entry)) as DurableRecoveryCoreCommand };
         cached.set(entry.key, item);
         list[i] = item.command;
       }
@@ -3276,7 +3368,7 @@ export class DurablePrpControlPlane {
     const pending = this.#persistenceTail.catch(() => undefined).then(async () => {
       if (this.#waitingCheckpoint === job) this.#waitingCheckpoint = null;
       const { snapshot, published, revision } = job;
-      const checkpoint = buildCheckpointWithDelta(snapshot,
+      const { checkpoint, written } = buildCheckpointWithDelta(snapshot,
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
       try {
         const timing = this.#commandTiming, startedAt = Date.now();
@@ -3286,6 +3378,9 @@ export class DurablePrpControlPlane {
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
         this.#persistedRevision = revision;
+        // Persisted: drop the record text it wrote. Never earlier, and never for
+        // a failed write, whose next (reset) checkpoint still needs it.
+        for (const entry of written) entry.json = undefined;
         this.#checkpointPersistenceFailed = false;
         this.#readableStateChanged();
       } catch (error) {
@@ -3395,7 +3490,11 @@ export class DurablePrpControlPlane {
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
       this.#pendingSemanticCalls.add(commandId);
       try {
-        const call = { callId: semantic.callId, operationId: semantic.operationId, input: semantic.input,
+        // The result's digest is taken from the journal input before the callback runs. The callback gets
+        // a copy, so it cannot edit the journal record the checkpoint holds, and an edit to its copy cannot
+        // make the result disagree with the journal it settles.
+        const inputDigest = canonicalDigest(semantic.input);
+        const call = { callId: semantic.callId, operationId: semantic.operationId, input: structuredClone(semantic.input),
           sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId } };
@@ -3404,8 +3503,8 @@ export class DurablePrpControlPlane {
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
-        const { input, ...metadata } = call;
-        this.#queueSemanticToolResult({ ...metadata, inputDigest: canonicalDigest(input) },
+        const { input: _callbackInput, ...metadata } = call;
+        this.#queueSemanticToolResult({ ...metadata, inputDigest },
           outcome.result, outcome.isError === true, commandId);
         await this.flushCheckpoint();
       } finally {
