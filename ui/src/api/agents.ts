@@ -51,6 +51,8 @@ export interface AgentKey {
 export interface AdapterModel {
   id: string;
   label: string;
+  /** Pi chat: the reasoning levels the pinned pack offers this model. */
+  levels?: string[];
 }
 
 export interface DetectedAdapterModel {

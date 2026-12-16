@@ -277,6 +277,7 @@ function renderItem(
           footer={attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter placedWithAnswer runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped} cancelled={attachedTurnItem.summary.cancelled} waiting={Boolean(attachedTurnItem.waitingLabel)}
             duration={attachedTurnItem.summary.durationLabel}
             state={answerEndState({ ...attachedTurnItem.summary, duration: attachedTurnItem.summary.durationLabel, waitingLabel: attachedTurnItem.waitingLabel })}
+            endPending={attachedTurnItem.finalResponse?.nativeEndPending ?? item.nativeEndPending}
             at={attachedTurnItem.finishedAtMs ?? item.createdAtIso ?? item.atMs}
             timestamp={item.timestamp} copyText={item.text} actions={actions}
             notice={attachedTurnItem.footerNotice}

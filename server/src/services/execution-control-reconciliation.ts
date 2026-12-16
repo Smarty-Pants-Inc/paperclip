@@ -8,6 +8,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { randomUUID } from "node:crypto";
 import { logger } from "../middleware/logger.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "./workspace-busy-wake-after-run-end.js";
 import { and, asc, eq, isNotNull, lte, sql } from "drizzle-orm";
 import { settledHeartbeat } from "./heartbeat/agent-status.js";
 import {
@@ -120,7 +121,9 @@ export async function reconcileAbandonedExecutionControl(
         // transitions the run into "failed". Read after the transaction
         // commits, so a rolled-back write never reports a false failure.
         let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
+        let endedRunningRun = false;
         const repaired = await db.transaction(async (tx) => {
+          endedRunningRun = false;
           await tx.execute(
             sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
           );
@@ -294,6 +297,7 @@ export async function reconcileAbandonedExecutionControl(
           if (updatedRun && isNewTerminalRunFailure(run, updatedRun)) {
             terminalRunToReport = updatedRun;
           }
+          endedRunningRun = Boolean(updatedRun) && run.status === "running";
           await tx
             .update(agents)
             // A run settling records a heartbeat, as finalizeAgentStatus does, so
@@ -363,6 +367,9 @@ export async function reconcileAbandonedExecutionControl(
           return true;
         });
         if (repaired) surfaced += 1;
+        // The run left running without writeRunStatus: wake its workspace-busy
+        // waiters now that the end has committed.
+        if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(db, candidate.runId);
         if (terminalRunToReport) {
           emitTerminalRunFailure(db, terminalRunToReport);
         }
