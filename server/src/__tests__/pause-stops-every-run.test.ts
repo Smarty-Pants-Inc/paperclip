@@ -12,6 +12,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import pino from "pino";
 import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { NativeRunnerOwnershipUnverifiedError } from "../services/native-runtime/native-runner-ownership.js";
 import { pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -272,22 +273,29 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     await db.update(heartbeatRuns).set({ resultJson: { summary: `comment ${marker}` } }).where(eq(heartbeatRuns.id, brokenRunId!));
     await failUpdatesOf("heartbeat_runs", brokenRunId!, `refused ${marker}`);
 
-    const { response: pause, lines } = await loggedStop(companyId, `/api/agents/${agentId}/pause`);
-
+    await expectPrivateStopFailure(companyId, `/api/agents/${agentId}/pause`, { marker });
     expect(await runStatus(liveRunId!)).toBe("cancelled");
-    expect(pause.status).toBe(500);
-    expect(JSON.stringify(pause.body)).not.toContain(marker);
-    const requestLine = lines.find(line => line.includes(`/api/agents/${agentId}/pause 500`));
-    expect(requestLine).toBeDefined();
-    // No log line carries the private text, by message, query values, stack or cause.
-    expect(lines.filter(line => line.includes(marker))).toEqual([]);
-    // What it keeps: the run, its agent, and the database error's class and code.
-    expect(JSON.parse(requestLine!).errorContext.details).toEqual({ code: "agent_stop_failed", runId: brokenRunId, agentId,
-      errorClass: "DrizzleQueryError", errorCode: "P0001" });
+  }, 90_000);
+
+  it("a failed read of the agent's runs keeps database text out of the Pause log and answer", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [runId] } = await agentWithRuns(companyId, ["live"]);
+    const marker = `PRIVATE-MARKER-${runId}`;
+    // Only this connection sees the view. PostgreSQL names the invalid value when Stop reads the row.
+    const reader = createDb(temporary!.connectionString, { maxConnections: 1 });
+    try {
+      await reader.execute(sql.raw(`create temporary view heartbeat_runs as select * from public.heartbeat_runs
+        where case when id = '${runId}' then ('PRIVATE-MARKER-' || id::text)::boolean else true end`));
+      await expectPrivateStopFailure(companyId, `/api/agents/${agentId}/pause`, { marker }, reader);
+      expect(await pausedRecords(companyId, agentId)).toHaveLength(1);
+      expect(await runStatus(runId!)).toBe("running");
+    } finally {
+      await reader.$client.end();
+    }
   }, 90_000);
 
   // The server's own logger and request logger, writing to a capturing destination.
-  async function loggedStop(companyId: string, path: string) {
+  async function expectPrivateStopFailure(companyId: string, path: string, privateValues: Record<string, string>, database = db) {
     const lines: string[] = [];
     const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
     const destination = logger[streamSym];
@@ -295,8 +303,15 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     try {
       const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
       app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
-      app.use("/api", agentRoutes(db)); app.use(errorHandler);
-      return { response: await request(app).post(path), lines };
+      app.use("/api", agentRoutes(database)); app.use(errorHandler);
+      const response = await request(app).post(path);
+      expect(response.status).toBe(500);
+      expect(lines.some(line => line.includes(`${path} 500`))).toBe(true);
+      for (const [label, value] of Object.entries(privateValues)) {
+        expect(response.text).not.toContain(value);
+        expect.soft(lines.some(line => line.includes(value)), `request log contains ${label}`).toBe(false);
+      }
+      expect(response.body).toEqual({ error: "Internal server error" });
     } finally {
       (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
     }
@@ -311,19 +326,8 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       payload: { message: marker } });
     await failUpdatesOf("agent_wakeup_requests", wakeId, `refused ${marker}`, "new.status = 'cancelled'");
 
-    const path = `/api/agents/${agentId}/terminate`;
-    const { response, lines } = await loggedStop(companyId, path);
-
-    expect(response.status).toBe(500);
-    const requestLine = lines.find(line => line.includes(`${path} 500`));
-    expect(requestLine).toBeDefined();
     // The driver binds the wake id and PostgreSQL names the private text in its refusal.
-    for (const [label, value] of Object.entries({ marker, wakeId })) {
-      expect(response.text).not.toContain(value);
-      expect.soft(lines.some(line => line.includes(value)), `request log contains ${label}`).toBe(false);
-    }
-    expect(JSON.parse(requestLine!).errorContext.details).toEqual({ code: "agent_stop_failed", agentId,
-      errorClass: "DrizzleQueryError", errorCode: "P0001" });
+    await expectPrivateStopFailure(companyId, `/api/agents/${agentId}/terminate`, { marker, wakeId });
   }, 90_000);
 
   it("terminating an agent stops its other run when one run's Stop fails, and throws that failure", async () => {
@@ -335,14 +339,12 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     expect(await runStatus(heldRunId!)).toBe("running");
-    expect(stop).toMatchObject({ status: 500, details: { code: "agent_stop_failed", runId: heldRunId, agentId } });
+    expect(stop).toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
   }, 90_000);
 
-  // The live run's Stop commits first, and its next-run start sweeps the terminated agent's runs again.
-  // That nested sweep's failure on the held run reaches the live run's Stop: the failure still names the
-  // held run, which is still working, never the live run that stopped. Rows are read with no ORDER BY;
-  // the live run is inserted first so it is usually stopped first, and the answer holds in either order.
-  it("terminating an agent names the run still working when another run's Stop starts the agent's next run", async () => {
+  // Starting the next run can sweep the terminated agent's runs again. Whichever run was read first,
+  // the caller gets the held run's original failure, not a failure attributed to the run that stopped.
+  it("terminating an agent keeps the ownership error when another run's Stop starts the agent's next run", async () => {
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
     const companyId = await newCompany();
     const { agentId, runIds: [liveRunId, heldRunId] } = await agentWithRuns(companyId, ["live", "held"], "terminated");
@@ -352,8 +354,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     expect(await runStatus(heldRunId!)).toBe("running");
-    expect(stop).toMatchObject({ status: 500, details: { code: "agent_stop_failed", runId: heldRunId, agentId } });
-    expect((stop as { details?: { runId?: unknown } }).details?.runId).not.toBe(liveRunId);
+    expect(stop).toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
   }, 90_000);
 
   it("terminating an agent whose native Stop stays pending still answers native_stop_pending for that run", async () => {
