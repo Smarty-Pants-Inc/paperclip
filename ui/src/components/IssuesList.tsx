@@ -2663,9 +2663,6 @@ function StreamlinedIssuesList({
           })}
           {(remainingIssueRowCount > 0 || hasMoreHierarchyRows || hasMoreIssues || isLoadingMoreIssues || Boolean(loadMoreIssuesError)) && (
             <div className="py-2" data-testid="issues-load-more-sentinel">
-              {remainingIssueRowCount > 0 && <p className="text-xs text-muted-foreground">
-                {`Rendering ${Math.min(renderedIssueRowLimit, visibleListRowCount)} of ${visibleListRowCount} tasks`}
-              </p>}
               {pagination}
             </div>
           )}

@@ -35,6 +35,7 @@ import {
   saveDraft,
   saveRestoredDraft,
   restoreStoppedCommentDrafts,
+  retireResubmittedDrafts,
   discardStoppedCommentDrafts,
   saveDraftAttachments,
   loadDraftSubmission,
@@ -102,7 +103,7 @@ import { ComposerImageAttachments, type ComposerImageAttachment } from "./Compos
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, ComposerSandboxChip, type ComposerSandboxSize } from "./ComposerAddMenu";
-import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
+import { composerCatalogProvider, supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 
@@ -177,6 +178,7 @@ interface TaskChatComposerProps {
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
+  resubmittedCommentIds?: ReadonlySet<string>;
   onStop?: () => Promise<void>;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
@@ -370,6 +372,16 @@ function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
 }
 
+/**
+ * A one-line message is trimmed. A message of several lines keeps each line's
+ * own whitespace (a pasted indented block); only wholly blank leading and
+ * trailing lines go.
+ */
+function trimMessage(body: string): string {
+  const lines = body.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+  return lines.includes("\n") ? lines : lines.trim();
+}
+
 export function TaskChatComposer({
   composerRef,
   onAdd,
@@ -378,6 +390,7 @@ export function TaskChatComposer({
   confirmedSubmissionIds,
   onRetainedSubmissionChange,
   onRestoreReady,
+  resubmittedCommentIds,
   onStop,
   deliveryRun,
   confirmedStoppedRunIds,
@@ -578,9 +591,14 @@ export function TaskChatComposer({
     focus: () => editorRef.current?.focus(),
     restoreStoppedMessages: (comments, orderedIds) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
+      const pending = comments.filter(comment => !resubmittedCommentIds?.has(comment.id));
+      if (!pending.length) return [];
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, pending, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
+      // Into the editor now: a keystroke before React renders must edit this text, not replace it.
+      // Where the returns went tells the editor which text the caret stays with.
+      editorRef.current?.setValue?.(restored.body, restored.insertedAt);
       setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
@@ -601,6 +619,14 @@ export function TaskChatComposer({
   useLayoutEffect(() => {
     if (draftKey && !creation && !queuedEdit && !submitting && !uncertainSubmission) onRestoreReady?.();
   }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, onRestoreReady]);
+  useLayoutEffect(() => {
+    if (!draftKey || creation || queuedEdit || submitting || uncertainSubmission || !resubmittedCommentIds?.size) return;
+    const next = retireResubmittedDrafts(draftKey, bodyRef.current, resubmittedCommentIds);
+    if (next === null) return;
+    bodyRef.current = next;
+    editorRef.current?.setValue?.(next);
+    setBody(next);
+  }, [draftKey, creation, queuedEdit, submitting, uncertainSubmission, resubmittedCommentIds]);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedEditRef = useRef(queuedEdit);
   queuedEditRef.current = queuedEdit;
@@ -753,7 +779,10 @@ export function TaskChatComposer({
     enableReassign && reassignOptions && reassignOptions.length > 0,
   );
   const assigneeValue = creation || conversationMode ? currentAssigneeValue : pendingAssignee ?? suggestedAssigneeValue ?? currentAssigneeValue;
-  const showConversationModel = coordinator && conversationMode && supportsComposerModel(modelAgents?.get(assigneeValue.slice(6)));
+  const conversationAgent = modelAgents?.get(assigneeValue.slice(6));
+  // A Pi chat's owner can always correct a refused level in the chat, in either workspace.
+  const showConversationModel = conversationMode && (coordinator || composerCatalogProvider(conversationAgent) === "pi_rpc")
+    && supportsComposerModel(conversationAgent);
   const swarmSetting = useAntigravitySwarmSetting();
   // A light hint that the message will start a swarm (the server decides on send).
   // A bare /swarm is refused on send, so it gets no hint.
@@ -1144,7 +1173,8 @@ export function TaskChatComposer({
       setActionError("Send /swarm without changing the assignee.");
       return;
     }
-    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text : submittedBody.trim();
+    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text
+      : creation ? submittedBody.trim() : trimMessage(submittedBody);
     const goalCommand = queuedEdit
       ? ({ matched: false } as const)
       : parseRunnerGoalCommand(submittedBody);
@@ -1262,6 +1292,10 @@ export function TaskChatComposer({
       else clearDraft(draftKey);
     }
     setBody("");
+    // Empty the editor itself too: when the text arrived just before Enter (a
+    // paste), the parent's state may never have held it, so setting it to ""
+    // again is no change and would leave the editor showing the sent text.
+    editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
     if (!queuedEdit) setInterruptNoticeDraftKey(null);
@@ -1584,6 +1618,9 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
+        // A message is the agent's prompt: stored as typed, shown as Markdown in
+        // the thread. A new task's description keeps the Markdown editor.
+        plainText={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);

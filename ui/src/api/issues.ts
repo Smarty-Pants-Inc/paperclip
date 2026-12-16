@@ -787,12 +787,16 @@ export const issuesApi = {
     clientRequestId?: string,
     nativeCommand?: "swarm",
     chatDelivery?: ChatDelivery,
+    literalBody?: boolean,
+    resubmittedCommentIds?: readonly string[],
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
+        ...(literalBody ? { literalBody: true } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
+        ...(resubmittedCommentIds?.length ? { resubmittedCommentIds } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),

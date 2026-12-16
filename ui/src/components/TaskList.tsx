@@ -209,7 +209,6 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
         </div>
       )}
       {hasMore ? <div ref={sentinel} className="flex items-center gap-3 py-2 text-sm text-muted-foreground">
-        <span>Rendering {Math.min(limit, rowIds.length)} of {rowIds.length} tasks</span>
         <Button variant="outline" size="sm" onClick={loadMore}>Show more tasks</Button>
       </div> : null}
       {preloadCompanyId && preloadTargets.length ? <TaskChatPreload companyId={preloadCompanyId} targets={preloadTargets} /> : null}

@@ -15,6 +15,7 @@ import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
+import { nativeProviderCatalogFor } from "../native-provider-catalogs.js";
 import { explicitOperatorRunIdentity } from "../run-identity.js";
 import {
   type DurableChatWakeupRequest,
@@ -791,6 +792,9 @@ export interface WakeupOptions {
   queuedCommentRequestId?: string;
   /** Internal delivery of the authenticated task-level Retry receipt. */
   taskRetryRequestId?: string;
+  /** Set only by the approvals route: the board decided an approval this agent requested. The
+   * decision wakes the requester even when its Agent Chat is waiting, as the hire docs promise. */
+  approvalDecisionWake?: boolean;
   /** Exact failed run selected by an authenticated board Retry request. */
   failedRunId?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;
@@ -959,7 +963,7 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
     .filter(
       (connection) =>
         (connection.transport === "mcp_remote" ||
-          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection)) &&
+          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection)) &&
         !allInstalledConnectionIds.has(connection.id),
     )
     .map(({ id, name }) => ({ id, name }))
@@ -981,7 +985,7 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
     // Keep this transport list equal to the native runtime assignment
     // digest in native-runtime/runtime-context.ts.
     (connection.transport === "mcp_remote" ||
-      connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id));
+      connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id));
   const keptThroughAttention = (connection: (typeof resolvedInstalledConnections)[number]) =>
     (Boolean(runIdentity?.activeIdentityContextId) &&
       (connection.config?.sourceTemplateKey === "github" ||
@@ -1567,19 +1571,27 @@ export async function createManagedMcpRunConfig(input: {
   };
 }
 
+const ISSUE_IDENTIFIER_TASK_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+const ISSUE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function deriveTaskKey(
   contextSnapshot: Record<string, unknown> | null | undefined,
   payload: Record<string, unknown> | null | undefined,
 ) {
-  return (
+  const key =
     readNonEmptyString(contextSnapshot?.taskKey) ??
     readNonEmptyString(contextSnapshot?.taskId) ??
     readNonEmptyString(contextSnapshot?.issueId) ??
     readNonEmptyString(payload?.taskKey) ??
     readNonEmptyString(payload?.taskId) ??
     readNonEmptyString(payload?.issueId) ??
-    null
-  );
+    null;
+  // Chat wakes name an issue's task by its identifier (ABC-123), board wakes by its id. One task then had
+  // two task-session rows, and a board turn after a chat turn (or the reverse) started a new session. An issue-scoped
+  // run keys its task session by the issue id; the raw context.taskKey is left as the wake wrote it.
+  const issueId = readNonEmptyString(contextSnapshot?.issueId) ?? readNonEmptyString(payload?.issueId);
+  if (key && issueId && key !== issueId && ISSUE_IDENTIFIER_TASK_KEY.test(key) && ISSUE_UUID.test(issueId)) return issueId;
+  return key;
 }
 
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {

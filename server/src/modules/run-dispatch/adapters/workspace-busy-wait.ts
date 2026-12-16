@@ -142,7 +142,10 @@ export async function wakeWorkspaceBusyWaitersInTx(tx: Db, input: {
       ? sql`(${waitHolderSql} = ${input.runId} or ${waitKeySql} = ${ownKey})`
       : sql`${waitHolderSql} = ${input.runId}`,
   );
-  const waiters = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(waiting).for("update");
+  // One lock order (by id) for every wake, so two wakes whose waiter sets
+  // overlap cannot lock shared waiters in opposite orders.
+  const waiters = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(waiting)
+    .orderBy(heartbeatRuns.id).for("update");
   if (waiters.length === 0) return 0;
   await notifyScheduledRetryDispatch(tx, { companyId: input.companyId, runId: input.runId });
   const woken = await tx

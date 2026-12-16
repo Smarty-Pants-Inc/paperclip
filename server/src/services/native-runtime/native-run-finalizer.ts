@@ -10,6 +10,7 @@ import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, recoveredFailedLivenessFields, settleNativeTerminalWake } from "./native-run-projection.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
@@ -30,7 +31,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
+import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
@@ -43,6 +44,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_C
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
+import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -77,6 +79,7 @@ import {
   arbitrateNativeStatus,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  nativeFinishRefusedContinuationKey,
   supersedeHandedOffDecision,
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
@@ -105,6 +108,7 @@ import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import {
   authorizeNativeChatReviewPresentation,
+  nativeChatReviewResponseText,
   hasMaterializedNativeReviewResponse,
   restoreNativeChatReviewPresentationInTransaction,
 } from "./native-chat-review-presentation.js";
@@ -135,6 +139,7 @@ import {
   nativeRunnerOwnershipNotHeldCondition,
 } from "./native-runner-ownership.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
+import { redactNativeResultText } from "../../redaction.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -342,7 +347,7 @@ export function readWorkspaceFailureCause(value: unknown): string | null {
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
-  failureCause?: string | null) {
+  failureCause?: string | null, sandboxDiskFull = false) {
   const saveRestCause = failureCode === "native_workspace_sync_out_retry_exhausted"
     ? workspaceSaveRestCause(failureCause)
     : null;
@@ -361,6 +366,13 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
       + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
+  // Ours: the run's own Runner reported the full disk (native-session-executor.ts marks the run), though the save's
+  // last error does not name it.
+  if (failureCode === "native_workspace_sync_out_retry_exhausted" && sandboxDiskFull) {
+    return "Saving the workspace failed because the sandbox disk is full: the agent filled the disk of its computer. "
+      + "The agent's result is kept. Ask the agent to free space, for example by deleting files it no longer needs, then "
+      + "follow the run's recovery action." + (failureCause ? ` Last cause: ${failureCause}` : "");
+  }
   if (failureCode === "native_workspace_sync_out_retry_exhausted") {
     // This code also covers local-directory and plugin workspaces, so the
     // message stays general and defers to the recovery action's next step.
@@ -375,6 +387,9 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
   }
   if (failureCode === NATIVE_FINALIZATION_SUPERSEDED) {
     return "A newer run already decided this task, so this run's result was kept for reference and not applied.";
+  }
+  if (failureCode === "native_run_secret_protection_failed") {
+    return "The run's output was withheld: secrets it was handed could not be read, so its result was not applied.";
   }
   return failureScope === "workspace"
     ? `Native workspace finalization failed (${failureCode}).`
@@ -460,6 +475,7 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
     });
     if (!updatedRun) continue;
     ended.push(runId);
+    await wakeWorkspaceWaitersAfterRunEnded(db, runId);
     await emitAgentTaskRun(db, updatedRun);
     if (updatedRun.status === "failed") void reportRunFailure(db, updatedRun);
   }
@@ -706,14 +722,17 @@ async function recordRetryableFailure(input: {
     if (projectsTerminalStatus) await notifyInstructionCollection(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyCancelledWorkspacePreservation(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
-    const terminalRunStatus = input.failureScope === "workspace" ? "failed" : exhaustedRunStatus;
+    // A withheld result never reads as done: the run fails and the task stays blocked for a person.
+    const withheld = failureCode === "native_run_secret_protection_failed";
+    const terminalRunStatus = input.failureScope === "workspace" || withheld ? "failed" : exhaustedRunStatus;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
       .set({
         executionStatusDeliveryId: randomUUID(),
         ...(projectsTerminalStatus
           ? terminalFinalizationRunPatch({ status: terminalRunStatus, failureCode, now,
-              error: terminalFinalizationFailureMessage(failureCode, input.failureScope, failureCause) })
+              error: terminalFinalizationFailureMessage(failureCode, input.failureScope, failureCause,
+                record(input.run.resultJson).sandboxDiskFull !== undefined) })
           : {}),
         nativePhase: phase,
         nativePhaseUpdatedAt: now,
@@ -759,7 +778,7 @@ async function recordRetryableFailure(input: {
         input.coordinator.issueId,
         {
           status:
-            input.failureScope === "workspace"
+            input.failureScope === "workspace" || withheld
               ? "blocked"
               : "in_review",
         },
@@ -827,6 +846,9 @@ async function recordRetryableFailure(input: {
     };
   }));
   if (terminalRunToEmit) {
+    // The status written above is terminal. Do not rely on the run's earlier
+    // status: the wake re-reads the committed row and is harmless if repeated.
+    await wakeWorkspaceWaitersAfterRunEnded(input.db, (terminalRunToEmit as typeof heartbeatRuns.$inferSelect).id);
     await emitAgentTaskRun(input.db, terminalRunToEmit);
     void reportRunFailure(input.db, terminalRunToEmit);
   }
@@ -884,7 +906,8 @@ export async function recordNativeFinalizationFailure(input: {
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
             : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
               ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
-              : "Retry workspace export and merge from the retained sandbox; do not submit another provider turn."
+              // No page offers a separate export-retry control (paperclipai/paperclip#15824): name the task's own recovery path.
+              : "Open the task and follow its file recovery instructions to save the files from the retained sandbox. If Retry is available, use it; do not submit another provider turn."
         : "Repair the persisted native result or contract discriminator, then resume finalization from the coordinator.",
     projectRunStatus: input.projectRunStatus,
     failureScope: input.failureScope,
@@ -916,7 +939,8 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     }))
   )
     return null;
-  const summary = record(run.resultJson.nativeResult).summary;
+  // The whole accepted summary, masked: the run's stored copy is bounded to the protocol limit.
+  const summary = await nativeChatReviewResponseText(dbOrTx, { companyId: run.companyId, runId, resultJson: run.resultJson });
   if (
     typeof summary !== "string" ||
     !(await authorizeNativeChatReviewPresentation(dbOrTx, {
@@ -1231,6 +1255,7 @@ async function recoverCommittedNativeChatResponseInScope(
       // presentation contract, including selected attachments. Do not bypass it.
       if (record(decision.decisionJson).externalChatReviewPresentation)
         return false;
+      // The response is chosen from the accepted result as written; resolveHeartbeatRunResponse masks the text it posts.
       const monitorResult = { nativeResult: result, finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
       if (!input.steeredRepliesOnly && readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
           terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" &&
@@ -1240,6 +1265,9 @@ async function recoverCommittedNativeChatResponseInScope(
         const resolved = resolveHeartbeatRunResponse({ resultJson: monitorResult });
         if (!resolved.text) return false;
         await notifyChatRunMilestones(tx, input);
+        // The masked response goes through addComment, which reuses a note of this run with the same text and queues
+        // its chat delivery. A note holding the summary as written with a secret is not reused: its text would be
+        // delivered unmasked, so the masked response is posted beside it.
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
@@ -1329,8 +1357,11 @@ async function recoverCommittedNativeChatResponseInScope(
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const responseInput = {
+          // Chosen from the accepted result as written; the resolver masks the text it posts.
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
+          nativeFinalAnswer: true,
+          runComments: comments,
           // The same answered rule as live run completion.
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
@@ -1343,8 +1374,9 @@ async function recoverCommittedNativeChatResponseInScope(
         // path, over an earlier run comment such as a progress note. A saved
         // copy of the text that answer resolves to, including a deleted one, is
         // reused instead, so recovery never posts the same reply twice.
+        // Compared as written (sourceText): the text to post is masked, and two secrets mask alike.
         const preferredText = externalChatTaskReply || externalChatBlockedReply
-          ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).text
+          ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).sourceText
           : null;
         const resolved = resolveHeartbeatRunResponse({
           ...responseInput,
@@ -1386,7 +1418,8 @@ async function recoverCommittedNativeChatResponseInScope(
                     presentationSource: resolved.decision.chosenSource },
                 }, replyActivity);
               }
-              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds };
+              // The source event lets a reader find this reply's native completion exactly.
+              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
             }
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1402,8 +1435,10 @@ async function recoverCommittedNativeChatResponseInScope(
         }
         if (input.steeredRepliesOnly) return false;
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
-          if (existingComment?.body) {
-            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
+          // The reused comment may be an earlier one of this run that holds the final answer, not the latest.
+          const reusedBody = comments.find(comment => comment.id === resolved.decision.commentId)?.body ?? existingComment?.body;
+          if (reusedBody) {
+            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, reusedBody);
           }
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
@@ -1465,6 +1500,7 @@ async function recoverCommittedNativeChatResponseInScope(
       )
         return false;
       const resolved = resolveHeartbeatRunResponse({
+        // Chosen from the accepted result as written; the resolver masks the text it posts.
         resultJson: {
           nativeResult: result,
           finalizationPhase: "committed",
@@ -1511,7 +1547,7 @@ async function recoverCommittedNativeChatResponseInScope(
         })
         .where(eq(heartbeatRuns.id, run.id));
       // The finalizer's transaction holds the task; a wake projection met held is promoted after it.
-      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true })
+      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true, rootDb: db })
         ? { companyId: run.companyId, issueId: coordinator.issueId } : null;
       agentId = run.agentId;
       return true;
@@ -1849,6 +1885,12 @@ export async function finalizeNativeRun(input: {
       executionState: record(authoritativeIssue.executionState),
       ignoredInteractionIds: supersededReviews.map(({ interaction }) => interaction.id),
     });
+    const clearedMonitorWaitCandidate = resultRow.schemaStatus === "accepted" && terminalState === "succeeded" &&
+      input.workspaceFinalizeStatus === "succeeded" && assessment.reportedDisposition === "yielded" &&
+      assessment.continuation?.kind === "monitor" && !governanceGate &&
+      hasClearedNativeMonitorWait(authoritativeIssue, {
+        id: run.id, agentId: run.agentId, resultJson: savedStop,
+      }, resultRow.createdAt);
     const boardResponseWaitOrigin =
       externalChatResponseWaitAuthorization === "not_applicable" &&
       assessment.reportedDisposition === "yielded" &&
@@ -1881,7 +1923,7 @@ export async function finalizeNativeRun(input: {
       (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
-      assessment.hasBlockingRemainingWork))
+      assessment.hasBlockingRemainingWork) || clearedMonitorWaitCandidate)
         ? issueTreeControlService(input.db).getActivePauseHoldGate(
             run.companyId, authoritativeIssue.id,
           )
@@ -1940,6 +1982,7 @@ export async function finalizeNativeRun(input: {
       monitorWaitDispatched: monitorDelivery !== null,
       monitorWaitPreserved: preservedMonitorWait !== null,
       monitorWaitSuperseded: supersededMonitorWait !== null,
+      monitorWaitCleared: clearedMonitorWaitCandidate && pauseHold === null,
       monitorWaitAuthorized: authoritativeIssue.workMode === "standard" && authoritativeIssue.executionRunId === run.id && monitorWaitAt !== null,
       planWaitAuthorized: planWait !== null,
       planNotProduced: planReview?.kind === "no_plan" || planReview?.kind === "reviewed",
@@ -1963,6 +2006,8 @@ export async function finalizeNativeRun(input: {
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
         && assessment.continuation?.idempotencyKey === toolCallLoopContinuationKey(run.id)
         && !stopRequested,
+      finishRefusedReply: assessment.reportedDisposition === "yielded" && !isConversation(authoritativeIssue) && !reviewContext
+        && assessment.continuation?.idempotencyKey === nativeFinishRefusedContinuationKey(run.id),
       ...(reviewContext ? { nativeReviewOutcome: nativeReview
         ? nativeReview.interaction.status === "pending" ? "pending" as const : "resolved" as const
         : "stale" as const } : {}),
@@ -2112,6 +2157,7 @@ export async function finalizeNativeRun(input: {
       workspaceFinalizeStatus: input.workspaceFinalizeStatus,
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
+      monitorWaitCleared: statusInput.monitorWaitCleared && proposedDecision.reasonCode === "scheduled_monitor_cleared",
       preservedMonitorWait,
       supersededMonitorWait,
     });
@@ -2249,10 +2295,10 @@ export async function finalizeNativeRun(input: {
           : null,
         ...(record(committed.decision.decisionJson)
           .externalChatReviewPresentation
-          ? { nativeResult: result }
+          ? { nativeResult: redactNativeResultText(result) }
           : {}),
-        verificationCaveats: assessment.verificationCaveats,
-        ignoredAttentionRequests: assessment.ignoredAttentionRequests,
+        verificationCaveats: redactNativeResultText(assessment.verificationCaveats),
+        ignoredAttentionRequests: redactNativeResultText(assessment.ignoredAttentionRequests),
         issueStatusBefore: authoritativeIssue.status,
         issueStatusAfter: committed.issue.status,
         statusVersionBefore: Number(authoritativeIssue.statusVersion),
@@ -2279,8 +2325,14 @@ export async function finalizeNativeRun(input: {
       // reported a failed terminal without a classified failure. A recorded
       // runner turn failure names that cause.
       const projectsFailedStatus = input.projectRunStatus && projectedStatus === "failed";
+      // Ours: the run's Runner hit a full sandbox disk (its executor saw the Runner's ENOSPC and marked the run), and the
+      // turn then failed with no provider cause. The message names the full disk; the code stays the ordinary one, so
+      // the task's usual automatic continuation still applies.
+      const turnExplanation = explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED;
+      const sandboxDiskFull = !providerFailure && record(run.resultJson).sandboxDiskFull !== undefined
+        ? { errorCode: turnExplanation.errorCode, error: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } : null;
       const explained = projectsFailedStatus
-        ? explainFailedRun(explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED, { error: nextError, errorCode: nextErrorCode })
+        ? explainFailedRun(sandboxDiskFull ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
         : null;
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}
         else ${nextError} end`;
@@ -2344,6 +2396,10 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
+      // A run that left running wakes its workspace-busy waiters after the
+      // commit, never under this transaction's run lock.
+      if (input.projectRunStatus && projection?.before.status === "running")
+        await wakeWorkspaceWaitersAfterRunEnded(input.db, run.id);
       if (
         input.projectRunStatus &&
         !alreadyEmittedByCommittedDecision &&

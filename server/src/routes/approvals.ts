@@ -227,6 +227,7 @@ export async function cancelApprovalAndNotify(input: {
         source: "automation",
         triggerDetail: "system",
         reason: "approval_cancelled",
+        approvalDecisionWake: true,
         payload: {
           approvalId: approval.id,
           approvalStatus: approval.status,
@@ -489,6 +490,7 @@ export function approvalRoutes(
             source: "automation",
             triggerDetail: "system",
             reason: "approval_approved",
+            approvalDecisionWake: true,
             payload: {
               approvalId: approval.id,
               approvalStatus: approval.status,

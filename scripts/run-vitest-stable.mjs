@@ -140,8 +140,15 @@ const nativeRunnerSuites = [
 // Both callers of pr-trusted.yml run the native suites in dedicated Runner
 // lanes that restore the Rust cache. Reusable workflows inherit the caller's
 // GITHUB_WORKFLOW. Other callers keep these suites in the general server group.
+// A push-triggered copy of the PR jobs carries another workflow name. It
+// declares the same Rust-cached native lane with
+// PAPERCLIP_CI_NATIVE_RUNNER_LANE=1, so its server shards leave these suites
+// to that lane instead of running them without Runner binaries.
 const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR_WORKFLOW_NAME
-  || process.env.GITHUB_WORKFLOW === "Merge queue checks";
+  || process.env.GITHUB_WORKFLOW === "Merge queue checks"
+  || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
+// Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
+if (process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1") nativeRunnerSuites.push(...JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")));
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 

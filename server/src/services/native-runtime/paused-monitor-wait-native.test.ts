@@ -3,7 +3,7 @@
 // a check that falls due during the pause is held, and it fires after resume.
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns,
   issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -24,6 +24,9 @@ describe.skipIf(!support.supported)("paused agent over a committed native monito
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
   beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
+  // A due check wakes its agent and starts a run in the background. Let that run's
+  // writes finish before the next truncate or the database closes.
+  afterEach(async () => { await heartbeatService(db).drainActiveRunExecutions(); });
 
   // A standard task whose native run set a monitor and finished "yielded / monitor",
   // finalized through the real finalizer while it still owns execution.
