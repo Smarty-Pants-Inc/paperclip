@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LifecycleDriver, LifecycleStore, LifecycleFailure } from "./ports.js";
 import { isLifecycleWorkPending } from "../domain/policy.js";
-import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
+import { lifecycleEnvironmentCheck, lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
 
 /** Database leases protect each attempt across server processes. */
 /** Agents whose lifecycle work runs at once in this process, however it was started. */
@@ -97,8 +97,11 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         const failureReason = lifecycleFailureReason(error);
         const environmentUnavailable = failureCode === "test_environment_unavailable";
+        const environmentCheck = lifecycleEnvironmentCheck(error);
+        // A deferral with options keeps its failure code (and the refusing environment check), with or
+        // without retryRequired, so the reason survives automatic retries.
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
-          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(retryRequired && failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}) })
+          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}), ...(environmentCheck ? { environmentCheck } : {}) })
           : store.defer(agent, owner, message, new Date()))) continue;
         return;
       } finally {
