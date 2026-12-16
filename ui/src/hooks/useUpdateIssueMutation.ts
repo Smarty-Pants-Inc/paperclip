@@ -137,6 +137,17 @@ export function rollbackOptimisticIssueUpdate(queryClient: QueryClient, refs: Re
   }
 }
 
+const ISSUE_UPDATE_MUTATION_KEY = ["issues", "update"] as const;
+
+/** Updates to this issue still pending, counting the one that asks. */
+export function pendingIssueUpdateCount(queryClient: QueryClient, refs: ReadonlySet<string>): number {
+  return queryClient.isMutating({
+    mutationKey: ISSUE_UPDATE_MUTATION_KEY,
+    predicate: (mutation) =>
+      refs.has((mutation.state.variables as { input?: UpdateIssueVariables } | undefined)?.input?.id ?? ""),
+  });
+}
+
 interface IssueWriteTurn {
   /** Settles once the previous update to the same issue has settled. */
   ready: Promise<void>;
@@ -201,6 +212,7 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
   const { companyId, invalidateKeys, onSuccess, onSettled, action = "update the task" } = options;
 
   const mutationOptions = {
+    mutationKey: ISSUE_UPDATE_MUTATION_KEY,
     waitForTurn: (variables: UpdateIssueVariables) => issueWriteTurns.get(variables)?.ready,
     mutationFn: async ({ id, data, expectedDescription }: UpdateIssueVariables, { assertCurrentAccount }: { assertCurrentAccount: () => void }) => {
       if (expectedDescription !== undefined) {
@@ -250,7 +262,13 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       pushToast({ title, body, tone: "error" });
     },
     onFinished: (variables: UpdateIssueVariables) => { issueWriteTurns.get(variables)?.release(); },
-    onSettled: (_result: unknown, _error: unknown, variables: UpdateIssueVariables) => {
+    onSettled: (_result: unknown, _error: unknown, variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {
+      // Only the last pending update to this issue reads it again (TanStack's
+      // concurrent optimistic updates), so an earlier read cannot undo a later one.
+      if (pendingIssueUpdateCount(queryClient, context?.refs ?? new Set([variables.id])) > 1) {
+        onSettled?.();
+        return;
+      }
       void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(variables.id) });
       for (const queryKey of invalidateKeys ?? (companyId ? [queryKeys.issues.list(companyId)] : [])) {
         void queryClient.invalidateQueries({ queryKey });
