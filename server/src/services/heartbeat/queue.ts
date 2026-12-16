@@ -3426,7 +3426,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
-    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; restartRecovery?: boolean; unstopped?: boolean } | undefined;
+    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -3443,8 +3443,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (retry.chatActionId ? !chatRetry :
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
-      personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy),
-        restartRecovery: retry.initiatedBy === "restart_recovery" };
+      personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
       enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -4792,7 +4791,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
           if (continuationToDeliver) {
             const keepsSession = await (await import("../native-runtime/retry-keeps-session.js")).continuationKeepsSession(tx as unknown as Db,
-              { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: continuationToDeliver.sourceRunId });
+              { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: continuationToDeliver.sourceRunId,
+                // A person's wake delivers it: the session is kept only for the person the held run was responsible to; another person's move-forward starts new, as before.
+                ...(opts.requestedByActorType === "user" ? { releasedByPerson: opts.requestedByActorId ?? "" } : {}) });
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot, keepsSession));
             // The keep wins over the stock fresh request a person's move-forward Retry carries (task Retry always asks fresh). A fresh session the CALLER asked
             // for (a Board wake or Retry that sets it itself, as the Retry cleanup below also honours) is not withdrawn.
@@ -5935,10 +5936,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
-          // The restart lane's own automatic Retry (a runner lost to a restart or a reattachment loss) follows the same rule: the person's turns before it are
-          // intact in the session. The other automatic initiators stay fresh.
-          if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource
-              && (!personRetryQuestionSource.automatic || personRetryQuestionSource.restartRecovery)
+          if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
               && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
               && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
