@@ -16,6 +16,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -95,5 +96,26 @@ suite("a spent saved-work recovery on a still-blocked task", () => {
 
     const items = await boardRecoveryItems();
     expect(items.map((item) => item.subject.id)).toContain(spent.holdId);
+  }, 60_000);
+
+  it("drops the spent recovery once the task is done", async () => {
+    const spent = await spentRecovery();
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, spent.issueId));
+
+    const items = await boardRecoveryItems();
+    expect(items.filter((item) => item.subject.metadata?.sourceIssueId === spent.issueId)).toEqual([]);
+  }, 60_000);
+
+  it("lists only the newer active recovery action when one follows the spent recovery", async () => {
+    const spent = await spentRecovery();
+    const newer = await issueRecoveryActionService(db).upsertSourceScoped({ companyId, sourceIssueId: spent.issueId,
+      kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: agentId,
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${randomUUID()}`,
+      evidence: { runId: randomUUID() }, nextAction: "The run stopped before it finished.", maxAttempts: 3,
+      wakePolicy: null, supersedeOnIdentityChange: true });
+
+    const items = await boardRecoveryItems();
+    expect(items.filter((item) => item.subject.metadata?.sourceIssueId === spent.issueId)
+      .map((item) => item.subject.id)).toEqual([newer.id]);
   }, 60_000);
 });
