@@ -401,3 +401,37 @@ export function createRunSecretRedactionRegistry(db: Db) {
       redactRegisteredSecretValues(value, await valuesForIssue(companyId, issueId)),
   };
 }
+
+/** Published in place of a run's outbound text when the values it must not hold could not be read. */
+export const OUTBOUND_TEXT_WITHHELD = "[withheld: this run's secrets could not be read]";
+
+/**
+ * The values text that leaves the company from a task's run must not hold: the run's, in both registries (tool values,
+ * and output secrets with its environment secrets), and every value registered for the task's runs, so a value read in
+ * one turn and repeated in a later one is masked too. Fails closed: a failed read gives null (withhold the text). The
+ * read runs in its own transaction or savepoint, so a failure never aborts the caller's transaction.
+ */
+export async function outboundSecretValues(
+  db: Db,
+  companyId: string,
+  scope: { runId?: string | null; issueId?: string | null },
+): Promise<string[] | null> {
+  const runId = scope.runId && UUID_RE.test(scope.runId) ? scope.runId : null;
+  const issueId = scope.issueId && UUID_RE.test(scope.issueId) ? scope.issueId : null;
+  if (!runId && !issueId) return [];
+  try {
+    return await db.transaction(async (tx) => {
+      const registry = createRunSecretRedactionRegistry(tx as unknown as Db);
+      const run = runId ? await registry.registeredRunValues(companyId, runId) : [];
+      const task = issueId ? await registry.redactionValuesForIssue(companyId, issueId) : [];
+      return [...new Set([...run, ...task])].sort((left, right) => right.length - left.length);
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Outbound text with those values masked, or withheld whole when they could not be read. */
+export function maskOutboundText(text: string, values: string[] | null): string {
+  return values ? redactRegisteredSecretValues(text, values) : OUTBOUND_TEXT_WITHHELD;
+}

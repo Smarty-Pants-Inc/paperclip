@@ -14,13 +14,15 @@ import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { nativeSha256 } from "./canonical.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { OUTBOUND_TEXT_WITHHELD, createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { issueService } from "../issues.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const REGISTERED = "synthetic-granted-secret-4f8d";
 const SHORT = "k9Qz2"; // under 8 characters
+// An environment secret bound to the run: run preparation puts it in the output secret store, not the registry.
+const ENV_BOUND = "synthetic-bound-env-secret-91c3";
 const suite = support.supported ? describe : describe.skip;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 /** Copies of `value` in `text`, counted by hash: every window of its length whose hash is the value's. */
@@ -273,6 +275,7 @@ suite("publication of a run's text, masked by the run's registry", () => {
     // Read mid-run through the agent secrets route: that route registers each value in the run's registry only, so
     // the port, set up before, does not know them and keeps the result as written.
     for (const value of [REGISTERED, SHORT]) await createRunSecretRedactionRegistry(db).register(companyId, runId, value);
+    await createRunOutputSecretStore(db).registerAll(companyId, runId, [ENV_BOUND]);
     await port.openRun({
       identity: { companyId, issueId, runId, agentId, sessionId },
       backendKind: "mock",
@@ -383,18 +386,50 @@ suite("publication of a run's text, masked by the run's registry", () => {
   // A comment the agent writes itself (report_progress, the API) is stored, and published where its reason allows.
   it("stores and publishes an agent's own comment with no registered value", async () => {
     const fixture = await seedWaitTurn("Uploaded the photo. I will continue in a fresh session.", "same_agent");
-    const body = `Progress: signed in with ${REGISTERED}, pin ${SHORT}.`;
+    const body = `Progress: signed in with ${REGISTERED}, pin ${SHORT}, key ${ENV_BOUND}.`;
     const comment = await issueService(db).addComment(fixture.issueId, body, { agentId: fixture.agentId, runId: fixture.runId },
       { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON });
     const [stored] = await db.select().from(issueComments).where(eq(issueComments.id, comment.id));
     const publications = await db.select({ payload: chatPublications.payload }).from(chatPublications)
       .where(inArray(chatPublications.commentId, [comment.id]));
     expect(publications.length).toBeGreaterThan(0);
-    for (const value of [REGISTERED, SHORT]) {
+    for (const value of [REGISTERED, SHORT, ENV_BOUND]) {
       expect(copiesByHash(stored!.body, value)).toBe(0);
       for (const publication of publications) expect(copiesByHash(JSON.stringify(publication.payload), value)).toBe(0);
     }
-    expect(stored!.body).toBe("Progress: signed in with ***REDACTED***, pin ***REDACTED***.");
+    expect(stored!.body).toBe("Progress: signed in with ***REDACTED***, pin ***REDACTED***, key ***REDACTED***.");
+  }, 120_000);
+
+  // A value read in one turn and repeated in a later turn of the same task: the later run's registry does not hold
+  // it, the task's does.
+  it("masks a value registered by an earlier run of the task in a later run's comment", async () => {
+    const fixture = await seedWaitTurn("Uploaded the photo. I will continue in a fresh session.", "same_agent");
+    const [later] = await db.insert(heartbeatRuns).values({ companyId: fixture.companyId, agentId: fixture.agentId,
+      status: "running", runtimeMode: "native", nativeIssueId: fixture.issueId, contextSnapshot: { issueId: fixture.issueId } }).returning();
+    const comment = await issueService(db).addComment(fixture.issueId, `Turn two still uses ${REGISTERED}.`,
+      { agentId: fixture.agentId, runId: later!.id }, { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON });
+    const publications = await db.select({ payload: chatPublications.payload }).from(chatPublications)
+      .where(eq(chatPublications.commentId, comment.id));
+    expect(copiesByHash(comment.body, REGISTERED)).toBe(0);
+    for (const publication of publications) expect(copiesByHash(JSON.stringify(publication.payload), REGISTERED)).toBe(0);
+    expect(comment.body).toBe("Turn two still uses ***REDACTED***.");
+  }, 120_000);
+
+  // A registry that cannot be read withholds the text; the comment (the server's reply) is still posted.
+  it("withholds a run's comment whose registry cannot be read, and still posts it", async () => {
+    const fixture = await seedWaitTurn("Uploaded the photo. I will continue in a fresh session.", "same_agent");
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const snapshot = run!.contextSnapshot as Record<string, unknown>;
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...snapshot, paperclipSecretRedactions: [
+      ...(snapshot.paperclipSecretRedactions as unknown[]), { fingerprintSha256: "0".repeat(64), material: { scheme: "unreadable" } },
+    ] } }).where(eq(heartbeatRuns.id, fixture.runId));
+    const comment = await issueService(db).addComment(fixture.issueId, `Progress: signed in with ${REGISTERED}.`,
+      { agentId: fixture.agentId, runId: fixture.runId }, { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON });
+    expect(comment.body).toBe(OUTBOUND_TEXT_WITHHELD);
+    const publications = await db.select({ payload: chatPublications.payload }).from(chatPublications)
+      .where(eq(chatPublications.commentId, comment.id));
+    expect(publications.length).toBeGreaterThan(0);
+    for (const publication of publications) expect(String((publication.payload as { text?: unknown }).text)).toBe(OUTBOUND_TEXT_WITHHELD);
   }, 120_000);
 
   // A person's comment is not a run's text: it is stored as written.

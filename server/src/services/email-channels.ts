@@ -1,4 +1,5 @@
 import { budgetServiceInTransaction } from "./budgets.js";
+import { maskOutboundText, outboundSecretValues } from "./run-secret-redaction.js";
 import {
   emitChatChannelConnectedAfterCommit,
   emitChatChannelDisconnectedAfterCommit,
@@ -1586,6 +1587,18 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     const endpoint = await getEndpoint(input.endpointId);
     if (endpoint.companyId !== companyId)
       throw notFound("Email inbox not found");
+    // An agent's email leaves the company: its subject and text hold none of the values registered for its run or the
+    // task's runs; a failed read withholds them.
+    if (actor.agentId) {
+      const [bound] = input.conversationId
+        ? await db.select({ issueId: chatConversations.issueId }).from(chatConversations)
+          .where(and(eq(chatConversations.id, input.conversationId), eq(chatConversations.endpointId, endpoint.id)))
+        : [];
+      const values = await outboundSecretValues(db, companyId,
+        { runId: actor.runId, issueId: bound?.issueId ?? input.parentIssueId ?? null });
+      input = { ...input, text: maskOutboundText(input.text, values),
+        ...(typeof input.subject === "string" ? { subject: maskOutboundText(input.subject, values) } : {}) };
+    }
     await active(endpoint);
     let [conversation] = input.conversationId
       ? await db
