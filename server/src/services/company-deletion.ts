@@ -32,6 +32,14 @@ import { executionAdmissionCompanyDeletion } from "../modules/execution-admissio
 import {
   companies,
   agents,
+  completionContracts,
+  decisionArchiveNotificationOutbox,
+  grokBotDispatches,
+  grokBotRoutines,
+  inboxDismissals,
+  managedAgentProfiles,
+  secretAccessEvents,
+  workspaceRuntimeServices,
   companyLogos,
   assets,
   agentApiKeys,
@@ -197,6 +205,17 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         // Cases retain task and agent references. Their dependent handoffs and
         // access sources cascade here before those task/agent records are removed.
         await tx.delete(cases).where(eq(cases.companyId, id));
+        // Rows that no parent's deletion removes and that keep a foreign key to the company, to an issue, an agent or a secret
+        // with no cascade: left in place they fail the last statement, after the steps that do not roll back. Found from the
+        // catalog by fork-company-delete-every-company-table.test.ts.
+        await tx.delete(inboxDismissals).where(eq(inboxDismissals.companyId, id));
+        await tx.delete(completionContracts).where(eq(completionContracts.companyId, id));
+        await tx.delete(decisionArchiveNotificationOutbox).where(eq(decisionArchiveNotificationOutbox.companyId, id));
+        await tx.delete(workspaceRuntimeServices).where(eq(workspaceRuntimeServices.companyId, id));
+        await tx.delete(secretAccessEvents).where(eq(secretAccessEvents.companyId, id));
+        await tx.delete(grokBotDispatches).where(eq(grokBotDispatches.companyId, id));
+        await tx.delete(grokBotRoutines).where(eq(grokBotRoutines.companyId, id));
+        await tx.delete(managedAgentProfiles).where(eq(managedAgentProfiles.companyId, id));
         // Delete from child tables in dependency order
         const companyRunIds = await tx
           .select({ id: heartbeatRuns.id })
