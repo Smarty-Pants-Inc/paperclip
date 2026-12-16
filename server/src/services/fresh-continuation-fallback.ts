@@ -527,7 +527,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${run.id}::uuid)`,
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${run.id}::uuid and hr.company_id = ${companyId}::uuid)`,
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   let personAsked = false;
@@ -596,7 +596,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
       and ${heartbeatRuns.errorCode} = 'execution_reconciliation_required', false)`,
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${run.id}::uuid)`))).limit(1);
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${run.id}::uuid and hr.company_id = ${companyId}::uuid)`))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.
