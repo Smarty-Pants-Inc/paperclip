@@ -1064,6 +1064,14 @@ function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSe
     ? { runner: target.runner, remoteCwd: target.remoteCwd } : undefined;
 }
 
+/** True when another session's Runner is registered in this workspace, so it may be reading its staged provider pack. */
+function otherSessionUsesWorkspaceProviderPack(remoteCwd: string, ownScope: string): boolean {
+  for (const [scope, entry] of warmNativeSessions) {
+    if (scope !== ownScope && !entry.released && entry.sandboxRunner?.remoteCwd === remoteCwd) return true;
+  }
+  return false;
+}
+
 function sandboxProcessRestartKey(target?: AdapterExecutionTarget | null): string | undefined {
   return target?.kind === "remote" && target.transport === "sandbox"
     ? sandboxRestartKey(target.sandboxLeaseAcquisition) : undefined;
@@ -20191,8 +20199,19 @@ async function createRunnerdBackendWithinSessionClaim(
   // state even when no daemon survived. Its launch profile binds the admitted
   // artifact bytes and paths just as a live reattachment does.
   const reattachProviderPack = input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery !== undefined;
+  // A kept Pi conversation's NEXT run is a cold launch of a new Pi process. Pi's saved
+  // history carries no pack identity, and the Runner binds no Pi launch-profile digest
+  // (only OpenCode and Cursor Cloud have one), so that run takes the pack its environment
+  // selects now, as a new conversation does. Whatever is attached, recovering or shared
+  // keeps its admitted pack: a live or recovering Runner, a transition in progress, a run
+  // retrying itself, or a workspace whose staged pack another session's Runner may be using.
+  const coldSettledPiLaunch = input.execution.provider.kind === "pi_rpc" && durableBinding !== null &&
+    !reattachProviderPack && !input.restartRecovery &&
+    durableIdentity?.runId !== input.execution.binding.runId &&
+    !hasRetainedWarmTransitionEvidence(root) &&
+    !(remoteTarget && otherSessionUsesWorkspaceProviderPack(remoteTarget.remoteCwd, sessionScopeId));
   let retainProviderPack = reattachProviderPack ||
-    ["opencode", "pi_rpc"].includes(input.execution.provider.kind) && durableBinding !== null;
+    ["opencode", "pi_rpc"].includes(input.execution.provider.kind) && durableBinding !== null && !coldSettledPiLaunch;
   if (requiresRemoteProviderPack && !retainProviderPack) resolveCurrentProviderPackManifest();
   // The transport hashes runnerBinary on the controller before an external
   // launcher starts runnerd. Keep that artifact identity in the controller's

@@ -417,6 +417,14 @@ and seal packs at image publication. The fast path requires root-owned,
 non-writable ancestors and manifest, and rejects writable aliases. The selected
 pack's own artifact identities feed launch and the recovery receipt. Reattachment
 keeps that exact identity; compatibility is a fresh-launch selection rule.
+A kept Pi conversation's next run is a fresh launch of a new Pi process, so it
+selects the pack its environment names now, as a new conversation does. The
+saved authority is replaced only after that pack verifies. The pin stays for
+reattachment, warm and restart recovery, a run retrying itself, a retained
+warm transition, and a workspace in which another session's Runner is
+registered. `contractDigest` does not cover Pi `resources` (extensions, agent
+files, reserve settings), so this admits any pack the environment selects whose
+Runner contract matches, not only a reviewed settings change.
 Older packs without the declaration retain content verification until the image
 is updated. Selected ACPX agent profile checks remain in force.
 Daytona detects gzip/zstd headers and skips redundant transport compression.
