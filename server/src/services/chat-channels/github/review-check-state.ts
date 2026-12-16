@@ -4,6 +4,15 @@ import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 
+export const GITHUB_REVIEW_TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"] as const;
+
+/** The review state a run's own status gives a row with no assessment; one mapping for the check and the projection repair. */
+export function githubReviewStateForRun(runStatus: string | undefined): "incomplete" | "error" | "running" | "queued" {
+  if ((GITHUB_REVIEW_TERMINAL_RUN_STATUSES as readonly string[]).includes(runStatus ?? ""))
+    return runStatus === "succeeded" ? "incomplete" : "error";
+  return runStatus === "running" ? "running" : "queued";
+}
+
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await db
@@ -113,23 +122,11 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     (delivery?.state === "filtered" || delivery?.state === "failed");
   const terminal =
     !!run &&
-    [
-      "succeeded",
-      "failed",
-      "cancelled",
-      "timed_out",
-      "interrupted",
-    ].includes(run.status);
+    (GITHUB_REVIEW_TERMINAL_RUN_STATUSES as readonly string[]).includes(run.status);
   const state: (typeof chatGitHubReviews.$inferSelect)["state"] =
     (!action.payload.admitted && !review) || admissionEnded
       ? "manual_required"
-      : terminal
-        ? run!.status === "succeeded"
-          ? "incomplete"
-          : "error"
-        : run?.status === "running"
-          ? "running"
-          : "queued";
+      : githubReviewStateForRun(run?.status);
   const status =
     state === "running"
       ? "in_progress"
