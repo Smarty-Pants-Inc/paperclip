@@ -1906,11 +1906,16 @@ export function mergeCoalescedContextSnapshot(
     merged.source = existingSource;
   }
   // A coalesced wake (a person's move-forward Retry carries the stock fresh request) never takes the session from a run that is the chain's one
-  // kept-session continuation, unless the person asked for a fresh start themselves.
-  const keptSessionWins = existing.keptSessionContinuation === true && !incoming.explicitStartFresh;
-  if (
+  // kept-session continuation.
+  const stockRetryReset = typeof incoming.taskRetryRequestId === "string" || incoming.wakeReason === "retry_failed_run";
+  const keptSessionWins = existing.keptSessionContinuation === true && existing.forceFreshSession !== true && stockRetryReset && !incoming.explicitStartFresh;
+  if (keptSessionWins) {
+    // The incoming wake only carries a Retry's stock fresh request: it never reaches the kept continuation (the copy made above is removed). A fresh
+    // session a caller asked for itself (a Board wake) is not a stock Retry reset and still merges.
+    delete merged.forceFreshSession;
+  } else if (
     existing.forceFreshSession === true ||
-    (incoming.forceFreshSession === true && !keptSessionWins)
+    incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
   }
