@@ -73,7 +73,6 @@ import {
   githubPreviousAssessment,
 } from "./chat-github-events.js";
 import { logActivity } from "./activity-log.js";
-import { githubReleaseHeadGuard, githubReleasePcrEdges } from "./chat-channels/github/release-ledger.js";
 import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, recordDeferredChatWakeDecline, resumeDeferredChatWake } from "./durable-chat-wakeup.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -1406,7 +1405,6 @@ export function githubChatReviewService(
           .where(eq(chatActions.id, actionId));
         if (!fresh || !publicationIsDue(fresh)) return;
         const session = action.payload.session as Session;
-        let releaseEdges: ReturnType<typeof githubReleasePcrEdges> | null = null;
         try {
           if (!session || session.companyId !== action.companyId)
             throw forbidden("Invalid GitHub publication binding");
@@ -1540,13 +1538,6 @@ export function githubChatReviewService(
               .limit(1);
             if (!review?.assessment)
               throw conflict("Review assessment is unavailable");
-            // A head claimed by another open PR refuses this PR's publication.
-            const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
-              repositoryId: source.repositoryId, pullNumber: source.number, headSha: review.headSha });
-            if (!guard.allowed) throw conflict("github_review_head_owned");
-            releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
-              repositoryId: source.repositoryId, repository: source.repository, pullNumber: source.number },
-              review.headSha, `publication:${action.id}:${Number(fresh.result?.attempts ?? 0)}`);
             await currentHead(review.headSha);
             const assessment = validateGitHubReviewAssessment(
               review.assessment,
@@ -1756,7 +1747,6 @@ export function githubChatReviewService(
               appId: source.endpoint.botExternalId,
             }, allowBoardMetadata, checks.check_runs);
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
-            await releaseEdges!.intent(lease.commit);
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
@@ -1777,7 +1767,6 @@ export function githubChatReviewService(
                 },
               },
             });
-            await releaseEdges!.outcome(lease.commit, conclusion);
             await lease.commit(async (tx) => {
               await tx
                 .update(chatGitHubReviews)
@@ -1868,12 +1857,9 @@ export function githubChatReviewService(
             });
           });
         } catch (error) {
-          // A check write that may have landed leaves its intent unresolved.
-          await releaseEdges?.unknown(lease.commit, error).catch(() => {});
           if (error instanceof GitHubPublicationLeaseLost) return;
           const attempts = Number(fresh.result?.attempts ?? 0) + 1;
-          const headOwned = error instanceof Error && error.message === "github_review_head_owned";
-          const denied = (error instanceof HttpError && error.status === 403) || headOwned;
+          const denied = error instanceof HttpError && error.status === 403;
           const superseded =
             error instanceof Error &&
             error.message === "github_review_superseded";
@@ -1902,8 +1888,6 @@ export function githubChatReviewService(
                   ...(superseded || denied ? { retryable: false } : {}),
                   code: superseded
                     ? "stale_head"
-                    : headOwned
-                      ? "head_owned_by_other_pr"
                     : denied
                       ? "authorization_changed"
                       : "publication_failed",
