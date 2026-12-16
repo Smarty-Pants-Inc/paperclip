@@ -6,6 +6,7 @@ import { and, count, desc, eq, gte, inArray, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  companies,
   companySecretBindings,
   companySecretProposals,
   companySecrets,
@@ -30,6 +31,21 @@ const MAX_SECRET_VALUE_BYTES = 64 * 1024;
 const PENDING_EXPIRY_MS = 14 * 24 * 60 * 60 * 1000;
 const DEFAULT_PROPOSAL_LIST_LIMIT = 100;
 const DEFAULT_EXPIRY_SWEEP_LIMIT = 100;
+
+/** The company setting (companies.autoAcceptAgentSecretBindings) that names this policy in the audit log. */
+export const AUTO_ACCEPT_AGENT_SECRET_BINDINGS_POLICY = "autoAcceptAgentSecretBindings";
+
+/**
+ * How a route lets createBinding accept a binding proposal at once. The route
+ * supplies the proposing agent's authority; the service supplies the company
+ * setting and the existing approval path.
+ */
+export type BindingAutoAccept = {
+  /** True when the proposer holds the direct change grant on the target agent. */
+  proposerMayConfigure: (targetAgentId: string) => Promise<boolean>;
+  /** Re-check of that grant under the proposal's row lock, inside the approving transaction. */
+  assertCanResolve: (proposal: Proposal, txDb: Db) => Promise<void>;
+};
 
 export type SecretProposalTerminalStatus = "approved" | "rejected" | "withdrawn" | "expired";
 
@@ -73,6 +89,12 @@ async function ancestorIds(db: Db, companyId: string, agentId: string, lockForUp
 
 function bindingTargetAllowed(proposerAgentId: string, targetAgentId: string, targetAncestorIds: string[]) {
   return proposerAgentId === targetAgentId || targetAncestorIds.includes(proposerAgentId);
+}
+
+async function companyAutoAcceptsAgentSecretBindings(db: Db, companyId: string) {
+  const company = await db.select({ enabled: companies.autoAcceptAgentSecretBindings }).from(companies)
+    .where(eq(companies.id, companyId)).then((rows) => rows[0] ?? null);
+  return company?.enabled === true;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -371,6 +393,7 @@ export function createSecretProposalsService(db: Db) {
     configPath: string;
     justification: string;
     bindingTargetPolicy: "self_and_reports";
+    autoAccept?: BindingAutoAccept;
   }) {
     const referenceCount = [input.secretId, input.sourceConfigPath, input.secretProposalId]
       .filter((value) => Boolean(value)).length;
@@ -447,6 +470,12 @@ export function createSecretProposalsService(db: Db) {
       }
       sourceSecretLabel = secret.name;
     }
+    // A binding that waits on a proposed new secret value is never accepted by
+    // policy: only the board may approve a new secret.
+    const acceptByPolicy = Boolean(input.autoAccept)
+      && !input.secretProposalId
+      && await companyAutoAcceptsAgentSecretBindings(db, context.companyId)
+      && await input.autoAccept!.proposerMayConfigure(targetAgentId);
     return createWithinQuota(
       { companyId: context.companyId, agentId: run.agentId, runId: run.id, issueId: originIssueId },
       async (txDb) => {
@@ -489,6 +518,16 @@ export function createSecretProposalsService(db: Db) {
         }).returning().then((rows) => rows[0]);
         await recordCreated(proposal, txDb);
         if (!sourceSecretLabel) throw conflict("Binding proposal source secret label is unavailable");
+        if (acceptByPolicy) {
+          // The board's own approval path, in this transaction: expiry, the
+          // proposer's grant under the row lock, and the chain-of-command
+          // re-check. No confirmation card is made.
+          return createSecretProposalsService(txDb).approve(context.companyId, proposal.id, {
+            resolvedByUserId: null,
+            autoAcceptedByPolicy: AUTO_ACCEPT_AGENT_SECRET_BINDINGS_POLICY,
+            assertCanResolve: input.autoAccept!.assertCanResolve,
+          });
+        }
         return createBindingInteraction(txDb, proposal, sourceSecretLabel);
       },
     );
@@ -634,7 +673,8 @@ export function createSecretProposalsService(db: Db) {
   }
 
   async function markApproved(txDb: Db, proposal: Proposal, input: {
-    resolvedByUserId: string;
+    resolvedByUserId: string | null;
+    autoAcceptedByPolicy?: string;
     createdSecretId?: string | null;
     appliedBindingConfigPath?: string | null;
   }) {
@@ -656,14 +696,17 @@ export function createSecretProposalsService(db: Db) {
     if (!updated) throw conflict("Proposal is no longer pending");
     await logActivity(txDb, {
       companyId: proposal.companyId,
-      actorType: "user",
-      actorId: input.resolvedByUserId,
-      action: "secret.proposal.approved",
+      actorType: input.autoAcceptedByPolicy ? "system" : "user",
+      actorId: input.autoAcceptedByPolicy ? "system" : input.resolvedByUserId ?? "board",
+      action: input.autoAcceptedByPolicy ? "secret.proposal.auto_accepted" : "secret.proposal.approved",
       entityType: "company_secret_proposal",
       entityId: proposal.id,
       agentId: proposal.proposedByAgentId,
       runId: proposal.originRunId,
       details: {
+        ...(input.autoAcceptedByPolicy
+          ? { policy: input.autoAcceptedByPolicy, proposerAgentId: proposal.proposedByAgentId }
+          : {}),
         issueId: proposal.originIssueId,
         createdSecretId: input.createdSecretId ?? null,
         appliedBindingConfigPath: input.appliedBindingConfigPath ?? null,
@@ -686,7 +729,7 @@ export function createSecretProposalsService(db: Db) {
     txDb: Db,
     proposal: Proposal,
     secret: typeof companySecrets.$inferSelect,
-    resolvedByUserId: string,
+    resolvedBy: { userId: string | null; autoAcceptedByPolicy?: string },
   ) {
     if (!proposal.targetId || !proposal.configPath) throw conflict("Binding proposal is incomplete");
     const agentSvc = agentService(txDb);
@@ -727,23 +770,34 @@ export function createSecretProposalsService(db: Db) {
       }
       adapterConfig[proposal.configPath] = binding;
     }
+    const byPolicy = resolvedBy.autoAcceptedByPolicy;
     const updated = await updateAgentConfigurationInTransaction(txDb, target.id, { adapterConfig }, {
-      recordRevision: { createdByUserId: resolvedByUserId, source: "patch" },
+      recordRevision: byPolicy
+        ? { createdByAgentId: proposal.proposedByAgentId, source: "patch" }
+        : { createdByUserId: resolvedBy.userId, source: "patch" },
     });
     if (!updated) throw notFound("Target agent not found");
     await logActivity(txDb, {
       companyId: proposal.companyId,
-      actorType: "user",
-      actorId: resolvedByUserId,
+      actorType: byPolicy ? "agent" : "user",
+      actorId: byPolicy ? proposal.proposedByAgentId : resolvedBy.userId ?? "board",
+      ...(byPolicy ? { agentId: proposal.proposedByAgentId, runId: proposal.originRunId } : {}),
       action: "agent.updated",
       entityType: "agent",
       entityId: target.id,
-      details: { adapterConfig: true, proposalId: proposal.id, configPath: proposal.configPath },
+      details: {
+        adapterConfig: true,
+        proposalId: proposal.id,
+        configPath: proposal.configPath,
+        ...(byPolicy ? { autoAcceptedByPolicy: byPolicy } : {}),
+      },
     });
   }
 
   async function approve(companyId: string, proposalId: string, input: {
-    resolvedByUserId: string;
+    /** The approving board user; null only when `autoAcceptedByPolicy` names the company setting. */
+    resolvedByUserId: string | null;
+    autoAcceptedByPolicy?: string;
     cascade?: boolean;
     overrides?: { name?: string; description?: string | null; providerConfigId?: string | null };
     assertCanResolve?: (proposal: Proposal, txDb: Db) => Promise<void>;
@@ -755,13 +809,19 @@ export function createSecretProposalsService(db: Db) {
       await assertBindingSnapshotCurrent(proposal, txDb, true);
       return proposal;
     };
+    // Only a board user approves a new secret value; a policy never does.
+    const boardUserId = () => {
+      if (input.resolvedByUserId === null) throw forbidden("Only the board can approve a new secret");
+      return input.resolvedByUserId;
+    };
     const saved = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       const proposal = await loadForApproval(txDb);
       if (proposal.kind === "secret") {
-        const created = await applySecretApproval(txDb, proposal, input);
+        const resolvedByUserId = boardUserId();
+        const created = await applySecretApproval(txDb, proposal, { ...input, resolvedByUserId });
         return { kind: "secret" as const, proposal: await markApproved(txDb, proposal, {
-          resolvedByUserId: input.resolvedByUserId,
+          resolvedByUserId,
           createdSecretId: created.id,
         }) };
       }
@@ -780,9 +840,10 @@ export function createSecretProposalsService(db: Db) {
             throw conflict(`Binding proposal requires pending secret proposal ${dependency.id}; retry with cascade=true`);
           }
           assertNotExpired(dependency);
-          const created = await applySecretApproval(txDb, dependency, input);
+          const resolvedByUserId = boardUserId();
+          const created = await applySecretApproval(txDb, dependency, { ...input, resolvedByUserId });
           await markApproved(txDb, dependency, {
-            resolvedByUserId: input.resolvedByUserId,
+            resolvedByUserId,
             createdSecretId: created.id,
           });
           secretId = created.id;
@@ -801,9 +862,13 @@ export function createSecretProposalsService(db: Db) {
       if (!liveSecret || liveSecret.companyId !== companyId || liveSecret.status !== "active") {
         throw conflict("Binding proposal secret is not active");
       }
-      await applyBindingApproval(txDb, proposal, liveSecret, input.resolvedByUserId);
+      await applyBindingApproval(txDb, proposal, liveSecret, {
+        userId: input.resolvedByUserId,
+        autoAcceptedByPolicy: input.autoAcceptedByPolicy,
+      });
       return markApproved(txDb, proposal, {
         resolvedByUserId: input.resolvedByUserId,
+        autoAcceptedByPolicy: input.autoAcceptedByPolicy,
         appliedBindingConfigPath: proposal.configPath,
       });
     });

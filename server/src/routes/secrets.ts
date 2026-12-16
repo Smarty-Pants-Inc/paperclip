@@ -213,6 +213,20 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
             secretId: body.secretId, sourceConfigPath: body.sourceConfigPath,
             secretProposalId: body.secretProposalId, targetAgentId: body.targetAgentId,
             configPath: body.configPath, justification: body.justification, bindingTargetPolicy: "self_and_reports",
+            autoAccept: {
+              proposerMayConfigure: async (targetAgentId) => (await access.decide({
+                actor: req.actor,
+                action: "agent_config:update",
+                resource: { type: "agent", companyId: context.companyId, agentId: targetAgentId },
+                scope: { requiresChangeGrant: true },
+              })).allowed,
+              assertCanResolve: (lockedProposal, txDb) => assertCanResolveProposal({
+                db: txDb,
+                actor: req.actor,
+                companyId: context.companyId,
+                proposal: lockedProposal,
+              }),
+            },
           })
         : (() => { throw unprocessable("kind must be secret or binding"); })();
     res.status(201).json(agentProposalView(await proposals.view(proposal)));
