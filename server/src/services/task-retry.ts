@@ -70,6 +70,7 @@ const taskRetryIntentSchema = z.object({
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
     interactionId: z.string().uuid(),
@@ -268,6 +269,8 @@ type TaskRetryRequest = {
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+  /** Validated input from a lost runner, before its first provider turn. */
+  restartCommentIds?: string[];
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
   /** Checks a model Retry's effective Pi selection (the chosen model, and the chosen or inherited reasoning level)
@@ -384,7 +387,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
+    // A click on the scheduled run itself coalesces into it. Stop commits its fence before it settles the run.
+    const stoppingScheduled = latest?.status === "scheduled_retry" && ["startupCancellation", "cancellation", "executionCancellation"]
+      .some(key => Object.hasOwn(latest.resultJson ?? {}, key));
+    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
@@ -538,6 +544,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
       ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
+    if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
+      intent.wakeCommentIds = input.restartCommentIds;
+    }
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
     const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)

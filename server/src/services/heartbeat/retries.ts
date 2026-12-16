@@ -102,6 +102,7 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } fro
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
+import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -939,13 +940,23 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "issue_not_in_progress"
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
-            | "issue_execution_lock_changed";
+            | "issue_execution_lock_changed"
+            | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
         };
 
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
+        // A person's Stop recorded on this run gave its input back to them: no automatic retry may carry
+        // that input again. Read it after this transaction's issue/run lock, as the Stop writes it under them.
+        const personStopRefusal = async (): Promise<ScheduledRetryTransactionResult | null> => {
+          const [locked] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+          if (!parseObject(locked?.resultJson).personStop) return null;
+          return { outcome: "not_scheduled", errorCode: "person_stopped", issueId, details: { personStopped: true },
+            reason: "A person stopped this run and its messages went back to them, so it is not retried automatically." };
+        };
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
         if (
@@ -959,6 +970,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
           );
+          const stopped = await personStopRefusal();
+          if (stopped) return stopped;
           const [existing] = await tx
             .select()
             .from(heartbeatRuns)
@@ -995,6 +1008,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
             );
           }
+          const stopped = await personStopRefusal();
+          if (stopped) return stopped;
 
           const existingContinuation = await tx
             .select()
@@ -1062,6 +1077,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
             );
           }
+          const stopped = await personStopRefusal();
+          if (stopped) return stopped;
 
           const existingContinuation = await tx
             .select()
@@ -2125,7 +2142,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot,
+          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
           updatedAt: now,
         })
         .where(

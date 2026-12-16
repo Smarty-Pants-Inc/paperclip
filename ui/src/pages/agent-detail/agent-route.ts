@@ -9,15 +9,17 @@ import { agentRouteRef } from "@/lib/utils";
  * currently in the URL. When that happens, refetching the old reference would
  * 404 with "Agent not found". Instead, drop the stale cached queries and
  * replace the URL with the new canonical reference. Returns true when a
- * redirect happened.
+ * redirect happened. A terminated agent stays on its ID route: short names
+ * resolve only current agents, so its new short name would read as not found.
  */
 export function syncAgentRouteAfterRename(
   queryClient: QueryClient,
   navigate: NavigateFunction,
-  previous: { id: string; urlKey?: string | null; name?: string | null },
-  updated: { id: string; urlKey?: string | null; name?: string | null },
+  previous: { id: string; urlKey?: string | null; name?: string | null; status?: string | null },
+  updated: { id: string; urlKey?: string | null; name?: string | null; status?: string | null },
   tab: string,
 ): boolean {
+  if (previous.status === "terminated" || updated.status === "terminated") return false;
   const previousRef = agentRouteRef(previous);
   const nextRef = agentRouteRef(updated);
   if (nextRef === previousRef) return false;
