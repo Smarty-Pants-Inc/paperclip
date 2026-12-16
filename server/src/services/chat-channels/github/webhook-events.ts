@@ -5,7 +5,7 @@ import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
-import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubAutomaticReviewPolicy, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
@@ -38,7 +38,8 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       repository_disabled: "Destination is not enabled in Paperclip",
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
       fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
-      head_already_assessed: "This commit already has an assessment, so marking the pull request ready starts no second review. Mention the bot to request a new one.",
+      head_already_assessed: "This commit already has an assessment, so this event starts no second review. Mention the bot to request a new one.",
+      label_not_required: "The added label is not one of this repository's required labels, so it starts no review.",
     };
     await db.transaction(async (tx) => {
       const current = await runtimeCallbackEndpoint(tx, endpoint.id, runtimeContext, ["verifying", "active"]);
@@ -123,9 +124,16 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     if (request.headers.get("x-github-event") === "pull_request") {
       const event = githubAutomaticReviewEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
-      // Marking a pull request ready does not change its code. When this exact
+      // A label added to a pull request is the lost `opened` notice only when it
+      // is one of the required labels; any other label starts nothing.
+      if (event.addedLabel !== undefined &&
+        !(await githubAutomaticReviewPolicy(db, endpoint, event.repositoryId))?.requiredLabels.includes(event.addedLabel)) {
+        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "label_not_required", runtimeContext);
+        return new Response("ignored", { status: 200 });
+      }
+      // Marking a pull request ready or labeling it does not change its code. When this exact
       // head is already assessed, its review and check stand as they are.
-      if (event.event === "ready_for_review" &&
+      if ((event.event === "ready_for_review" || event.addedLabel !== undefined) &&
         await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
         return new Response("ignored", { status: 200 });

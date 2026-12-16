@@ -158,7 +158,9 @@ export function githubExplicitMentionEvent(
   };
 }
 const payloadSchema = z.object({
-  action: z.enum(["opened", "synchronize", "reopened", "ready_for_review"]),
+  action: z.enum(["opened", "synchronize", "reopened", "ready_for_review", "labeled"]),
+  // Present on `labeled`: the one label this delivery added.
+  label: z.object({ name: z.string() }).optional(),
   repository: z.object({
     id,
     full_name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
@@ -214,8 +216,12 @@ export function githubAutomaticReviewEvent(
   if (!parsed.success) return null;
   const { data } = parsed;
   const pr = data.pull_request;
+  if (data.action === "labeled" && !data.label) return null;
   return {
-    event: data.action,
+    // GitHub cannot create a PR with labels, so the label that completes the
+    // required set arrives as `labeled`. It stands in for the lost `opened`.
+    event: data.action === "labeled" ? "opened" : data.action,
+    ...(data.action === "labeled" ? { addedLabel: data.label!.name } : {}),
     deliveryId,
     repositoryId: data.repository.id,
     repository: data.repository.full_name.toLowerCase(),
@@ -236,6 +242,24 @@ export function githubAutomaticReviewEvent(
     labels: pr.labels.map((label) => label.name),
     previousHeadSha: data.before,
   };
+}
+
+/** The saved effective policy for a repository, or null when none is saved. */
+export async function githubAutomaticReviewPolicy(
+  db: Db,
+  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId">,
+  repositoryId: string,
+) {
+  const [saved] = await db
+    .select()
+    .from(chatGitHubConfigurations)
+    .where(
+      and(
+        eq(chatGitHubConfigurations.companyId, endpoint.companyId),
+        eq(chatGitHubConfigurations.endpointId, endpoint.id),
+      ),
+    );
+  return saved ? effectiveGitHubReviewPolicy(saved.configuration, repositoryId) : null;
 }
 
 export async function githubAutomaticAdmission(
