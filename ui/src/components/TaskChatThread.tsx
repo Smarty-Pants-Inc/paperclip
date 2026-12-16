@@ -482,7 +482,9 @@ function splitRunnerAtOwnNotes(slotSegments: readonly RunnerTimeSegment[], noteM
     const inside = noteMs.filter(ms => ms > segment.startMs && ms < segment.endMs && ms < finalMs &&
       times.some(time => time < ms) && times.some(time => time > ms));
     const parts = inside.length ? splitTranscriptAtAnchors(segment.entries, segment.startMs, inside) : [segment];
-    const kept = parts.filter((part, index) => index === 0 || part.entries.length > 0);
+    // A part is kept where it has activity: transcript entries, or (in a read that left them out) work marks.
+    const kept = parts.filter((part, index) => index === 0 || part.entries.length > 0 ||
+      workMs.some(ms => ms >= part.startMs && ms < (parts[index + 1]?.startMs ?? segment.endMs)));
     for (const [index, part] of kept.entries()) {
       // A part after a note sorts just after that note.
       segments.push({ ...part, startMs: index === 0 ? part.startMs : part.startMs + 1,
