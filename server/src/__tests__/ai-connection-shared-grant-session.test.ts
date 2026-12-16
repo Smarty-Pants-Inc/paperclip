@@ -130,14 +130,13 @@ describe("a shared (organization) AI connection's conversation", () => {
     expect(observed).toEqual({ fingerprintCandidate: true, noRecordContinues: false });
   });
 
-  it("with no responsible person: a conversation whose people held no personal credential continues; once one did, not", async () => {
+  it("with no responsible person: another person's conversation never continues, even with no personal credentials", async () => {
     const a = await prepare("alice", sharedBinding());
+    const b = await prepare("bob", sharedBinding());
     const clean = await save(await sessionRun("alice"), a, "alice");
-    await alicesOwnKey();
-    const touched = await save(await sessionRun("alice"), a, "alice");
-    const observed = { clean: await continues(clean, a, null), touched: await continues(touched, a, null) };
+    const observed = { noPerson: await continues(clean, b, null), bob: await continues(clean, b, "bob") };
     console.log("OBS no-responsible", JSON.stringify(observed));
-    expect(observed).toEqual({ clean: true, touched: false });
+    expect(observed).toEqual({ noPerson: false, bob: true });
   });
 
   it("guard: once A holds a personal credential, B's comment starts a new conversation; A continues", async () => {

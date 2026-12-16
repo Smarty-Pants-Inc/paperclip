@@ -323,7 +323,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // Every save of this run (the native publication, goal checkpoints, completion) carries the continued conversation's
     // audience record forward; an explicitly chosen source's history is unknown, so it counts as reachable.
     sessionConfigMetadata.sharedAudience = {
-      continued: explicitResume !== null || (taskSessionForRun != null && taskSessionCredentialCompatible),
+      continued: (explicitResume !== null || taskSessionForRun != null) && taskSessionCredentialCompatible,
       previous: explicitResume ? null : readSharedAudience(taskSessionForRun?.sessionParamsJson, taskSessionForRun?.lastRunId),
     };
   }

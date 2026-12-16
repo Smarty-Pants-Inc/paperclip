@@ -147,12 +147,14 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
     return row!;
   };
   /** A's own credential: a real user secret, a value that cannot become an HTTP header or a private key. */
-  const alicesSecret = async (key: string) => {
+  /** A person's own value (a user-scope secret), as My secrets -> Set value writes it. */
+  const personalSecret = async (company: string, person: string, key: string) => {
     const vault = secretService(db);
-    const definition = await vault.createUserSecretDefinition(companyId, { key, name: key, provider: "local_encrypted" }, { userId: "alice" });
-    const value = await vault.createCurrentUserSecretValue(companyId, "alice", { definitionId: definition.id, value: "alice-private\nnot-a-header" }, { userId: "alice" });
+    const definition = await vault.createUserSecretDefinition(company, { key, name: key, provider: "local_encrypted" }, { userId: person });
+    const value = await vault.createCurrentUserSecretValue(company, person, { definitionId: definition.id, value: `${person}-private\nnot-a-header` }, { userId: person });
     return { definitionId: definition.id, definitionKey: key, secretId: (value as { id: string }).id };
   };
+  const alicesSecret = (key: string) => personalSecret(companyId, "alice", key);
   /** The connection's declaration of that user secret, as connecting a personal account writes it. */
   const declare = (connectionId: string, definitionKey: string, configPath: string) => secretService(db)
     .syncUserSecretDeclarationsForTarget(companyId, { targetType: "tool_connection", targetId: connectionId },
@@ -350,10 +352,10 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company) };
       console.log("OBS published-clean", JSON.stringify(observed));
       expect(observed).toEqual({ outcome: "published", lastRunId: true,
-        record: { version: 1, runId: published.runId, persons: ["carol"], personalCredentialReachable: false }, daveContinues: true });
+        record: { version: 2, runId: published.runId, persons: ["carol"], historyKnown: true }, daveContinues: true });
     });
 
-    it("A1/B1: a published turn another person steered while holding a personal credential starts over even for its launching writer", async () => {
+    it("A1/B1: a published turn steered by a person who holds a personal credential never continues for anyone else; its writer keeps it", async () => {
       await alicesSecret(`steer-${randomUUID().slice(0, 8)}`);
       const a = await prepare("alice");
       const published = await publishedBy({ company: companyId, agent: agentId, person: "bob", runtime: await prepare("bob"), steerBy: "alice" });
@@ -363,7 +365,7 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
         aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
       console.log("OBS published-steer", JSON.stringify(observed));
-      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: false });
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: true, aliceContinues: false });
     });
 
     it("B2: a Resume of another person's earlier run is judged on that run, never on the task session row's clean record", async () => {
@@ -381,7 +383,8 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         resumeOfOwn: await continues(await savedBy(erinsRun!.id, d, "dave", company), erinsRun!.id, d, "dave", company, { runId: carolsRun!.id }),
       };
       console.log("OBS explicit-resume", JSON.stringify(observed));
-      expect(observed).toEqual({ resumeOfCarol: false, rowForDave: true, resumeOfOwn: false });
+      // A Resume over the person's own row is exactly the build before's (own continuity is never narrowed).
+      expect(observed).toEqual({ resumeOfCarol: false, rowForDave: true, resumeOfOwn: true });
     });
 
     it("A2/B3: a suspended turn never resumes for another person, even in a company with no personal credentials", async () => {
@@ -411,6 +414,59 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
       const observed = { compatible: decided.compatible, candidates: candidates.length > 0 };
       console.log("OBS own-candidates", JSON.stringify(observed));
       expect(observed).toEqual({ compatible: true, candidates: true });
+    });
+  });
+
+  describe("round 3: one RED per reader finding on 720ffcf0", () => {
+    it("(1)/(d): a personal value removed during the turn still keeps the next person out", async () => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      // Carol's own discovery-style value, then My secrets -> Remove your value before her turn is published.
+      const secret = await personalSecret(company, "carol", `discovery-${randomUUID().slice(0, 8)}`);
+      await secretService(db).removeCurrentUserSecretValue(company, "carol", secret.secretId);
+      const published = await publishedBy({ company, agent, person: "carol", runtime: c });
+      const observed = { outcome: published.outcome,
+        daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company),
+        carolContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, c, "carol", company) };
+      console.log("OBS removed-value", JSON.stringify(observed));
+      expect(observed).toEqual({ outcome: "published", daveContinues: false, carolContinues: true });
+    });
+
+    it("(a): a personal grant deleted with its connection (ON DELETE CASCADE) still keeps the next person out", async () => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      const [app] = await db.insert(toolApplications).values({ companyId: company, name: "Notion", type: "mcp_http" }).returning();
+      const [connection] = await db.insert(toolConnections).values({ companyId: company, applicationId: app!.id, name: "Notion", uid: `notion-${randomUUID().slice(0, 8)}`,
+        status: "active", enabled: true, transport: "mcp_remote", authKind: "api_key", credentialPolicy: "per_user", config: {} }).returning();
+      await db.insert(connectionGrants).values({ companyId: company, connectionId: connection!.id, kind: "user", subjectUserId: "carol", credentialSecretRefs: [] });
+      // The connection goes, and its grants with it, before carol's turn is published.
+      await db.delete(toolConnections).where(eq(toolConnections.id, connection!.id));
+      const published = await publishedBy({ company, agent, person: "carol", runtime: c });
+      const observed = { grantsLeft: (await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connection!.id))).length,
+        daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company) };
+      console.log("OBS cascade", JSON.stringify(observed));
+      expect(observed).toEqual({ grantsLeft: 0, daveContinues: false });
+    });
+
+    it("(2): the same writer keeps a completed turn after a clean handoff, whatever personal value it sets later", async () => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      const carolsTurn = await publishedBy({ company, agent, person: "carol", runtime: c });
+      expect(await continues(carolsTurn.row.sessionParamsJson, carolsTurn.row.lastRunId!, d, "dave", company)).toBe(true);
+      // Dave's turn continued carol's conversation: his save carries her record forward.
+      const [davesRun] = await db.insert(heartbeatRuns).values({ companyId: company, agentId: agent, invocationSource: "on_demand",
+        status: "succeeded", responsibleUserId: "dave", contextSnapshot: {} }).returning();
+      const davesSave = attachPaperclipSessionMetadataToSessionParams({ sessionId: "thread" }, null, { aiCredentialIdentity: d.sessionIdentity } as never,
+        await sharedAudienceForSave(db, { companyId: company, runId: davesRun!.id, carry: { continued: true,
+          previous: (carolsTurn.row.sessionParamsJson as Record<string, unknown>).paperclipSharedAudience as never } }));
+      // Dave sets an unrelated value of his own, then comments again.
+      await personalSecret(company, "dave", `unrelated-${randomUUID().slice(0, 8)}`);
+      const d2 = await runtime("dave");
+      const observed = { persons: [...((davesSave!.paperclipSharedAudience as { persons: string[] }).persons)].sort(),
+        daveContinues: await continues(davesSave, davesRun!.id, d2, "dave", company),
+        carolContinues: await continues(davesSave, davesRun!.id, c, "carol", company) };
+      console.log("OBS same-writer", JSON.stringify(observed));
+      expect(observed).toEqual({ persons: ["carol", "dave"], daveContinues: true, carolContinues: false });
     });
   });
 });
