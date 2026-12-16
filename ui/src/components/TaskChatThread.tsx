@@ -1455,10 +1455,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [comments, attachments, workProducts],
   );
   const runFileCards = useMemo(() => runFileCardAttachments(workProducts), [workProducts]);
+  // A Stop's returned messages go back to the box of the tab that pressed it. Another screen that showed
+  // the run live (filled below, from the live run) leaves them to that tab and stops drawing them: they
+  // are leaving the thread, and its own copy of a row the first box deleted would read as sent.
+  const shownLiveRunIds = useRef(new Set<string>());
+  const returnedToAnotherScreen = useMemo(() => new Set([...linkedRunMetaById].flatMap(([runId, meta]) => {
+    const returned = (meta.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
+    return Array.isArray(returned) && shownLiveRunIds.current.has(runId) && !wasRunStoppedInThisTab(runId)
+      ? returned.filter((id): id is string => typeof id === "string") : [];
+  })), [linkedRunMetaById]);
   const projectedComments = useMemo(
     () => {
       return comments.flatMap((comment) => {
-        if (hiddenThreadCommentIds?.has(comment.id) || imageReceipts.has(comment.id)) return [];
+        if (hiddenThreadCommentIds?.has(comment.id) || returnedToAnotherScreen.has(comment.id) || imageReceipts.has(comment.id)) return [];
         const failure = retryRefusedRunIds.has(props.interruption?.observedRunId ?? "") ? props.interruption?.failure : undefined;
         if (failure && props.interruption?.observedRunId === nativeFailureNoticeRunId(comment)) return [{
           ...comment, body: `${failure.title}\n\n${executionFailureDetail(failure, linkedRunMetaById.get(props.interruption.observedRunId ?? "")?.resultJson)}`,
@@ -1481,7 +1490,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         return [summary ? { ...comment, body: summary } : comment];
       });
     },
-    [comments, hiddenThreadCommentIds, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
+    [comments, hiddenThreadCommentIds, returnedToAnotherScreen, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
   );
 
   const failureNoticeIds = useMemo(() => new Map(projectedComments.flatMap(comment => {
@@ -1880,7 +1889,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // to the screen the Stop was pressed on: another of the author's screens that showed the run live
   // leaves them, since its box's copy would outlast the person clearing or sending it from the first.
   const restoredStopCommentIds = useRef(new Set<string>());
-  const shownLiveRunIds = useRef(new Set<string>());
   if (liveRun) shownLiveRunIds.current.add(liveRun.id);
   // The returned messages this screen itself put back in its box (the one line below reads them).
   const [restoredHere, setRestoredHere] = useState<ReadonlySet<string>>(new Set());
@@ -1888,7 +1896,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
     for (const [runId, orderedIds] of stopReturnedByRun) {
       if (!onRestoreStoppedMessages || !currentUserId) continue;
-      if (shownLiveRunIds.current.has(runId) && !stoppedRunIds.has(runId) && !wasRunStoppedInThisTab(runId)) continue;
+      if (shownLiveRunIds.current.has(runId) && !wasRunStoppedInThisTab(runId)) continue;
       const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
       if (!returned.length) continue;
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
@@ -1901,7 +1909,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       void onRestoreStoppedMessages(returned, orderedIds).then(done => { if (!done) forget(); }, forget);
     }
-  }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages, stoppedRunIds]);
+  }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
   // The one line that says so, for the person they went back to. It is drawn in the same paint as
   // this screen's box refill and the bubbles leaving (the page hides a message only once its box
   // took it), never before; after a reload, for messages this browser's box took (its durable record).
