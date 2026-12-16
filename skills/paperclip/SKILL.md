@@ -657,6 +657,9 @@ curl -s -X POST -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
   "$PAPERCLIP_API_BASE/api/agents/me/secrets/github_token/value"
 ```
 
+- `:key` is the `key` field returned by `GET /api/agents/me/secrets` (the secret's own key, such as `github_token` above). It is not your binding's alias or config path such as `access.github` or `env.GITHUB_TOKEN`; any key that is not in your list returns 403.
+- With `curl` (local adapters, which receive `PAPERCLIP_API_KEY`; a sandbox-bridged key cannot reach these routes yet): never use `set -x` or `echo` on a value; pipe it straight into the command that consumes it, then `unset` any variable that held it.
+- **Native Runner:** your shell has no `PAPERCLIP_API_KEY`, so these `curl` commands fail there. If the `call_api` tool is offered, call the same two routes with it. A fetched value appears only in that tool result. Never repeat, quote, summarise or measure it (no prefix, no length) in a comment, document, task, plan, chat or your reasoning. Never type it into a shell command, file, URL or argument: command text is kept in the transcript. If a shell command needs the value, ask for an `env.*` binding instead; its value reaches your shell environment (check it with `[ -n "$NAME" ]`, never by printing it). Fetch once, only when needed: every fetch is audited.
 - An `env.*` secret binding also grants API read access; `access.*` bindings grant API access without env injection.
 - Prefer env injection for values needed on every run by the adapter or its child processes.
 - Prefer on-demand fetch for values used only on some runs, large or structured values, or skills/tools that do not inherit adapter env.
