@@ -2,7 +2,8 @@
 //! reports part of a secret, in the run event or in the saved provider state.
 //! A known credential is redacted from the complete line; a line still over
 //! the per-line bound is withheld whole, so an opaque value the runner cannot
-//! recognise (one the server masks by exact value) is never cut into a fragment.
+//! recognise is never cut into a fragment. A configured secret value passed to
+//! the provider is masked on the original line, before any pattern can split it.
 //! Its own test binary: it sets the agent identity key in the environment.
 
 use std::fs;
@@ -140,6 +141,23 @@ fn no_piece_of_a_secret_is_reported_or_saved() {
         "PAPERCLIP_AGENT_PRIVATE_KEY",
         format!("-----BEGIN PRIVATE KEY-----\n{key_body}\n-----END PRIVATE KEY-----\n"),
     );
+    // Two configured secret values passed to the provider, as the controller
+    // projects them: a short opaque one, and one a password pattern would end
+    // at its comma.
+    let configured_token = "Hn5Tq8Wz2LcRv7Yb3Kp9";
+    let configured_password = "Zq4Lm8Rt,Wx2Pk7Vn9Hs3";
+    std::env::set_var(
+        "PAPERCLIP_CONFIGURED_ENV_KEYS",
+        r#"["CFG_API_TOKEN","CFG_DB_PASSWORD"]"#,
+    );
+    std::env::set_var(
+        "PAPERCLIP_SECRET_ENV_KEYS",
+        r#"["CFG_API_TOKEN","CFG_DB_PASSWORD"]"#,
+    );
+    std::env::set_var("CFG_API_TOKEN", configured_token);
+    std::env::set_var("CFG_DB_PASSWORD", configured_password);
+    let token_line = format!("[fixture] provider echo {configured_token} end");
+    let password_line = format!("[fixture] password={configured_password} end");
     // A JWT: header {"alg":"HS256"}, a long payload, a signature.
     let jwt = format!(
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOi{}.c2lnbmF0dXJlLXNpZ25hdHVyZS1zaWduYXR1cmU",
@@ -168,21 +186,26 @@ fn no_piece_of_a_secret_is_reported_or_saved() {
     // The lines live in files, so the provider command saved in the state
     // carries no secret. Readers by construction: the JWT line is written
     // before the provider starts, so the runner takes it while it waits for
-    // the initialize reply. The other two are written only after the provider
-    // has answered turn/start and returned, so the turn's polling takes them.
+    // the initialize reply, and so is the configured token line. The others
+    // are written only after the provider has answered turn/start and
+    // returned, so the turn's polling takes them.
     for (name, line) in [
         ("jwt.line", &jwt_line),
         ("key.line", &key_line),
         ("opaque.line", &opaque_line),
+        ("token.line", &token_line),
+        ("password.line", &password_line),
     ] {
         fs::write(directory.join(name), format!("{line}\n")).unwrap();
     }
     let file = |name: &str| directory.join(name).display().to_string();
     let script = format!(
-        "cat '{}' >&2; \"$0\" \"$@\"; cat '{}' >&2; cat '{}' >&2; sleep 1; exit 1",
+        "cat '{}' '{}' >&2; \"$0\" \"$@\"; cat '{}' '{}' '{}' >&2; sleep 1; exit 1",
         file("jwt.line"),
+        file("token.line"),
         file("key.line"),
-        file("opaque.line")
+        file("opaque.line"),
+        file("password.line")
     );
     let (tail, saved) = exit_diagnostic_and_saved_state(&directory, &script);
     let _ = fs::remove_dir_all(&directory);
@@ -191,6 +214,8 @@ fn no_piece_of_a_secret_is_reported_or_saved() {
         ("jwt", jwt.as_str()),
         ("identity key", key_body.as_str()),
         ("opaque value", opaque),
+        ("configured token", configured_token),
+        ("configured password", configured_password),
     ] {
         for (place, text) in [("run event", &tail), ("saved state", &saved)] {
             if let Some(piece) = pieces_in(secret, text).first() {
@@ -202,15 +227,18 @@ fn no_piece_of_a_secret_is_reported_or_saved() {
         leaks.is_empty(),
         "no piece of a secret is reported or saved; leaked {leaks:?}"
     );
-    // Every line arrived (so the check above is not vacuous): the two known
-    // credentials redacted inside whole lines, the opaque line withheld.
+    // Every line arrived (so the check above is not vacuous): the known
+    // credentials and both configured values masked inside whole lines, the
+    // opaque line withheld.
     assert!(
         tail.contains(&format!("{} [REDACTED] end", "j".repeat(470)))
             && tail.contains(&format!("{} key [REDACTED] end", "k".repeat(470)))
             && tail.contains(&format!(
                 "[stderr line of {} bytes withheld]",
                 opaque_line.len()
-            )),
+            ))
+            && tail.contains("[fixture] provider echo [REDACTED] end")
+            && tail.contains("[fixture] password=[REDACTED] end"),
         "every line is in the diagnostic; stderrTail: {tail:?}"
     );
     assert!(
