@@ -10,7 +10,7 @@ name: Fix-line CI
 # changes; keep the gate job below as the only fork-specific part.
 on:
   push:
-    branches: [fix-line]
+    branches: [fix-line, future-line]
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,8 @@ env:
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
 concurrency:
   group: fix-line-ci-${{ github.ref }}
-  cancel-in-progress: false
+  # future-line moves on every fix-line landing, so only its newest tip runs; fix-line never cancels.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/future-line' }}
 
 jobs:
   gate:
