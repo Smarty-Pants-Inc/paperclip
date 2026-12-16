@@ -13,6 +13,7 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
+import { KEPT_SESSION_CONTINUATION_KEY, continuationKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { logger } from "../middleware/logger.js";
 import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
@@ -615,6 +616,9 @@ export async function deliverReconciledExecutions(
           eq(issueThreadInteractions.companyId, action.companyId), eq(issueThreadInteractions.issueId, task.id),
           inArray(issueThreadInteractions.id, uuids)))).map(row => row.id) : []);
         const inputIds = owedIds.filter(id => !cardIds.has(id));
+        // A reconstruction chain stays fresh (its dispatch requires it); every other continuation keeps the task's Pi session when a person's Retry would.
+        const keepsSession = !parseObject(action.evidence.executionReconciliation).workspaceReconstruction
+          && await continuationKeepsSession(db, { companyId: action.companyId, issueId: task.id, agentId: action.returnOwnerAgentId, sourceRunId: decision.runId });
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
@@ -631,7 +635,7 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            forceFreshSession: true,
+            ...(keepsSession ? { [KEPT_SESSION_CONTINUATION_KEY]: true } : { forceFreshSession: true }),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
