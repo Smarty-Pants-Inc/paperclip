@@ -165,11 +165,8 @@ export function ComposerRunSettingsPicker({
     if (requestNativeModels) void refreshModels();
   }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
   const fetchedModels = fetchedData ?? [];
-  // Pi levels are unknown until discovery answers once; a failed discovery retries when the picker opens.
+  // Pi levels are unknown until discovery answers once; after a failed discovery the person retries from the picker.
   const piLevelsFailed = provider === "pi_rpc" && !modelOptionsOverride && modelsError && fetchedData === undefined;
-  useEffect(() => {
-    if (open && piLevelsFailed) void refreshModels();
-  }, [open, piLevelsFailed, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
