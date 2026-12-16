@@ -75,6 +75,15 @@ export function isAcknowledgedNativeReassignmentStop(run: Parameters<typeof hasA
   return run.status === "cancelled" && hasAcknowledgedNativeReassignmentStopIntent(run);
 }
 
+/** A Stop a person (or an agent acting on the task) asked for: it is never undone by an automatic continuation, and only a
+ * person's next message resumes the task. The same reading as the fresh-continuation fallback's "stopped_on_request". */
+export function isStoppedOnRequest(run: Parameters<typeof hasAcknowledgedNativeStopIntent>[0] & { status: string }): boolean {
+  if (run.status !== "cancelled") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || run.resultJson?.operatorInterrupted === true || hasRecordedUserStopRequest(run) || isAcknowledgedNativeStop(run);
+}
+
 export function isAcknowledgedNativeStop(run: Parameters<typeof hasAcknowledgedNativeStopIntent>[0]): boolean {
   return run.status === "cancelled" && hasAcknowledgedNativeStopIntent(run);
 }
