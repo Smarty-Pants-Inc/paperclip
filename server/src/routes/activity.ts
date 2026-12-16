@@ -395,6 +395,15 @@ export function activityRoutes(db: Db) {
       res.json(await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data));
       return;
     }
+    // The task's runs that these comments started, for a chat page that shows the comments.
+    if (req.query.requestCommentIds !== undefined) {
+      const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
+        typeof req.query.requestCommentIds === "string" ? req.query.requestCommentIds.split(",") : null,
+      );
+      if (!parsed.success) throw badRequest("requestCommentIds must contain 1 to 100 UUIDs");
+      res.json(await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, undefined, { requestCommentIds: parsed.data }));
+      return;
+    }
     const result = await (req.query.view === "recent"
       ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2)
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
