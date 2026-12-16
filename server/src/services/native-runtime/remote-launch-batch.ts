@@ -13,10 +13,13 @@ export type LaunchBatchAsset = { sourcePath: string; targetPath: string; mode: n
  * command round trip on the controller (and a file upload and delete), so a few
  * small launch files cost far more in round trips than on the box.
  *
- * The box result is the same as one provider sync per asset: a directory is
- * replaced as a whole, every file in it gets the mapping mode, and the root gets
- * the mapping mode last; a file gets the mapping mode. A directory whose paths and
- * bytes already match is kept, as the separate presence check kept it.
+ * The box result is the same as one provider sync per asset: a new directory gets
+ * every file at the mapping mode and the root at the mapping mode last; a file gets
+ * the mapping mode. A directory whose paths and bytes already match is kept, as the
+ * separate presence check kept it. The batch never removes anything that is already
+ * at a directory target: a target that exists and differs is left untouched and
+ * returned, and the caller sends it through the provider's own directory sync,
+ * which sets a non-plain target aside or refuses it.
  */
 export const LAUNCH_BATCH_MAX_ARCHIVE_BYTES = 16 * 1024;
 /**
@@ -45,14 +48,15 @@ function validTarget(target: string) {
  * the batch is empty, over the archive or script size bound, or a source path does
  * not exist, so the caller keeps its usual path and that path reports a missing
  * source as it did before this batch; otherwise the number of directories that were
- * already present. Any other failure to prepare the batch is thrown.
+ * already present and the directories whose existing target differs, which the batch
+ * did not touch. Any other failure to prepare the batch is thrown.
  */
 export async function stageRemoteLaunchBatch(input: {
   runner: CommandManagedRuntimeRunner;
   directories: readonly LaunchBatchAsset[];
   files: readonly LaunchBatchAsset[];
   maxArchiveBytes?: number;
-}): Promise<{ kept: number } | null> {
+}): Promise<{ kept: number; replace: LaunchBatchAsset[] } | null> {
   const entries = [...input.directories.map(asset => ({ ...asset, kind: "directory" as const })),
     ...input.files.map(asset => ({ ...asset, kind: "file" as const }))];
   if (entries.length === 0) return null;
@@ -88,9 +92,10 @@ export async function stageRemoteLaunchBatch(input: {
       return open +
         `tar -xzf "$archive" -p --no-same-owner --strip-components=1 -C "$stage/data" ${index} || exit 1; ` +
         `if node -e ${q(sameContent)} "$stage/data" "$target"; then echo k; exit 0; fi; ` +
+        // Anything already at the target (it may hold a session trace) is the provider's to replace, never ours to remove.
+        `if test -e "$target" || test -L "$target"; then echo x; exit 0; fi; ` +
         `find "$stage/data" -type f -exec chmod ${mode} -- {} + || exit 1; ` +
-        `if test -d "$target" && test ! -L "$target"; then chmod -R u+w -- "$target"; fi; rm -rf -- "$target" && ` +
-        `mv -fT -- "$stage/data" "$target" && chmod ${mode} -- "$target" || exit 1; echo d) || exit 1; `;
+        `mv -T -- "$stage/data" "$target" && chmod ${mode} -- "$target" || exit 1; echo d) || exit 1; `;
     });
     // paperclip-launch-batch: one staging command for small launch files.
     const script = `set -u; umask 077; unset TAR_OPTIONS; archive=$(mktemp) || exit 1; trap 'rm -f -- "$archive"' EXIT; ` +
@@ -101,10 +106,11 @@ export async function stageRemoteLaunchBatch(input: {
     if (result.exitCode !== 0 || result.timedOut) throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
     const receipts = result.stdout.trim().split(/\s+/);
     if (receipts.length !== entries.length || receipts.some((receipt, index) =>
-      entries[index]!.kind === "file" ? receipt !== "f" : receipt !== "k" && receipt !== "d")) {
+      entries[index]!.kind === "file" ? receipt !== "f" : receipt !== "k" && receipt !== "d" && receipt !== "x")) {
       throw new Error("runner_remote_launch_batch_receipt_invalid");
     }
-    return { kept: receipts.filter(receipt => receipt === "k").length };
+    return { kept: receipts.filter(receipt => receipt === "k").length,
+      replace: entries.filter((entry, index) => receipts[index] === "x").map(({ sourcePath, targetPath, mode }) => ({ sourcePath, targetPath, mode })) };
   } finally {
     rmSync(bundleDir, { recursive: true, force: true });
   }

@@ -101,7 +101,7 @@ type LaunchAssetsInput = {
    * Sync-in targets: stage small runtime-context bundles and the context file in one
    * command. Resolves null when nothing was sent, so the separate syncs run as before.
    */
-  stageLaunchBatch?: (input: { directories: readonly StageAsset[]; files: readonly StageAsset[] }) => Promise<{ kept: number } | null>;
+  stageLaunchBatch?: (input: { directories: readonly StageAsset[]; files: readonly StageAsset[] }) => Promise<{ kept: number; replace: readonly StageAsset[] } | null>;
   isolatedCodexSkills?: { workspaceRoot: string };
   trace?: NativeRunTrace;
 };
@@ -236,7 +236,16 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         const batched = input.trace
           ? await input.trace.measure("stage.asset.runtime_context.batch", stageBatch, { attributes: { bundles: assets.length } })
           : await stageBatch();
-        if (batched) return;
+        if (batched) {
+          if (batched.replace.length === 0) return;
+          // A bundle already on the box that differs is replaced only by the provider's own sync, as before the batch.
+          const replace = async () => { for (const asset of batched.replace) await input.stageDirectory(asset); };
+          if (input.trace) {
+            await input.trace.measure("stage.asset.runtime_context.bundles", replace,
+              { attributes: { sent: batched.replace.length, skipped: assets.length - batched.replace.length } });
+          } else await replace();
+          return;
+        }
       }
       if (input.stageRuntimeBundle && !input.runner.syncIn) {
         const bundlesToStage = await missingRuntimeBundles(input.runner, assets);
