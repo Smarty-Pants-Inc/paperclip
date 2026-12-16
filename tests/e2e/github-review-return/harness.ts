@@ -17,6 +17,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as base, expect } from "@playwright/test";
+import { assertNoExternalDatabaseConfig, disposablePort, pinDisposableEnvironment } from "./disposable-env";
 
 export { expect };
 
@@ -31,7 +32,7 @@ export const OPEN_STATES = ["received", "parked", "admitted", "sealed"];
 // The shared modules are plain ESM without types; this is the slice used here.
 type Sql = ((strings: TemplateStringsArray, ...values: unknown[]) => Promise<any[]>) & { json(value: unknown): unknown };
 type Shared = {
-  sql: Sql; home: string; instance: { databaseUrl: string }; stop(): Promise<void>;
+  sql: Sql; home: string; origin: string; instance: { databaseUrl: string }; stop(): Promise<void>;
   api(route: string, body?: unknown, method?: string): Promise<any>;
   until<T>(label: string, read: () => Promise<T>, ms?: number, every?: number): Promise<NonNullable<T>>;
 };
@@ -58,23 +59,30 @@ let shared: Promise<Shared> | undefined;
 export async function ensureShared(): Promise<Shared> {
   shared ??= (async () => {
     lib = (await import(pathToFileURL(path.join(FIXTURES, "harness.mjs")).href)) as Lib;
-    // A disposable instance, never the checkout's own: the config path is pinned inside the new home (a file that does not
-    // exist, so no `.paperclip/config.json` of the worktree is found), and no database URL comes from the environment.
+    // A disposable instance, never the checkout's own (see disposable-env.ts): applied here again, with the instance's home,
+    // before the server is imported, and checked before it starts. The post-start checks are a second line.
     const home = realpathSync(mkdtempSync(path.join(tmpdir(), "grr-home-")));
-    process.env.PAPERCLIP_CONFIG = path.join(home, "config.json");
-    process.env.PAPERCLIP_INSTANCE_ID = "grr-fixture";
-    delete process.env.DATABASE_URL;
-    delete process.env.DATABASE_MIGRATION_URL;
+    const port = disposablePort();
+    if (!Number.isInteger(port) || port <= 0) throw new Error("GRR_PORT is not set: run through the review-return Playwright config");
+    pinDisposableEnvironment({ port, home });
+    assertNoExternalDatabaseConfig(home);
     const stack = await lib.startStack({ home, serverDir: path.join(REPO_ROOT, "server") });
-    await assertDisposableDatabase(stack, home);
+    await assertDisposableInstance(stack, home, port);
     return stack;
   })();
   return shared;
 }
 const fx = () => lib!.fx;
 
-/** Refuse any database that is not the instance's own embedded one: on loopback, with its data directory inside `home`. */
-async function assertDisposableDatabase(stack: Shared, home: string) {
+/**
+ * After start: the server listens on this run's own loopback port (its agents are given that address), and its database is
+ * the instance's own embedded one: on loopback, with its data directory inside the instance home.
+ */
+async function assertDisposableInstance(stack: Shared, home: string, port: number) {
+  if (stack.origin !== `http://127.0.0.1:${port}` || process.env.PAPERCLIP_API_URL !== stack.origin) {
+    await stack.stop();
+    throw new Error(`the server listens at ${stack.origin}, not on this run's own loopback port ${port}; refusing to run`);
+  }
   const url = new URL(stack.instance.databaseUrl);
   if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(url.hostname)) {
     await stack.stop();

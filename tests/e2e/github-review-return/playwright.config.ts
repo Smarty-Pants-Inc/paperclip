@@ -1,6 +1,7 @@
 import { readdirSync } from "node:fs";
 import path from "node:path";
 import { defineConfig } from "@playwright/test";
+import { pinDisposableEnvironment } from "./disposable-env";
 
 // Black-box specs for the review-writer return ledger. Each Playwright worker hosts one in-process
 // Paperclip stack (see harness.ts), so the worker is started with the GitHub fixture preloaded
@@ -16,15 +17,12 @@ process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ""} --import=${fixture
 process.env.GH_FIXTURE_CONTROL_PORT ??= "3499";
 // Endpoint setup needs a public HTTPS origin for the webhook; nothing is ever sent to it.
 process.env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL ??= "https://grr-fixture.invalid";
-// The server's port is per run, so two runs on one host do not collide. The embedded Postgres port comes from the
-// instance config (54329 by default): keep one stack per host, or give each run its own PAPERCLIP_CONFIG.
-process.env.PORT ??= String(20000 + Math.floor(Math.random() * 20000));
-// The specs read the ledger through the stack's own handle, so the fixture never exposes the database URL.
-delete process.env.GH_FIXTURE_EXPOSE_DATABASE_URL;
-// Only a disposable instance may run: no database URL from the environment, and (in harness.ts) a config path inside
-// the instance's own home, so a worktree's `.paperclip/config.json` is never read.
-delete process.env.DATABASE_URL;
-delete process.env.DATABASE_MIGRATION_URL;
+// The server's port is per run, so two runs on one host do not collide (GRR_PORT is chosen once, here, and inherited by
+// the workers). The embedded Postgres port comes from the instance config (54329 by default): keep one stack per host.
+// Only a disposable instance may run: see disposable-env.ts (no database URL or `.env` from the checkout, a loopback
+// listener of its own, and an API address that is that listener).
+process.env.GRR_PORT ??= String(20000 + Math.floor(Math.random() * 20000));
+pinDisposableEnvironment({ port: Number(process.env.GRR_PORT) });
 process.env.PAPERCLIP_MIGRATION_AUTO_APPLY ??= "true";
 process.env.PAPERCLIP_DB_BACKUP_ENABLED ??= "false";
 process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED ??= "false";
