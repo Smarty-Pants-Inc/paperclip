@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { automaticSteeringInput } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
@@ -108,6 +108,44 @@ const support = await getEmbeddedPostgresTestSupport();
     console.log("OBS steer-env-false", JSON.stringify(observed));
     expect(observed.offered).toBe(true);
     expect(observed.worker).toBe("steering_temporarily_unavailable");
+  }, 60_000);
+
+  // Parked input (left out of a run's opening, with no other route: the release drain and the stranded recovery skip it)
+  // keeps its steer under 'queue', at selection and at the worker's delivery; a later message stays held behind it.
+  it("'queue' does not strand parked input: it is still steered, and a new message stays held", async () => {
+    const f = await seed({ author: "person", runtimeConfig: { heartbeat: { chatDelivery: "queue" } } });
+    await db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || '{"preDispatchInputOnly": true}'::jsonb` })
+      .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${f.messageId}`));
+    const parked = await observe(f);
+    const laterId = randomUUID();
+    await db.insert(issueComments).values({ id: laterId, companyId: f.issue.companyId, issueId: f.issue.id, authorType: "user",
+      authorUserId: "local-board", body: "and a new one", createdAt: new Date() });
+    await db.insert(agentWakeupRequests).values({ companyId: f.issue.companyId, agentId: f.issue.assigneeAgentId!, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+      requestedByActorId: "local-board", idempotencyKey: `conversation-comment:${laterId}`, payload: { issueId: f.issue.id, commentId: laterId,
+        _paperclipWakeContext: { issueId: f.issue.id, taskId: f.issue.id, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: laterId, wakeCommentId: laterId, wakeCommentIds: [laterId] } } });
+    await db.update(agentWakeupRequests).set({ status: "cancelled" })
+      .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${f.messageId}`));
+    const later = await findAutomaticSteeringHead(db, f.issue, f.run, false);
+    process.stdout.write(`PARKED_QUEUE ${JSON.stringify({ parked, laterPicked: later?.commentId === laterId })}\n`);
+    expect(parked).toEqual({ picked: true, offered: true, worker: "steering_temporarily_unavailable" });
+    expect(later).toBeNull();
+  }, 60_000);
+
+  // A person's own Steer from the queue tray beats a Queue choice made earlier for that message: the agent's default
+  // saved it as {mode: 'queue'} at Send. The request is the tray's (requireQueueHead, not automatic).
+  it("a person's tray Steer of a default-queued message is taken past the Queue choice", async () => {
+    const f = await seed({ author: "person", runtimeConfig: { heartbeat: { chatDelivery: "queue" } } });
+    await db.update(issueComments).set({ chatDeliveryIntent: { mode: "queue", runId: f.run.id, revision: randomUUID(), state: "pending" } })
+      .where(eq(issueComments.id, f.messageId));
+    const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor: f.actor });
+    const tray = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })({ issue: f.issue, actor: f.actor,
+      queueId: board.queueId!, revision: board.revision, targetRunId: f.run.id, commentId: f.messageId }).then(() => "steered", code);
+    const automatic = await findAutomaticSteeringHead(db, f.issue, f.run, false);
+    process.stdout.write(`TRAY_STEER ${JSON.stringify({ tray, automaticPicked: automatic?.commentId === f.messageId })}\n`);
+    expect(tray).toBe("steering_temporarily_unavailable");
+    expect(automatic).toBeNull();
   }, 60_000);
 
   // A default saved on an agent that is not a Runner is not read anywhere (a person's Send ignores it too).
