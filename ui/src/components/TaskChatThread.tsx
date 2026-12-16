@@ -4296,7 +4296,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
-          unsavedNativeFinalIds: segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),
+          // A comment of unknown ownership (deleted, with no recorded source) may carry any final: keep them all hidden.
+          unsavedNativeFinalIds: answerMatches.unknownCarrier ? [] :
+            segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),
           // A saved reply drawn here leaves the standalone thread (responseIds
           // below), and with it its comment permalink; the turn keeps the
           // anchor unless a row under a different client key still has it.
@@ -4990,9 +4992,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailUnsavedNativeFinalIds = useMemo(() => {
     if (!tailRunId || !paperclipRunnerTail) return undefined;
     const finals = runFinalOccurrences(tailItems, tailEntries);
-    const { commentByFinal } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
+    const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
       linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId), companyPrefix);
-    return finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]);
+    return unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]);
   }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, companyPrefix]);
   // Match the runner turn's replay latch, including its yielded-wait reset.
   const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });

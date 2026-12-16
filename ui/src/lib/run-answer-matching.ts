@@ -28,27 +28,39 @@ export interface RunSavedComment {
 export interface RunAnswerMatches {
   /** Final occurrence key → the comment that carries it. */
   commentByFinal: Map<string, string>;
-  /** Comment id → the final occurrence keys it carries. */
+  /** Comment id → the final occurrence key it carries. */
   finalsByComment: Map<string, string[]>;
+  /**
+   * A comment has no recorded identity and no text to compare (a deleted
+   * comment's body is blank). It may carry any final of the run, so no final
+   * can be shown to be unsaved.
+   */
+  unknownCarrier: boolean;
 }
 
 /**
  * The text a final has once saved as a comment: made-up-host links rewritten
- * as the server rewrites an agent's comment, compared with runs of
- * whitespace as one space and none at the ends.
+ * as the server rewrites an agent's comment, line endings as LF, no
+ * whitespace at the ends.
  */
 export function savedFormText(text: string, companyPrefix?: string | null): string {
-  return comparableText(relativizeInventedHostLinks(text, { companyPrefix: companyPrefix ?? null, ownOrigin: null }));
+  return exactText(relativizeInventedHostLinks(text, { companyPrefix: companyPrefix ?? null, ownOrigin: null }));
 }
 
-function comparableText(text: string): string {
+function exactText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim();
+}
+
+/** Runs of whitespace as one space: a looser comparison, used only after exact matches. */
+function looseText(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
 
 /**
  * Pairs the comments and finals of ONE run, each at most once. A comment's
- * recorded identity (source events, item ids) is used first; the saved form
- * of the text pairs the rest, in order. Pass finals in transcript order and
+ * recorded identity is used first (a source event before a native item id);
+ * then the saved form of the text pairs the rest, exact matches before
+ * whitespace-insensitive ones, in order. Pass finals in transcript order and
  * comments in the order they were saved.
  */
 export function matchRunAnswers(
@@ -60,27 +72,28 @@ export function matchRunAnswers(
   const finalsByComment = new Map<string, string[]>();
   const pair = (finalKey: string, commentId: string) => {
     commentByFinal.set(finalKey, commentId);
-    finalsByComment.set(commentId, [...(finalsByComment.get(commentId) ?? []), finalKey]);
+    finalsByComment.set(commentId, [finalKey]);
   };
+  const open = (final: RunFinalOccurrence) => !commentByFinal.has(final.key);
   for (const comment of comments) {
     const events = new Set(comment.sourceEventIds ?? []);
     const items = new Set(comment.itemIds ?? []);
-    if (events.size === 0 && items.size === 0) continue;
-    for (const final of finals) {
-      if (commentByFinal.has(final.key)) continue;
-      if ((final.sourceEventId && events.has(final.sourceEventId)) || (final.itemId && items.has(final.itemId))) {
-        pair(final.key, comment.id);
-      }
-    }
-  }
-  const texts = new Map(finals.map(final => [final.key, savedFormText(final.text, companyPrefix)]));
-  for (const comment of comments) {
-    if (finalsByComment.has(comment.id)) continue;
-    // A comment is already in saved form.
-    const body = comparableText(comment.body);
-    if (!body) continue;
-    const final = finals.find(candidate => !commentByFinal.has(candidate.key) && texts.get(candidate.key) === body);
+    const final = finals.find(candidate => open(candidate) && Boolean(candidate.sourceEventId) && events.has(candidate.sourceEventId!)) ??
+      finals.find(candidate => open(candidate) && Boolean(candidate.itemId) && items.has(candidate.itemId!));
     if (final) pair(final.key, comment.id);
   }
-  return { commentByFinal, finalsByComment };
+  const exact = new Map(finals.map(final => [final.key, savedFormText(final.text, companyPrefix)]));
+  for (const [form, text] of [[exactText, (key: string) => exact.get(key)!], [looseText, (key: string) => looseText(exact.get(key)!)]] as const) {
+    for (const comment of comments) {
+      if (finalsByComment.has(comment.id)) continue;
+      // A comment is already in saved form.
+      const body = form(comment.body);
+      if (!body) continue;
+      const final = finals.find(candidate => open(candidate) && text(candidate.key) === body);
+      if (final) pair(final.key, comment.id);
+    }
+  }
+  const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) && !exactText(comment.body) &&
+    !(comment.sourceEventIds?.length || comment.itemIds?.length));
+  return { commentByFinal, finalsByComment, unknownCarrier };
 }

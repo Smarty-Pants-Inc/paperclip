@@ -438,21 +438,21 @@ function RunnerTurnContent({
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
-  // A turn can write several answers, and each was readable live. An earlier
-  // one that no saved comment carries stays as prose when the turn settles,
-  // instead of being skipped as the answer and drawn nowhere.
-  const unsavedFinals = new Set(unsavedNativeFinalIds);
-  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
     item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
-    item.kind === "message" && item.id !== final?.id ? {
-      ...item,
-      interstitial: true,
-      ...(item.channel === "final" && unsavedFinals.has(item.id) && turnItems.indexOf(item) < answerPosition
-        ? { channel: "progress" as const } : {}),
-    } : item,
+    item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
+  // A turn can write several answers, and each was readable. An earlier one
+  // that no saved comment carries stays as prose when the turn settles,
+  // instead of being skipped as the answer and drawn nowhere. It changes
+  // channel only in the settled rows, after the prose dedupe: that dedupe is
+  // for progress that repeats the answer, never for an answer the agent wrote.
+  const unsavedFinals = new Set(terminal ? unsavedNativeFinalIds : undefined);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
+  const unsavedFinalsAsProse = (items: readonly TaskChatItem[]) => unsavedFinals.size === 0 ? items : items.map(item =>
+    item.kind === "message" && item.channel === "final" && unsavedFinals.has(item.id) &&
+      turnItems.findIndex(candidate => candidate.id === item.id) < answerPosition ? { ...item, channel: "progress" as const } : item);
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
   const latestItem = timelineItems.at(-1);
@@ -478,7 +478,7 @@ function RunnerTurnContent({
   const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
+    unsavedFinalsAsProse(omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text)),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
