@@ -38,8 +38,9 @@ suite("streamed output split across deltas", () => {
   /** A chunk is a delta's text, a delta of a provider message on the shared item, a tool call starting, or a controller
    * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again, as
    * it was or ("changed") with other text under the same id and sequence. */
-  type Chunk = string | { text: string; messageId: string } | { tool: string } | { restart: true; redeliverLast?: boolean | "changed" };
-  async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
+  type Chunk = string | { text: string; messageId: string } | { tool: string }
+    | { restart: true; redeliverLast?: boolean | "changed" | "stored" } | { interrupt: true };
+  async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" | "none" = "item",
     protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
@@ -65,9 +66,15 @@ suite("streamed output split across deltas", () => {
         await port.appendEvent(last = event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
       } else if ("restart" in chunk) {
         port = await openPort();
-        if (chunk.redeliverLast === "changed" && last) {
+        if (chunk.redeliverLast === "stored" && last) {
+          // A recovery re-appends the stored event as the port's replay returns it.
+          const replayed = await port.replayEvents({ runId, sourceInstanceId: runnerId, afterSourceSeq: 0, limit: 100 });
+          await port.appendEvent(replayed.events.find(stored => stored.sourceEventId === last!.sourceEventId)!);
+        } else if (chunk.redeliverLast === "changed" && last) {
           await port.appendEvent({ ...last, payload: { ...last.payload, text: "Rewritten text." } });
         } else if (chunk.redeliverLast && last) await port.appendEvent(last);
+      } else if ("interrupt" in chunk) {
+        await port.appendEvent(last = { ...event(++seq, "turn.interrupted", {}), itemId: undefined });
       } else if ("tool" in chunk) {
         await port.appendEvent({ ...event(++seq, "tool.execution.started", { schema: "paperclip.tool.execution.v1",
           executionId: chunk.tool, transport: "process", operation: "execute", name: "rg status", status: "running", output: null,
@@ -80,7 +87,9 @@ suite("streamed output split across deltas", () => {
     // The runner's own held end of the item, as it settles it (an outputTails entry on the terminal event).
     const tails = runnerTail === undefined ? {}
       : { outputTails: [{ itemId: "item-1", payload: { itemId: "item-1", kind: "commandExecution", text: runnerTail } }] };
-    if (end === "item") await port.appendEvent(event(++seq, "item.completed", { itemId: "item-1", kind: "commandExecution",
+    if (end === "none") {
+      // The turn ended in the chunks.
+    } else if (end === "item") await port.appendEvent(event(++seq, "item.completed", { itemId: "item-1", kind: "commandExecution",
       item: { id: "item-1", type: "commandExecution", status: "completed" }, ...tails }));
     else await port.appendEvent({ ...event(++seq, end === "interrupted" ? "turn.interrupted" : "turn.cancelled", {}), itemId: undefined });
     const rows = (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId)))
@@ -334,6 +343,14 @@ suite("streamed output split across deltas", () => {
     // Its source digest (which tells a repeated delivery from a changed one) is stored, and never served.
     expect(typeof (delta.payload as Record<string, unknown>).paperclipSourceDigest).toBe("string");
     expect(JSON.stringify(redactEventPayload(delta.payload as Record<string, unknown>))).not.toContain("paperclipSourceDigest");
+  }, 60_000);
+
+  // A turn interrupted with a held word stores it as the event's tail. After a restart, a recovery that re-appends that
+  // stored event (as the replay returns it, tail included) is the same event: accepted, and the word is not doubled.
+  it("accepts a stored terminal event appended again by a recovery after a restart", async () => {
+    const read = await stream(["Checked check_status.", { interrupt: true }, { restart: true, redeliverLast: "stored" }], [], "none");
+    expect(read.tails).toHaveLength(1);
+    for (const copy of [read.stored, read.replayed, read.served]) expect(copy).toBe("Checked check_status.");
   }, 60_000);
 
   // After a restart, an event delivered again under the same id and sequence with other text is a conflict, as it is

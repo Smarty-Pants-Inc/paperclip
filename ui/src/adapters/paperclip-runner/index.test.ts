@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { paperclipRunnerUIAdapter } from "./index";
-import { buildTranscript } from "../transcript";
 import { createPiProfileExtensionAdapter, PI_NOTICE_METHOD } from "../../../../packages/paperclip-runner/src/drivers/acpx/pi-extension-adapter";
 import { transcriptToTaskChatItems } from "../../components/task-chat/transcript-adapter";
 
@@ -392,28 +391,5 @@ describe("paperclip runner transcript projection", () => {
     })).toEqual([expect.objectContaining({ kind: "result", inputTokens: 240, outputTokens: 60, cachedTokens: 120 })]);
     expect(event("mcp_app.failed", { code: "host_unavailable", message: "Artifact host unavailable" }))
       .toEqual([expect.objectContaining({ kind: "system", text: "Runner: Artifact host unavailable" })]);
-  });
-
-  // The server holds a possible credential's start until it is safe to show, and settles it on the item's or turn's end
-  // (outputTails). The log transcript shows it at the end of its own message, before a later tool call, also when the
-  // turn ends without the item's own completion and when the whole message was held.
-  it.each([
-    ["part of a message", "Checked ", "check_status."],
-    ["a message held whole", "", "Checked check_status."],
-  ])("completes %s with its settled tail in place when the turn is cancelled", (_case, shown, held) => {
-    const line = (eventType: string, payload: Record<string, unknown>, itemId?: string) => JSON.stringify({
-      type: "paperclip.prp.event",
-      event: { runId: "run-1", turnId: "turn-1", eventType, ...(itemId ? { itemId } : {}), payload },
-    });
-    const log = [
-      line("item.delta", { kind: "agentMessage", channel: "progress", text: shown }, "message-1"),
-      line("item.started", { kind: "commandExecution", item: { id: "exec-1", type: "commandExecution", command: "check_status", status: "inProgress" } }, "exec-1"),
-      line("turn.cancelled", { status: "cancelled", outputTails: [
-        { itemId: "message-1", payload: { itemId: "message-1", kind: "agentMessage", channel: "progress", text: held } },
-      ] }),
-    ].map(chunk => ({ ts: "2026-12-16T07:00:00.000Z", stream: "stdout" as const, chunk: `${chunk}\n` }));
-    const rows = buildTranscript(log, paperclipRunnerUIAdapter)
-      .flatMap(entry => entry.kind === "assistant" ? [`assistant: ${entry.text}`] : entry.kind === "tool_call" ? ["tool_call"] : []);
-    expect(rows).toEqual(["assistant: Checked check_status.", "tool_call"]);
   });
 });

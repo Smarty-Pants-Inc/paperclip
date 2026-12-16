@@ -534,7 +534,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         // A re-delivery of an event stored before this port: its text was redacted then, and the held output restored
         // here already counts it. It keeps its stored row, once it is shown to be the same event: the same source
         // sequence, and the same digest of the event as sent (a row without a digest predates it).
-        if (stored.event.sourceSeq !== event.sourceSeq || (stored.digest !== null && stored.digest !== sourceDigest)) {
+        // The stored event itself, delivered again (a recovery re-appends what `replayEvents` returned, with the tails
+        // the server added), is that event too.
+        const storedReplay = originalSha === nativeSha256(stored.event);
+        if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || (stored.digest !== null && stored.digest !== sourceDigest))) {
           throw new Error("native_event_source_payload_conflict");
         }
         event = stored.event;
