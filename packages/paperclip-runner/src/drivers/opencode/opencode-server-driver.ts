@@ -2906,11 +2906,14 @@ async function startRuntime(input: {
         throw error;
       }
     }
-    let diagnostics = "";
+    // Ours: the startup errors below name how much OpenCode wrote on stderr,
+    // never what. Its stderr can carry credentials that redaction cannot
+    // recognise (a secret split across chunks), and those errors are saved.
+    let stderrBytes = 0;
     child.stderr?.on("data", (chunk) => {
       const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       const redactedDiagnostic = redact(raw.toString("utf8"), sensitiveValues);
-      diagnostics = `${diagnostics}${redactedDiagnostic}`.slice(-8_192);
+      stderrBytes += raw.length;
       // The restricted trace keeps the stderr chunk's size, never its bytes.
       const frameId = input.trace?.frame({
         direction: "provider_stderr",
@@ -2961,7 +2964,7 @@ async function startRuntime(input: {
       authHeader,
       input.options.fetch ?? globalThis.fetch,
       child,
-      () => diagnostics,
+      () => stderrBytes,
       input.trace,
     );
     const version = text(record(health).version);
@@ -3312,15 +3315,14 @@ async function waitForHealth(
   authHeader: string,
   fetcher: typeof globalThis.fetch,
   process: ChildProcess,
-  diagnostics: () => string,
+  stderrBytes: () => number,
   trace: ProviderTraceFileSink | null,
 ): Promise<unknown> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (process.exitCode !== null || process.signalCode !== null) {
-      const detail = redact(diagnostics());
       throw new Error(
-        `provider_process_exited: provider=opencode stage=health exitCode=${process.exitCode ?? "null"} signal=${process.signalCode ?? "null"}${detail ? ` stderrTail=${detail}` : ""}`,
+        `provider_process_exited: provider=opencode stage=health exitCode=${process.exitCode ?? "null"} signal=${process.signalCode ?? "null"}${withheldStderr(stderrBytes())}`,
       );
     }
     try {
@@ -3368,10 +3370,14 @@ async function waitForHealth(
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  const detail = redact(diagnostics());
   throw new Error(
-    `provider_initialize_timeout: provider=opencode stage=health${detail ? ` stderrTail=${detail}` : ""}`,
+    `provider_initialize_timeout: provider=opencode stage=health${withheldStderr(stderrBytes())}`,
   );
+}
+
+/** Ours: how much OpenCode wrote on stderr, with its text withheld. */
+function withheldStderr(bytes: number): string {
+  return bytes ? ` stderrBytes=${bytes} stderrText=[REDACTED]` : "";
 }
 
 async function reservePort(): Promise<number> {
