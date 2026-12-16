@@ -155,6 +155,36 @@ describe.skipIf(!support.supported)("the server line under a shared server run l
     expect(await running(f.burst.id)).toBe(2);
   }, 120_000);
 
+  it("gives way only for the slots the runs ahead are owed: of two freed slots the finishing company keeps one", async () => {
+    const f = await twoCompanies({ burstRunning: 3 });
+    // The other company runs 1 and its two queued runs are now the oldest on the server.
+    const [holder] = await db.select().from(agents).where(eq(agents.companyId, f.other.id)).limit(1);
+    await db.insert(heartbeatRuns).values({ companyId: f.other.id, agentId: holder!.id, status: "running",
+      invocationSource: "automation", triggerDetail: "system", startedAt: earlierBy(5), createdAt: earlierBy(50) });
+    for (const [index, run] of f.otherRuns.entries()) {
+      await db.update(heartbeatRuns).set({ createdAt: earlierBy(60 - index) }).where(eq(heartbeatRuns.id, run.id));
+    }
+    // Two burst runs end: 1 and 1 running, two slots free. The other company is owed one of
+    // them (its second run would stand at 2 running), so the finishing agent keeps the other.
+    const freed = await finishBurstRuns(f, 2);
+    expect(freed.afterOwnPasses).toBe(2);
+    expect(await running(f.burst.id)).toBe(2);
+    expect(await running(f.other.id)).toBe(2);
+  }, 120_000);
+
+  it("a turn in the line admits one claim: the line is read again before the next slot", async () => {
+    const f = await twoCompanies({ burstRunning: 1 });
+    // Equal running counts (1 and 1) with two slots free. The burst's backlog is older, so it is
+    // first in line, but only for one slot: after it the other company runs fewer.
+    const [holder] = await db.select().from(agents).where(eq(agents.companyId, f.other.id)).limit(1);
+    await db.insert(heartbeatRuns).values({ companyId: f.other.id, agentId: holder!.id, status: "running",
+      invocationSource: "automation", triggerDetail: "system", startedAt: earlierBy(5), createdAt: earlierBy(50) });
+    await f.queue.resumeQueuedRunsAfterDrain();
+    await f.settle();
+    expect(await running(f.burst.id)).toBe(2);
+    expect(await running(f.other.id)).toBe(2);
+  }, 120_000);
+
   it("the broad pass offers a freed slot to the least-served company first, not in table order", async () => {
     const f = await twoCompanies({ burstRunning: 4 });
     await endBurstRuns(f, 1);
