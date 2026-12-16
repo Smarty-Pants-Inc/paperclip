@@ -143,10 +143,25 @@ queue_rules:
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
-      - check-success = review
+      # As the fix-line rules write it: review, plus Paperclip Review when labelled v2-review; a labelled PR may
+      # land on Paperclip Review while `review` has not failed, off the trace-handling paths.
       - or:
-          - -label = v2-review
-          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - -label = solo
+              - -label = revert
+              - '#files >= 1'
+              - check-success = ci / Typecheck + Release Registry
+              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session-store|redaction)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - -check-failure = review
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
