@@ -483,6 +483,7 @@ export function createPluginRunnerTaskOwner(input: {
     let outbound: ReturnType<typeof connectRunnerPrpIngress> | null = null;
     let activation: Promise<void> | null = null;
     let quiesceExitProbe: Promise<void> | null = null;
+    let quiesceRequested = false;
     const endpoint = async (): Promise<RunnerIngressEndpoint> => {
       const result = await call({ kind: "connection" });
       if (result.kind !== "connection") throw new Error("Plugin Runner connection unavailable");
@@ -515,7 +516,14 @@ export function createPluginRunnerTaskOwner(input: {
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
           let authenticatedOnce = false;
           let reconnectStatusCheckInFlight = false;
+          // An open episode: this connection was lost after it authenticated and has not authenticated again.
+          let episodeOpen = false;
+          let exitReported = false;
           const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
+          const report = (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => {
+            episodeOpen = state === "reconnecting";
+            input.onTransportState?.(state, failureCode);
+          };
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
@@ -525,7 +533,7 @@ export function createPluginRunnerTaskOwner(input: {
                 const reported = state === "authenticated" ? state
                   : authenticatedOnce && (state === "reconnecting" || state === "connecting") ? "reconnecting"
                   : authenticatedOnce && state === "failed" ? state : null;
-                if (reported) input.onTransportState?.(reported, failureCode);
+                if (reported) report(reported, failureCode);
               }
               if (state === "authenticated") {
                 authenticatedOnce = true;
@@ -534,11 +542,20 @@ export function createPluginRunnerTaskOwner(input: {
               const isReconnectAttempt = state === "reconnecting" || (state === "connecting" && authenticatedOnce);
               if (!isReconnectAttempt || reconnectStatusCheckInFlight || stoppedState || stopRequested || !canRecord()) return;
               reconnectStatusCheckInFlight = true;
-              void probeStatusOnce(canRecord).finally(() => { reconnectStatusCheckInFlight = false; });
+              void probeStatusOnce(canRecord).then(stopped => {
+                // The provider confirmed the Runner process ended while this connection was lost: the computer will not
+                // come back, so the open episode ends as failed, once. A clean completion, a Stop, a quiesce or release,
+                // a probe that could not read the status, and a probe of an earlier registration report nothing.
+                if (!stopped || stopped.executionStopped !== true || exitReported || !episodeOpen) return;
+                if (stopped.phase === "completed" && (stopped.exitCode ?? 0) === 0) return;
+                if (stopRequested || quiesceRequested || !canRecord()) return;
+                exitReported = true;
+                report("failed", "native_runner_process_exited");
+              }).finally(() => { reconnectStatusCheckInFlight = false; });
             },
             // The episode starts at the authenticated loss itself, before the redial reports "connecting".
             onConnectionLost: failureCode => {
-              if (canRecord() && authenticatedOnce) input.onTransportState?.("reconnecting", failureCode);
+              if (canRecord() && authenticatedOnce) report("reconnecting", failureCode);
             },
           });
           activeOutbound = outbound;
@@ -571,6 +588,7 @@ export function createPluginRunnerTaskOwner(input: {
       },
       // The Runner is about to exit (its close suspend completed), as on release.
       quiesce: () => {
+        quiesceRequested = true;
         outbound?.quiesce?.();
         const canProbe = () => submitted && !stopRequested && !released && !registrationReleased && !detached && generation === registrationGeneration;
         if (stoppedState || !canProbe()) return;
