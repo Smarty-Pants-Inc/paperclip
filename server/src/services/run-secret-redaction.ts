@@ -431,6 +431,21 @@ export async function outboundSecretValues(
   }
 }
 
+/** The fields of a publication payload that people read; ids, urls and protocol fields are never in this list. */
+const OUTBOUND_DISPLAY_KEYS = new Set(["text", "title", "body", "label", "submitLabel", "description", "prompt", "helpText", "placeholder"]);
+
+/**
+ * A publication payload with those values masked in its display text only (text, titles, labels, descriptions).
+ * Ids, urls and protocol fields are kept, so buttons, actions and lookups still match their records.
+ */
+export function maskOutboundDisplayText<T>(value: T, values: string[], key?: string): T {
+  if (typeof value === "string") return (key && OUTBOUND_DISPLAY_KEYS.has(key) ? redactRegisteredSecretValues(value, values) : value) as T;
+  if (Array.isArray(value)) return value.map((item) => maskOutboundDisplayText(item, values, key)) as T;
+  if (!value || typeof value !== "object" || value instanceof Date) return value;
+  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) =>
+    [entryKey, maskOutboundDisplayText(entry, values, entryKey)])) as T;
+}
+
 /** Outbound text with those values masked, or withheld whole when they could not be read. */
 export function maskOutboundText(text: string, values: string[] | null): string {
   return values ? redactRegisteredSecretValues(text, values) : OUTBOUND_TEXT_WITHHELD;

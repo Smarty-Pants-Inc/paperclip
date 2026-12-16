@@ -36,7 +36,7 @@ import type {
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
-import { OUTBOUND_TEXT_WITHHELD, outboundSecretValues, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { OUTBOUND_TEXT_WITHHELD, maskOutboundDisplayText, outboundSecretValues } from "./run-secret-redaction.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 import {
   chatQuestionFormActionRecords,
@@ -506,13 +506,18 @@ export async function enqueueIssueInteractionChatPublications(
           conversationId: conversation.id,
           issueId: interaction.issueId,
           idempotencyKey: `interaction:${interaction.id}:${endpoint.id}`,
-          payload: outboundValues ? redactRegisteredSecretValues(payload, outboundValues)
-            : projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: OUTBOUND_TEXT_WITHHELD }),
+          // Masked in its display text only. A card whose values could not be read is withheld: it keeps its
+          // interaction, so the board's answer still settles it and wakes the agent, but it has no buttons.
+          payload: outboundValues ? maskOutboundDisplayText(payload, outboundValues)
+            : projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: OUTBOUND_TEXT_WITHHELD,
+              interaction: { id: interaction.id, card: { kind: "status", title: OUTBOUND_TEXT_WITHHELD,
+                actions: taskUrl ? [{ type: "link", label: "Open in Paperclip", url: taskUrl }] : [] } } }),
           state: "pending",
         })
         .onConflictDoNothing()
         .returning();
-      const publication = rows[0];
+      // A withheld card issues no buttons.
+      const publication = outboundValues ? rows[0] : undefined;
       if (publication && endpoint.provider === "imessage-photon" && nativePhotonInteraction(interaction)) {
         const reference = randomBytes(9).toString("base64url");
         await tx.insert(chatActions).values({ companyId: interaction.companyId, endpointId: endpoint.id, conversationId: conversation.id,
