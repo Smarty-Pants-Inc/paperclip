@@ -223,13 +223,20 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
+  // How many of this answer's words have faded in. A word's span can mount again (its Markdown is rebuilt when a
+  // renderer input changes); a word already shown keeps full ink, and only words past this count fade.
+  const shownWords = useRef({ id: item.id, count: 0 });
   useLayoutEffect(() => {
+    if (shownWords.current.id !== item.id) shownWords.current = { id: item.id, count: 0 };
     if (!streaming) {
       nextWordAt.current = 0;
       return;
     }
-    const words = reply.current?.querySelectorAll<HTMLElement>(".conversation-stream-word:not([data-revealed])");
-    if (!words?.length) return;
+    const all = reply.current?.querySelectorAll<HTMLElement>(".conversation-stream-word");
+    if (!all) return;
+    const words = [...all].slice(Math.min(shownWords.current.count, all.length));
+    shownWords.current.count = all.length;
+    if (!words.length) return;
 
     // Continue across transport batches, compressing a burst into at most one fade of queued starts.
     const now = performance.now();
@@ -241,14 +248,14 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
       word.style.animationDelay = `${delay + index * step}ms`;
     });
     nextWordAt.current = now + delay + words.length * step;
-  }, [streaming, item.text]);
+  }, [streaming, item.id, item.text]);
   if (hideBubble) return <>{before}</>;
   return (
     // The answer's own anchor keeps the reader's line when work is drawn above
     // it or the reply moves into another segment of the same turn.
     <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId} data-thread-anchor-moves="">
       {before}
-      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
+      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined} data-stream-words="counted">
         <MarkdownWordStreaming.Provider value={streaming}>
           <TaskChatBubble
             item={{ ...item, timestamp: item.timestamp ?? formatTaskChatTimestamp(item.atMs) }}
