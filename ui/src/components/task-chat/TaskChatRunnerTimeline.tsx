@@ -53,10 +53,14 @@ type CompactWorkRow = { kind: "work"; id: string; atMs: number; eventSeq?: numbe
 export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined, completed: boolean) {
   const inline = useFinishedInlineReasoning();
   const compact = inline && completed ? history?.compact : undefined;
-  const reasoning = useNativeRunReasoning(compact?.source);
+  const { reasoning, pending } = useNativeRunReasoning(compact?.source);
   return useMemo(() => {
-    // Until the read has drawn a line, the ordinary disclosure stays: it still opens the full history.
-    if (!compact || !reasoning?.length) return undefined;
+    if (!compact) return undefined;
+    // While this span's reasoning is still being read, draw nothing: a fallback label would only be
+    // replaced by the line. A failed or empty read keeps the ordinary disclosure, which opens the full history.
+    if (pending) return compact.marks.some(mark => mark.kind === "reasoning" &&
+      Date.parse(mark.at) >= compact.startMs && Date.parse(mark.at) < compact.endMs) ? [] : undefined;
+    if (!reasoning?.length) return undefined;
     const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction");
     const thoughts = reasoning.map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
@@ -83,7 +87,7 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
     }
     flush();
     return rows;
-  }, [compact, reasoning]);
+  }, [compact, reasoning, pending]);
 }
 
 export function TaskChatCompactWorkRow({ row, turnId, history }: {
