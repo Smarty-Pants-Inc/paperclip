@@ -211,10 +211,30 @@ jobs:
           HEAD_SHA: ${{ steps.commit.outputs.head_sha }}
         run: |
           fail() { echo "::error title=Fix-line lockfile refresh stopped::$1"; exit 1; }
-          remote_sha() { git ls-remote origin "refs/heads/$1" | cut -f1; }
+          # Prints the sha of a branch (empty when it does not exist). A failed read returns non-zero: it is never absence.
+          remote_sha() {
+            local out
+            out="$(git ls-remote origin "refs/heads/$1")" || return 1
+            printf '%s\n' "$out" | cut -f1
+          }
           # What this run has already written to the shared branch name. Every failure message states it.
           left=""
           note() { if [ -n "$left" ]; then echo "This run had already written: $left."; else echo "Nothing was written."; fi; }
+          # The base branch may move while this run works or waits. That is fine unless the move touched something the
+          # refresh depends on. A failed read or compare counts as drift: stop, writing nothing.
+          require_lock_inputs_unchanged() { # $1 = when, for the message
+            local tip
+            tip="$(remote_sha "$BASE_BRANCH")" || fail "Could not read $BASE_BRANCH $1. $(note) Stop and tell the lines role."
+            [ -n "$tip" ] || fail "$BASE_BRANCH was not found $1. $(note) Stop and tell the lines role."
+            if [ "$tip" != "$GITHUB_SHA" ]; then
+              git fetch --no-tags --depth=1 origin "$tip" ||
+                fail "Could not fetch $BASE_BRANCH at $tip $1. $(note) Stop and tell the lines role."
+              # shellcheck disable=SC2086
+              git diff --quiet "$GITHUB_SHA" "$tip" -- $LOCKFILES $PROOF_FILES $SDK_PINS patches .npmrc \
+                ':(glob)**/package.json' ':(glob)**/pnpm-workspace.yaml' ||
+                fail "$BASE_BRANCH moved to $tip and changed lock inputs $1, or the change could not be read. $(note) Stop and tell the lines role."
+            fi
+          }
           # The future-line one-shot refresh workflow writes the same branch name. Every mutation below (the branch update and push,
           # the pull request create, and the cleanup) runs this check first.
           fix_line_refresh_busy() { # prints the reason and returns 0 when a write must not happen
@@ -243,10 +263,10 @@ jobs:
           wait_for_keeper_ref() {
             local deadline cur
             deadline=$(( $(date -u +%s) + KEEPER_WAIT_SECONDS ))
-            cur="$(remote_sha "$REFRESH_BRANCH")"
+            cur="$(remote_sha "$REFRESH_BRANCH")" || fail "Could not read $REFRESH_BRANCH. $(note) Stop and tell the lines role."
             while [ -z "$cur" ] && [ "$(date -u +%s)" -lt "$deadline" ]; do
               sleep "$KEEPER_POLL_SECONDS"
-              cur="$(remote_sha "$REFRESH_BRANCH")"
+              cur="$(remote_sha "$REFRESH_BRANCH")" || fail "Could not read $REFRESH_BRANCH. $(note) Stop and tell the lines role."
             done
             [ -n "$cur" ] || fail "$REFRESH_BRANCH did not appear within $KEEPER_WAIT_SECONDS seconds. $(note) Stop and tell the lines role."
             [ "$cur" = "$GITHUB_SHA" ] || fail "$REFRESH_BRANCH is at $cur, not at $GITHUB_SHA, and no pull request uses it. $(note) Stop and tell the lines role."
@@ -255,35 +275,29 @@ jobs:
           # pushed, put it back to GITHUB_SHA with a lease (after the busy check); the log says what stays behind.
           withdraw() {
             local reason cur
-            cur="$(remote_sha "$REFRESH_BRANCH")"
+            if ! cur="$(remote_sha "$REFRESH_BRANCH")"; then
+              echo "::warning title=Fix-line lockfile refresh::Could not read $REFRESH_BRANCH, so the cleanup was not written$pr_note; left and reported."
+              return 0
+            fi
             if [ "$cur" = "$HEAD_SHA" ]; then
               if reason="$(fix_line_refresh_busy)"; then
-                echo "::warning title=Fix-line lockfile refresh::$reason The cleanup was not written: left $REFRESH_BRANCH at the candidate $cur$pr_note; the lines role decides."
+                echo "::warning title=Fix-line lockfile refresh::$reason The cleanup was not written: left $REFRESH_BRANCH at the candidate $cur$pr_note; left and reported."
                 return 0
               fi
               if git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$HEAD_SHA" origin "$GITHUB_SHA:refs/heads/$REFRESH_BRANCH"; then
                 echo "Cleanup: put $REFRESH_BRANCH back to $GITHUB_SHA (it was at the candidate $HEAD_SHA)$pr_note."
                 return 0
               fi
-              echo "::warning title=Fix-line lockfile refresh::The cleanup was refused by its lease: left $REFRESH_BRANCH at $(remote_sha "$REFRESH_BRANCH")$pr_note; the lines role decides."
+              echo "::warning title=Fix-line lockfile refresh::The cleanup was refused by its lease: left $REFRESH_BRANCH at $(remote_sha "$REFRESH_BRANCH" || echo an unreadable sha)$pr_note; left and reported."
               return 0
             fi
             if [ -n "$cur" ]; then
-              echo "::warning title=Fix-line lockfile refresh::Left $REFRESH_BRANCH at $cur$pr_note; this run did not push it, and the lines role decides."
+              echo "::warning title=Fix-line lockfile refresh::Left $REFRESH_BRANCH at $cur$pr_note; this run did not push it; left and reported."
             fi
           }
           pr_note=""
 
-          # fix-line may have moved while this ran. That is fine unless the move touched
-          # something the refresh depends on. The next run starts from the new tip.
-          tip="$(remote_sha "$BASE_BRANCH")"
-          if [ "$tip" != "$GITHUB_SHA" ]; then
-            git fetch --no-tags --depth=1 origin "$tip"
-            # shellcheck disable=SC2086
-            git diff --quiet "$GITHUB_SHA" "$tip" -- $LOCKFILES $PROOF_FILES $SDK_PINS patches .npmrc \
-              ':(glob)**/package.json' ':(glob)**/pnpm-workspace.yaml' ||
-              fail "$BASE_BRANCH moved to $tip and changed lock inputs while this ran. Nothing was written. Stop and tell the lines role."
-          fi
+          require_lock_inputs_unchanged "while this ran"
 
           # The pull requests on the refresh branch from this repository.
           open="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$REPO_OWNER:$REFRESH_BRANCH" -f per_page=100 \
@@ -292,7 +306,7 @@ jobs:
           [ -z "$other" ] || fail "An open $REFRESH_BRANCH pull request targets another base branch ($other). The master refresh owns the branch while it is open."
           count="$(printf '%s\n' "$open" | grep -c . || true)"
           [ "$count" -le 1 ] || fail "More than one open $REFRESH_BRANCH pull request exists."
-          branch_sha="$(remote_sha "$REFRESH_BRANCH")"
+          branch_sha="$(remote_sha "$REFRESH_BRANCH")" || fail "Could not read $REFRESH_BRANCH. Nothing was written. Stop and tell the lines role."
 
           if [ "$count" = 1 ]; then
             IFS=$'\t' read -r number _ author repo old <<< "$open"
@@ -308,7 +322,8 @@ jobs:
             # A push that changes workflow files needs a token scope this workflow does not hold.
             [ -z "$(git diff --name-only "$old" "$HEAD_SHA" -- .github/workflows)" ] ||
               fail "$BASE_BRANCH changed workflow files since pull request #$number was opened. Nothing was written. Stop and tell the lines role."
-            # No force push: merge fix-line into the branch with one new commit whose tree is the refresh.
+            # The open-PR exception does not need GITHUB_SHA at the ref: it leases the head it verified (old), and keeps
+            # old as the first parent. No force push: merge fix-line into the branch with one new commit whose tree is the refresh.
             merge="$(git commit-tree "$HEAD_SHA^{tree}" -p "$old" -p "$HEAD_SHA" -m "Merge $BASE_BRANCH into $REFRESH_BRANCH")"
             leased_push "$old" "$merge:refs/heads/$REFRESH_BRANCH"
             left="updated $REFRESH_BRANCH to $merge"
@@ -319,6 +334,8 @@ jobs:
           # No open pull request. The branch must already exist at exactly GITHUB_SHA (created outside Actions);
           # any other state stops the run with nothing written.
           wait_for_keeper_ref
+          # The wait can take minutes, and a manifest can land meanwhile: check the base branch again before any write.
+          require_lock_inputs_unchanged "while this waited for $REFRESH_BRANCH"
           trap '[ $? = 0 ] || withdraw' EXIT
           leased_push "$GITHUB_SHA" "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
           left="pushed the candidate $HEAD_SHA onto $REFRESH_BRANCH (it was at $GITHUB_SHA)"
@@ -382,7 +399,7 @@ jobs:
             --title "chore(lockfile): refresh $BASE_BRANCH pnpm lockfiles" --body-file "$body")"
           number="${pr_url##*/}"
           left="$left; opened draft pull request $pr_url"
-          pr_note="; the draft pull request $pr_url stays open and the lines role closes it"
+          pr_note="; the draft pull request $pr_url stays open; left and reported"
           # The fields lockfile-trust.mjs classifies, plus the draft flag.
           gh api "repos/$GITHUB_REPOSITORY/pulls/$number" \
             --jq '[.base.ref, .head.ref, .head.sha, .user.login, .head.repo.full_name, .draft] | @tsv' > "$RUNNER_TEMP/pr.tsv"
@@ -393,9 +410,13 @@ jobs:
       - name: Report an unchanged lock
         if: steps.guard.outputs.changed != 'true'
         run: |
-          cur="$(git ls-remote origin "refs/heads/$REFRESH_BRANCH" | cut -f1)"
+          if ! out="$(git ls-remote origin "refs/heads/$REFRESH_BRANCH")"; then
+            echo "::error title=Fix-line lockfile refresh stopped::Could not read $REFRESH_BRANCH. Nothing was written."
+            exit 1
+          fi
+          cur="$(printf '%s\n' "$out" | cut -f1)"
           if [ -n "$cur" ]; then
-            echo "$REFRESH_BRANCH left at $cur (no lock change); the lines role removes it"
+            echo "$REFRESH_BRANCH left at $cur (no lock change); left and reported"
           else
             echo "No lock change, and $REFRESH_BRANCH does not exist."
           fi
