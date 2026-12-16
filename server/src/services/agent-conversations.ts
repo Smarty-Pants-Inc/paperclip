@@ -1,5 +1,6 @@
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
+import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -741,7 +742,11 @@ export async function deliverConversationComments(
       contextSnapshot: Record<string, unknown>;
     },
   ) => Promise<unknown>,
-  options: { onDeferredDeadline?: (at: number) => void } = {},
+  options: {
+    onDeferredDeadline?: (at: number) => void;
+    /** A person's explicit Steer of one message at Send, for the run it was sent into: carried on that message's own wake. */
+    explicitSteer?: { commentId: string; runId: string };
+  } = {},
 ) {
   if (!issue.conversationAgentId) return;
   const canDeliver = async (connection: Db): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
@@ -783,7 +788,8 @@ export async function deliverConversationComments(
             idempotencyKey: `conversation-comment:${comment.id}`,
             requestedByActorType: "user",
             requestedByActorId: comment.authorUserId,
-            payload: { issueId: issue.id, commentId: comment.id },
+            payload: { issueId: issue.id, commentId: comment.id,
+              ...(options.explicitSteer?.commentId === comment.id ? chatExplicitSteerPayload(options.explicitSteer.runId) : {}) },
             contextSnapshot: {
               issueId: issue.id,
               taskKey: issue.id,
