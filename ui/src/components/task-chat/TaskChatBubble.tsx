@@ -100,6 +100,8 @@ function initialsForName(name: string) {
 }
 
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+/** The words under a person's queued message, when the thread knows more than "Queued" (e.g. it goes into the live reply). */
+export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
 export function TaskChatAnswerIdentity({ children }: { children: ReactNode }) {
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">{children}</div>;
@@ -255,6 +257,7 @@ function TaskChatBubbleContent({
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
+  const queuedLabelFor = useContext(TaskChatQueuedLabel);
   const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
   const openIssueGallery = useContext(IssueGalleryContext);
@@ -509,7 +512,7 @@ function TaskChatBubbleContent({
       {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
-          <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
+          <span>{item.optimistic === "queued" ? queuedLabelFor?.(item) ?? "Queued" : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
       ) : attachedTurn ? (

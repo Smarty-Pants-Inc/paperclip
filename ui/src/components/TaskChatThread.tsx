@@ -8,7 +8,7 @@ import {
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
-import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
+import { TaskChatAgentIdentity, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
@@ -171,7 +171,7 @@ import {
   RunnerGoalWidget,
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
-import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
+import { TaskChatQueuedMessages, queuedMessageSteersIntoLiveReply } from "@/components/task-chat/TaskChatQueuedMessages";
 import { isRequestHeld } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
@@ -5022,6 +5022,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  // A plain Send the server steers into the live native reply reads "Sending into this reply" in the tray, under the
+  // message and on the status line, until the reply takes it in ("Sent into this reply"). "Queued" stays where
+  // steering is unsupported, the queue waits (a first-reply hold) or the message is held for a next run.
+  const queueJoinsLiveReply = Boolean(conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
+    queuedMessageQueue?.targetRunId === liveRun.id);
+  const queueAgentStarting = Boolean(tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId);
+  const steersIntoLiveReply = useCallback((commentId: string) => {
+    if (!queuedMessageQueue || stopPending || stoppingReply || queueAgentStarting) return false;
+    const entry = queuedMessageQueue.entries.find(({ comment }) => comment.id === commentId);
+    return Boolean(entry && queuedMessageSteersIntoLiveReply({ queue: queuedMessageQueue, entry, joinsLiveReply: queueJoinsLiveReply }));
+  }, [queuedMessageQueue, stopPending, stoppingReply, queueAgentStarting, queueJoinsLiveReply]);
+  const queuedLabelFor = useCallback((item: TaskChatMessageItem) =>
+    steersIntoLiveReply(item.id) ? "Sending into this reply" : undefined, [steersIntoLiveReply]);
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
@@ -5036,7 +5049,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
         ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
-          : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
+          : statusLineFollowup?.deliveryPreview === "steer" || (latestUserComment && steersIntoLiveReply(latestUserComment.id))
+            ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
@@ -6095,6 +6109,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const thread = (
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
+    <TaskChatQueuedLabel.Provider value={queuedLabelFor}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
@@ -6534,6 +6549,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </McpAppIssueProvider>
     </TaskChatQuestionInteractionsContext.Provider>
     </TaskChatRequestHistoryContext.Provider>
+    </TaskChatQueuedLabel.Provider>
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
   );
