@@ -94,9 +94,12 @@ export function useRecentTasks({
     window.addEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
     return () => window.removeEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
   }, [companyId, queryClient, storageKey, userId]);
+  // Set in the same render as the entries the list yields.
+  const [appliedScope, setAppliedScope] = useState<string | null>(null);
   useEffect(() => {
     if (storageKey && companyId && serverList) {
       applyServerRecentTasks(storageKey, companyId, serverList.entries, serverList.fetchToken);
+      setAppliedScope(storageKey);
     }
   }, [companyId, serverList, storageKey]);
 
@@ -130,6 +133,12 @@ export function useRecentTasks({
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === companyId
       && previousQuery?.queryKey[3] === (userId ?? "__local_board__") ? previous : undefined,
   });
+  // Settled once the list and the summaries of its ids have answered or failed,
+  // so Recents draws its chat and task rows together. It stays settled for this scope.
+  const settledNow = !companyId || ((listQuery.isError || appliedScope === storageKey) && (queryIds.length === 0
+    || summaryQuery.isError || (summaryQuery.isSuccess && !summaryQuery.isPlaceholderData)));
+  const [settledScope, setSettledScope] = useState<string | null>(null);
+  useEffect(() => { if (settledNow) setSettledScope(storageKey); }, [settledNow, storageKey]);
   const summaries = summaryQuery.isSuccess ? summaryQuery.data : undefined;
   const [lastConfirmed, setLastConfirmed] = useState<{
     storageKey: string | null;
@@ -230,5 +239,6 @@ export function useRecentTasks({
     entries: orderedEntries,
     pinnedTasks,
     storageKey,
+    settled: settledNow || settledScope === storageKey,
   };
 }
