@@ -3871,16 +3871,17 @@ export async function executeNativeSession(
                   turnId: terminalEvent.turnId ?? null,
                 };
           signal.throwIfAborted();
-          // Ours: Pi's restart continuation was itself lost to another restore.
-          // Settle the failed outcome the runner gave before Pi turns were
-          // continuable, so the run keeps its one same-session retry instead of
-          // ending as a permanent provider failure with a fresh next session.
+          // Ours: a Pi turn lost to a restore that this run did not continue:
+          // the restart continuation itself, or a turn the controller never
+          // continues (an on-demand compaction). Runnerd withholds the failed
+          // result for every Pi lost turn, so settle the failed outcome it gave
+          // before Pi turns were continuable. The run keeps its same-session
+          // retry instead of ending as a permanent provider failure with a
+          // fresh next session. A first loss this run continues never gets here.
           if (
             settledCompletion === null &&
             terminalEvent.eventType === "turn.failed" &&
             input.provider.kind === "pi_rpc" &&
-            restartContinuationTurnId !== null &&
-            terminalEvent.turnId === restartContinuationTurnId &&
             isNativeRestartInterruption((terminalEvent.payload as Record<string, unknown>).error)
           ) {
             settledCompletion = piLostContinuationOutcome(input, terminalEvent.turnId);
