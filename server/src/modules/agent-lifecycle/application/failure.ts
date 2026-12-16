@@ -35,10 +35,6 @@ const environmentChecks = {
   environment_target_unsupported: "The agent's environment does not allow this agent's harness.",
   environment_lease_acquire_failed: "Paperclip could not start a sandbox in the agent's environment.",
   environment_workspace_realize_failed: "Paperclip could not prepare the workspace in the agent's environment.",
-  environment_agent_approval_required: "The agent's computer is set up after hire approval.",
-  environment_agent_required: "The agent's computer is not set up yet.",
-  environment_agent_preparing: "The agent's computer is still being prepared.",
-  environment_agent_unsaved: "Save the agent with its environment first.",
 } as const;
 
 /** The check code that refused a verification test (an identifier, never its message), if any. */

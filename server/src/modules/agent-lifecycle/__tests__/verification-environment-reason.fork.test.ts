@@ -108,6 +108,9 @@ describe.skipIf(!support.supported)("verification keeps why its test environment
       await createAgentLifecycle(db).retry(f.agentId);
       await f.work.process(f.agentId);
     } else await f.pass();
-    expect(await f.current()).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+    const row = await f.current();
+    expect(row).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+    expect(row.lifecycleOperation).not.toHaveProperty("failureCode");
+    expect(row.lifecycleOperation).not.toHaveProperty("environmentCheck");
   }, 120_000);
 });
