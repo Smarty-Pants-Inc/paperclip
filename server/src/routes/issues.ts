@@ -11064,6 +11064,36 @@ export function issueRoutes(
       );
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
+      // An agent holding a board user's tasks:retry grant may restore a held
+      // task as that person, as POST /issues/:id/retry lets it press Retry: its
+      // own limits apply first, then every check the person meets, within the
+      // same per-task daily cap. Only a restore uses the grant.
+      if (req.actor.type === "agent" && req.actor.agentId && req.actor.companyId
+        && req.body.outcome === "restored") {
+        const retryGrant = await import("../services/agent-task-retry.js");
+        const grantor = await retryGrant.agentTaskRetryActor(db, { companyId: req.actor.companyId,
+          agentId: req.actor.agentId, runId: req.actor.runId });
+        if (grantor) {
+          if (req.actor.keyScope && req.actor.keyScope.kind !== "standard")
+            throw forbidden("Scoped credentials cannot use the Retry grant");
+          const runId = requireAgentRunId(req, res);
+          if (!runId) return;
+          if (!(await retryGrant.agentOwnsRun(db, { companyId: req.actor.companyId, agentId: req.actor.agentId, runId })))
+            throw forbidden("Run does not belong to this agent");
+          const ownWrite = await decideIssueAccess(req, existing, "issue:mutate");
+          if (!ownWrite.allowed)
+            throw forbidden(ownWrite.explanation, authorizationDeniedDetails(ownWrite));
+          if (existing.companyId !== req.actor.companyId) throw notFound("Issue not found");
+          await retryGrant.recordAgentTaskRestore(db, { companyId: req.actor.companyId, issueId: existing.id,
+            agentId: req.actor.agentId, runId, grantedByUserId: grantor.userId,
+            recoveryActionId: typeof req.body.actionId === "string" ? req.body.actionId : null });
+          req.actor = grantor;
+          if (!(await assertIssueReadAllowed(req, res, existing))) return;
+          const grantorWrite = await decideIssueAccess(req, existing, "issue:mutate");
+          if (!grantorWrite.allowed)
+            throw forbidden(grantorWrite.explanation, authorizationDeniedDetails(grantorWrite));
+        }
+      }
       if (
         await assertLowTrustControlPlaneDenied(
           req,
