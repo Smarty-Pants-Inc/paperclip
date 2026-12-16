@@ -125,6 +125,10 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
   };
   // OFFSET 0 keeps each level from being flattened into the next, so the
   // binding and the context copy are computed once per run, not per reference.
+  // The open automatic conversations drive the read and runs join them on
+  // upstream's (company, bound task, updated_at) expression index, as
+  // chatRunMilestoneSource does; one conversation row per (company, task, agent)
+  // keeps one row per run, as the former EXISTS fence did.
   return new Subquery(sql`
     with chat_milestone_runs as materialized (
       select matched.id, matched.company_id, matched.agent_id, matched.status,
@@ -141,25 +145,29 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             ${heartbeatRuns.agentId}, ${heartbeatRuns.status},
             ${heartbeatRuns.errorCode}, ${heartbeatRuns.updatedAt},
             ${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId},
-            ${heartbeatRuns.contextSnapshot}, ${boundRunIssueIdSql()} as bound_issue_id
-          from ${heartbeatRuns}
-          where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}
+            ${heartbeatRuns.contextSnapshot}, open_chat.issue_id::text as bound_issue_id
+          from (
+            select distinct ${chatConversations.companyId} as company_id,
+              ${chatConversations.issueId} as issue_id, ${chatEndpoints.assignedAgentId} as agent_id
+            from ${chatConversations}
+            inner join ${chatEndpoints}
+              on ${chatEndpoints.companyId} = ${chatConversations.companyId}
+              and ${chatEndpoints.id} = ${chatConversations.endpointId}
+            where ${chatConversations.state} in ('active', 'waiting')
+              and ${chatEndpoints.publicationMode} = 'automatic'
+              and ${chatEndpoints.assignedAgentId} is not null
+              ${scope ? sql`and ${chatConversations.companyId} = ${scope.companyId}::uuid` : sql``}
+              ${scope?.issueId ? sql`and ${chatConversations.issueId} = ${scope.issueId}::uuid` : sql``}
+          ) open_chat
+          inner join ${heartbeatRuns}
+            on ${heartbeatRuns.companyId} = open_chat.company_id
+            and ${boundRunIssueIdSql()} = open_chat.issue_id::text
+            and ${boundRunIssueIdSql()} is not null
+            and ${heartbeatRuns.agentId} = open_chat.agent_id
+          where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}::timestamptz
             and ${heartbeatRuns.status} in (${sql.join(CHAT_MILESTONE_RUN_STATUSES.map((status) => sql`${status}`), sql`, `)})
-            ${scope ? sql`and ${heartbeatRuns.companyId} = ${scope.companyId}` : sql``}
           offset 0
         ) bound
-        where exists (
-          select 1 from ${chatConversations}
-          inner join ${chatEndpoints}
-            on ${chatEndpoints.companyId} = ${chatConversations.companyId}
-            and ${chatEndpoints.id} = ${chatConversations.endpointId}
-          where ${chatConversations.companyId} = bound.company_id
-            and ${chatConversations.issueId}::text = bound.bound_issue_id
-            and ${chatConversations.state} in ('active', 'waiting')
-            and ${chatEndpoints.publicationMode} = 'automatic'
-            and ${chatEndpoints.assignedAgentId} = bound.agent_id
-        )
-          ${scope?.issueId ? sql`and bound.bound_issue_id = ${scope.issueId}::uuid::text` : sql``}
         offset 0
       ) matched
     )

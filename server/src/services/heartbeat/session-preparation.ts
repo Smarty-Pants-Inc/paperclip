@@ -315,7 +315,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // proves the saved session itself resumed, so a new thread is never reported as kept.
   const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
-  const instructionsReplayed = !resetTaskSession && sessionConfigFreshness.keptChangedCategories.includes("instructions");
+  // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
+  const instructionsReplayed = !resetTaskSession && (sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions");
   const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
     managedAiRuntime.sessionIdentity,
