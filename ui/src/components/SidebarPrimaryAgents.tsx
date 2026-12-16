@@ -26,6 +26,9 @@ const STATUS_PRESENTATION: Record<string, { label: string; dot: string }> = {
   pending_approval: { label: "Waiting for approval", dot: "bg-amber-500" },
 };
 
+/** The owner's name when there is a real one; the server sends null for an email or address-like name. */
+const ownerLabel = (owner: string | null) => `${owner ?? "A teammate"}'s Smarty`;
+
 /**
  * A read-only card about someone else's main agent. It is information only: no
  * buttons and no link to the agent page or a chat, so nothing here is a write path.
@@ -37,7 +40,7 @@ function PrimaryAgentCard({ agent, owner }: { agent: Agent; owner: string | null
       <AgentAvatar agent={agent} size={40} />
       <div className="min-w-0">
         <div className="truncate font-semibold text-foreground">{agent.name}</div>
-        <div className="truncate text-muted-foreground">{owner ? `${owner}'s Smarty` : "Someone's Smarty"}</div>
+        <div className="truncate text-muted-foreground">{ownerLabel(owner)}</div>
       </div>
     </div>
     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5">
@@ -55,7 +58,7 @@ function ReadOnlyAgentRow({ agent, owner }: { agent: Agent; owner: string | null
   const [open, setOpen] = useState(false);
   return <Flyout open={open} onOpenChange={setOpen}>
     <FlyoutTrigger asChild>
-      <button type="button" aria-haspopup="dialog" aria-label={`${agent.name}${owner ? `, ${owner}'s Smarty` : ""}, read only. Show details`}
+      <button type="button" aria-haspopup="dialog" aria-label={`${agent.name}, ${ownerLabel(owner)}, read only. Show details`}
         className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left font-medium transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring">
         <span data-slot="sidebar-nav-icon" className="relative flex size-4 shrink-0 items-center justify-center"><AgentAvatar agent={agent} size={16} /></span>
         <TruncatedText className="min-w-0 flex-1 truncate">{agent.name}</TruncatedText>
