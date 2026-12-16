@@ -128,3 +128,19 @@ test("a pasted message shows as typed to the sender and another viewer; an agent
     }
   } finally { await viewerContext.close(); await f.restore(); }
 });
+
+test("a task comment from the plain composer is marked plain; any other format is refused", async ({ request }) => {
+  const f = await setup(request);
+  try {
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: { title: "Plain comment" } }));
+    const typed = "dir C:\\Users\\me\\*.txt";
+    const patch = (commentBodyFormat?: string) => request.patch(`/api/issues/${task.id}`, { data: {
+      comment: typed, literalComment: true, commentClientRequestId: crypto.randomUUID(), ...(commentBodyFormat ? { commentBodyFormat } : {}),
+    } });
+    expect((await patch("html")).status()).toBe(400);
+    await json(await patch());
+    await json(await patch("plain"));
+    const comments = (await json(await request.get(`/api/issues/${task.id}/comments`))).filter((c: any) => c.body === typed);
+    expect(comments.map((c: any) => c.metadata?.bodyFormat ?? null).sort()).toEqual([null, "plain"]);
+  } finally { await f.restore(); }
+});
