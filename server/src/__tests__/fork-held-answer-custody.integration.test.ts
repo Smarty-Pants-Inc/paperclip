@@ -645,7 +645,9 @@ describe("Stop-held question answers", () => {
   it.each([
     { word: "YARROW", errcode: "P0001", once: false, settled: false },
     { word: "COWSLIP", errcode: "40001", once: true, settled: true },
-  ])("a settlement that fails never loses the provider's event; a retryable failure reaches the append's own retry ($errcode)", async ({ word, errcode, once, settled }) => {
+    { word: "SNOWDROP", errcode: "55P03", once: false, settled: false, refused: true },
+    { word: "FOXGLOVE", errcode: "57014", once: false, settled: false, refused: true },
+  ])("a settlement that fails never loses the provider's event; a retryable failure reaches the append's own retry ($errcode)", async ({ word, errcode, once, settled, refused }) => {
     const f = await stopped(word);
     const { companyId, issueId, agentId, userId } = f;
     const runId = id(), turnId = id(), sourceInstanceId = id();
@@ -688,14 +690,17 @@ describe("Stop-held question answers", () => {
     await db.execute(sql`create trigger refuse_settlement before update on issue_question_response_deliveries
       for each row when (new.status = 'delivered') execute function refuse_settlement()`);
     try {
-      await append("item.started", "userMessage", `${turnId}:steered`);
+      // A lock that could not be taken or a query that was cancelled belongs to the caller, not to the settlement.
+      if (refused) await expect(append("item.started", "userMessage", `${turnId}:steered`)).rejects.toThrow();
+      else await append("item.started", "userMessage", `${turnId}:steered`);
     } finally {
       await db.execute(sql`drop trigger refuse_settlement on issue_question_response_deliveries`);
     }
     const stored = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "item.started"),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' = ${`${turnId}:steered`}`));
-    expect(stored, "the provider's event is kept when its settlement fails").toHaveLength(1);
+    expect(stored, refused ? "a refused append stores nothing; the caller redoes it" : "the provider's event is kept when its settlement fails")
+      .toHaveLength(refused ? 0 : 1);
     expect(await f.delivery()).toMatchObject({ status: settled ? "delivered" : "reserved", targetRunId: runId });
   });
 

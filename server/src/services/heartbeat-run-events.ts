@@ -211,14 +211,16 @@ export async function appendHeartbeatRunEvent(
 const LOST_CONNECTION_CODES = new Set(["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
   "ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT"]);
 
-/** A retryable lock or serialization failure, a lost connection, or a transaction the server ended (class 08, 57P). */
+/** A retryable lock or serialization failure, a lock that could not be taken or a cancelled query (55P03, 57014),
+ * a lost connection, or a transaction the server ended (class 08, 57P). */
 function mustReachAppendRetry(error: unknown): boolean {
   const seen = new Set<object>();
   let current: unknown = error;
   while (typeof current === "object" && current !== null && !seen.has(current)) {
     seen.add(current);
     const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && (code === "40P01" || code === "40001" || code.startsWith("08") || code.startsWith("57P") ||
+    if (typeof code === "string" && (code === "40P01" || code === "40001" || code === "55P03" || code === "57014" ||
+        code.startsWith("08") || code.startsWith("57P") ||
         LOST_CONNECTION_CODES.has(code))) return true;
     current = (current as { cause?: unknown }).cause;
   }
