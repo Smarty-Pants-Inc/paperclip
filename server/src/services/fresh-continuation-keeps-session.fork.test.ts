@@ -10,6 +10,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
+import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
+import { continuationKeepsSession, retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
+import { requestTaskRetry } from "./task-retry.js";
 // The context key a kept-session continuation carries (one resume per failed chain).
 const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation";
 
@@ -111,6 +114,40 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "slack", publicId: endpointId, assignedAgentId: agentId, status: "active" });
     await db.insert(chatConversations).values({ companyId, endpointId, issueId: f.issueId, externalConversationId: "channel", externalLabel: "#work", state: "active" });
     expect((await continuationOf(f)).forceFreshSession).toBe(true);
+  }, 60_000);
+
+  // A person who presses "move forward" on a recorded continuation (offered after a wait) gets the same kept session: the Retry's own stock fresh request does
+  // not win over the rule. The Retry is admitted before any delivery, so the run it starts IS the continuation.
+  it("a person's move-forward on a pending continuation keeps the session too", async () => {
+    const f = await failedPiRun();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued", delivery: "recorded" });
+    const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId, observedRunId: f.runId, idempotencyKey: randomUUID(), retryAction: "move_forward" });
+    expect(retry).toMatchObject({ accepted: true });
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+      .filter(run => run.id !== f.runId && (run.contextSnapshot as { issueId?: string } | null)?.issueId === f.issueId);
+    expect(runs).toHaveLength(1);
+    const context = runs[0]!.contextSnapshot as Record<string, unknown>;
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
+    expect(context.forceFreshSession).not.toBe(true);
+  }, 60_000);
+
+  // A typed stale-backup refusal is recorded as a replay conflict; board reconciliation can still deliver such a run, but its session must not be kept.
+  it("a session refused as a stale backup (replay conflict) is not nominated for keeping", async () => {
+    const refused = await failedPiRun({ errorCode: "native_event_replay_conflict" });
+    expect(await continuationKeepsSession(db, { companyId, issueId: refused.issueId, agentId, sourceRunId: refused.runId })).toBe(false);
+    const transient = await failedPiRun();
+    expect(await continuationKeepsSession(db, { companyId, issueId: transient.issueId, agentId, sourceRunId: transient.runId })).toBe(true);
+  }, 60_000);
+
+  // One resume per failed chain across both paths: a person's plain Retry of a run that is itself a kept-session continuation stays fresh.
+  it("a person's Retry of a failed kept-session continuation does not resume the session a second time", async () => {
+    const kept = await failedPiRun({ context: { [KEPT_SESSION_CONTINUATION_KEY]: true } });
+    expect(await retryKeepsSession(db, { companyId, issueId: kept.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: kept.runId })).toBe(false);
+    const plain = await failedPiRun();
+    expect(await retryKeepsSession(db, { companyId, issueId: plain.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: plain.runId })).toBe(true);
   }, 60_000);
 
   it("a workspace reconstruction chain stays fresh (its dispatch requires it)", async () => {
