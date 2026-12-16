@@ -1152,12 +1152,22 @@ function maskNativeResultValue<T>(value: T): T {
     ? Object.fromEntries(entries.map(([key, , masked]) => [key, masked])) : value) as T;
 }
 
+/**
+ * The key of a stored native event's held output: the text its streams held back, encrypted, which a restarted control
+ * plane restores (paperclip-control-plane-port.ts). Never served.
+ */
+export const HELD_OUTPUT_KEY = "paperclipHeldOutput";
+
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
   options?: RedactionOptions,
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
+  if (HELD_OUTPUT_KEY in payload) {
+    const { [HELD_OUTPUT_KEY]: _held, ...served } = payload;
+    payload = served;
+  }
   const sanitized = sanitizeRecord(payload, options);
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 

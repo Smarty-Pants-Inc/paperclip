@@ -973,7 +973,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   const lastMessageEntryIndex = new Map<string, number>();
   // A streamed provider message whose text so far was all held (its deltas are empty): where its first entry would have
   // gone, so its settled tail is placed there, before what followed it.
-  const heldMessageAnchors = new Map<string, { index: number; ts: TranscriptEntry["ts"]; eventSeq: number; contentVersion: TranscriptEntry["contentVersion"] }>();
+  const heldMessageAnchors = new Map<string, { index: number; ts: TranscriptEntry["ts"]; eventSeq: number; contentVersion: TranscriptEntry["contentVersion"];
+    /** The message began right after another message of its item: its text starts a new paragraph. */
+    separate: boolean }>();
   for (const event of orderedEvents) {
     const envelope = record(event.payload?.prpEvent);
     if (
@@ -1139,7 +1141,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const messageKey = messageId !== null && itemId ? `${itemId}\u0000${messageId}` : null;
       const settledTail = /:output-tail:\d+$/.test(text(envelope.sourceEventId) ?? "");
       if (!value && messageKey && !settledTail && !lastMessageEntryIndex.has(messageKey) && !heldMessageAnchors.has(messageKey)) {
-        heldMessageAnchors.set(messageKey, { index: entries.length, ts, eventSeq: event.seq, contentVersion });
+        heldMessageAnchors.set(messageKey, { index: entries.length, ts, eventSeq: event.seq, contentVersion,
+          separate: lastAssistantDeltaIndex === entries.length - 1 && lastAssistantDeltaItemId === itemId
+            && lastAssistantDeltaMessageId !== null && lastAssistantDeltaMessageId !== messageId });
       }
       if (!value && (itemKind !== "reasoning" || event.eventType !== "item.started")) continue;
       if (!inline && completion && itemId) emittedCompletedItems.add(itemId);
@@ -1153,7 +1157,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       if (anchor && anchor.index < entries.length && itemKind !== "reasoning") {
         const at = anchor.index;
         // It takes its message's time and position, so placement beside steers and turns is unchanged.
-        entries.splice(at, 0, { kind: "assistant", ts: anchor.ts, text: value, delta: true, channel: contentIdentity.assistantChannel,
+        const separate = heldAnchor?.separate === true && !value.startsWith("\n");
+        entries.splice(at, 0, { kind: "assistant", ts: anchor.ts, text: separate ? `\n\n${value}` : value, delta: true,
+          channel: contentIdentity.assistantChannel,
           eventSeq: anchor.eventSeq, contentVersion: anchor.contentVersion, ...(itemId ? { itemId } : {}) });
         for (const [key, index] of lastMessageEntryIndex) if (index >= at) lastMessageEntryIndex.set(key, index + 1);
         for (const held of heldMessageAnchors.values()) if (held.index > at) held.index += 1;

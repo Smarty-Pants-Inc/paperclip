@@ -97,4 +97,18 @@ describe("a held word settled after its message", () => {
     ]).flatMap((entry) => entry.kind === "assistant" ? [`assistant: ${entry.text}`] : entry.kind.startsWith("tool") ? [entry.kind] : []);
     expect(rows).toEqual(["assistant: check_status.", "tool_call", "assistant: Moving on."]);
   });
+
+  // A message held whole between two messages of its item keeps its own paragraph when its text is placed.
+  it.each([
+    ["Done.", "check_status."],
+    // A number split across two messages stays two numbers.
+    ["Build 12", "345"],
+  ])("keeps a paragraph break before a fully held message that followed %j", (first, held) => {
+    expect(messages([
+      delta(1, "msg_a", first),
+      delta(2, "msg_b", ""),
+      toolStarted(3),
+      delta(4, "msg_c", "Moving on.", [tail("msg_b", held)]),
+    ])).toEqual([`${first}\n\n${held}`, "Moving on."]);
+  });
 });

@@ -581,6 +581,34 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       ] } as T;
       return result;
     },
+    /**
+     * The text held back from the streams, and what settles it: the held text, the value a drop past the bound is
+     * still dropping, their pattern context, and each held message's identity. Null when nothing is held. It holds
+     * text not yet masked, so it is kept only encrypted; a new redactor restores it (`restoreHeldState`), so held text
+     * settles once after a restart.
+     */
+    heldState(): string | null {
+      const keys = new Set([...pending.keys(), ...overflowing.keys(), ...maskedPending.keys(), ...knownPending.keys()]);
+      if (keys.size === 0) return null;
+      const streams = [...keys].map(key => ({ key, pending: pending.get(key), masked: maskedPending.get(key), known: knownPending.get(key),
+        overflow: overflowing.get(key), context: shapeContext.get(key), seen: seenStreams.has(key) }));
+      const messages = [...deltaStreams].filter(([, descriptor]) => descriptor.paths.some(path => keys.has(path)));
+      return JSON.stringify({ version: 1, streams, messages });
+    },
+    restoreHeldState(state: string) {
+      const parsed = JSON.parse(state) as { version?: unknown; streams?: Array<{ key: string; pending?: string; masked?: number;
+        known?: number; overflow?: ValueDrop; context?: string; seen?: boolean }>; messages?: Array<[string, DeltaStream]> };
+      if (parsed.version !== 1) return;
+      for (const stream of parsed.streams ?? []) {
+        if (stream.pending !== undefined) pending.set(stream.key, stream.pending);
+        if (stream.masked !== undefined) maskedPending.set(stream.key, stream.masked);
+        if (stream.known !== undefined) knownPending.set(stream.key, stream.known);
+        if (stream.overflow !== undefined) overflowing.set(stream.key, stream.overflow);
+        if (stream.context !== undefined) shapeContext.set(stream.key, stream.context);
+        if (stream.seen) seenStreams.add(stream.key);
+      }
+      for (const [key, descriptor] of parsed.messages ?? []) deltaStreams.set(key, descriptor);
+    },
     /** Settle output in the terminal event, preserving its source receipt identity. */
     settleDeltas(scope: string, payload: Record<string, unknown>, wholeTurn: boolean) {
       const tails: Array<{ itemId?: string; payload: Record<string, unknown> }> = [];

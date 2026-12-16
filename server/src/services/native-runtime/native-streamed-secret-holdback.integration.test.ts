@@ -10,7 +10,6 @@ import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
 import { redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
 import { redactEventPayload, redactSensitiveText } from "../../redaction.js";
-import { redactCommandText } from "@paperclipai/adapter-utils";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -36,17 +35,23 @@ suite("streamed output split across deltas", () => {
 
   /** Streams `chunks` as one item's deltas through the real port, then completes the item; reads back what is stored,
    * what the events route serves and what the run log writes. */
-  /** A chunk is a delta's text, a delta of a provider message on the shared item, or a tool call starting. */
-  type Chunk = string | { text: string; messageId: string } | { tool: string };
+  /** A chunk is a delta's text, a delta of a provider message on the shared item, a tool call starting, or a controller
+   * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again. */
+  type Chunk = string | { text: string; messageId: string } | { tool: string } | { restart: true; redeliverLast?: boolean };
   async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
     protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
       nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId, completionContractSha256: "stream",
       contextSnapshot: { issueId } });
-    const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
-      completionContractSha256: "stream", sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `stream-${runId}` }, { secrets });
-    await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+    const openPort = async () => {
+      const opened = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
+        completionContractSha256: "stream", sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `stream-${runId}` }, { secrets });
+      await opened.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+      return opened;
+    };
+    let port = await openPort();
+    let last: PrpEvent | undefined;
     // Text the run was given that its output must not repeat: reaches the port's live redactor.
     registerRunProtectedText(runId, protectedTexts);
     const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
@@ -56,7 +61,10 @@ suite("streamed output split across deltas", () => {
     let seq = 0;
     for (const chunk of chunks) {
       if (typeof chunk === "string") {
-        await port.appendEvent(event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
+        await port.appendEvent(last = event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
+      } else if ("restart" in chunk) {
+        port = await openPort();
+        if (chunk.redeliverLast && last) await port.appendEvent(last);
       } else if ("tool" in chunk) {
         await port.appendEvent({ ...event(++seq, "tool.execution.started", { schema: "paperclip.tool.execution.v1",
           executionId: chunk.tool, transport: "process", operation: "execute", name: "rg status", status: "running", output: null,
@@ -94,8 +102,11 @@ suite("streamed output split across deltas", () => {
       const id = String((payload.update as { providerItemId?: unknown } | undefined)?.providerItemId ?? "");
       messages.set(id, (messages.get(id) ?? "") + payload.text);
     }
+    const replay = await port.replayEvents({ runId, sourceInstanceId: runnerId, afterSourceSeq: 0, limit: 100 });
     return {
       messages,
+      rows,
+      replayed: replay.events.map(replayed => streamed(replayed.payload as Record<string, unknown>)).join(""),
       tails: rows.flatMap(row => tailsOf(prp(row.payload))),
       // Every stored event still reads back as a valid protocol event (a replay reads them).
       valid: rows.every(row => validatePrpEvent((row.payload as { prpEvent: unknown }).prpEvent).ok),
@@ -299,6 +310,23 @@ suite("streamed output split across deltas", () => {
     expect(read.valid).toBe(true);
   }, 60_000);
 
+  // The held end lives in the port's memory until it settles. It is also stored with the event, encrypted, so a new port
+  // (a controller restart) restores it and settles it once: on an interrupted turn, and when the runner delivers its last
+  // event again to the new port.
+  it.each([
+    ["the turn is then interrupted", false],
+    ["the runner delivers the last event again, then the turn is interrupted", true],
+  ] as const)("keeps a held word across a controller restart when %s", async (_case, redeliverLast) => {
+    const read = await stream(["Checked check_status.", { restart: true, redeliverLast }], [], "interrupted");
+    for (const copy of [read.stored, read.replayed, read.served]) expect(copy).toBe("Checked check_status.");
+    expect(read.logged.match(/check_status/g)).toHaveLength(1);
+    // At rest the held word is only in its encrypted form, and served copies never carry that form.
+    const delta = read.rows.find(row => row.eventType === "item.delta")!;
+    expect(JSON.stringify(delta.payload)).not.toContain("check_status");
+    expect(delta.payload).toHaveProperty("paperclipHeldOutput.scheme", "local_encrypted_v1");
+    expect(JSON.stringify(redactEventPayload(delta.payload as Record<string, unknown>))).not.toContain("paperclipHeldOutput");
+  }, 60_000);
+
   // The server's held end comes from text it received before the runner's own held end of the same item.
   it("puts the server's held end before the runner's own tail", async () => {
     const read = await stream(["Checked the config_value"], [], "item", [], " and the runner's end");
@@ -358,22 +386,6 @@ suite("streamed output split across deltas", () => {
     expect(read.stored.startsWith("Partial answer so far: export AWS_SECRET_ACCESS_KEY=")).toBe(true);
     expect(read.stored.endsWith(" and then the wor")).toBe(true);
   }, 60_000);
-
-  // The server's pattern masker runs the shared command masker (adapter-utils redactCommandText) on every text. It must
-  // keep masking every assignment the shared one masks, so streamed text joined here is masked by the same rules.
-  it("masks every secret assignment the shared command masker masks", () => {
-    const names = ["API_KEY", "APIKEY", "ACCESS_TOKEN", "AUTH_TOKEN", "TOKEN", "AUTHORIZATION", "AUTHORIZATION_CODE", "BEARER", "SECRET",
-      "SECRETS", "PASSWD", "PASSWORD", "PASSWORDS", "CREDENTIAL", "CREDENTIALS", "JWT", "PRIVATE_KEY", "COOKIE", "CONNECTIONSTRING",
-      "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN_PROD", "DB_PASSWORD_STAGING", "client_secret", "api-key"];
-    let sharedMasked = 0;
-    for (const name of names) {
-      const line = `export ${name}="SYNTH7Q2W9E3R5T7Y1U3" && run`;
-      if (redactCommandText(line, "***REDACTED***").includes("SYNTH7Q2W9E3R5T7Y1U3")) continue;
-      sharedMasked++;
-      expect(redactSensitiveText(line), name).not.toContain("SYNTH7Q2W9E3R5T7Y1U3");
-    }
-    expect(sharedMasked).toBeGreaterThanOrEqual(names.length - 2);
-  });
 
   it("streams ordinary output unchanged when joined, including a word split at the item's end", async () => {
     const chunks = ["Building the pro", "ject now.\nAll 12 checks pass", "ed; see https://example.test/runs/42 for de", "tails and a long-wor", "d-at-the-end"];

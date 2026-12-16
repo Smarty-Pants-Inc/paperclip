@@ -7,6 +7,9 @@ import { readPersistedNativeFailureEvidence } from "./native-provider-failure-ev
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEventExemptions, protectedResultExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
+import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import { HELD_OUTPUT_KEY } from "../../redaction.js";
+import type { StoredSecretVersionMaterial } from "../../secrets/types.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -82,6 +85,11 @@ export const STREAMING_EVENT_BATCH_MS = 250;
 /** A batch that reaches this many deltas commits at once. */
 export const STREAMING_EVENT_BATCH_MAX = 100;
 
+function withoutHeldOutput(payload: unknown) {
+  if (!payload || typeof payload !== "object" || !(HELD_OUTPUT_KEY in payload)) return payload as Record<string, unknown> | null;
+  const { [HELD_OUTPUT_KEY]: _held, ...rest } = payload as Record<string, unknown>;
+  return rest;
+}
 type AppendReceipt = { cursor: number; highestContiguousSourceSeq: number; disposition: "committed" | "duplicate" };
 type PendingStreamingEvent = {
   event: PrpEvent;
@@ -156,7 +164,13 @@ class CheckpointOwnerTakenError extends Error {
 export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #db: Db;
   readonly #identityRedactor: ReturnType<typeof createAgentIdentityRedactor>;
-  readonly #redactedDeltas = new Map<string, { event: PrpEvent; originalSha: string; bytes: number }>();
+  readonly #redactedDeltas = new Map<string, { event: PrpEvent; held: StoredSecretVersionMaterial | null; originalSha: string;
+    bytes: number }>();
+  /** The held output restored from the run's last stored event, once, before this port redacts its first event. */
+  #heldRestore: Promise<void> | null = null;
+  #heldRestored = false;
+  /** Per source instance, the last source event stored before this port: a re-delivered one keeps its stored row. */
+  readonly #restoredThrough = new Map<string, number>();
   #redactedDeltaBytes = 0;
   readonly #binding: PaperclipControlPlaneBinding;
   #sessionId: string | null = null;
@@ -316,6 +330,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     }
     this.#assertRunAdmissionActive?.();
     this.#sessionId = identity.sessionId;
+    // A port that takes over a run (a controller restart) first restores the output its predecessor held back.
+    await this.#restoreHeldOutput();
   }
 
   async loadSessionCheckpoint(): Promise<PersistedNativeSession | null> {
@@ -498,13 +514,25 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const terminalTurn = /^(turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType);
     // Streamed output is always held per stream: known values and pattern-masked text (a name=value assignment, a token)
     // can be split across deltas, and only the joined text shows them.
+    // The text a stream holds back is stored with each event, encrypted, so a port that replaces this one (a controller
+    // restart) restores it and settles it once.
+    let held: StoredSecretVersionMaterial | null = null;
     if (event.eventType === "item.delta" || terminalItem || terminalTurn) {
       const key = `${event.sourceInstanceId}:${event.sourceEventId}`;
+      // Awaited only until restored and only for a re-delivery, so a stream's deltas queue in order with no wait.
+      if (!this.#heldRestored) await this.#restoreHeldOutput();
       const cached = this.#redactedDeltas.get(key);
       const originalSha = nativeSha256(validated.event);
+      const through = this.#restoredThrough.get(event.sourceInstanceId);
+      const stored = cached || through === undefined || event.sourceSeq > through ? null : await this.#storedBeforeRestore(event);
       if (cached) {
         if (cached.originalSha !== originalSha) throw new Error("native_event_source_payload_conflict");
         event = cached.event;
+        held = cached.held;
+      } else if (stored) {
+        // A re-delivery of an event stored before this port: its text was redacted then, and the held output restored
+        // here already counts it. It keeps its stored row.
+        event = stored;
       } else {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
         event = { ...event, payload: event.eventType === "item.delta"
@@ -514,9 +542,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             event.payload, terminalTurn,
           ),
         };
+        held = this.#encryptHeldOutput();
         // Retries must use the same redacted payload without consuming a delta twice.
-        const bytes = Buffer.byteLength(JSON.stringify(event));
-        this.#redactedDeltas.set(key, { event, originalSha, bytes });
+        const bytes = Buffer.byteLength(JSON.stringify(event)) + (held ? Buffer.byteLength(JSON.stringify(held)) : 0);
+        this.#redactedDeltas.set(key, { event, held, originalSha, bytes });
         this.#redactedDeltaBytes += bytes;
         // Match the bounded runner transcript retry window; large tool output
         // also has a byte cap so long runs cannot retain another full transcript.
@@ -536,7 +565,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       eventType: event.eventType,
       stream: "system",
       level: event.eventType.includes("failed") ? "error" : "info",
-      payload: { prpEvent: event as unknown as Record<string, unknown> },
+      payload: { prpEvent: event as unknown as Record<string, unknown>, ...(held ? { [HELD_OUTPUT_KEY]: held } : {}) },
       nativeSource: {
         sourceInstanceId: event.sourceInstanceId,
         sourceEventId: event.sourceEventId,
@@ -739,7 +768,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             eventType: persisted.row.eventType,
             stream: persisted.row.stream,
             level: persisted.row.level,
-            payload: persisted.row.payload,
+            // The held output is the control plane's own recovery state, never published.
+            payload: withoutHeldOutput(persisted.row.payload),
           },
         }, crossProcessWorkEnabled() ? { runEventId: persisted.row.id } : undefined);
       } catch {
@@ -849,6 +879,58 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       pending.resolve({ cursor: persisted.row.seq, highestContiguousSourceSeq: persisted.highestContiguousSourceSeq,
         disposition: persisted.disposition });
     }
+  }
+
+  /** The streams' held output, encrypted; null when nothing is held. Unencryptable, it is kept in memory only. */
+  #encryptHeldOutput(): StoredSecretVersionMaterial | null {
+    const state = this.#identityRedactor.heldState();
+    if (!state) return null;
+    try {
+      return createLocalEncryptedCipher("write").encrypt(state);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Restores the held output of the run's last stored native event, once per port. */
+  #restoreHeldOutput(): Promise<void> {
+    this.#heldRestore ??= (async () => {
+      // A read that fails is retried by the next event; held output that cannot be decrypted (another process's key) is
+      // lost, not released.
+      const sources = [this.#binding.sourceInstanceId, this.#binding.controlPlaneSourceInstanceId];
+      for (const sourceInstanceId of sources) {
+        const [last] = await this.#db.select({ sourceSeq: heartbeatRunEvents.sourceSeq }).from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, this.#binding.runId), eq(heartbeatRunEvents.sourceInstanceId, sourceInstanceId)))
+          .orderBy(desc(heartbeatRunEvents.sourceSeq)).limit(1);
+        if (last?.sourceSeq) this.#restoredThrough.set(sourceInstanceId, Number(last.sourceSeq));
+      }
+      const [row] = await this.#db.select({ held: sql<unknown>`${heartbeatRunEvents.payload} -> ${HELD_OUTPUT_KEY}` })
+        .from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.runId, this.#binding.runId), inArray(heartbeatRunEvents.sourceInstanceId, sources)))
+        .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+      if (!row?.held || typeof row.held !== "object") return;
+      let state: string;
+      try {
+        state = createLocalEncryptedCipher("read").decrypt(row.held as StoredSecretVersionMaterial);
+      } catch {
+        return;
+      }
+      this.#identityRedactor.restoreHeldState(state);
+    })().then(() => { this.#heldRestored = true; }, (error: unknown) => { this.#heldRestore = null; throw error; });
+    return this.#heldRestore;
+  }
+
+  /** The stored event of a source event that was stored before this port, if this is one. */
+  async #storedBeforeRestore(event: PrpEvent): Promise<PrpEvent | null> {
+    const through = this.#restoredThrough.get(event.sourceInstanceId);
+    if (through === undefined || event.sourceSeq > through) return null;
+    const [row] = await this.#db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.runId, this.#binding.runId), eq(heartbeatRunEvents.sourceInstanceId, event.sourceInstanceId),
+        eq(heartbeatRunEvents.sourceEventId, event.sourceEventId)))
+      .limit(1);
+    const stored = (row?.payload as { prpEvent?: unknown } | null)?.prpEvent;
+    const parsed = stored ? validatePrpEvent(stored) : null;
+    return parsed?.ok ? parsed.event : null;
   }
 
   async replayEvents(input: ReplayControlPlaneEventsInput) {
