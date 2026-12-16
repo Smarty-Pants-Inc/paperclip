@@ -292,9 +292,8 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
   }
 
   // A person's steer that Pi accepted but never wrote to history before the loss
-  // is not replayed inside the continuation. Its wake stays queued until Pi has heard
-  // it, so ordinary delivery sends it (complete, with its own settings) after the
-  // continuation. The continuation carries no steer in any field Pi could read.
+  // is not replayed inside the continuation (Pi prompts only its events text). The server is told
+  // which steers Pi never took in and hands them back as input at the run's end.
   it("does not replay unread steered messages inside a Pi restart continuation", async () => {
     const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
     const steers = [
@@ -337,8 +336,9 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
       async completeRun() {},
     };
     const getUnreadSteeredMessages = vi.fn(async () => structuredClone(steers));
+    const recordUnheardSteers = vi.fn(async (_ids: string[]) => undefined);
     await expect(executeNativeSession({
-      input, backend, controlPlane: port, getUnreadSteeredMessages,
+      input, backend, controlPlane: port, getUnreadSteeredMessages, recordUnheardSteers,
       runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
     })).resolves.toMatchObject({ turnId: "turn-continuation" });
     expect(startTurn).toHaveBeenCalledTimes(2);
@@ -351,7 +351,8 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
       expect(submitted.message.text).not.toContain(steer.text);
     }
     expect(JSON.parse(submitted.message.text)).not.toHaveProperty("steeredMessages");
-    // Not even read: the server keeps these steers queued for ordinary delivery.
-    expect(getUnreadSteeredMessages).not.toHaveBeenCalled();
+    // The server is told which steers Pi never took in, and hands them back as input at the run's end.
+    expect(getUnreadSteeredMessages).toHaveBeenCalledTimes(1);
+    expect(recordUnheardSteers).toHaveBeenCalledExactlyOnceWith(steers.map(steer => steer.id));
   });
 });
