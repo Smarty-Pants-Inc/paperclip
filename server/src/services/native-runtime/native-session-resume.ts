@@ -133,8 +133,8 @@ export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompa
 /** The provider ended this run's session with a failed terminal. */
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
 
-/** A stopped run that says its own session can never be loaded again: ONE list for the selector (such a run is a barrier, never skipped), the builder's neighbours
- * and the keep rule (retry-keeps-session.ts). */
+/** A stopped run that says its own session can never be loaded again: ONE list for the selector (such a run is a barrier, never skipped), the builder (it refuses to
+ * resume such a run) and the keep rule (retry-keeps-session.ts). */
 export const SESSION_CANNOT_CONTINUE_CODES: ReadonlySet<string> = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
   "native_session_cleanup_quarantined",
   // A typed stale-backup refusal (the executor records it as a replay conflict): the saved session was refused, board reconciliation may still deliver it.
@@ -144,36 +144,50 @@ export const SESSION_CANNOT_CONTINUE_CODES: ReadonlySet<string> = new Set(["nati
   // A typed admission refusal (account binding mismatch, session state unavailable): the saved session was refused by the runner.
   "runner_task_admission_rejected",
   // A typed session.open rejection that requires action (authentication, permission, invalid request): the provider refused to start a session; it needs a fresh one.
-  "native_provider_startup_rejected"]);
+  "native_provider_startup_rejected",
+  // The provider closed the session: the executor classifies it as needing a fresh one (native-session-executor.ts NATIVE_PROVIDER_SESSION_CLOSED).
+  "native_provider_session_closed"]);
 
-/** POSITIVE evidence that a provider-terminal run lost its box, not its session: every remote lease of the run carries the Paperclip-written, bound stop receipt
- * (remoteExecutionTermination, state stopped or destroyed: `hasBoundRemoteStopReceipt`) confirmed no later than the follow-up's creation (the lease STATUS column lags
- * the receipt and is not read), a provider session was established, and no failed run terminal was recorded. The coordinator's recoveryMode alone is not this evidence
- * (it only says the checkpoint is exactly resumable, whatever ended the run). ONE predicate: the builder (rebindNativeSessionCheckpoint) and the keep rule both call it,
- * on a run read through `withLostBoxEvidence`. Known gap: a follow-up created BEFORE the receipt lands starts a new session. */
-export function nativeRunLostItsBox(run: { errorCode?: string | null; lostBoxReceipt?: boolean; runnerProfileJson: unknown }): boolean {
-  if (run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED || run.lostBoxReceipt !== true) return false;
+/** POSITIVE evidence that a provider-terminal run lost its box, not its session. All TYPED, none read from text:
+ *  - the failure's own provider code (failureDetail.originalFailureCode, saved by the executor from the error) is `notification_transport_failed`: the notification stream
+ *    broke under the run, the PROVIDER never reported its session ended (a provider-reported end carries the provider's own code);
+ *  - the coordinator's recoveryMode is `exact_checkpoint_resume` (the executor's own verdict that the saved checkpoint is exactly resumable);
+ *  - every remote lease of the run carries the bound stop receipt Paperclip wrote (`hasBoundRemoteStopReceipt`) confirmed no later than the follow-up's creation (the lease
+ *    STATUS column lags the receipt and is not read; the receipt has no stop reason and may follow the failure by seconds, so its order against the failure is not used);
+ *  - a Pi provider session was established and no failed run terminal was recorded.
+ * ONE predicate: the builder (rebindNativeSessionCheckpoint) and the keep rule both call it, on a run read through `withLostBoxEvidence`. Known gap: a follow-up created
+ * BEFORE the receipt lands starts a new session. */
+export const NATIVE_TRANSPORT_LOSS_CODE = "notification_transport_failed";
+export function nativeRunLostItsBox(run: { errorCode?: string | null; lostBoxEvidence?: boolean; runnerProfileJson: unknown }): boolean {
+  if (run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED || run.lostBoxEvidence !== true) return false;
   const checkpoint = record(record(run.runnerProfileJson).sessionCheckpoint);
-  return typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0 && record(checkpoint.terminal).runTerminalState !== "failed";
+  return checkpoint.driverKind === "pi_rpc" && typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0
+    && record(checkpoint.terminal).runTerminalState !== "failed";
 }
 
-/** The selector's read is narrow (a pinned projection), so the one run the builder will judge as a lost box gets its lease receipt read here, for that run only. */
+/** The selector's read is narrow (a pinned projection), so the one run the builder will judge as a lost box gets its coordinator row and lease receipts read here, for that run only. */
 export async function withLostBoxEvidence<T extends { id: string; companyId: string; errorCode?: string | null }>(db: Pick<Db, "select">, run: T | null,
-  followUpCreatedAt: Date): Promise<(T & { lostBoxReceipt?: boolean }) | null> {
-  if (!run || run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED) return run;
+  followUpCreatedAt: Date, options: { keptSession: boolean }): Promise<(T & { lostBoxEvidence?: boolean }) | null> {
+  // Only a run that carries the keep rule's own stamp (the rule already said yes: Pi, no chat unless a person's own release, every veto passed) is shown the evidence:
+  // ordinary selection never reuses a provider-terminal run.
+  if (!run || !options.keptSession || run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED) return run;
+  const [coordinator] = await db.select({ originalFailureCode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'originalFailureCode'`,
+    recoveryMode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'recoveryMode'` }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  if (coordinator?.originalFailureCode !== NATIVE_TRANSPORT_LOSS_CODE || coordinator.recoveryMode !== "exact_checkpoint_resume") return { ...run, lostBoxEvidence: false };
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
   const remote = leases.filter(lease => lease.provider !== "local");
   const confirmed = (lease: typeof leases[number]) => {
     const at = Date.parse(String(record(record(lease.metadata).remoteExecutionTermination).confirmedAt));
     return hasBoundRemoteStopReceipt(lease) && Number.isFinite(at) && at <= followUpCreatedAt.getTime();
   };
-  return { ...run, lostBoxReceipt: remote.length > 0 && remote.every(confirmed) };
+  return { ...run, lostBoxEvidence: remote.length > 0 && remote.every(confirmed) };
 }
 
 /** The builder's own run-level refusals, as one question (rebindNativeSessionCheckpoint answers it with the same tests, in the same order): a provider session that
  * cannot be restored, an unsettled call, a failed provider terminal that did not lose its box, or provider state that was never saved. The keep rule asks it of the run
  * whose checkpoint a resume would load. */
-export function nativeRunBlocksResume(run: { errorCode?: string | null; lostBoxReceipt?: boolean; runnerProfileJson: unknown }): boolean {
+export function nativeRunBlocksResume(run: { errorCode?: string | null; lostBoxEvidence?: boolean; runnerProfileJson: unknown }): boolean {
   return run.errorCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE || run.errorCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING
     || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !nativeRunLostItsBox(run)
     || isNativeProviderStateUnsaved(run.runnerProfileJson);
@@ -354,6 +368,8 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Search strictly older than this run (by created_at, id), as the keep rule asks for the run before a stopped follow-up. */
+  olderThanRunId?: string;
 };
 
 const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
@@ -369,7 +385,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, null);
+  const barrier = await selectNativeSessionResumeBarrier(db, input, input.olderThanRunId ?? null);
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
   // checkpoint, result or provider progress and inherited that exact session.
@@ -428,7 +444,7 @@ async function isUnstartedInheritedFollowUp(
  * still prove no handoff or process/controller ownership. Neither may skip a turn. */
 export async function nativeRunHasNoProviderWork(db: Db,
   input: Pick<NativeSessionResumeSelection, "companyId" | "agentId" | "issueId">, runId: string,
-  options: { allowDispatchHandoff?: boolean; allowProcessStartup?: boolean } = {}): Promise<boolean> {
+  options: { allowDispatchHandoff?: boolean; allowProcessStartup?: boolean; allowRetryableFailure?: boolean } = {}): Promise<boolean> {
   const [evidence] = await db.select({
     processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
@@ -443,6 +459,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
     sessionIdAfter: heartbeatRuns.sessionIdAfter,
     errorCode: heartbeatRuns.errorCode,
     phase: nativeRunFinalizations.phase,
+    recoveryMode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'recoveryMode'`,
     failureCode: nativeRunFinalizations.failureCode,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -493,7 +510,9 @@ export async function nativeRunHasNoProviderWork(db: Db,
     checkpoint.activeTurnId == null &&
     (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
     recovery.providerWorkStarted !== true &&
-    (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)) &&
+    (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)
+      // An unattempted resume (a carried checkpoint, no provider work: the executor's bootstrap_retry) whose same-run retry is unclaimed: only for the keep rule.
+      || options.allowRetryableFailure === true && evidence.phase === "retryable_failure" && evidence.recoveryMode === "bootstrap_retry" && evidence.leaseOwner === null) &&
     evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result;
   if (!noProviderWork) return false;
   // A failure classified as pre-turn must prove that classification; it cannot
@@ -543,6 +562,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       not(inArray(candidates.status, terminalStatuses)),
       candidates.hasCheckpoint,
       eq(candidates.errorCode, NATIVE_PROVIDER_TERMINAL_FAILED),
+      // A run that ended the session's use is a barrier even without a checkpoint: selection stops there (and starts a new session) instead of reaching an older owner.
+      inArray(candidates.errorCode, [...SESSION_CANNOT_CONTINUE_CODES]),
       isNotNull(candidates.sessionIdAfter),
       isNotNull(candidates.processPid),
       isNotNull(candidates.processGroupId),
@@ -967,8 +988,8 @@ export function rebindNativeSessionCheckpoint(input: {
     agentId: string;
     nativeSessionId: string | null;
     errorCode?: string | null;
-    /** The lost-box evidence (withLostBoxEvidence): the run's remote leases carry bound stop receipts. */
-    lostBoxReceipt?: boolean;
+    /** The lost-box evidence (withLostBoxEvidence). */
+    lostBoxEvidence?: boolean;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1014,6 +1035,11 @@ export function rebindNativeSessionCheckpoint(input: {
   }
   // A failed provider terminal remains the progress barrier, but its session
   // is unusable. The builder starts fresh in the same workspace.
+  // Every other run that ended its session's use (the one shared list): a refused resume, a refused admission, a rejected startup, a closed session, a quarantine.
+  if (SESSION_CANNOT_CONTINUE_CODES.has(input.previousRun.errorCode ?? "")) {
+    try { warnRefusal("session_cannot_continue", false, true); } catch { /* measuring only */ }
+    return null;
+  }
   // ... unless the run lost its BOX (positive evidence, nativeRunLostItsBox): its provider session is intact.
   if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !nativeRunLostItsBox(input.previousRun)) {
     try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }

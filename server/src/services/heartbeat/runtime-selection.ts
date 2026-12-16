@@ -593,7 +593,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             normalizedSessionId: requestedNativeSessionId,
             currentRunId: run.id,
             beforeCreatedAt: run.createdAt,
-          }), run.createdAt))
+          }), run.createdAt, { keptSession: context.keptSessionContinuation === true && context.forceFreshSession !== true }))
         : null;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&

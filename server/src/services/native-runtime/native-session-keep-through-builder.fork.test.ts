@@ -14,7 +14,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { createNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import {
-  NATIVE_TOOL_CONTRACT_FINGERPRINT, buildNativeExecutionWithCheckpoint, findNativeSessionResumeRun, rebindNativeSessionCheckpoint, withLostBoxEvidence,
+  buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget, findNativeSessionResumeRun, rebindNativeSessionCheckpoint, withLostBoxEvidence,
 } from "./native-session-resume.js";
 import { continuationKeepsSession } from "./retry-keeps-session.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -32,32 +32,39 @@ afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
  * buildNativeExecutionWithCheckpoint (the function runtime selection calls), and the session id and checkpoint it returns are the ones reused. Nothing installs the
  * session by hand. Real Postgres, NOT end to end: no runner, no provider, no sandbox.
  */
+/** The remote Pi execution target every run here is built for (the builder compares the tool contract of the target). */
+const REMOTE_PI_FINGERPRINT = nativeToolContractFingerprintForTarget("remote", "pi_rpc");
+const REMOTE = { executionTargetKind: "remote" as const, assignedRemoteRoot: "/workspace" };
+
+const TRANSPORT_LOSS = { originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume", recoverable: false };
+
 function world() {
   const w = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), sessionId: randomUUID(), currentRunId: randomUUID(), clock: 0 };
   const at = (second: number) => new Date(Date.UTC(2026, 8, 8, 0, 0, second));
   const execution = (runId: string) => buildNativeExecutionInput({
     companyId: w.companyId, runId, issue: { id: w.issueId, identifier: "DOT-2", title: "Test", description: null, workMode: "standard" }, taskPrompt: "Only the current turn",
-    agentId: w.agentId, workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: w.sessionId, provider: "codex",
+    agentId: w.agentId, workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: w.sessionId, provider: "pi_rpc",
     completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
       contract: { revision: "1", objective: "Test session resumption", criteria: [{ id: "objective", requirement: "Answer the current turn" }] } },
     runtimeContext: nativeRuntimeContextFixture(),
   });
-  const checkpointOf = (runId: string, extra: Record<string, unknown> = {}) => ({ backendKind: "runner", driverKind: "codex_app_server", sessionId: "provider-thread-123",
+  const checkpointOf = (runId: string, extra: Record<string, unknown> = {}) => ({ backendKind: "runner", driverKind: "pi_rpc", workingDirectory: "/workspace", sessionId: "provider-thread-123",
     providerSessionId: "provider-thread-123", cursor: "42", identity: { runId, sessionId: w.sessionId, companyId: w.companyId, issueId: w.issueId, agentId: w.agentId },
     semanticResult: { schema: "paperclip.run-result.v1", reportedWorkDisposition: "done", summary: "old" },
     terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" },
     activeTurnId: null, terminalTurns: [{ turnId: "turn", state: "completed" }], pendingRuntimeRequests: [], lineage: [{ threadId: "provider-thread-123" }], ...extra });
   /** A run that took its own turn and owns its own saved session. */
   async function ownRun(second: number, options: { status?: "succeeded" | "failed"; errorCode?: string | null; checkpoint?: Record<string, unknown>;
-    turn?: boolean; completed?: boolean; stamp?: boolean; finalization?: string; lease?: "stopped" | "stopped_late" | "live" } = {}) {
+    turn?: boolean; completed?: boolean; stamp?: boolean; finalization?: string; failureDetail?: Record<string, unknown>; lease?: "stopped" | "stopped_late" | "live" } = {}) {
     const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId: w.companyId, agentId: w.agentId, issueId: w.issueId, nativeIssueId: w.issueId, runtimeMode: "native", driverKind: "pi_rpc",
       status: options.status ?? "succeeded", errorCode: options.errorCode ?? null, nativeSessionId: w.sessionId, sessionIdAfter: "provider-session",
       createdAt: at(second), startedAt: at(second), finishedAt: at(second + 1), contextSnapshot: { issueId: w.issueId, ...(options.stamp ? { keptSessionContinuation: true } : {}) },
-      runnerProfileJson: { nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT, nativeExecutionInput: execution(id), sessionCheckpoint: checkpointOf(id, options.checkpoint) } });
+      runnerProfileJson: { nativeToolContractFingerprint: REMOTE_PI_FINGERPRINT, nativeExecutionInput: execution(id), sessionCheckpoint: checkpointOf(id, options.checkpoint) } });
     if (options.turn !== false) await db.insert(heartbeatRunEvents).values({ companyId: w.companyId, agentId: w.agentId, runId: id, eventType: "turn.started", seq: 1 });
     if (options.completed !== false && options.status !== "failed") await db.insert(heartbeatRunEvents).values({ companyId: w.companyId, agentId: w.agentId, runId: id, eventType: "turn.completed", seq: 2 });
-    if (options.finalization) await db.insert(nativeRunFinalizations).values({ companyId: w.companyId, issueId: w.issueId, runId: id, phase: options.finalization, attempt: 1, resultId: null });
+    if (options.finalization) await db.insert(nativeRunFinalizations).values({ companyId: w.companyId, issueId: w.issueId, runId: id, phase: options.finalization, attempt: 1, resultId: null,
+      ...(options.failureDetail ? { failureCode: options.errorCode ?? null, failureDetail: options.failureDetail } : {}) });
     // The run's box. The lease STATUS stays 'active' (it lags the receipt in production and is never read); the Paperclip-written stop receipt is the evidence.
     if (options.lease) {
       const lease = { companyId: w.companyId, id: randomUUID(), issueId: w.issueId, heartbeatRunId: id, provider: "boat", providerLeaseId: randomUUID() };
@@ -68,18 +75,27 @@ function world() {
     return id;
   }
   /** A follow-up that failed before any provider work, holding only the checkpoint it inherited (rebound to itself). */
-  async function unstarted(second: number, from: string, options: { errorCode?: string; stamp?: boolean } = {}) {
+  async function unstarted(second: number, from: string, options: { errorCode?: string; stamp?: boolean; phase?: string; failureDetail?: Record<string, unknown> } = {}) {
     const id = randomUUID();
     const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, from));
-    const inherited = rebindNativeSessionCheckpoint({ previousRun: { ...source!, errorCode: null }, currentExecution: execution(id) });
+    // The checkpoint the follow-up inherited IS the builder's own output for the run it resumed (with that run's real error code and lost-box evidence), as at runtime selection.
+    const judged = await withLostBoxEvidence(db, source!, at(second), { keptSession: true });
+    const built = buildNativeExecutionWithCheckpoint({ previousRun: judged, normalizedSessionId: w.sessionId, ...REMOTE, buildExecution: ({ normalizedSessionId, resumedSession }) => {
+      const next = execution(id);
+      next.session.normalizedSessionId = normalizedSessionId;
+      next.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return next;
+    } });
+    const inherited = built.checkpoint;
     expect(inherited).not.toBeNull();
     const errorCode = options.errorCode ?? "native_continuation_requires_reconciliation";
     await db.insert(heartbeatRuns).values({ id, companyId: w.companyId, agentId: w.agentId, issueId: w.issueId, nativeIssueId: w.issueId, runtimeMode: "native", driverKind: "pi_rpc",
       status: "failed", errorCode, nativeSessionId: w.sessionId, createdAt: at(second), startedAt: at(second), finishedAt: at(second),
       contextSnapshot: { issueId: w.issueId, ...(options.stamp ? { keptSessionContinuation: true } : {}) },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-      runnerProfileJson: { nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT, nativeExecutionInput: execution(id), sessionCheckpoint: inherited } });
-    await db.insert(nativeRunFinalizations).values({ companyId: w.companyId, issueId: w.issueId, runId: id, phase: "terminal_failure", attempt: 1, failureCode: errorCode, resultId: null });
+      runnerProfileJson: { nativeToolContractFingerprint: REMOTE_PI_FINGERPRINT, nativeExecutionInput: execution(id), sessionCheckpoint: inherited } });
+    await db.insert(nativeRunFinalizations).values({ companyId: w.companyId, issueId: w.issueId, runId: id, phase: options.phase ?? "terminal_failure", attempt: 1, failureCode: errorCode, resultId: null,
+      ...(options.failureDetail ? { failureDetail: options.failureDetail } : {}) });
     return id;
   }
   const pointer = (runId: string) => db.insert(agentTaskSessions).values({ companyId: w.companyId, agentId: w.agentId, adapterType: "paperclip_runner", taskKey: w.issueId,
@@ -90,15 +106,15 @@ function world() {
     await db.insert(issues).values({ id: w.issueId, companyId: w.companyId, title: "Example", assigneeAgentId: w.agentId });
   }
   const lookup = { companyId: w.companyId, agentId: w.agentId, issueId: w.issueId, normalizedSessionId: w.sessionId, currentRunId: w.currentRunId, beforeCreatedAt: at(20_000) };
-  const keeps = (sourceRunId: string) => continuationKeepsSession(db as unknown as Db, { companyId: w.companyId, issueId: w.issueId, agentId: w.agentId, sourceRunId });
+  const keeps = (sourceRunId: string, asOf?: Date) => continuationKeepsSession(db as unknown as Db, { companyId: w.companyId, issueId: w.issueId, agentId: w.agentId, sourceRunId, ...(asOf ? { asOf } : {}) });
   /** What runtime selection does for the next run: the selector's run goes to the builder. */
-  async function rebuilt() {
+  async function rebuilt(options: { stamped?: boolean } = {}) {
     // The run being prepared exists only while it is prepared: the keep rule decides before that run is created.
     await db.insert(heartbeatRuns).values({ id: w.currentRunId, companyId: w.companyId, agentId: w.agentId, nativeIssueId: w.issueId, nativeSessionId: w.sessionId, runtimeMode: "native",
       status: "running", createdAt: at(10_000), runnerProfileJson: {} });
-    const selected = await withLostBoxEvidence(db, await findNativeSessionResumeRun(db, lookup), at(10_000));
+    const selected = await withLostBoxEvidence(db, await findNativeSessionResumeRun(db, lookup), at(10_000), { keptSession: options.stamped ?? false });
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, w.currentRunId));
-    const built = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId: w.sessionId, buildExecution: ({ normalizedSessionId, resumedSession }) => {
+    const built = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId: w.sessionId, ...REMOTE, buildExecution: ({ normalizedSessionId, resumedSession }) => {
       const next = execution(w.currentRunId);
       next.session.normalizedSessionId = normalizedSessionId;
       next.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
@@ -112,18 +128,18 @@ function world() {
 describe("a lost box (the lease carries Paperclip's bound stop receipt) keeps the session through both hops", () => {
   it("keeps, the builder reuses the session, then keeps again after a continuation that failed before any provider work", async () => {
     const f = world(); await f.setup();
-    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", lease: "stopped",
+    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped",
       checkpoint: { terminal: null, activeTurnId: "turn-in-flight" } });
     await f.pointer(lost);
     expect(await f.keeps(lost)).toBe(true);
-    const first = await f.rebuilt();
+    const first = await f.rebuilt({ stamped: true });
     expect(first.selected?.id).toBe(lost);
     expect(first.reused).toBe(true);
     expect(first.built.checkpoint?.identity.runId).toBe(f.currentRunId);
 
     const hop1 = await f.unstarted(5, lost, { errorCode: "adapter_failed", stamp: true });
     expect(await f.keeps(hop1)).toBe(true);
-    const second = await f.rebuilt();
+    const second = await f.rebuilt({ stamped: true });
     expect(second.selected?.id).toBe(lost);
     expect(second.reused).toBe(true);
 
@@ -133,23 +149,39 @@ describe("a lost box (the lease carries Paperclip's bound stop receipt) keeps th
   }, 60_000);
 
   it.each([
-    { shape: "a provider-terminal run on a LIVE box (no stop receipt)", lease: "live" as const },
-    { shape: "a provider-terminal run with no lease record at all", lease: undefined },
-    { shape: "a stopped box whose run recorded a failed terminal", lease: "stopped" as const, checkpoint: { terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "yielded" } } },
-  ])("starts a new session after $shape: the rule declines and the builder agrees", async ({ lease, checkpoint }) => {
+    { shape: "a provider-terminal run on a LIVE box (no stop receipt)", lease: "live" as const, failureDetail: TRANSPORT_LOSS },
+    { shape: "a provider-terminal run with no lease record at all", lease: undefined, failureDetail: TRANSPORT_LOSS },
+    { shape: "a stopped box whose run recorded a failed terminal", lease: "stopped" as const, failureDetail: TRANSPORT_LOSS, checkpoint: { terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "yielded" } } },
+    // The provider REPORTED its session ended (its own code), and teardown then stopped the box and wrote the same receipt: the session is not kept.
+    { shape: "a session the provider reported ended, whose box teardown then stopped", lease: "stopped" as const, failureDetail: { ...TRANSPORT_LOSS, originalFailureCode: "provider_exited" } },
+    { shape: "a transport loss whose checkpoint is not exactly resumable", lease: "stopped" as const, failureDetail: { ...TRANSPORT_LOSS, recoveryMode: "ambiguous_state" } },
+    { shape: "a stopped box with no coordinator detail at all", lease: "stopped" as const, failureDetail: undefined },
+  ])("starts a new session after $shape: the rule declines and the builder agrees", async ({ lease, failureDetail, checkpoint }) => {
     const f = world(); await f.setup();
-    const ended = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", ...(lease ? { lease } : {}), ...(checkpoint ? { checkpoint } : {}) });
+    const ended = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", ...(failureDetail ? { failureDetail } : {}),
+      ...(lease ? { lease } : {}), ...(checkpoint ? { checkpoint } : {}) });
     await f.pointer(ended);
     expect(await f.keeps(ended)).toBe(false);
-    expect((await f.rebuilt()).reused).toBe(false);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
+  }, 60_000);
+
+  // Ordinary selection (a wake nobody asked the keep rule about, a connected chat's follow-up included) never reuses a provider-terminal run, receipt or not.
+  it("starts a new session for an ordinary follow-up after a lost box: the evidence is shown only to a run that carries the keep stamp", async () => {
+    const f = world(); await f.setup();
+    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped" });
+    await f.pointer(lost);
+    expect((await f.rebuilt({ stamped: false })).reused).toBe(false);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(true);
   }, 60_000);
 
   // The known gap: a follow-up created BEFORE the receipt lands starts a new session (the builder compares the receipt's confirmedAt with the follow-up's creation).
   it("starts a new session when the receipt was confirmed after the follow-up was created", async () => {
     const f = world(); await f.setup();
-    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", lease: "stopped_late" });
+    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped_late" });
     await f.pointer(lost);
-    expect((await f.rebuilt()).reused).toBe(false);
+    // The rule judged at the follow-up's own creation time agrees with the builder (the receipt did not exist yet), and so does the builder.
+    expect(await f.keeps(lost, f.at(10_000))).toBe(false);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
   }, 60_000);
 });
 
@@ -166,13 +198,79 @@ describe("an ordinary transient failure keeps the session through the second hop
     expect(next.reused).toBe(true);
   }, 60_000);
 
-  it("starts a new session when the interrupted owner's provider state was refused", async () => {
+  it("starts a new session when the interrupted owner's provider state was refused (nothing is inherited from it)", async () => {
     const f = world(); await f.setup();
     const owner = await f.ownRun(0, { status: "failed", errorCode: "native_provider_state_incompatible", completed: true });
     await f.pointer(owner);
-    const hop1 = await f.unstarted(5, owner, { errorCode: "adapter_failed", stamp: true });
-    expect(await f.keeps(hop1)).toBe(false);
-    expect((await f.rebuilt()).reused).toBe(false);
+    expect(await f.keeps(owner)).toBe(false);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
+  }, 60_000);
+});
+
+describe("a lagging saved pointer keeps through the second hop", () => {
+  // A succeeded and the pointer still names it; B resumed A's session and failed AFTER a turn; C (stamped) failed before any provider work. B owns the checkpoint a resume loads:
+  // B's own progress is not intervening progress for A.
+  it("keeps when the owner B took its own turn after the pointer's run A", async () => {
+    const f = world(); await f.setup();
+    const a = await f.ownRun(0);
+    await f.pointer(a);
+    const b = await f.ownRun(5, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    const c = await f.unstarted(10, b, { errorCode: "adapter_failed", stamp: true });
+    expect(await f.keeps(c)).toBe(true);
+    const next = await f.rebuilt({ stamped: true });
+    expect(next.selected?.id).toBe(b);
+    expect(next.reused).toBe(true);
+    // A run of the session that took a turn BETWEEN the pointer's run and B is still intervening progress.
+    const between = await f.ownRun(2, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    expect(between).not.toBe(b);
+    expect(await f.keeps(c)).toBe(false);
+  }, 60_000);
+});
+
+describe("one refusal list: the selector stops at it and the builder refuses it", () => {
+  it.each(["native_checkpoint_resume_refused", "native_event_replay_conflict", "runner_task_admission_rejected", "native_provider_startup_rejected", "native_session_cleanup_quarantined",
+    "native_provider_session_closed", "native_provider_state_incompatible", "native_provider_side_effect_pending"])("%s: a newest follow-up that carries it is never resumed", async errorCode => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0);
+    await f.pointer(owner);
+    const barrier = await f.unstarted(5, owner, { errorCode });
+    const next = await f.rebuilt({ stamped: true });
+    expect(next.selected?.id).toBe(barrier);
+    expect(next.reused).toBe(false);
+    expect(await f.keeps(barrier)).toBe(false);
+  }, 60_000);
+
+  it.each(["native_checkpoint_resume_refused", "native_provider_session_closed"])("%s on the saved owner itself: the builder starts a new session", async errorCode => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0, { status: "failed", errorCode, completed: true });
+    await f.pointer(owner);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
+    expect(await f.keeps(owner)).toBe(false);
+  }, 60_000);
+});
+
+describe("an unattempted resume does not spend the chain's resume", () => {
+  // A carried checkpoint with no provider work is the executor's bootstrap_retry; its same-run retry came due and nothing claimed it. The run took nothing, so the
+  // continuation of it keeps the session, from the run that owns the checkpoint.
+  it("keeps after a due, unclaimed bootstrap_retry that carried the stamp", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    await f.pointer(owner);
+    const retry = await f.unstarted(5, owner, { errorCode: "native_session_interrupted", stamp: true, phase: "retryable_failure",
+      failureDetail: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false, providerEventsExist: false, checkpointExists: true } });
+    expect(await f.keeps(retry)).toBe(true);
+    const next = await f.rebuilt({ stamped: true });
+    expect(next.selected?.id).toBe(retry);
+    expect(next.reused).toBe(true);
+  }, 60_000);
+
+  it("still counts a retryable failure that is not a bootstrap_retry as taking the session up", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    await f.pointer(owner);
+    const retry = await f.unstarted(5, owner, { errorCode: "native_session_interrupted", stamp: true, phase: "retryable_failure",
+      failureDetail: { recoveryMode: "exact_checkpoint_resume", providerSessionEstablished: true, providerEventsExist: true, checkpointExists: true } });
+    expect(await f.keeps(retry)).toBe(false);
   }, 60_000);
 });
 
@@ -202,15 +300,17 @@ describe("the selector reaches the saved owner, and never crosses a run that end
     expect(await f.keeps(barrier)).toBe(false);
   }, 180_000);
 
-  it("stops at a provider-terminal run however many unstarted follow-ups follow it", async () => {
+  // A provider-terminal run is a barrier however many unstarted follow-ups follow it: ordinary selection stops at it (fresh); only a run that carries the keep stamp is
+  // shown the lost-box evidence, and then the builder resumes it. (Follow-ups can inherit its checkpoint only through that builder, so these carry the evidence.)
+  it("stops at a provider-terminal run behind 40 unstarted follow-ups: ordinary selection is fresh, a stamped one resumes it", async () => {
     const f = world(); await f.setup();
-    const owner = await f.ownRun(0);
-    await f.pointer(owner);
-    const terminal = await f.ownRun(1, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure" });
+    const terminal = await f.ownRun(1, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped" });
+    await f.pointer(terminal);
     for (let index = 0; index < 40; index++) await f.unstarted(3 + index, terminal);
-    const next = await f.rebuilt();
-    expect(next.selected?.id).toBe(terminal);
-    expect(next.reused).toBe(false);
+    const ordinary = await f.rebuilt({ stamped: false });
+    expect(ordinary.selected?.id).toBe(terminal);
+    expect(ordinary.reused).toBe(false);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(true);
   }, 180_000);
 });
 
