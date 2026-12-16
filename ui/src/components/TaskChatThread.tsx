@@ -3259,8 +3259,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       // Keep the same segment owner while activeRun disappears ahead of the
       // terminal summary; otherwise a second settling tail bypasses dedupe.
+      // That holds when the next run (a reviewer, say) is already live: its
+      // start can reach the page before this run's end does. Only the live
+      // run's own earlier attempts belong to its tail.
       const openSegments = isNativePaperclipRunnerRun(source) && (source.status === "queued" || source.id === liveRun?.id ||
-        (!liveRun && (source.id === settlingRun?.id || liveSeenRef.current.has(source.id)) && !isTerminalRunStatus(source.status)));
+        ((source.id === settlingRun?.id || liveSeenRef.current.has(source.id)) && !isTerminalRunStatus(source.status) &&
+          !runChainIdsById.get(liveRun?.id ?? "")?.includes(source.id)));
       if (!isTerminalRunStatus(source.status) && !openSegments) continue;
       if (liveRun && runChainIdsById.get(liveRun.id)?.includes(source.id) && !openSegments && !isNativePaperclipRunnerRun(source)) continue;
       const entries = transcriptByRun.get(source.id) ?? [];
