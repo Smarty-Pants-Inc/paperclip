@@ -1,22 +1,11 @@
 import { and, asc, eq, isNotNull, or, sql } from "drizzle-orm";
-import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations,
+import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
-import { findNativeSessionResumeRun, nativeRunHasNoProviderWork } from "./native-session-resume.js";
+import { SESSION_CANNOT_CONTINUE_CODES, findNativeSessionResumeRun, nativeRunBlocksResume, nativeRunHasNoProviderWork, nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
 
-/** A stopped run that says its own session can never be loaded again. */
-const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
-  "native_session_cleanup_quarantined",
-  // A typed stale-backup refusal (the executor records it as a replay conflict): the saved session was refused, board reconciliation may still deliver it.
-  "native_event_replay_conflict",
-  // A typed refusal of the exact resume (NATIVE_CHECKPOINT_RESUME_REFUSED): the saved session was refused.
-  "native_checkpoint_resume_refused",
-  // A typed admission refusal (account binding mismatch, session state unavailable): the saved session was refused by the runner.
-  "runner_task_admission_rejected",
-  // A typed session.open rejection that requires action (authentication, permission, invalid request): the provider refused to start a session; it needs a fresh one.
-  "native_provider_startup_rejected"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -33,23 +22,17 @@ const INTERVAL_PAGE_LIMIT = 200;
  * a code that says the session can never be loaded, a refused exact resume (`error` then holds a composite text; the refusal is kept apart), a missing retained
  * sandbox binding, and a turn the provider refused at startup for its model (which rotated the Runner's authority, and no resume takes a refused attach back). */
 async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const judged = await withLostBoxEvidence(tx, run, new Date()) ?? run;
   return SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
     // The provider ended the session terminally: Paperclip's own selection treats that as an unresumable barrier (native-session-resume.ts), EXCEPT a run the executor
-    // itself judged resumable (its recovery plan is exact_checkpoint_resume: a lost box, not a provider-side end). Every other veto still applies to it.
-    || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !await exactCheckpointResumePlan(tx, run)
+    // lost its BOX (positive evidence: the lease's bound stop receipt, nativeRunLostItsBox, the same predicate the builder uses). Every other veto still applies to it.
+    || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !nativeRunLostItsBox(judged)
     || record(run.resultJson).nativeExactResumeRefusal !== undefined
     || currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING
     || isPiChatStartupModelRejection(run, run.driverKind, await readPiChatTerminalAttempt(tx, run));
 }
 
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
-
-/** The executor's own verdict, kept on the run's coordinator row: this stopped run's saved checkpoint is exactly resumable. */
-async function exactCheckpointResumePlan(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
-  const [row] = await tx.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
-    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
-  return record(row?.detail).recoveryMode === "exact_checkpoint_resume";
-}
 
 /** The kept-session stamp counts only on a context that did not also ask for a fresh session: a run that starts fresh did not resume, so it spent nothing. One
  * reading for every writer of the context (startup requeue, scheduled retries, saved-input promotion, any later path). */
@@ -137,7 +120,7 @@ export async function retryKeepsSession(tx: Db, input: {
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
       // Every run that ends the session's use (a session that cannot be loaded, a refused exact resume, a retained binding that is missing, a refused Pi startup
       // model) is vetoed by ONE function, applied to the source and to every run between it and the checkpoint's owner.
-      || await sessionVetoed(tx, source)
+      || nativeRunBlocksResume(await withLostBoxEvidence(tx, source, new Date()) ?? source) || await sessionVetoed(tx, source)
       // A workspace reconstruction chain stays fresh for every path (its dispatch requires it).
       || typeof record(source.contextSnapshot).workspaceReconstructionActionId === "string") return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
@@ -186,9 +169,10 @@ export async function retryKeepsSession(tx: Db, input: {
   // cancelled or unstarted attempt that never took a turn changes nothing).
   const settled = async (runId: string) => {
     const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
-    // The owner ended well, or ended terminally on a lost box with the executor's own exact-resume verdict (the same exemption sessionVetoed makes).
-    const ended = owner?.status === "succeeded" || (owner?.status === "failed" && owner.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && await exactCheckpointResumePlan(tx, owner));
-    if (!owner || !ended || await sessionVetoed(tx, owner)) return false;
+    // The run whose checkpoint a resume loads: this task's and this session's, ended, and one the BUILDER resumes (nativeRunBlocksResume is the builder's own
+    // run-level refusal: a failed run whose session the runner restores is as good an owner as a succeeded one) and no veto applies to it.
+    if (!owner || owner.agentId !== input.agentId || (owner.nativeIssueId ?? owner.issueId) !== input.issueId || owner.nativeSessionId !== sessionId
+        || !["succeeded", "failed", "cancelled", "timed_out"].includes(owner.status) || nativeRunBlocksResume(await withLostBoxEvidence(tx, owner, new Date()) ?? owner) || await sessionVetoed(tx, owner)) return false;
     // Every bound is taken from the rows themselves, at the database's own precision (never through a JS Date, which keeps milliseconds), and as the same
     // (created_at, id) tuple the paging cursor and the selector use: the owner must be strictly earlier than the source, and the interval is the open range between
     // their tuples (a run with exactly the source's timestamp and a lower id is inside it).
