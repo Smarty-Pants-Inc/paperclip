@@ -890,14 +890,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...(deferFailedStatusBroadcast ? { deferLiveStatusBroadcast: true as const } : {}),
         }
       : undefined;
-    const persistedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(
-      run.id,
-      status,
-      finalRunPatch,
-      { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
-      terminalWriteOptions,
-      writeCondition && excerptCut ? excerpts.stderrExcerpt : undefined,
-    ));
+    // Pass the optional write options and sealed stderr excerpt only when they
+    // apply, so an ordinary success makes the same four-argument call as upstream.
+    const terminalStderrExcerpt = writeCondition && excerptCut ? excerpts.stderrExcerpt : undefined;
+    const terminalFailureReport = { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() };
+    const persistedRunWrite = await measureRunPhase("completion.terminal_write", () =>
+      terminalStderrExcerpt !== undefined
+        ? setRunStatusIfRunning(run.id, status, finalRunPatch, terminalFailureReport, terminalWriteOptions, terminalStderrExcerpt)
+        : terminalWriteOptions
+          ? setRunStatusIfRunning(run.id, status, finalRunPatch, terminalFailureReport, terminalWriteOptions)
+          : setRunStatusIfRunning(run.id, status, finalRunPatch, terminalFailureReport));
     let autoRetryScheduled = false;
     let broadcastRun: typeof heartbeatRuns.$inferSelect | null =
       deferFailedStatusBroadcast && persistedRunWrite.updated ? persistedRunWrite.run : null;

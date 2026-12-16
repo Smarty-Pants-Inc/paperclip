@@ -4433,7 +4433,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
-  // Search at most 100 lightweight recent tasks, only while a picker is open.
+  // Search at most 100 lightweight recent tasks. The index preloads once the page's own
+  // reads settle (upstream's budget: one fetch shared across chat switches); opening the
+  // picker before that starts it at once.
   const { open: taskPickerOpen, setStatus: setTaskPickerStatus } = useTaskMentionPicker();
   const { data: mentionIssues = EMPTY_COMPACT_ISSUES, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
     queryKey: resolvedCompanyId
@@ -4446,7 +4448,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         sortField: "updated",
         sortDir: "desc",
       }),
-    enabled: !!resolvedCompanyId && taskPickerOpen,
+    enabled: !!resolvedCompanyId && (mentionPoolReady || taskPickerOpen),
     staleTime: 60_000,
   });
   useEffect(() => {

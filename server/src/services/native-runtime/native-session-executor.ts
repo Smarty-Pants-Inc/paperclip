@@ -125,6 +125,7 @@ import {
   describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
 import { createRunPreparationTiming, drainRunControllerPhases } from "../execution-preparation-timing.js";
+import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
@@ -151,7 +152,6 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials } from "./antigravity-runner-credentials.js";
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
-import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { createAgentIdentityRedactor, protectedCheckpointExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
@@ -13232,8 +13232,10 @@ async function executePaperclipNativeSessionWithinScope(
     const current = nativeRunRecoveryFlushers.get(runId);
     if (current !== undefined && current !== priorFlush) nativeRunRecoveryFlushers.delete(runId);
     // Controller steps reach the run log through the scoped controller timing
-    // (#25264); the per-run step record is only dropped here, so none of this
-    // attempt's steps can reach a later attempt.
+    // (#25264), and the unscoped ones (attachment staging, span persistence)
+    // when task.prepare ends (recordUnscopedControllerTimings); what is left of
+    // the per-run step record is dropped here, so none of this attempt's steps
+    // can reach a later attempt.
     drainRunControllerPhases(runId);
   }
 }
@@ -14261,8 +14263,10 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
     claimedStartupContext?.assertOpen();
+    await recordUnscopedControllerTimings(trace, input.execution.binding.runId);
     await trace.end(taskPrepareScope);
   } catch (error) {
+    await recordUnscopedControllerTimings(trace, input.execution.binding.runId);
     await trace.end(taskPrepareScope, { outcome: "failed" });
     await trace.finish("failed");
     // No provider turn started under this fresh claim. Leaving it held makes
@@ -18415,8 +18419,10 @@ export async function stageRemoteRunnerFile(input: {
 }): Promise<void> {
   const runner = input.runner;
   if (runner.syncIn) {
+    // A file small enough for the default sync budget keeps upstream's
+    // single-argument call; a large one still gets its size-based budget.
     const byteSize = (await stat(input.sourcePath).catch(() => undefined))?.size;
-    await runner.syncIn([
+    await runRunnerDirectorySync(runner.syncIn, [
       {
         operationId: `runner-stage-${randomUUID()}`,
         files: [
@@ -18428,7 +18434,7 @@ export async function stageRemoteRunnerFile(input: {
           },
         ],
       },
-    ], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
+    ], resolveSandboxSyncOptions(byteSize ?? null));
     return;
   }
   if (

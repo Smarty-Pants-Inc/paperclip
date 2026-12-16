@@ -1347,9 +1347,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       const executionCancellation = parseObject(mergedResult.executionCancellation);
       const acknowledgeBeforeStart = executionCancellation.state === "requested";
       const acknowledgedAt = patch?.finishedAt instanceof Date ? patch.finishedAt : new Date();
-      // The same evidence confirms a person's Stop with the settled-preparation proof its
-      // presentation reads; any other requested receipt is acknowledged as cancelled before start.
-      const confirmedResult = confirmNeverStartedUserStop(mergedResult, acknowledgedAt);
+      // Every requested receipt, a person's Stop included, is acknowledged with upstream's
+      // cancelled-before-start proof; Stop presentation accepts it alongside preparation_settled.
       if (acknowledgeBeforeStart) {
         unstartedCancelCondition = and(
           inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
@@ -1362,9 +1361,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       patch = {
         ...patch,
         resultJson: {
-          ...confirmedResult,
+          ...mergedResult,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-          ...(acknowledgeBeforeStart && confirmedResult === mergedResult
+          ...(acknowledgeBeforeStart
             ? {
                 executionCancellation: {
                   ...executionCancellation,

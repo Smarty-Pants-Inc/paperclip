@@ -1114,16 +1114,17 @@ function createSecretService(db: Db | DbTransaction) {
     return secret ?? null;
   }
 
-  async function unavailableCompanyRefs<T extends { secretId: string }>(
+  /** Refs with no binding, plus bound refs whose company secret (this company, company scope) is disabled. */
+  function unavailableCompanyRefs<T extends { secretId: string }>(
     companyId: string, checks: Array<{ entry: T; found: typeof companySecretBindings.$inferSelect | null }>,
+    secretsById: ReadonlyMap<string, { companyId: string; scope: string; status: string }>,
   ) {
-    const boundIds = [...new Set(checks.flatMap(({ entry, found }) => found ? [entry.secretId] : []))];
-    const disabled = boundIds.length ? await db.select({ id: companySecrets.id }).from(companySecrets).where(and(
-      eq(companySecrets.companyId, companyId), eq(companySecrets.scope, "company"),
-      eq(companySecrets.status, "disabled"), inArray(companySecrets.id, boundIds),
-    )) : [];
-    const disabledIds = new Set(disabled.map(({ id }) => id));
-    return checks.filter(({ entry, found }) => !found || disabledIds.has(entry.secretId))
+    const isDisabled = (secretId: string) => {
+      if (!isUuidLike(secretId)) return false;
+      const secret = secretsById.get(normalizeUuidKey(secretId));
+      return secret?.companyId === companyId && secret.scope === "company" && secret.status === "disabled";
+    };
+    return checks.filter(({ entry, found }) => !found || isDisabled(entry.secretId))
       .map(({ entry, found }) => ({ ...entry, disabled: Boolean(found) }));
   }
 
@@ -4430,7 +4431,7 @@ function createSecretService(db: Db | DbTransaction) {
     const uniqueDefKeys = [...new Set(userSecretRefs.map((entry) => entry.binding.key))];
     const uniqueUserPaths = [...new Set(userSecretRefs.map((entry) => entry.configPath))];
 
-    const [bindingRows, definitionRows] = await Promise.all([
+    const [bindingRows, definitionRows, referencedSecretRows] = await Promise.all([
       uniqueSecretIds.length > 0 && uniqueSecretPaths.length > 0
         ? db
             .select()
@@ -4453,20 +4454,29 @@ function createSecretService(db: Db | DbTransaction) {
               ne(userSecretDefinitions.status, "deleted"),
             ))
         : Promise.resolve([]),
+      // One read of every referenced company secret serves both the disabled
+      // check on bound refs and the display name of unavailable ones.
+      uniqueSecretIds.length > 0
+        ? db
+            .select({
+              id: companySecrets.id,
+              companyId: companySecrets.companyId,
+              scope: companySecrets.scope,
+              status: companySecrets.status,
+              name: companySecrets.name,
+            })
+            .from(companySecrets)
+            .where(inArray(companySecrets.id, uniqueSecretIds))
+        : Promise.resolve([]),
     ]);
 
     const bindingsByKey = new Map(bindingRows.map((row) => [`${normalizeUuidKey(row.secretId)}\0${row.configPath}`, row]));
+    const secretsById = new Map(referencedSecretRows.map((row) => [normalizeUuidKey(row.id), row]));
     // A bound company secret that is disabled is as unavailable as a missing binding; it is reported as secret_inactive.
-    const missingEntries = await unavailableCompanyRefs(companyId, secretRefs.map((entry) => ({
+    const missingEntries = unavailableCompanyRefs(companyId, secretRefs.map((entry) => ({
       entry,
       found: bindingsByKey.get(`${normalizeUuidKey(entry.secretId)}\0${entry.configPath}`) ?? null,
-    })));
-    const missingSecretIds = [...new Set(
-      missingEntries
-        .map((entry) => entry.secretId)
-        .filter((id) => isUuidLike(id))
-        .map((id) => normalizeUuidKey(id)),
-    )];
+    })), secretsById);
 
     const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
     const activeDefIds = definitionRows
@@ -4474,10 +4484,7 @@ function createSecretService(db: Db | DbTransaction) {
       .map((def) => def.id);
     const responsibleUserId = context.responsibleUserId?.trim() || null;
 
-    const [missingSecretRows, declarationRows, userSecretRows] = await Promise.all([
-      missingSecretIds.length > 0
-        ? db.select().from(companySecrets).where(inArray(companySecrets.id, missingSecretIds))
-        : Promise.resolve([]),
+    const [declarationRows, userSecretRows] = await Promise.all([
       activeDefIds.length > 0 && uniqueUserPaths.length > 0
         ? db
             .select()
@@ -4504,7 +4511,6 @@ function createSecretService(db: Db | DbTransaction) {
         : Promise.resolve([]),
     ]);
 
-    const secretsById = new Map(missingSecretRows.map((row) => [normalizeUuidKey(row.id), row]));
     const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
       ...(entry.disabled ? { errorCode: "secret_inactive" } : {}),
       consumerType: context.consumerType,

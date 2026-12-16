@@ -799,7 +799,7 @@ describe("remote provider pack manifest", () => {
       }
       expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({ files: [expect.objectContaining({
         sourcePath: state.bundledRunnerBinary, targetPath: "/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
-      })] })], { minimumTimeoutMs: 61_000 });
+      })] })]);
       expect(execute.mock.calls.some(([call]) => call.args?.[1] === "uname -s; uname -m")).toBe(false);
       expect(existsSync(join(transport.stateDirectory!, "provider-pack-authority.json"))).toBe(false);
       expect(transport).toMatchObject({ providerPackAuthorityDigest: installed.digest,
@@ -4928,11 +4928,11 @@ describe("runnerd provider runtime wiring", () => {
       if (homeMode === "isolated") {
         expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({
           files: [expect.objectContaining({ sourcePath: join(home, "skills"), kind: "directory", mode: 0o700 })],
-        })], { minimumTimeoutMs: 60_000 });
+        })]);
         for (const name of ["auth.json", "config.toml"]) {
           expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({
             files: [expect.objectContaining({ sourcePath: join(home, name), kind: "file", mode: 0o600 })],
-          })], { minimumTimeoutMs: 61_000 });
+          })]);
         }
       } else {
         const files = syncIn.mock.calls.flatMap(([operations]) => operations.flatMap(operation => operation.files));
@@ -4944,7 +4944,7 @@ describe("runnerd provider runtime wiring", () => {
         .filter(file => file.sourcePath === runtimeContext.instructions.bundle.rootPath)).toHaveLength(1);
       expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({
         files: [expect.objectContaining({ sourcePath: join(options.stateDirectory!, "runtime-context.json"), kind: "file" })],
-      })], { minimumTimeoutMs: 61_000 });
+      })]);
       expect(remoteExecute.mock.calls.filter(([command]) => command.args?.[2] === "paperclip-runner-claim-unstarted-session")).toHaveLength(1);
     } else {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow(
@@ -5195,7 +5195,7 @@ describe("runnerd provider runtime wiring", () => {
           sourcePath: controllerArtifact,
           targetPath: "/workspace/.paperclip-runtime/paperclip-runner/bin/paperclip-runnerd",
         })],
-      })], { minimumTimeoutMs: 61_000 });
+      })]);
     } else {
       expect(syncIn).not.toHaveBeenCalled();
     }

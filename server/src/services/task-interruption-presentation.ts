@@ -1239,9 +1239,13 @@ export async function taskInterruptionPresentations(
   const pauses = new Set(activeContext.pausedIssueIds);
   // The hold that refuses Retry on each task: the nearest pause hold on it or any ancestor, the same
   // one the API's 409 names (a task created under a held parent is held too, though not a member).
-  const { issueTreeControlService } = await import("./issue-tree-control.js");
-  const holdGates = [...(await issueTreeControlService(db).listActivePauseHoldGates(companyId, ids)).entries()]
-    .map(([issueId, gate]) => ({ issueId, ...gate }));
+  // Done and cancelled tasks present as resolved and never show a hold, and wave 1 already read
+  // whether the company has any active pause hold, so the ancestor walk runs only when one can apply.
+  const holdGates = activeContext.anyActivePauseHold && activeIds.length
+    ? [...(await (await import("./issue-tree-control.js")).issueTreeControlService(db)
+        .listActivePauseHoldGates(companyId, activeIds, { anyActivePauseHold: true })).entries()]
+        .map(([issueId, gate]) => ({ issueId, ...gate }))
+    : [];
   const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
   const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)

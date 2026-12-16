@@ -11,6 +11,8 @@ export type ActiveInterruptionContextAndGates = {
   agentRows: Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>;
   projectRows: Array<{ id: string; pausedAt: Date | null; pauseReason: string | null }>;
   pausedIssueIds: string[];
+  /** Whether the company has any active pause hold; when false no ancestor hold can apply. */
+  anyActivePauseHold: boolean;
   approvalIssueIds: string[];
   questionIssueIds: string[];
   company: { status: string; pauseReason: string | null } | null;
@@ -30,6 +32,7 @@ export async function loadActiveInterruptionContextAndGates(
       agentRows: [],
       projectRows: [],
       pausedIssueIds: [],
+      anyActivePauseHold: false,
       approvalIssueIds: [],
       questionIssueIds: [],
       company: null,
@@ -81,6 +84,12 @@ export async function loadActiveInterruptionContextAndGates(
           and "issue_tree_holds"."status" = 'active'
           and "issue_tree_holds"."mode" = 'pause'
       ), '[]'::jsonb)`,
+      anyActivePauseHold: sql<boolean>`exists (
+        select 1 from "issue_tree_holds"
+        where "issue_tree_holds"."company_id" = "companies"."id"
+          and "issue_tree_holds"."status" = 'active'
+          and "issue_tree_holds"."mode" = 'pause'
+      )`,
       approvalIssueIds: sql<string[]>`coalesce((
         select jsonb_agg("issue_approvals"."issue_id")
         from "issue_approvals"
@@ -109,6 +118,7 @@ export async function loadActiveInterruptionContextAndGates(
       agentRows: [],
       projectRows: [],
       pausedIssueIds: [],
+      anyActivePauseHold: false,
       approvalIssueIds: [],
       questionIssueIds: [],
       company: null,
@@ -124,6 +134,7 @@ export async function loadActiveInterruptionContextAndGates(
         }))
       : [],
     pausedIssueIds: Array.isArray(row.pausedIssueIds) ? row.pausedIssueIds : [],
+    anyActivePauseHold: row.anyActivePauseHold === true,
     approvalIssueIds: Array.isArray(row.approvalIssueIds) ? row.approvalIssueIds : [],
     questionIssueIds: Array.isArray(row.questionIssueIds) ? row.questionIssueIds : [],
     company: { status: row.companyStatus, pauseReason: row.companyPauseReason },
