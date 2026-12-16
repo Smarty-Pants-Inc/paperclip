@@ -52,8 +52,6 @@ interface TaskChatThreadViewProps {
   items: TaskChatItem[];
   /** Unacknowledged mid-run sends stay below the run, not inside its group. */
   pinnedInputIds?: ReadonlySet<string>;
-  /** Turn rows that renderTurn draws as native runner segments. Only these may keep a dropped row's key. */
-  runnerRowIds?: ReadonlySet<string>;
   inputHeardPoints?: ReadonlyMap<string, RunHeardPoint>;
   runOutputRuns?: ReadonlyMap<string, string>;
   /**
@@ -392,56 +390,6 @@ function renderItem(
   }
 }
 
-/**
- * React keys for a run's turn rows. A steered input that is heard before the
- * run's drawn output renames the segment carrying that output (turn:0 becomes
- * turn:question:<id>). When that rename drops exactly one of a run's native
- * runner rows, the newest new native runner row takes over the dropped row's
- * key, so the output (and a streaming answer's words) stays mounted instead
- * of being drawn again. Both rows use the same renderer (renderTurn), so the
- * kept component sees the same hooks. Other rows keep their ids as keys.
- */
-function useStableTurnRowKeys(items: readonly TaskChatItem[], runnerRowIds: ReadonlySet<string> | undefined) {
-  type Row = { key: string; runner: boolean };
-  const committed = useRef(new Map<string, Map<string, Row>>());
-  const next = useMemo(() => {
-    const rowsByRun = new Map<string, string[]>();
-    for (const item of items) {
-      const run = item.kind === "turn" ? /^(.+):turn(?::|$)/.exec(item.id)?.[1] : undefined;
-      if (!run) continue;
-      const ids = rowsByRun.get(run);
-      if (ids) ids.push(item.id); else rowsByRun.set(run, [item.id]);
-    }
-    const rowsByRunNext = new Map<string, Map<string, Row>>();
-    for (const [run, ids] of rowsByRun) {
-      const previous = committed.current.get(run) ?? new Map<string, Row>();
-      const current = new Set(ids);
-      const rows = new Map<string, Row>();
-      for (const id of ids) {
-        const row = previous.get(id);
-        if (row) rows.set(id, { key: row.key, runner: runnerRowIds?.has(id) === true });
-      }
-      const dropped = [...previous.keys()].filter(id => !current.has(id));
-      const added = ids.filter(id => !previous.has(id));
-      const heir = added.at(-1);
-      const droppedRow = dropped.length === 1 ? previous.get(dropped[0]!) : undefined;
-      if (heir && droppedRow?.runner && runnerRowIds?.has(heir)) rows.set(heir, { key: droppedRow.key, runner: true });
-      const used = new Set([...rows.values()].map(row => row.key));
-      for (const id of added) {
-        if (rows.has(id)) continue;
-        let key = id;
-        for (let n = 1; used.has(key); n++) key = `${id}#${n}`;
-        rows.set(id, { key, runner: runnerRowIds?.has(id) === true });
-        used.add(key);
-      }
-      rowsByRunNext.set(run, rows);
-    }
-    return rowsByRunNext;
-  }, [items, runnerRowIds]);
-  useLayoutEffect(() => { committed.current = next; }, [next]);
-  return useMemo(() => new Map([...next.values()].flatMap(rows => [...rows].map(([id, row]) => [id, row.key] as const))), [next]);
-}
-
 function isSystemLikeItem(item: TaskChatItem): boolean {
   return (
     item.kind === "marker" ||
@@ -476,7 +424,6 @@ export function TaskChatThreadView({
   onboardingWelcomeAnimation,
   historyVisible = true,
   pinnedInputIds,
-  runnerRowIds,
   inputHeardPoints,
   runOutputRuns,
   header,
@@ -547,7 +494,6 @@ export function TaskChatThreadView({
     }
     return visible;
   }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns]);
-  const turnRowKeys = useStableTurnRowKeys(visibleItems, runnerRowIds);
   const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
@@ -617,7 +563,7 @@ export function TaskChatThreadView({
           ? renderedItems.map(({ item, content }, index) => (
               <div
                 key={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : turnRowKeys.get(item.id) ?? item.id
+                  item.kind === "message" || item.kind === "turn" ? (item.renderKey ?? item.id) : item.id
                 }
                 data-conversation-typography=""
                 data-thread-anchor={
@@ -643,7 +589,7 @@ export function TaskChatThreadView({
           : visibleItems.map((item, index) => (
               <div
                 key={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : turnRowKeys.get(item.id) ?? item.id
+                  item.kind === "message" || item.kind === "turn" ? (item.renderKey ?? item.id) : item.id
                 }
                 data-conversation-typography=""
                 data-thread-anchor={
@@ -668,7 +614,7 @@ export function TaskChatThreadView({
       </>
     );
   }, [
-    visibleItems, turnRowKeys, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,

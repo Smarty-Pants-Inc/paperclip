@@ -679,6 +679,8 @@ export type TaskChatTurnChildItem =
  */
 export interface TaskChatTurnItem {
   id: string;
+  /** Stable draw identity when a slot rename changes the id; id remains canonical. */
+  renderKey?: string;
   kind: "turn";
   items: TaskChatTurnChildItem[];
   settled: boolean;
