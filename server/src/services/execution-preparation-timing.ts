@@ -119,7 +119,7 @@ export type ExecutionPhase =
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
-  | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
+  | "execution.plugin_dispatch" | `execution.plugin_dispatch_${string}` | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
   | "environment.acquire.config" | "environment.acquire.resume_rpc" | "environment.acquire.create_rpc" | "environment.acquire.db_record"
   | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
@@ -332,6 +332,15 @@ export function withRunResponsePresentationTiming<T>(runId: string, work: () => 
     return withDatabaseOperation("task.response_presentation", async () => work());
   }
   return measure(runId, "task.response_presentation", work, true);
+}
+
+/**
+ * The phase of one host-to-plugin dispatch, named by its worker method (`execution.plugin_dispatch_environmentSyncIn`), so the one slow
+ * dispatch of a preparation phase can be told from the many quick ones. Letters and digits only: a name with three dotted parts is
+ * read as a token by the event redaction, and each distinct name also keeps its own per-run cap of recorded steps.
+ */
+export function pluginDispatchPhase(method: string): ExecutionPhase {
+  return `execution.plugin_dispatch_${method.replace(/[^A-Za-z0-9]+/g, "_")}`;
 }
 
 export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: { fileCount?: number; bytes?: number }): Promise<T> {

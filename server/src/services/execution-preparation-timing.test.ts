@@ -1,6 +1,6 @@
 import { getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createRunPreparationTiming, measureRunPhase, recordRepositoryObjectCacheDetail, withRunExecutionTiming, withRunWorkspaceFinalizationTiming, withRunResponsePresentationTiming } from "./execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunPreparationPhases, measureRunPhase, pluginDispatchPhase, recordRepositoryObjectCacheDetail, withRunExecutionTiming, withRunWorkspaceFinalizationTiming, withRunResponsePresentationTiming } from "./execution-preparation-timing.js";
 import { ROOT_CONTEXT, trace, SpanStatusCode, type Context } from "@opentelemetry/api";
 import { createHash } from "node:crypto";
 
@@ -166,4 +166,20 @@ it("keeps plugin dispatch beneath its active startup step and gives the worker t
     expect(getActiveStepContext()!.parentContext).toBe(stepContext);
   }));
   expect(parents.get("execution.plugin_dispatch")).toBe(stepContext);
+});
+
+// A dispatch to a plugin worker is named by its method, so the one slow dispatch of a preparation phase can be told apart from the
+// many quick ones (run 74d9e2c4 had 13 inside one phase, one of them 1.1 s, all named alike).
+it("names a plugin dispatch by its method in the run's preparation phases", async () => {
+  vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+  const timing = createRunPreparationTiming("dispatch-names-run");
+  await timing("instructions", async () => {
+    await measureRunPhase(pluginDispatchPhase("environmentSyncIn"), () => new Promise(resolve => setTimeout(resolve, 70)));
+    await measureRunPhase(pluginDispatchPhase("environmentExecute"), () => new Promise(resolve => setTimeout(resolve, 70)));
+  });
+  const names = drainRunPreparationPhases("dispatch-names-run").map(phase => phase.name);
+  expect(names).toContain("execution.plugin_dispatch_environmentSyncIn");
+  expect(names).toContain("execution.plugin_dispatch_environmentExecute");
+  // A method name with anything but letters and digits cannot become a dotted, token-shaped span name.
+  expect(pluginDispatchPhase("environment.sync-in")).toBe("execution.plugin_dispatch_environment_sync_in");
 });
