@@ -321,6 +321,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { lostBoxOwnerAdmitted } from "./lost-box-owner.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -6139,6 +6140,10 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
     ) {
       return "retained_warm_runner";
     }
+    // A result-less owner whose box the product stopped (lost-box-owner.ts) has no suspended state to prove: its own sealed evidence stands for it, for its one stamped
+    // continuation only.
+    if (await lostBoxOwnerAdmitted(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
+      priorRunId: input.identity.runId, keptRunId: input.execution.binding.runId })) return "verified";
     return "terminal_state_indeterminate";
   } catch {
     return "authority_indeterminate";
@@ -9031,6 +9036,20 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
   } catch { return false; }
 }
 
+/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure', has no
+ * warm transition, no pending terminal delivery and no pending provider cleanup, and every undelivered outbox item belongs to the finalized failed owner itself. Anything
+ * else (an item of another run, an item with no readable run) keeps runner_not_settled. */
+export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string): boolean {
+  if (!["ready", "recoverable_failure"].includes(String(state.lifecycle))) return false;
+  if (state.warmTransition != null || state.pendingTerminalDelivery != null || state.pendingProviderCleanup != null) return false;
+  if (!Array.isArray(state.outbox)) return false;
+  return state.outbox.every(item => {
+    const envelope = record(record(item).envelope);
+    const runId = envelope.runId ?? record(envelope.payload).runId;
+    return runId === ownerRunId;
+  });
+}
+
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
  * Exported for the provider-boundary regression only. */
@@ -9059,7 +9078,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
-  let movedAllocation = false, stoppedFollowerOwner = false;
+  let movedAllocation = false, stoppedFollowerOwner = false, lostBoxOwner = false;
   if (target.runnerTask) {
     // The admitted task owner binds this read to the surviving physical task;
     // its suspended identity still belongs to the previous business turn.
@@ -9072,7 +9091,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // from this target when the workspace moved within the same sandbox.
     let retained: Awaited<ReturnType<typeof assertNativeRetainedSandboxBinding>>;
     try {
-      retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
+      retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target, keptContinuationRunId: input.execution.binding.runId });
     } catch (error) {
       // With a left receipt a refused binding keeps its earlier answer: the
       // fence holds the conversation.
@@ -9083,10 +9102,20 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower";
+    lostBoxOwner = retained.admittedBy === "lost_box_stopped";
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
+  // The owner is a result-less run whose box the PRODUCT stopped under it (lost_box_stopped: its stop receipt is confirmed, so no old Runner is alive). Its Runner state was never
+  // suspended (only a controller's runner.suspend writes that). It is accepted only as settled evidence of a dead run and is NEVER adopted live or saved as a checkpoint: the
+  // new run attaches the durable provider session to a fresh run authority. The undelivered outbox of the finalized failed run is not replayed.
+  if (lostBoxOwner && state.lifecycle !== "suspended") {
+    if (!lostBoxRunnerStateSettled(state, prior.runId)) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
+    logger.warn({ priorRunId: prior.runId, lifecycle: String(state.lifecycle), outbox: (state.outbox as unknown[]).length },
+      "a product-stopped box's Runner state was not adopted; its outbox is not replayed (lost_box_stopped)");
+    return;
+  }
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;

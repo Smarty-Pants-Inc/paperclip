@@ -37,7 +37,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt" | "responsibleUserId">;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -258,6 +258,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     if (!canRefresh) context.forceFreshSession = true;
+  }
+  // A message release kept the session for ONE person (keptSessionPerson). If a wake coalesced into this run since then has made someone else responsible for it, the keep no
+  // longer holds: this run starts a new session, as before the keep.
+  if (context.keptSessionContinuation === true && typeof context.keptSessionPerson === "string" && (run.responsibleUserId ?? null) !== context.keptSessionPerson) {
+    context.forceFreshSession = true;
+    delete context.keptSessionContinuation;
   }
   const wakeSessionResetReason = describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
