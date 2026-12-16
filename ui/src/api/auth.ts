@@ -191,7 +191,12 @@ export const authApi = {
   },
 
   signInOidc: async (input: { providerId: string; callbackURL: string }) => {
-    const payload = await authPost("/sign-in/social", { provider: input.providerId, callbackURL: input.callbackURL });
+    const payload = await authPost("/sign-in/social", {
+      provider: input.providerId,
+      callbackURL: input.callbackURL,
+      // A refused person comes back to the sign-in page.
+      errorCallbackURL: "/auth?sso=refused",
+    });
     const url = (payload as { url?: unknown } | null)?.url;
     if (typeof url !== "string") throw new Error("Single sign-on is unavailable");
     window.location.assign(url);

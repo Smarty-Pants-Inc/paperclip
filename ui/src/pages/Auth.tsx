@@ -27,6 +27,9 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const errorId = "auth-error";
+  // The provider refused the person. One plain sentence for every refusal: it must not tell which of "no such account",
+  // "other domain" or "email not verified" it was.
+  const ssoRefused = searchParams.get("sso") === "refused";
 
   const nextPath = useMemo(
     () => tenantSignInReturnPath(searchParams.get("next") || getRememberedInvitePath() || "/"),
@@ -206,6 +209,12 @@ export function AuthPage() {
                 aria-describedby={error ? errorId : undefined}
               />
             </div>
+            {ssoRefused && !error && (
+              <p role="alert" className="text-xs text-destructive">
+                Single sign-on could not sign you in. Use the account of your organization whose email is the one on your
+                account here, or sign in with your email and password.
+              </p>
+            )}
             {error && (
               <p id={errorId} role="alert" className="text-xs text-destructive">
                 {error}
