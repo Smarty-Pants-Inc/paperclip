@@ -909,8 +909,9 @@ pub struct CodexProvider {
     notification_identity_diagnostics: usize,
     rejected_accepted_turn: Option<RejectedAcceptedTurn>,
     quarantined: bool,
-    /// Ours: this process was stopped for a stdout frame that was not valid JSON-RPC.
-    invalid_frame: bool,
+    /// Ours: this process was stopped for a stdout frame the Runner could not use:
+    /// `(kind, bytes)`, where kind is "truncated" (cut off at EOF) or "malformed".
+    unusable_frame: Option<(&'static str, usize)>,
     trace: Option<ProviderTraceSink>,
     last_trace_frame_id: Option<u64>,
     held_courtesy_responses: Option<Vec<Value>>,
@@ -1374,7 +1375,7 @@ impl CodexProvider {
             notification_identity_diagnostics: 0,
             rejected_accepted_turn: None,
             quarantined: false,
-            invalid_frame: false,
+            unusable_frame: None,
             trace: ProviderTraceSink::from_environment(),
             last_trace_frame_id: None,
             held_courtesy_responses: None,
@@ -2885,34 +2886,30 @@ impl CodexProvider {
     /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
     /// The provider's own stderr buffer is the one this provider fills; after an
     /// exit, read the lines still queued (bounded wait, ends at stderr close).
-    /// Ours: whether this process ended on a stdout frame the Runner could not
-    /// use: one cut off at EOF (the reader's note) or one that was not valid
-    /// JSON-RPC. Such an exit is treated as process loss, not a provider verdict.
-    pub(crate) fn ended_on_unusable_frame(&self) -> bool {
-        let note = crate::process_supervisor::UNTERMINATED_STDOUT_FRAME_NOTE;
-        self.invalid_frame
-            || self
-                .process
-                .recent_stderr()
-                .iter()
-                .any(|line| line.starts_with(note))
-            || self
-                .stderr_tail
-                .snapshot()
-                .lines
-                .iter()
-                .any(|line| line.starts_with(note))
+    /// Ours: the typed cause when this process was stopped for a stdout frame
+    /// the Runner could not use, as `(kind, bytes)`. Set only by the
+    /// notification poll; never derived from provider output.
+    pub(crate) fn unusable_frame(&self) -> Option<(&'static str, usize)> {
+        self.unusable_frame
+    }
+
+    /// Ours: stop this provider for an unusable stdout frame and report an
+    /// unclean exit. The note goes to the exit diagnostic; the frame's
+    /// contents are never copied there.
+    fn unusable_frame_exit(
+        &mut self,
+        kind: &'static str,
+        bytes: usize,
+        note: String,
+    ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
+        self.stderr_tail.push(redact_text(&note));
+        self.unusable_frame = Some((kind, bytes));
+        let exit = self.process.terminate_group()?;
+        Ok(Some(self.exit_event(exit, true)))
     }
 
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
-        // Ours: the reader's note for a frame cut off at EOF was consumed by the
-        // stdout poll; keep it in the exit diagnostic.
-        for line in self.process.recent_stderr() {
-            if line.starts_with(crate::process_supervisor::UNTERMINATED_STDOUT_FRAME_NOTE) {
-                self.stderr_tail.push(redact_text(&line));
-            }
-        }
         let joined = self.stderr_tail.snapshot().lines.join("\n");
         let mut start = joined.len().saturating_sub(4096);
         while !joined.is_char_boundary(start) {
@@ -3107,7 +3104,25 @@ impl CodexProvider {
         let (message, trace_frame_id) = if let Some(buffered) = buffered {
             (buffered.value, buffered.trace_frame_id)
         } else {
-            let Some(line) = self.process.receive_stdout_line(Duration::from_millis(1))? else {
+            let received = match self.process.receive_stdout_line(Duration::from_millis(1)) {
+                Ok(received) => received,
+                // Ours: a final stdout line cut off at EOF that is not even UTF-8.
+                Err(error) => match self.process.stdout_fragment() {
+                    Some(fragment) if !fragment.valid_utf8 => {
+                        self.trace_unterminated_frame(fragment.bytes);
+                        return self.unusable_frame_exit(
+                            "truncated",
+                            fragment.bytes,
+                            format!(
+                                "[harness stdout ended mid-frame after {} bytes]",
+                                fragment.bytes
+                            ),
+                        );
+                    }
+                    _ => return Err(error),
+                },
+            };
+            let Some(line) = received else {
                 let exit = self.process.try_wait()?;
                 if !self.process.stdout_drained() {
                     return Ok(None);
@@ -3119,6 +3134,26 @@ impl CodexProvider {
                 };
             };
             self.last_stdout_at = Some(std::time::Instant::now());
+            // Ours: the reader's typed record says this final line ended at EOF
+            // without a newline. If it is not a complete JSON-RPC frame, the
+            // provider stopped mid-write: trace its size, not its contents.
+            if let Some(fragment) = self
+                .process
+                .stdout_fragment()
+                .filter(|fragment| fragment.valid_utf8 && fragment.bytes == line.len())
+            {
+                if parse_provider_message(&line).is_err() {
+                    self.trace_unterminated_frame(fragment.bytes);
+                    return self.unusable_frame_exit(
+                        "truncated",
+                        fragment.bytes,
+                        format!(
+                            "[harness stdout ended mid-frame after {} bytes]",
+                            fragment.bytes
+                        ),
+                    );
+                }
+            }
             let trace_frame_id = self.trace_inbound(&line);
             let message = match parse_provider_message(&line) {
                 Ok(message) => message,
@@ -3136,13 +3171,14 @@ impl CodexProvider {
                     // Ours: a malformed frame fails this provider, not the runner.
                     // Stop it and report an unclean exit; the exit diagnostic names
                     // the frame, and the session stays restorable.
-                    self.stderr_tail.push(redact_text(&format!(
-                        "[harness stdout frame of {} bytes was not valid JSON-RPC: {error}]",
-                        line.len()
-                    )));
-                    self.invalid_frame = true;
-                    let exit = self.process.terminate_group()?;
-                    return Ok(Some(self.exit_event(exit, true)));
+                    return self.unusable_frame_exit(
+                        "malformed",
+                        line.len(),
+                        format!(
+                            "[harness stdout frame of {} bytes was not valid JSON-RPC: {error}]",
+                            line.len()
+                        ),
+                    );
                 }
             };
             (message, trace_frame_id)
@@ -4154,6 +4190,26 @@ impl CodexProvider {
             }
         }
         self.process.send(value)
+    }
+
+    /// Ours: trace a stdout frame cut off at EOF by its size only. Its bytes may
+    /// hold any part of a tool result, so they are never copied into the trace.
+    fn trace_unterminated_frame(&mut self, bytes: usize) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        let placeholder =
+            format!("[unterminated stdout frame of {bytes} bytes; contents not recorded]");
+        if let Some(frame_id) = trace.frame("provider_to_client", placeholder.as_bytes()) {
+            trace.interpretation(
+                frame_id,
+                "rust_jsonrpc_parse",
+                "codex.jsonrpc.invalid",
+                "rejected",
+                Vec::new(),
+                "Provider frame ended at EOF before its newline; only its size is recorded",
+            );
+        }
     }
 
     fn trace_inbound(&mut self, line: &str) -> Option<u64> {

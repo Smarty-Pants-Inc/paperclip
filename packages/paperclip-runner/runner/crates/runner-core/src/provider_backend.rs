@@ -2230,6 +2230,9 @@ pub struct CodexCommandExecutor {
     provider: Option<CodexProvider>,
     event_identity: Option<ProviderEventIdentity>,
     restore_checked: bool,
+    /// Ours: the provider was dropped for an unusable stdout frame and its
+    /// restore has not run yet. A result for its open turn waits for it.
+    unusable_frame_restore_owed: bool,
     restore_error: Option<DurableRunnerError>,
     opencode_launch_profile: Option<OpenCodeLaunchProfile>,
     cursor_cloud_launch_profile: Option<CursorCloudLaunchProfile>,
@@ -2262,6 +2265,7 @@ impl CodexCommandExecutor {
             provider: None,
             event_identity: None,
             restore_checked: false,
+            unusable_frame_restore_owed: false,
             restore_error: None,
             opencode_launch_profile: None,
             cursor_cloud_launch_profile: None,
@@ -5536,6 +5540,17 @@ impl CodexCommandExecutor {
         let result: ToolResult = serde_json::from_value(payload.clone()).map_err(|error| {
             DurableRunnerError::invalid(format!("semantic tool result is invalid: {error}"))
         })?;
+        // Ours: the provider was dropped for an unusable stdout frame and this
+        // result arrived before the poll that restores it. Reconcile first, as
+        // a restarted runner would: the restore settles the lost turn, so a
+        // result for it is recorded as settled after the turn, not sent to a
+        // new provider that never asked for it.
+        if self.provider.is_none() && self.unusable_frame_restore_owed {
+            self.restore_provider_if_needed()?;
+            if self.provider.is_some() {
+                self.unusable_frame_restore_owed = false;
+            }
+        }
         let identity = self.event_identity()?;
         let was_completed = self
             .state
@@ -5838,6 +5853,9 @@ impl CodexCommandExecutor {
         // an ambiguous-start failure cannot degrade into an empty successful
         // poll on the same executor.
         self.restore_provider_if_needed()?;
+        if self.provider.is_some() {
+            self.unusable_frame_restore_owed = false;
+        }
         self.poll_current_provider()
     }
 
@@ -6411,9 +6429,9 @@ impl CodexCommandExecutor {
                     let unusable_frame = self
                         .provider
                         .as_ref()
-                        .is_some_and(CodexProvider::ended_on_unusable_frame);
+                        .and_then(CodexProvider::unusable_frame);
                     self.provider = None;
-                    if !success && unusable_frame {
+                    if let (false, Some((frame_kind, frame_bytes))) = (success, unusable_frame) {
                         // Ours: the provider ended on a stdout frame the Runner
                         // could not use (cut off at EOF, or not JSON-RPC). Treat
                         // it as process loss, as a Runner restart would: record
@@ -6434,9 +6452,10 @@ impl CodexCommandExecutor {
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
                                 "processGeneration": process_generation,
-                                "unusableStdoutFrame": true,
+                                "unusableStdoutFrame": { "kind": frame_kind, "bytes": frame_bytes },
                             }),
                         });
+                        self.unusable_frame_restore_owed = true;
                         self.save_state()?;
                         break;
                     }
