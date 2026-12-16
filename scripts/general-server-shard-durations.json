@@ -655,6 +655,7 @@
     "server/src/__tests__/native-settled-process-release.test.ts": 14575,
     "server/src/__tests__/native-status-arbiter-corpus.test.ts": 98250,
     "server/src/__tests__/native-terminal-state-readers.test.ts": 1039,
+    "server/src/__tests__/native-withheld-result-at-rest.fork.test.ts": 25000,
     "server/src/__tests__/native-workspace-sync.test.ts": 2500,
     "server/src/__tests__/oauth-client-metadata.test.ts": 6653,
     "server/src/__tests__/oauth-dcr-failure-reporting.test.ts": 10075,

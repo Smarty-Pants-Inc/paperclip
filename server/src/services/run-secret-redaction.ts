@@ -197,6 +197,30 @@ export function runContextWithRedactionHistory(next: Record<string, unknown>): S
   return sql<Record<string, unknown>>`(${JSON.stringify(next)}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)})`;
 }
 
+/**
+ * A stored value of the run's could not be decrypted: its material is malformed or fails authentication. This is the only
+ * read failure that proves the run's output cannot be protected. A failed query, a dropped connection, a key file that is
+ * missing or could not be opened says nothing about the material: a retry or a repair may succeed. The message is fixed, so
+ * no value or path reaches a log.
+ */
+export class RunSecretMaterialUnreadableError extends Error {
+  constructor() {
+    super("run secret material cannot be decrypted");
+    this.name = "RunSecretMaterialUnreadableError";
+  }
+}
+
+/** The failure of the material itself: a malformed record, or a cipher that rejects its iv, tag or ciphertext. */
+function isMaterialFailure(error: unknown): boolean {
+  for (let depth = 0; depth < 5 && error && typeof error === "object"; depth += 1) {
+    const { code, message, cause } = error as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof code === "string" && /^ERR_(CRYPTO|OSSL)/.test(code)) return true;
+    if (typeof message === "string" && /^Invalid local_encrypted secret material$|unable to authenticate data/.test(message)) return true;
+    error = cause;
+  }
+  return false;
+}
+
 export function createRunOutputSecretStore(db: Db) {
   const provider = getSecretProvider("local_encrypted");
   const snapshot = sql`jsonb_build_object('paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`;
@@ -207,7 +231,9 @@ export function createRunOutputSecretStore(db: Db) {
       const rows = await db.select({ contextSnapshot: snapshot }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       return Promise.all(rows.flatMap((row) => registryEntries(row.contextSnapshot, OUTPUT_SECRET_KEY))
-        .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })));
+        .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null }).catch((error: unknown) => {
+          throw isMaterialFailure(error) ? new RunSecretMaterialUnreadableError() : error;
+        })));
     },
   };
 }

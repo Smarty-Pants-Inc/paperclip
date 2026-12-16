@@ -191,19 +191,19 @@ function hashedText(value: string): string {
   return HASHED_FINGERPRINT.test(value) ? value : `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
 }
 
-function deletedText(value: string): string {
-  return value === "" ? value : DELETED_TEXT;
+function deletedText(value: string, replacement = DELETED_TEXT): string {
+  return value === "" ? value : replacement;
 }
 
-function withoutRunResultText(value: unknown, path = ""): unknown {
+function withoutRunResultText(value: unknown, path = "", replacement = DELETED_TEXT): unknown {
   if (typeof value === "string") {
     if (RUN_RESULT_KEPT_PATHS.has(path)) return value;
     if (RUN_RESULT_HASHED_PATHS.has(path)) return hashedText(value);
-    return deletedText(value);
+    return deletedText(value, replacement);
   }
-  if (Array.isArray(value)) return value.map((entry) => withoutRunResultText(entry, path));
+  if (Array.isArray(value)) return value.map((entry) => withoutRunResultText(entry, path, replacement));
   if (isRecord(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, withoutRunResultText(entry, path ? `${path}.${key}` : key)]));
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, withoutRunResultText(entry, path ? `${path}.${key}` : key, replacement)]));
   }
   return value;
 }
@@ -215,13 +215,14 @@ export function withoutAllText(value: unknown, key = ""): unknown {
   return value;
 }
 
-export function withoutFreeText(value: unknown, key = ""): unknown {
-  if (typeof value === "string") return STRUCTURAL_KEYS.has(key) || /(Id|At)$/.test(key) ? value : deletedText(value);
-  if (Array.isArray(value)) return value.map((entry) => withoutFreeText(entry, key));
+/** The text replaces every free-text string; it names why (the default is a connection's deleted data). */
+export function withoutFreeText(value: unknown, key = "", replacement = DELETED_TEXT): unknown {
+  if (typeof value === "string") return STRUCTURAL_KEYS.has(key) || /(Id|At)$/.test(key) ? value : deletedText(value, replacement);
+  if (Array.isArray(value)) return value.map((entry) => withoutFreeText(entry, key, replacement));
   if (isRecord(value)) {
-    if (value.schema === RUN_RESULT_SCHEMA) return withoutRunResultText(value);
+    if (value.schema === RUN_RESULT_SCHEMA) return withoutRunResultText(value, "", replacement);
     if (value.schema === TERMINAL_SCHEMA) return value;
-    return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, withoutFreeText(entry, entryKey)]));
+    return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, withoutFreeText(entry, entryKey, replacement)]));
   }
   return value;
 }
