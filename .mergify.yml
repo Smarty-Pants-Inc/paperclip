@@ -50,36 +50,21 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       # The deterministic jobs, read straight from the PR's CI check runs (GitHub Actions app). Nothing posts a status for
-      # them. The line's merger sets the det-exempt label, with a one-line reason comment naming the check skipped and why, only on:
-      #   - a PR that changes a package.json or patches/: ci / policy only (its lockfile step then stops at the lockfile);
-      #   - the daily upstream merge (also labelled upstream-merge, branch merge/upstream-YYYYMMDD): ci / policy,
-      #     ci / Typecheck + Release Registry and each Runner support shard. A flaky job gets a re-run, never a waiver.
+      # them and no label waives them. A PR whose ci / policy stops at the lockfile step, or a daily upstream merge with a
+      # known red in a deterministic job, does not queue: the line's merger lands it by hand after reading its run.
       # The Runner support matrix is skipped when the PR touches no pinned input: GitHub then reports ONE check named
       # with the raw template, so a skipped check of that name counts in place of the two shards.
       - &det_direct
         and:
-          - or:
-              - check-success = @github-actions/ci / policy
-              - and:
-                  - label = det-exempt
-                  - files ~= (^|/)package\.json$|^patches/
-              - &det_upstream
-                and:
-                  - label = det-exempt
-                  - label = upstream-merge
-                  - head ~= ^merge/upstream-[0-9]{8}$
+          - check-success = @github-actions/ci / policy
           - check-success = @github-actions/ci / Build
-          - or:
-              - check-success = @github-actions/ci / Typecheck + Release Registry
-              - *det_upstream
+          - check-success = @github-actions/ci / Typecheck + Release Registry
           - or:
               - check-success = @github-actions/ci / Runner support suite (1/2)
               - check-skipped ~= ^ci / Runner support suite
-              - *det_upstream
           - or:
               - check-success = @github-actions/ci / Runner support suite (2/2)
               - check-skipped ~= ^ci / Runner support suite
-              - *det_upstream
       # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
       - check-success = review
       - or:
