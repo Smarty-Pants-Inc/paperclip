@@ -567,8 +567,9 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
                 <Link to={skillsHref}>Manage agent skills</Link>
               </Button>
             )}
-            {canRetry && presentation.canRetry && (
-              <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>
+            {/* The same Retry gates as the recovery card: drawn disabled until a fresh read confirms the run. */}
+            {recoveryRetryAllowed && (
+              <Button variant="outline" size="sm" disabled={retryWaiting || observedRunPending} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>
             )}
           </div>
         </div>
