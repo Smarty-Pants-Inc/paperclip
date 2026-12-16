@@ -1587,6 +1587,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     const endpoint = await getEndpoint(input.endpointId);
     if (endpoint.companyId !== companyId)
       throw notFound("Email inbox not found");
+    // The request's identity is the request as sent, so a retry matches it whatever the registry then holds.
+    const requestDigest = hash({ input, actor });
     // An agent's email leaves the company: its subject and text hold none of the values registered for its run or the
     // task's runs; a failed read withholds them.
     if (actor.agentId) {
@@ -1615,7 +1617,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       throw notFound("Email conversation not found");
     const sourceIssueId = conversation?.issueId ?? input.parentIssueId!;
     const sourceTask = await authorize(endpoint, sourceIssueId, actor, true);
-    const digest = hash({ input, actor });
+    const digest = requestDigest;
     const [previous] = await db
       .select()
       .from(emailSends)
