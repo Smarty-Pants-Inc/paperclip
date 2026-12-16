@@ -10,7 +10,6 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
-import type { RunLogExcerptReference } from "./run-log-excerpts.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
@@ -35,7 +34,6 @@ export interface RunLogReadOptions {
   alignStartToRecord?: boolean;
   signal?: AbortSignal;
   priority?: ObjectJournalIOPriority;
-  requireSealedBytes?: number;
 }
 
 export interface RunLogReadResult {
@@ -54,7 +52,6 @@ export interface RunLogFinalizeSummary {
   bytes: number | null;
   sha256?: string | null;
   compressed: boolean;
-  excerptRef?: RunLogExcerptReference;
 }
 
 export interface RunLogSpanEntry {
@@ -110,10 +107,7 @@ export interface RunLogStore {
   flush?(handle: RunLogHandle): Promise<void>;
   /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
   recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
-  finalize(handle: RunLogHandle, options?: {
-    computeDigest?: boolean;
-    excerpts?: { stdoutExcerpt: string; stderrExcerpt: string };
-  }): Promise<RunLogFinalizeSummary>;
+  finalize(handle: RunLogHandle, options?: { computeDigest?: boolean }): Promise<RunLogFinalizeSummary>;
   read(handle: RunLogHandle, opts?: RunLogReadOptions): Promise<RunLogReadResult>;
   remove?(handle: RunLogHandle, signal?: AbortSignal): Promise<void>;
   // Optional so existing fakes/fixtures keep compiling: uploads every dirty

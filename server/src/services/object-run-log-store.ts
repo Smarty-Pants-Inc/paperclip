@@ -1,11 +1,9 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
-import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import type { StorageProvider } from "../storage/types.js";
-import type { RunLogStore, RunLogHandle, RunLogBeginInput, RunLogFinalizeSummary, RunLogPublishedSpanBatch } from "./run-log-store.js";
+import type { RunLogStore, RunLogHandle, RunLogBeginInput, RunLogPublishedSpanBatch } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalConflictError, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
   type ObjectJournalIOPriority, type ObjectJournalWriter } from "./object-byte-journal.js";
-import { MAX_RUN_LOG_EXCERPT_READ_BYTES, projectRunLogExcerpts } from "./run-log-excerpts.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
 
@@ -16,12 +14,6 @@ const ALIGN_WINDOW_BYTES = 32_000;
 // Most records are short, so the first alignment window rides along with the
 // body read. Longer records continue with ALIGN_WINDOW_BYTES windows.
 const ALIGN_FIRST_LOOKBACK_BYTES = 4096;
-
-function decodeReadBytes(bytes: Buffer, requireSealedBytes: number | undefined): string {
-  if (requireSealedBytes !== undefined && !isUtf8(bytes)) throw new Error("Invalid UTF-8 in sealed run log range");
-  return bytes.toString("utf8");
-}
-
 export interface ObjectRunLogStoreOptions {
   provider: StorageProvider;
   keyPrefix: string;
@@ -401,39 +393,15 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           await state.publishingSpanBatches;
         }
         state.writer = await state.journal.close(state.writer, publicationSignal(state));
-        const bytes = state.writer.head.end;
         if (finalizeOptions?.computeDigest === false)
-          return { bytes, sha256: null, compressed: false };
-        const { attemptId } = handle;
-        const excerpts = finalizeOptions?.excerpts;
-        const tailStart = Math.max(0, bytes - MAX_RUN_LOG_EXCERPT_READ_BYTES);
-        const tail = attemptId && excerpts && (excerpts.stdoutExcerpt || excerpts.stderrExcerpt) && bytes > 0
-          ? Buffer.alloc(bytes - tailStart) : undefined;
-        let startsAtRecord = tailStart === 0;
+          return { bytes: state.writer.head.end, sha256: null, compressed: false };
         const hash = createHash("sha256");
-        for (let start = 0; start < bytes; start += MAX_READ_BYTES) {
-          const chunk = await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, publicationSignal(state));
-          hash.update(chunk);
-          if (tail) {
-            const end = start + chunk.length;
-            if (start < tailStart && tailStart <= end) startsAtRecord = chunk[tailStart - start - 1] === 10;
-            if (end > tailStart) chunk.copy(tail, Math.max(0, start - tailStart), Math.max(0, tailStart - start));
-          }
+        for (let start = 0; start < state.writer.head.end; start += MAX_READ_BYTES) {
+          hash.update(
+            await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, publicationSignal(state)),
+          );
         }
-        const summary: RunLogFinalizeSummary = { bytes, sha256: hash.digest("hex"), compressed: false };
-        if (tail && attemptId && excerpts) {
-          const boundary = startsAtRecord ? 0 : tail.indexOf(10) + 1;
-          if (startsAtRecord || boundary > 0) {
-            const aligned = tail.subarray(boundary);
-            const projected = isUtf8(aligned) ? projectRunLogExcerpts(aligned.toString("utf8"), attemptId) : null;
-            if (projected && projected.stdoutExcerpt === excerpts.stdoutExcerpt && projected.stderrExcerpt === excerpts.stderrExcerpt) {
-              summary.excerptRef = {
-                attemptId, offset: tailStart + boundary, sha256: createHash("sha256").update(aligned).digest("hex"),
-              };
-            }
-          }
-        }
-        return summary;
+        return { bytes: state.writer.head.end, sha256: hash.digest("hex"), compressed: false };
       } catch {
         process.emitWarning(
           "Run log persistence is incomplete; final size and digest are unknown.",
@@ -446,13 +414,9 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
-      const { requireSealedBytes } = opts;
       const store = journal(handle.logRef, opts.priority ?? "interactive"),
-        snapshot = await store.head(opts.signal) ?? (requireSealedBytes === undefined ? writers.get(handle)?.writer : undefined);
-      if (!snapshot || snapshot.head.deleted ||
-          (requireSealedBytes !== undefined && (!snapshot.head.closed || snapshot.head.end !== requireSealedBytes))) {
-        throw notFound("Run log not found");
-      }
+        snapshot = await store.head(opts.signal) ?? writers.get(handle)?.writer;
+      if (!snapshot || snapshot.head.deleted) throw notFound("Run log not found");
       const offset = Math.max(0, opts.offset ?? 0),
         limit = opts.limitBytes ?? 256_000;
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ_BYTES)
@@ -488,7 +452,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const nextOffset =
         offset + bytes.length < snapshot.head.end ? offset + bytes.length : undefined;
       if (!opts.alignStartToRecord || offset === 0 || bytes.length === 0)
-        return { content: decodeReadBytes(bytes, requireSealedBytes), nextOffset };
+        return { content: bytes.toString("utf8"), nextOffset };
       const parts = [bytes];
       let before = offset;
       if (lookback > 0) {
@@ -510,7 +474,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           throw new Error("Object log record exceeds read alignment limit");
       }
       return {
-        content: decodeReadBytes(Buffer.concat(parts), requireSealedBytes),
+        content: Buffer.concat(parts).toString("utf8"),
         nextOffset: nextOffset ?? offset + bytes.length,
       };
     },

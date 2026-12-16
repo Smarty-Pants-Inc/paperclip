@@ -1,6 +1,6 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
@@ -8,7 +8,7 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
 import { publishLiveEvent } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
-import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
+import { isRunLogStoreType, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
 import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
@@ -36,56 +36,6 @@ export const runLogContentNotDeletedSql = sql`${heartbeatRuns.resultJson}->>${RU
 /** Redactors of runs whose secrets could not be read at settlement: their output is withheld. */
 export const runOutputWithheld = new WeakSet<object>();
 export const WITHHELD_RUN_OUTPUT = "[output withheld: the run's secrets could not be read]";
-
-export function runLogExcerptsInS3Enabled() {
-  return process.env.PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3 === "true";
-}
-
-type RunLogExcerpts = { stdoutExcerpt: string; stderrExcerpt: string };
-
-export function buildRunLogExcerptSettlement(input: {
-  run: Pick<Run, "id" | "companyId" | "agentId" | "scopeKind" | "issueId">;
-  handle: RunLogHandle | null;
-  excerptAttemptId?: string;
-  excerpts: RunLogExcerpts;
-  sealedExcerpts?: RunLogExcerpts;
-  logSummary?: RunLogFinalizeSummary | null;
-  succeeded: boolean;
-}): {
-  fields: {
-    stdoutExcerpt: string | null;
-    stderrExcerpt: string | null;
-    logExcerptRef?: NonNullable<RunLogFinalizeSummary["excerptRef"]> | null;
-  };
-  writeCondition?: SQL;
-} {
-  const { run, handle, excerptAttemptId, excerpts, sealedExcerpts, logSummary, succeeded } = input;
-  const fields = { stdoutExcerpt: excerpts.stdoutExcerpt, stderrExcerpt: excerpts.stderrExcerpt };
-  if (handle?.store !== "s3_segments" || !excerptAttemptId) {
-    return { fields, writeCondition: undefined };
-  }
-  const canonicalLogRef = `${run.companyId}/${run.agentId}/${run.id}`;
-  const writeCondition = and(
-    eq(heartbeatRuns.id, run.id),
-    eq(heartbeatRuns.companyId, run.companyId),
-    eq(heartbeatRuns.agentId, run.agentId),
-    eq(heartbeatRuns.scopeKind, run.scopeKind),
-    sql`${heartbeatRuns.issueId} is not distinct from ${run.issueId}::uuid`,
-    eq(heartbeatRuns.logStore, "s3_segments"),
-    eq(heartbeatRuns.logRef, canonicalLogRef),
-    eq(heartbeatRuns.logRef, handle.logRef),
-    sql`${heartbeatRuns.logExcerptRef} = ${JSON.stringify({ attemptId: excerptAttemptId })}::jsonb`,
-    runLogContentNotDeletedSql,
-  );
-  const proof = logSummary?.excerptRef;
-  if (succeeded && sealedExcerpts && proof && proof.attemptId === excerptAttemptId && proof.attemptId === handle.attemptId &&
-      logSummary?.sha256 && typeof logSummary.bytes === "number" &&
-      Number.isSafeInteger(proof.offset) && proof.offset >= 0 && proof.offset < logSummary.bytes &&
-      sealedExcerpts.stdoutExcerpt === excerpts.stdoutExcerpt && sealedExcerpts.stderrExcerpt === excerpts.stderrExcerpt) {
-    return { fields: { stdoutExcerpt: null, stderrExcerpt: null, logExcerptRef: proof }, writeCondition };
-  }
-  return { fields: { ...fields, logExcerptRef: null }, writeCondition };
-}
 
 function isJournaledNativeSpan(event: AdapterRuntimeEvent): boolean {
   return event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE &&
@@ -142,7 +92,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
-  let excerptAttemptId: string | undefined;
   let stdoutExcerpt = "";
   let stderrExcerpt = "";
   let outputSeq = Number(run.lastOutputSeq ?? 0);
@@ -204,7 +153,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   async function begin(currentRun: Run) {
     const run = currentRun;
     if (run.resultJson?.[RUN_CONTENT_DELETED_MARKER] != null) throw new Error("run_log_content_deleted");
-    const excerptOptIn = runLogExcerptsInS3Enabled();
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
     const previousStore = run.logStore ?? undefined;
@@ -274,19 +222,15 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     handle = writer;
 
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
-    const archiveAttemptId = excerptOptIn && writer.store === "s3_segments" ? writer.attemptId : undefined;
     outputSeq = writer.initialSequence ?? outputSeq;
     persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
     const spanIndexForWriter = runSpanIndexForWriter(writer.store === "s3_segments" ? writer.attemptId ?? null : null);
-    const logStart = db
+    await db
       .update(heartbeatRuns)
       .set({
         logStore: writer.store,
         logRef: writer.logRef,
         ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        ...(archiveAttemptId || run.logExcerptRef != null ? {
-          logExcerptRef: archiveAttemptId ? { attemptId: archiveAttemptId } : null,
-        } : {}),
         ...(spanJournalEnabled || run.logSpanIndex != null ? {
           logSpanIndex: spanJournalEnabled
             ? spanIndexForWriter
@@ -294,19 +238,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         } : {}),
         updatedAt: new Date(),
       })
-      .where(archiveAttemptId ? and(
-        eq(heartbeatRuns.id, runId),
-        eq(heartbeatRuns.companyId, run.companyId),
-        eq(heartbeatRuns.agentId, run.agentId),
-        runLogContentNotDeletedSql,
-      ) : eq(heartbeatRuns.id, runId));
-    if (archiveAttemptId) {
-      // This writer owns the excerpt reference only once the row stores its marker.
-      const marked = await logStart.returning({ id: heartbeatRuns.id });
-      excerptAttemptId = marked.length === 1 ? archiveAttemptId : undefined;
-    } else {
-      await logStart;
-    }
+      .where(eq(heartbeatRuns.id, runId));
 
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const appendIdentityRedactedLog = async (
@@ -576,9 +508,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     begin,
     get handle() {
       return handle;
-    },
-    get excerptAttemptId() {
-      return excerptAttemptId;
     },
     outputProgressState,
     flushOutputProgress,
