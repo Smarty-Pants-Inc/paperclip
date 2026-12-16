@@ -288,6 +288,41 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
       "the stopped review's work is held for recovery, never silently dropped").toEqual({ status: "blocked", held: true, drained: false });
   }, 60_000);
 
+  it.each([["at the Stop's release", false], ["on a later pass over the saved queue", true]] as const)(
+    "a superseded review's replacement does not start before the stopped review's files are kept (%s)", async (_when, stranded) => {
+    const issueId = randomUUID(), runId = randomUUID();
+    const startedAt = new Date(Date.now() - 5 * 60_000), finishedAt = new Date(Date.now() - 60_000);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review the pull request", status: "in_progress",
+      assigneeAgentId: agentId, statusVersion: 4 });
+    // The system stopped the review as superseded. Its workspace is still the one the run prepared: the files it changed
+    // are not kept yet (no files hold is recorded on the run).
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment", issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "cancelled", errorCode: "github_review_superseded",
+      error: "A replacement GitHub review is queued for the current head", startedAt, finishedAt, createdAt: startedAt,
+      responsibleUserId: userId, nativePhase: "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      runnerProfileJson: { remoteWorkspace: { state: "prepared" } } });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure",
+      recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    // The replacement review the Stop bound to it, saved behind the stopped run.
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId, replacesSupersededReviewRunId: runId, _paperclipWakeContext: { issueId, wakeReason: "issue_assigned" } } });
+    const release = async () => {
+      let drained = false;
+      await createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => userId, getRoutineEnv: async () => ({}),
+        resolveSessionBeforeForWakeup: async () => null } as never)
+        .withIssueExecutionLock({ companyId, runId, now: new Date(), ...(stranded ? { resumeStrandedQueue: true } : {}) },
+          async () => { drained = true; return { outcome: { kind: "released" }, postCommitEffects: [] }; });
+      return drained;
+    };
+    expect(await release(), "the replacement waits while the stopped review's files are not kept").toBe(false);
+    // The stopped review's workspace is settled: it ended without changing its files, so it was handed on at its saved
+    // version. Nothing is left to keep, and the replacement goes on.
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { state: "saved" } } }).where(eq(heartbeatRuns.id, runId));
+    expect(await release(), "with nothing left to keep, the replacement goes on").toBe(true);
+  }, 60_000);
+
   it("completed saves the pass leaves with their owner do not starve another task's hold", async () => {
     for (let i = 0; i < 40; i += 1) {
       const g = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
