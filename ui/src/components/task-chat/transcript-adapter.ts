@@ -303,6 +303,17 @@ export function contextCompactedMarker(
   };
 }
 
+/** The divider for a compaction known only from a run's body-free work preview. */
+export function compactionMarkerFromWorkMark(
+  mark: { at: string; preTokens?: number | null; postTokens?: number | null },
+  id: string,
+): TaskChatMarkerItem {
+  return contextCompactedMarker({
+    kind: "provider_activity", ts: mark.at, eventType: "context.compacted",
+    payload: { preTokens: mark.preTokens ?? undefined, postTokens: mark.postTokens ?? undefined },
+  } as unknown as Extract<TranscriptEntry, { kind: "provider_activity" }>, id);
+}
+
 function diffKind(changeType: string): "add" | "remove" | "context" | "hunk" {
   if (changeType === "add") return "add";
   if (changeType === "remove") return "remove";
@@ -1114,9 +1125,9 @@ export function transcriptToTaskChatItems(
             existing.finishedAtMs = Date.parse(entry.ts);
             existing.status = entry.delta
               ? "in_progress"
-              : entry.isError
-                ? "failed"
-                : "completed";
+              : entry.toolInterrupted
+                ? "interrupted"
+                : entry.isError ? "failed" : "completed";
             if (
               isGenericToolName(existing.rawName) &&
               !isGenericToolName(entry.toolName)

@@ -3753,6 +3753,13 @@
       "when": 1797256569237,
       "tag": "0537_github_review_return_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 539,
+      "version": "7",
+      "when": 1797339776102,
+      "tag": "0539_run_compaction_index",
+      "breakpoints": true
     }
   ]
 }

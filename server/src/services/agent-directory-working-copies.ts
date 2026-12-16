@@ -55,6 +55,13 @@ function baseline(row: Copy) {
   if (!snapshot || directorySnapshotSha256(snapshot) !== row.baseHash) throw new Error("Agent directory baseline is invalid");
   return snapshot;
 }
+type RefusedSave = { refusal: string; copyRoot: string; setAsideRoot: string; verified: boolean };
+/** The record of a refused change whose put-back was not proven complete, if any. */
+export function unverifiedRefusal(row: Pick<Copy, "receipt">): RefusedSave | null {
+  const refused = row.receipt?.refusedSave as Partial<RefusedSave> | undefined;
+  return refused && refused.verified !== true && typeof refused.setAsideRoot === "string" && typeof refused.copyRoot === "string"
+    ? { refusal: String(refused.refusal ?? ""), copyRoot: refused.copyRoot, setAsideRoot: refused.setAsideRoot, verified: false } : null;
+}
 function actor(row: Copy): AuthorizationActor {
   return { type: "agent", companyId: row.companyId, agentId: row.agentId, runId: row.runId, onBehalfOfUserId: row.responsibleUserId };
 }
@@ -142,7 +149,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       if (!prior || prior.agentId !== input.agentId) throw conflict("Managed warm directory owner changed");
       return serial(prior, async current => {
         if (current.state !== "warm_saved" || current.errorCode || !await owns(current) || current.location !== (input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local")) throw conflict("Managed warm directory is not reusable");
-        const receipt = { ...current.receipt, cleanup: input.target?.kind === "remote" ? { leaseId: input.target.leaseId ?? null, remoteCwd: input.target.remoteCwd } : undefined };
+        const { refusedSave: _predecessorRefusal, ...inherited } = current.receipt ?? {};
+        const receipt = { ...inherited, cleanup: input.target?.kind === "remote" ? { leaseId: input.target.leaseId ?? null, remoteCwd: input.target.remoteCwd } : undefined };
         // Insert before taking the agent-row lock: this foreign key needs an
         // independent transaction, and must survive post-handoff failures.
         const [successor] = await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!,
@@ -165,7 +173,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           const runtime = transports.get(key(current));
           if (runtime) transports.set(key(successor!), runtime);
           transports.delete(key(current));
-          await patch(current, { state: "superseded", receipt: { schema: AGENT_FILES_CONTRACT, warm: true, successorRunId: input.runId } });
+          await patch(current, { state: "superseded", receipt: { schema: AGENT_FILES_CONTRACT, warm: true, successorRunId: input.runId,
+            ...(current.receipt?.refusedSave ? { refusedSave: current.receipt.refusedSave } : {}) } });
           return successor!;
         }); } catch (error) {
           // No process used this proposed owner. Remove it after the canonical
@@ -469,6 +478,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         nextAttemptAt: stopped ? new Date(Date.now() + 30_000) : null });
     }
     let failure: unknown;
+    let failedChanged = false;
+    let refusedHash: string | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       let captured: Capture | undefined;
       try {
@@ -478,6 +489,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         const snapshot = checkpointSnapshot(captured.manifest);
         const nextHash = directorySnapshotSha256(snapshot);
         const changed = nextHash !== row.baseHash;
+        failedChanged = changed;
+        refusedHash = nextHash;
         // An unchanged run writes no agent file. Its save skips the row lock
         // when the durable head is already current for the local projection.
         const { storageWarning } = changed
@@ -501,6 +514,22 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       }
     }
     const rejection = failure instanceof HttpError && failure.status === 403 ? failure.message : null;
+    // A low-trust run may never change its agent files, so that refusal is final for the run: collecting again after
+    // the provider stops can only be refused again. Put the warm copy back to the saved files instead (the refused
+    // files are kept aside), so the session stays warm and keeps nothing it may not save. Other refusals (a revoked
+    // grant, a confirmation still to come) keep the copy pending as before.
+    const finalRefusal = rejection !== null && (failure as HttpError).details != null
+      && (failure as HttpError & { details: { reason?: unknown } }).details.reason === "deny_low_trust_boundary";
+    // Only a refused change of a sandbox copy: its close costs a Runner relaunch. A local copy keeps today's close and
+    // collection, and so does an unchanged save refused while healing the stored head (nothing of the run's to put back).
+    if (!stopped && finalRefusal && failedChanged && refusedHash && row.receipt?.warm === true && row.location !== "local"
+      && target?.kind === "remote" && target.transport === "sandbox") {
+      const reverted = await revertRefused(row, target, rejection!, refusedHash).catch(error => {
+        logger.warn({ err: error, runId: row.runId }, "Agent files could not be put back after a refused save; collecting after provider stop");
+        return null;
+      });
+      if (reverted) return reverted;
+    }
     if (!stopped) return patch(row, { errorCode: "AGENT_FILES_CHECKPOINT_UNSTABLE",
       errorMessage: rejection ? `Agent-file save rejected: ${rejection} Changes were not saved.` : "Incremental checkpoint could not be validated; collecting after provider stop.", nextAttemptAt: null });
     const storageLimit = failure instanceof AgentFileLimitError || String(failure).includes("LIMIT_EXCEEDED");
@@ -508,9 +537,78 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       errorMessage: rejection ? `Agent-file save rejected: ${rejection} Changes were not saved; the copy is kept for recovery.` : "Agent-file changes are not saved yet; the copy is kept for recovery.", nextAttemptAt: null,
       receipt: { ...row.receipt, storageWarning: storageLimit ? agentStorageWarning(failure instanceof AgentFileLimitError ? failure.message : "Agent folder exceeds a storage limit") : null } });
   }
+  /** Restores a warm copy whose save this run may not make to the saved agent files, then proves it with a capture. */
+  async function revertRefused(row: Copy, target: AdapterExecutionTarget | null | undefined, refusal: string, refusedHash: string): Promise<Copy> {
+    const remote = target;
+    if (row.location === "local" || remote?.kind !== "remote" || remote.transport !== "sandbox") throw new Error("Agent directory transport is unavailable");
+    // The saved files as the store holds them now, read with this run's own read access.
+    const snapshot = await store.locked(row.companyId, row.agentId, actor(row), false, async (_tx, _agent, canonical) => {
+      const { snapshot: saved } = await inspectAgentDirectory(canonical, false);
+      // The host projection holds only the files staged at preparation, so it is simply refreshed.
+      await fs.mkdir(row.localRoot, { recursive: true, mode: 0o700 });
+      for (const entry of await fs.readdir(row.localRoot)) await fs.rm(path.join(row.localRoot, entry), { recursive: true, force: true });
+      await fs.cp(canonical, row.localRoot, { recursive: true, preserveTimestamps: true });
+      return saved;
+    });
+    const baseHash = directorySnapshotSha256(snapshot);
+    const aside = `${row.executionRoot}.refused-${Date.now()}`;
+    // Record the refusal and where its files go before anything moves, so every later reader (recovery, the run's
+    // save receipt) names the refusal and the kept files, whatever happens next.
+    // `verified` turns true only once the files set aside are proven to be the refused files.
+    const refusedSave = { refusal, copyRoot: row.executionRoot, setAsideRoot: aside, verified: false, at: new Date().toISOString() };
+    row = await patch(row, { receipt: { ...row.receipt, refusedSave } });
+    const restored: Copy = { ...row, baseHash, receipt: { ...row.receipt, baseline: serializeDirectorySnapshot(snapshot) } };
+    {
+      const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+      // Move the refused files aside in the sandbox, never deleting them (kept like a failed save's copy). Any move
+      // that fails stops here, and the copy must be empty before the upload, which replaces what is left.
+      const moved = await runAdapterExecutionTargetShellCommand(row.runId, remote, [
+        "set -eu", `root=${quote(row.executionRoot)}`, `aside=${quote(aside)}`, 'mkdir -p -- "$aside"',
+        'for f in "$root"/* "$root"/.[!.]* "$root"/..?*; do',
+        '  if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi',
+        '  if [ "${f##*/}" = .paperclip-runtime ]; then continue; fi',
+        '  mv -- "$f" "$aside"/',
+        "done",
+        'test -z "$(find "$root" -mindepth 1 -maxdepth 1 ! -name .paperclip-runtime -print -quit)"',
+      ].join("\n"), { cwd: remote.remoteCwd, env: {}, timeoutSec: 30 });
+      if (moved.exitCode !== 0 || moved.timedOut) throw new Error("Agent directory sandbox copy could not be moved aside");
+      // The files set aside must be exactly the refused files before the upload replaces the copy.
+      const keptAside = await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: aside,
+        previous: checkpointBaseline(snapshot), target: remote });
+      try {
+        if (directorySnapshotSha256(checkpointSnapshot(keptAside.manifest)) !== refusedHash) throw new Error("Agent files set aside do not match the refused files");
+      } finally { await keptAside.cleanup().catch(() => undefined); }
+      row = await patch(row, { receipt: { ...row.receipt, refusedSave: { ...refusedSave, verified: true } } });
+      restored.receipt = { ...row.receipt, baseline: serializeDirectorySnapshot(snapshot) };
+      const runtime = await transport(restored, remote, false);
+      const previous = transports.get(key(row));
+      transports.set(key(row), runtime);
+      await previous?.cleanupWorkspaceSnapshot?.().catch(() => undefined);
+    }
+    const verified = await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot,
+      previous: checkpointBaseline(snapshot), target: remote });
+    try {
+      if (directorySnapshotSha256(checkpointSnapshot(verified.manifest)) !== baseHash) throw new Error("Agent directory copy does not match the saved files");
+      logger.info({ runId: row.runId }, "Refused agent-file changes were put back to the saved files; the warm copy is kept");
+      return await patch(row, { state: "warm_saved", baseHash, candidateHash: baseHash, errorCode: null, errorMessage: null, attempts: 0,
+        nextAttemptAt: null, receipt: { ...restored.receipt, checkpointManifest: verified.manifest, checkpointState: "refused",
+          checkpointStats: verified.stats } });
+    } finally { await verified.cleanup().catch(() => undefined); }
+  }
   async function collectStopped(row: Copy, target?: AdapterExecutionTarget | null) {
     if (row.receipt?.retainedByRunId) return row;
     if (!await owns(row) || row.state === "superseded") return row;
+    if (row.receipt?.warm === true && !completed.has(row.state) && unverifiedRefusal(row)) {
+      // A put-back of a refused change stopped part-way: the refused files are split between the copy and the files
+      // set aside. This is no ordinary save: keep both for recovery, and the record that says where they are.
+      const refused = unverifiedRefusal(row)!;
+      row = await patch(row, { state: "unavailable", processStoppedAt: row.processStoppedAt ?? new Date(), errorCode: "AGENT_FILES_SAVE_FAILED",
+        errorMessage: `This run's refused agent-file changes were not saved: ${refused.refusal} Putting the copy back stopped part-way, so `
+          + `the refused files are in the copy at ${refused.copyRoot} and/or set aside at ${refused.setAsideRoot} (not verified). The copy is kept for recovery.`,
+        nextAttemptAt: null });
+      await release(row, target);
+      return (await get(row.companyId, row.runId))!;
+    }
     if (row.receipt?.warm === true && !completed.has(row.state)) {
       row = await checkpoint(row, target, true);
       await release(row, target);
@@ -629,6 +727,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await patch(row, { receipt: { schema: AGENT_FILES_CONTRACT, state: row.state, appliedCandidateHash: row.candidateHash, storageWarning: row.receipt?.storageWarning ?? null, cleanupPending,
         materializationRunId: row.receipt?.materializationRunId ?? row.runId,
         ...(row.receipt?.directoryRunId ? { directoryRunId: row.receipt.directoryRunId } : {}),
+        ...(row.receipt?.refusedSave ? { refusedSave: row.receipt.refusedSave } : {}),
         ...(keepRemote && row.location !== "local" && !destroyed ? { sandboxCopyRetained: true, cleanup: row.receipt?.cleanup } : {}),
         ...(cleanupPending ? { cleanup: row.receipt?.cleanup, ...(destroyedOnly ? { cleanupDestroyedOnly: true } : {}) } : {}) },
         nextAttemptAt: cleanupPending ? new Date(Date.now() + 30_000) : null });

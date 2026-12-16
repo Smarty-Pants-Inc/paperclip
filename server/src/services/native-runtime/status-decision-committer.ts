@@ -1,3 +1,7 @@
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
+import { redactCurrentUserText } from "../../log-redaction.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
@@ -38,17 +42,20 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
-import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
   agents,
+  companies,
   approvals,
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -62,6 +69,8 @@ import {
 import {
   heldByAnotherRun,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  REVIEW_DETAILS_MAX_CHARS,
+  REVIEW_PROMPT_MAX_CHARS,
   type NativeGovernanceGate,
   type NativeStatusDecision,
   type NativeStatusEffect,
@@ -625,6 +634,37 @@ async function validateGovernanceGate(
   return approval.id;
 }
 
+/** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
+ * name censored as configured (issues.ts addComment). */
+async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
+  const linked = mayContainInventedHostLink(body)
+    ? relativizeInventedHostLinks(body, {
+      companyPrefix: await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId))
+        .then(rows => rows[0]?.issuePrefix ?? null),
+      ownOrigin: instancePublicOrigin(),
+    })
+    : body;
+  return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
+}
+
+/** An effect carries the result's words to a wake, a task or a person: masked as
+ * the run's events are. The decision keeps them as assessed, so a retry finds
+ * the same decision digest. */
+function maskedEffect(effect: NativeStatusEffect): NativeStatusEffect {
+  const fields = effect as Record<string, unknown>;
+  const masked = { ...fields };
+  for (const key of ["summary", "action", "prompt", "detailsMarkdown", "reason", "nextAction"]) {
+    const value = fields[key];
+    if (typeof value !== "string") continue;
+    // A review card's prompt and details have request limits; bounded text masks to itself, so a replay is unchanged.
+    masked[key] = key === "prompt" ? boundMaskedText(value, REVIEW_PROMPT_MAX_CHARS)
+      : key === "detailsMarkdown" ? boundMaskedText(value, REVIEW_DETAILS_MAX_CHARS)
+        : redactNativeReplyText(value);
+  }
+  return masked as NativeStatusEffect;
+}
+
+
 async function materializeDecisionEffect(input: {
   tx: Db;
   companyId: string;
@@ -637,8 +677,10 @@ async function materializeDecisionEffect(input: {
   preMaterializedEffects?: ReadonlyMap<string, NativeMaterializedStatusEffect>;
   /** Terminal heartbeat_runs rows this effect wrote. The caller emits agent.task_run for each, after its transaction commits. */
   terminalRunsToEmit?: (typeof heartbeatRuns.$inferSelect)[];
+  /** Runs this effect took from running to terminal. The caller wakes their workspace-busy waiters after commit. */
+  endedRunningRunIds?: string[];
 }): Promise<NativeMaterializedStatusEffect> {
-  const { effect } = input;
+  const effect = maskedEffect(input.effect);
   if (effect.kind === "create_interaction") {
     failAt("governance_materialization", input.failpoint);
     if (effect.gate) {
@@ -1247,7 +1289,7 @@ async function materializeDecisionEffect(input: {
         );
     }
     const [existingRun] = await input.tx
-      .select({ resultJson: heartbeatRuns.resultJson })
+      .select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(
         and(
@@ -1291,6 +1333,7 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    if (existingRun?.status === "running") input.endedRunningRunIds?.push(run.id);
     await persistActivity(input.tx, {
       companyId: input.companyId,
       actorType: "system",
@@ -1860,6 +1903,7 @@ export async function commitNativeStatusDecision(input: {
   }
   const publications: ActivityPublication[] = [];
   const terminalRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+  const endedRunningRunIds: string[] = [];
   let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
   const committed = await input.db.transaction(async (tx) => {
     const retiredReview = input.requireReassessmentSource?.retiredAutomaticReview;
@@ -2525,15 +2569,27 @@ export async function commitNativeStatusDecision(input: {
     if (!decisionRow) throw new Error("native_status_decision_not_persisted");
 
     if (planWait) {
+      // Posted to people: masked as the run's events are (the plan wait's own summary text today).
       await issueService(tx as unknown as Db).addComment(
-        input.issueId, planWait.result.summary,
+        input.issueId, redactNativeReplyText(planWait.result.summary),
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
     if (boardResponseWait && reasonCode === "board_response_waiting") {
+      // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
+      // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
+      // compared as addComment stored it, after the same link and name changes.
+      // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
+      const storedAnswer = await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText);
+      const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
+        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+        eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
+        eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
+        isNull(issueComments.deletedAt),
+      ))).find(comment => comment.body === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
-      await issueService(tx as unknown as Db).addComment(
+      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
         input.issueId,
         boardResponseWait.replyText,
         { agentId: boardResponseWait.source.agentId, runId: input.runId },
@@ -2598,6 +2654,7 @@ export async function commitNativeStatusDecision(input: {
           failpoint: input.failpoint,
           preMaterializedEffects,
           terminalRunsToEmit,
+          endedRunningRunIds,
         }),
       );
     }
@@ -2632,7 +2689,10 @@ export async function commitNativeStatusDecision(input: {
           nativeFinalizingRunId: input.decision.toStatus === "done" ? input.runId : undefined,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
-          unblockDescriptor: input.decision.unblockDescriptor,
+          // The task shows this to people: masked as the run's events are.
+          unblockDescriptor: input.decision.unblockDescriptor
+            ? { ...input.decision.unblockDescriptor, action: redactNativeResultText(input.decision.unblockDescriptor.action) }
+            : input.decision.unblockDescriptor,
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2722,9 +2782,10 @@ export async function commitNativeStatusDecision(input: {
         )
         .limit(1)
         .then((rows) => {
+          // The parent's wake carries this summary to a person or model: masked as the run's events are.
           const summary = record(record(rows[0]?.resultJson).result).summary;
           return typeof summary === "string" && summary.trim().length > 0
-            ? summary.trim()
+            ? redactNativeResultText(summary.trim())
             : null;
         });
       const parent = issue.parentId
@@ -2987,6 +3048,8 @@ export async function commitNativeStatusDecision(input: {
     throw error;
   });
 
+  // Wake first: the wake never throws, so a publication failure cannot skip it.
+  for (const runId of endedRunningRunIds) await wakeWorkspaceWaitersAfterRunEnded(input.db, runId);
   for (const publication of publications) publishActivity(publication);
   for (const terminalRun of terminalRunsToEmit)
     await emitAgentTaskRun(input.db, terminalRun);

@@ -1,3 +1,4 @@
+import { redactNativeResultText } from "../../redaction.js";
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
 import { NATIVE_FINALIZATION_SCHEMA, type NativeFinalizationResult } from "@paperclipai/shared";
@@ -54,12 +55,13 @@ export async function acceptedNativeAdapterResult(db: Db, input: {
     signal: null,
     timedOut: false,
     errorMessage: succeeded ? null : `Native session ${nativeTerminal.runTerminalState}`,
+    // The stored run copy and summary are read by people: masked as the run's events are.
     resultJson: {
-      nativeResult: result,
-      nativeTerminal: terminal,
+      nativeResult: redactNativeResultText(result),
+      nativeTerminal: redactNativeResultText(terminal),
       nativePostResultFailure: { ...input.postResultFailure },
     },
-    summary: typeof result.summary === "string" ? result.summary : null,
+    summary: typeof result.summary === "string" ? redactNativeResultText(result.summary) : null,
     ...(normalizedSessionId ? { sessionId: normalizedSessionId, sessionDisplayId: normalizedSessionId } : {}),
     model: input.model ?? undefined,
     ...(usage ?? {}),

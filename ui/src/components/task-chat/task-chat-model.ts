@@ -129,6 +129,8 @@ export interface TaskChatMessageItem {
   completedAtMs?: number;
   /** The native item this answer is (or was saved from); the same for its native and saved copies. */
   nativeItemId?: string;
+  /** A native saved answer whose native completion is not recorded yet: its footer shows no number. */
+  nativeEndPending?: boolean;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -211,8 +213,15 @@ export interface TaskChatMessageItem {
 
 export interface TaskChatWorkHistory {
   label?: string;
+  /**
+   * The settled work split at each context compaction, in order: a span's label, then the divider that
+   * ends it (absent on the last span). Only set when the run's compactions divide this work.
+   */
+  spans?: Array<{ label?: string; divider?: TaskChatMarkerItem }>;
   inspect: () => void;
   message?: string;
+  /** The run wrote no answer (it yielded to a card): its work opens from the disclosure on its own. */
+  withoutAnswer?: boolean;
   /** Text-free work marks for one settled segment until its full history is available. */
   compact?: {
     source: NativeRunReasoningSource;
@@ -697,6 +706,8 @@ export interface TaskChatTurnItem {
   continuedAfterSteering?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
+  /** Only this attempt's work: its status belongs to the recovery or retry that followed it. */
+  workOnly?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */
   workHistory?: TaskChatWorkHistory;
   /** Durable response shown after the ordered Paperclip Runner timeline. */
