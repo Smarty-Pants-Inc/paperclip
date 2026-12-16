@@ -28,6 +28,7 @@ import { preconfiguredHomeEnvironment, preconfiguredCodexHome, usesPreconfigured
 import { isAcpxCanonicalInputMethod } from "../drivers/acpx/profile-extensions.js";
 import { RunnerdTraceFrameIndex } from "./runnerd-trace-frame-index.js";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
+import { createPollBackoff, waitPollDelay } from "./poll-backoff.js";
 import { resolveCodexCommand } from "../drivers/codex/codex-command.js";
 import { isCanonicalProviderEventType } from "../provider-events.js";
 import { execFileSync } from "node:child_process";
@@ -4389,6 +4390,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("runner_attachment_download_invalid_receipt");
     }
     let result: Record<string, unknown> = {};
+    const attachmentPoll = createPollBackoff({ maxDelayMs: 50 });
     while (!this.#closed && this.#core === core && this.#durableTurnId === turnId && this.#waitNow() < deadline) {
       this.#throwIfFailed();
       this.#assertRunWorkAdmission("runner.attachment.download");
@@ -4398,7 +4400,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         result = record(record(event.envelope.payload).payload);
         break;
       }
-      await new Promise(resolveWait => setTimeout(resolveWait, 50));
+      await waitPollDelay(attachmentPoll.nextDelayMs(deadline - this.#waitNow()));
     }
     const path = result.path;
     if (result.status !== "ready" || this.#durableTurnId !== turnId
@@ -5202,6 +5204,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const core = this.#core;
     if (core === null) throw new Error("native_runner_authority_unavailable");
     let reportedReconnectWait = false;
+    const reconnectPoll = createPollBackoff({ maxDelayMs: 25 });
     while (Date.now() < deadline) {
       this.#throwIfFailed();
       const connectionCount = core.activeRunnerConnectionCount();
@@ -5229,10 +5232,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           "native_runner_warm_attachment_runner_exited: runner exited before authority rotation",
         );
       }
-      await Promise.race([
-        new Promise<void>((resolveWait) => setTimeout(resolveWait, 25)),
-        this.#failureSignal,
-      ]);
+      await waitPollDelay(reconnectPoll.nextDelayMs(deadline - Date.now()), [this.#failureSignal]);
     }
     throw new Error(
       `provider_transport_failed: warm runner did not re-authenticate within ${this.options.runnerReconnectGraceMs ?? 5_000}ms`,
@@ -5377,6 +5377,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     const closed = this.#closedSignal.then(() => { throw new Error("runnerd transport closed during provider startup"); });
     void closed.catch(() => undefined);
+    const retryPoll = createPollBackoff({ stepsMs: [5, 10, 25, 50, 100, 250] });
     try {
       while (!episode.claimed) {
         assertPending();
@@ -5399,7 +5400,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           // A generic RPC error cannot prove refusal. Keep this exact pending claim quiet.
           assertPending();
           if (error === expired) throw error;
-          await Promise.race([new Promise(resolve => setTimeout(resolve, 250)), deadline, closed]);
+          await waitPollDelay(retryPoll.nextDelayMs(episode.deadline! - Date.now()), [deadline, closed]);
           continue;
         }
         assertPending();
@@ -5415,7 +5416,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             }
             assertPending();
             if (error === expired) throw error;
-            await Promise.race([new Promise(resolve => setTimeout(resolve, 250)), deadline, closed]);
+            await waitPollDelay(retryPoll.nextDelayMs(episode.deadline! - Date.now()), [deadline, closed]);
             continue;
           }
         }
@@ -5666,6 +5667,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
         const artifact = this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact
           ?? approvedRunnerArtifact(this.options.runnerBinary ?? defaultCapabilityRunnerdBinary());
+        const statePoll = createPollBackoff({ maxDelayMs: 100 });
         for (;;) {
           this.#assertStartupOpen();
           const physical = await this.options.readRunnerState();
@@ -5675,7 +5677,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             await previousRelease?.(); previousReleased = true; break;
           }
           if (Date.now() >= deadline || await this.#runnerHasExited()) throw new Error("native_runner_warm_transition_activation_pending");
-          await new Promise<void>(done => setTimeout(done, 100));
+          await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
         }
       }
       await registration?.activate?.();
@@ -5689,6 +5691,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#awaitRegistrationReady(registration?.ready);
       const activationDeadline = Math.min(
         Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
+      const activationPoll = createPollBackoff({ maxDelayMs: 25 });
       while (
         !recoveryIdentityMatches(core.store.state.identity, desired) ||
         core.store.state.warmTransition !== undefined ||
@@ -5701,7 +5704,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ) {
           throw new Error("native_runner_warm_transition_activation_pending");
         }
-        await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10));
+        await waitPollDelay(activationPoll.nextDelayMs(activationDeadline - Date.now()));
       }
       this.#assertStartupOpen();
       if (retainingSource) await core.flushCheckpoint();
@@ -6444,11 +6447,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               Math.max(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS));
             return !probe.answered || probe.value;
           };
+          const exitPoll = createPollBackoff({ maxDelayMs: 25 });
           while (
             (await adoptedAlive()) &&
             Date.now() < closeDeadline
           ) {
-            await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+            await waitPollDelay(exitPoll.nextDelayMs(closeDeadline - Date.now()));
           }
           if (await adoptedAlive() && await this.#authorizeRunnerStop()) {
             await closeStepWithin(timings, "adoptedExitProbe", async () => adoptedRunner.signal?.("SIGKILL"),
@@ -10299,6 +10303,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           },
         );
         const authenticated = (async () => {
+          const authPoll = createPollBackoff({ maxDelayMs: 25 });
           while (
             !processSettled &&
             !this.#closed &&
@@ -10311,7 +10316,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               this.#core.activeRunnerConnectionCount() === 1
             )
               return true;
-            await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+            await waitPollDelay(authPoll.nextDelayMs(deadline - Date.now()));
           }
           return false;
         })();
@@ -10462,9 +10467,10 @@ async function awaitProbeCleanup<T>(pending: Promise<T>, deadline: number, detai
   } finally { clearTimeout(timeout); }
 }
 async function awaitProbeProof(proven: () => boolean, deadline: number, detail: string): Promise<void> {
+  const probePoll = createPollBackoff({ maxDelayMs: 100 });
   while (!proven()) {
     if (Date.now() >= deadline) throw new Error(`Native probe retirement remains unconfirmed while ${detail}; recovery state retained.`);
-    await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))));
+    await waitPollDelay(probePoll.nextDelayMs(deadline - Date.now()));
   }
 }
 
