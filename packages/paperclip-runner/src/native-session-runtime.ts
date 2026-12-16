@@ -375,6 +375,8 @@ export interface ExecuteNativeSessionOptions {
    * interrupted turn, so the continuation delivers them.
    */
   getUnreadSteeredMessages?: () => Promise<Array<{ id: string; text: string }>>;
+  /** Ours: the Pi steers a lost turn never took in, recorded for the server to hand back at the run's end. */
+  recordUnheardSteers?: (ids: string[]) => Promise<void>;
   /** Durable launch intent, after cleanup admission and before provider calls. */
   onSessionAdmission?: () => Promise<void>;
   input: NativeExecutionInput;
@@ -3366,10 +3368,12 @@ export async function executeNativeSession(
         // The driver reports the borrowed marker with the accepted turn; a
         // later snapshot may already show the marker returned.
         // Ours: a Pi driver prompts only the continuation's `events` text, never a
-        // steeredMessages field, so it cannot take them here. A Pi steer stays queued
-        // (its wake is kept until Pi has heard it) and ordinary delivery sends it,
-        // complete, after this continuation.
-        const steeredMessages = input.provider.kind === "pi_rpc" ? [] : await options.getUnreadSteeredMessages?.() ?? [];
+        // steeredMessages field, so it cannot take them here. The server records which
+        // steers Pi never took in and hands them back as input at the run's end (a
+        // later turn.completed would otherwise count them read).
+        const unreadSteers = await options.getUnreadSteeredMessages?.() ?? [];
+        if (input.provider.kind === "pi_rpc" && unreadSteers.length > 0) await options.recordUnheardSteers?.(unreadSteers.map(message => message.id));
+        const steeredMessages = input.provider.kind === "pi_rpc" ? [] : unreadSteers;
         signal?.throwIfAborted();
         const attachmentPrompt = await options.prepareWakeAttachmentPrompt?.();
         signal?.throwIfAborted();
