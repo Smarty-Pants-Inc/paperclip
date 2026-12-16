@@ -23,7 +23,7 @@ afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
  * A remote runner killed before the follow-up's turn started (the run failed with a reattachment loss) leaves the session of the earlier turns intact in the
  * checkpoint the follow-up inherited. The restart lane's automatic Retry of that follow-up must keep that session, not start a new one.
  */
-async function lostFollowUp(options: { driverKind?: string | null } = {}) {
+async function lostFollowUp(options: { driverKind?: string | null; checkpointRun?: "earlier" | "source" } = {}) {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), actor = "local-board";
   const earlier = randomUUID(), source = randomUUID(), wakeId = randomUUID(), comment = randomUUID(), sessionId = randomUUID();
   const at = new Date(Date.now() - 30_000);
@@ -36,7 +36,9 @@ async function lostFollowUp(options: { driverKind?: string | null } = {}) {
   // The earlier turns: a settled run whose checkpoint the follow-up inherited, and the task's saved session pointing at it.
   await db.insert(heartbeatRuns).values({ ...scope, id: earlier, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
     nativeSessionId: sessionId, createdAt: new Date(at.getTime() - 700_000), startedAt: new Date(at.getTime() - 600_000), finishedAt: new Date(at.getTime() - 300_000),
-    contextSnapshot: { issueId } });
+    contextSnapshot: { issueId },
+    runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null,
+      identity: { companyId, agentId, issueId, runId: earlier, sessionId } } } });
   await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: earlier });
   await db.insert(agentWakeupRequests).values({ ...scope, id: wakeId, source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: actor,
     status: "failed", runId: source, reason: "issue_commented", payload: withQueuedCommentIdsInWakePayload({ issueId }, [comment]) });
@@ -45,7 +47,9 @@ async function lostFollowUp(options: { driverKind?: string | null } = {}) {
     error: "runner_remote_process_identity_unavailable", startedAt: at, finishedAt: new Date(), createdAt: at,
     resultJson: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", runnerSettled: true, runnerLifecycle: "ready" } },
     contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentIds: [comment], wakeCommentId: comment },
-    runnerProfileJson: { sessionCheckpoint: { sessionId, identity: { companyId, agentId, issueId, runId: earlier, sessionId } } } });
+    // Paperclip rebinds the checkpoint to the follow-up (identity.runId = the follow-up, cursor null) while the saved pointer still names the earlier run;
+    // an older shape carries the earlier run's identity as inherited.
+    runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null, identity: { companyId, agentId, issueId, runId: options.checkpointRun === "earlier" ? earlier : source, sessionId } } } });
   await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: source, phase: "terminal_failure", attempt: 1,
     failureCode: "native_session_interrupted", failureDetail: { message: "runner_remote_process_identity_unavailable", recoverable: false } });
   const lease = { companyId, id: randomUUID(), issueId, heartbeatRunId: source, provider: "boat", providerLeaseId: randomUUID() };
@@ -65,8 +69,8 @@ async function retriedContext(f: { companyId: string; source: string }) {
   return queued[0]!.contextSnapshot as Record<string, unknown>;
 }
 
-it("the restart lane's automatic Retry of a follow-up killed before its turn keeps the task's session", async () => {
-  const context = await retriedContext(await lostFollowUp());
+it.each(["source", "earlier"] as const)("the restart lane's automatic Retry of a follow-up killed before its turn keeps the task's session (checkpoint bound to the %s run)", async checkpointRun => {
+  const context = await retriedContext(await lostFollowUp({ checkpointRun }));
   expect(context.taskRetryRequestId).toEqual(expect.any(String));
   expect(context.forceFreshSession).not.toBe(true);
 }, 60_000);

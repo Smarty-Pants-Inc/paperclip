@@ -4,7 +4,7 @@ import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, hear
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
-import { nativeRunHasNoProviderWork } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, nativeRunHasNoProviderWork } from "./native-session-resume.js";
 
 /** A stopped run that says its own session can never be loaded again. */
 const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
@@ -103,11 +103,16 @@ export async function retryKeepsSession(tx: Db, input: {
       || record(source.resultJson).nativeExactResumeRefusal !== undefined
       || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING) return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
-  // A follow-up killed before it did any provider work owns no checkpoint of its own: it carries the one it inherited from an earlier run of the same
-  // session. Its session is intact exactly when it did no provider work (nativeRunHasNoProviderWork) and the inherited checkpoint names this session.
-  const inheritedFrom = checkpoint.runId !== source.id && typeof checkpoint.runId === "string" && checkpoint.sessionId === sessionId
-    && await nativeRunHasNoProviderWork(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id,
-      { allowDispatchHandoff: true, allowProcessStartup: true }) ? checkpoint.runId : null;
+  // A follow-up killed before it did any provider work (nativeRunHasNoProviderWork) leaves its session intact in the checkpoint of an earlier run: it either
+  // carries that checkpoint as it inherited it (identity.runId names the earlier run), or Paperclip rebound the checkpoint to the follow-up while the task's saved
+  // session pointer still names the earlier run (a retryable failure returns before the failure upsert). The earlier run is the one Paperclip's OWN session
+  // selection resumes in that case: it skips an unstarted failed follow-up back to its inherited source (findNativeSessionResumeRun).
+  const noWork = checkpoint.sessionId === sessionId && await nativeRunHasNoProviderWork(tx,
+    { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true });
+  const selected = noWork ? await findNativeSessionResumeRun(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
+    normalizedSessionId: sessionId, beforeCreatedAt: new Date(Date.now() + 60_000) }) : null;
+  const inheritedFrom = noWork && checkpoint.runId !== source.id && typeof checkpoint.runId === "string" ? checkpoint.runId : null;
+  const predecessor = selected && selected.id !== source.id ? selected.id : null;
   if ((checkpoint.runId !== source.id && inheritedFrom === null) || checkpoint.sessionId !== sessionId) return false;
   // A turn the provider refused at startup for its model left its own failure as the session pointer's run
   // (run-completion's failure upsert), but its reopen had already rotated the Runner's authority to it, and no resume
@@ -130,5 +135,6 @@ export async function retryKeepsSession(tx: Db, input: {
     .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
       eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
-  return (saved?.lastRunId === source.id || (inheritedFrom !== null && saved?.lastRunId === inheritedFrom)) && record(saved.params).sessionId === sessionId;
+  const savedRunId = saved?.lastRunId ?? null;
+  return savedRunId !== null && (savedRunId === source.id || savedRunId === inheritedFrom || savedRunId === predecessor) && record(saved.params).sessionId === sessionId;
 }
