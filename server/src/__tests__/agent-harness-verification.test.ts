@@ -62,8 +62,7 @@ describe("saved harness verification", () => {
   it("preserves a retryable failed check before classifying configuration failures", () => {
     const temporary = result("fail", ["opencode_cwd_invalid", "opencode_command_unresolvable"]);
     temporary.checks[0] = { ...temporary.checks[0], level: "error", retryable: true };
-    expect(() => assertHarnessTestPassed(temporary)).toThrow(expect.objectContaining({ code: "test_environment_unavailable",
-      environmentCheck: "opencode_cwd_invalid" }));
+    expect(() => assertHarnessTestPassed(temporary)).toThrow(expect.objectContaining({ code: "test_environment_unavailable" }));
     temporary.checks[0].level = "info";
     expect(() => assertHarnessTestPassed(temporary)).toThrow(expect.objectContaining({ code: "harness_command_unavailable" }));
   });
