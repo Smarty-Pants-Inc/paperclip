@@ -3,7 +3,9 @@
 //! saved provider state, whatever its shape: a configured secret of several
 //! lines or of a few characters, the provider key passed outside the
 //! configured-environment marker, a JWT, the agent identity key, an opaque
-//! value no pattern names. Only counts and end-of-stream facts are saved.
+//! value no pattern names. Only counts and end-of-stream facts are saved. A
+//! provider error (a provider that exits before it answers) names the counts,
+//! never the text.
 //! Its own test binary: it sets the environment.
 
 use std::fs;
@@ -121,6 +123,41 @@ fn exit_diagnostic_and_saved_state(directory: &Path, script: &str) -> (String, S
     (tail, saved)
 }
 
+/// A provider that writes `lines` on stderr and exits before it answers
+/// anything: the error the runner returns for that, every event it reports, and
+/// the saved provider state (empty if none was saved).
+fn provider_error_events_and_saved_state(
+    directory: &Path,
+    lines: &str,
+) -> (String, String, String) {
+    fs::write(directory.join("lines"), lines).unwrap();
+    let script = format!("cat '{}' >&2; exit 1", directory.join("lines").display());
+    let mut executor = CodexCommandExecutor::new(directory);
+    let mut errors = Vec::new();
+    let mut events = Vec::new();
+    for (id, sequence, kind, payload) in [
+        (
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": provider_config(directory, &script),
+            "completionContract": {"revision": "contract-1", "criterionIds": ["output"]}}),
+        ),
+        ("open", 2, "session.open", json!({})),
+    ] {
+        match executor.execute(&command(id, sequence, kind, payload)) {
+            Ok(result) => events.push(format!("{:?}", result.events)),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    if let Ok(batch) = executor.poll_events() {
+        events.extend(batch.iter().map(|event| event.payload.to_string()));
+    }
+    drop(executor);
+    let saved = fs::read_to_string(directory.join("codex-provider-state.json")).unwrap_or_default();
+    (errors.join("\n"), events.join("\n"), saved)
+}
+
 /// Every 6-byte window of `secret`, the last one included, found in `text`.
 fn pieces_in(secret: &str, text: &str) -> Vec<String> {
     (0..=secret.len() - 6)
@@ -216,5 +253,49 @@ fn no_byte_of_a_secret_echoed_to_stderr_is_reported_or_saved() {
     assert!(
         saved.contains("provider_process_exited"),
         "the diagnostic is in the saved provider state"
+    );
+
+    // The same echoes from a provider that exits before it answers anything:
+    // the runner's error said "process exited before responding" and, before
+    // this change, carried the provider's stderr after it.
+    let directory = temporary_directory("error");
+    let (error, events, saved) =
+        provider_error_events_and_saved_state(&directory, &format!("{}\n", lines.join("\n")));
+    let _ = fs::remove_dir_all(&directory);
+    let mut leaks = Vec::new();
+    for (name, secret) in [
+        ("multi-line configured secret, line 1", "QWRTXYZ"),
+        ("multi-line configured secret, line 2", "MNPKLHG"),
+        ("provider key", provider_key),
+        ("jwt", jwt),
+        ("identity key", key_body),
+        ("opaque value", opaque),
+    ] {
+        for (place, text) in [
+            ("error", &error),
+            ("events", &events),
+            ("saved state", &saved),
+        ] {
+            if let Some(piece) = pieces_in(secret, text).first() {
+                leaks.push(format!("{name} in {place}: {piece:?}"));
+            }
+        }
+    }
+    for (place, text) in [
+        ("error", &error),
+        ("events", &events),
+        ("saved state", &saved),
+    ] {
+        if text.contains("short=QZJ") || text.contains("stderrTail") {
+            leaks.push(format!("stderr text in {place}"));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "a provider error carries no byte of an echoed secret; leaked {leaks:?}; error: {error}"
+    );
+    assert!(
+        error.contains("exited before responding") && error.contains("stderrLines=5"),
+        "the error names the exit and the stderr counts: {error}"
     );
 }
