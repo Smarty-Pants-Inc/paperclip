@@ -1,13 +1,19 @@
-name: boat-image
+name: image-build
 
 # Builds the production image for the pull request's merge commit and starts it,
-# so the `boat-image` check says the image builds and the server comes up on that
+# so the `image-build` check says the image builds and the server comes up on that
 # exact commit. No push, no registry credentials, no secrets, no cloud access.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [fix-line]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to build and start
+        type: string
+        required: true
   # Proof runs on a throwaway branch (removed before this file is proposed).
   push:
     branches: ['ci-boat-image/**']
@@ -16,31 +22,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: boat-image-${{ github.event.pull_request.number || github.ref }}
+  group: image-build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  boat-image:
-    name: boat-image
+  image-build:
+    name: image-build
     # Same rule as the other pull request image checks: no job for a draft.
-    if: github.event_name == 'push' || (github.event.pull_request.draft == false && !startsWith(github.event.pull_request.head.ref, 'mergify/merge-queue/'))
+    if: github.event_name != 'pull_request' || (github.event.pull_request.draft == false && !startsWith(github.event.pull_request.head.ref, 'mergify/merge-queue/'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: paperclip
-          POSTGRES_PASSWORD: paperclip
-          POSTGRES_DB: paperclip
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U paperclip"
-          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - name: Checkout the merge commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || '' }}
           persist-credentials: false
 
       - name: Resolve source commit
@@ -91,16 +87,20 @@ jobs:
           docker run --rm --entrypoint sh "$image" -ec 'cat "${PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH:?}/provider-pack.json"' \
             | jq -e '.digest | strings | test("^sha256:[0-9a-f]{64}$")'
 
+      # The documented quick-start: docker run with two random secrets and the
+      # embedded database, data in a volume.
       - name: Start the image and read its health
         env:
           SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
-          docker run -d --name paperclip --network host \
-            -e HOST=127.0.0.1 -e PORT=3100 \
-            -e "DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:5432/paperclip" \
+          docker run -d --name paperclip \
+            -p 3100:3100 \
+            -e HOST=0.0.0.0 \
+            -e PAPERCLIP_HOME=/paperclip \
             -e "BETTER_AUTH_SECRET=$(openssl rand -hex 32)" \
             -e "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=$(openssl rand -hex 32)" \
+            -v paperclip-data:/paperclip \
             "paperclip-image-check:$SHA"
           deadline=$((SECONDS + 240))
           until health="$(curl -fsS --max-time 5 http://127.0.0.1:3100/api/health)"; do
