@@ -180,7 +180,10 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     const retainFiles = !nativeRunHasNoWorkspaceAccess(run);
     const alreadyRetained = hasRequiredWorkspaceRecovery(run.resultJson);
     if (retainFiles && !alreadyRetained) await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
-    let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source);
+    let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source,
+      // An exhausted copy-back really did not put the files back. Any other stopped run only has them retained,
+      // and the system saves them by itself.
+      { filesNotPutBack: exhaustedAcceptedCopyback, ownedBySystem: !exhaustedAcceptedCopyback });
     if (!retained || retainFiles && !hasRequiredWorkspaceRecovery(retained.resultJson)) return;
     if (options.allowPreterminal && coordinator.phase === "observed") {
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });

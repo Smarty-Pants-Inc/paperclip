@@ -13,7 +13,6 @@ import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt,
 import { recoverRetainedWorkspace } from "../workspace-recovery.js";
 import { preserveLegacyWorkspaceRestoreSources } from "../legacy-workspace-restore-recovery.js";
 import { recordRequiredWorkspaceRestoreFailure, UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
-import { getExecutionBlocker } from "../execution-blocker.js";
 import { settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "../workspace-restore-hold-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
@@ -110,20 +109,28 @@ describe("native workspace export warm reuse fence", () => {
     expect(action.evidence.workspaceRestoreRecovery).toMatchObject({ leaseIds: [f.lease.id] });
   });
 
-  // The same shape, read as the person reads it: the system owns the saved work from the moment it is held, so the
-  // task shows "Recovering saved work…" and never a board hold or a failure banner while the automatic path runs.
-  it("holds the conservatively retained files for the automatic recovery, not for the board", async () => {
+  // A hold written because the adapter's own copy-back failed, or an exhausted copy-back, is the board's until the
+  // system's recovery is spent: it keeps the files sentence and is not adopted.
+  it("keeps the saved-files sentence and the board's hold for a copy-back that failed", async () => {
     const f = await seed(true, false);
     const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_session_interrupted",
       error: "native_session_recovery_failed: Error: runner_local_connect_failed: runnerd exited unexpectedly", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, f.runId)).returning();
-    await recordRequiredWorkspaceRestoreFailure(db, failed, { workspaceRestoreFailure: "restore_failed" }, f.lease);
-    const blocker = await getExecutionBlocker(db, f.input.companyId, f.input.issueId);
-    expect(blocker?.workspaceRecovery).toMatchObject({ status: "queued", message: "Recovering saved work…" });
-    expect(blocker?.nextAction).not.toMatch(/saved files|put back|not applied/i);
+    await recordRequiredWorkspaceRestoreFailure(db, failed, { workspaceRestoreFailure: "restore_failed" }, f.lease,
+      { filesNotPutBack: true, ownedBySystem: true });
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
-    expect(action).toMatchObject({ ownerType: "system", ownerUserId: null });
-    expect(action.evidence.systemRecovery).toMatchObject({ sourceRunId: f.runId, state: "scheduled" });
+    expect(action.nextAction).toBe(UNRESTORED_FILES_NEXT_ACTION);
+    expect(action).toMatchObject({ ownerType: "board" });
+    expect(action.evidence.systemRecovery).toBeUndefined();
+  });
+
+  it("says a person's Stop stopped the run, not that it failed", async () => {
+    const f = await seed(true, false);
+    const [stopped] = await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.runId)).returning();
+    await recordRequiredWorkspaceRestoreFailure(db, stopped, { workspaceRestoreFailure: "restore_failed" }, f.lease);
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
+    expect(action.nextAction).toBe("The run was stopped before it finished. Press Retry to start it again.");
   });
 
   // The files sentence stays where the files really were not put back.
