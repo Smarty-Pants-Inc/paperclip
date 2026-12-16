@@ -1,7 +1,7 @@
 // test-budget:allow-standalone-db: fork-only copy of the upstream case with run-free fixtures; the upstream file stays unchanged
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agents, companies, createDb, type Db } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -49,11 +49,15 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer, on
     db = createDb(tempDb.connectionString);
   }, 20_000);
 
+  // Only what this file created is cleaned up: a database it did not start may hold other rows.
+  const created: string[] = [];
   afterEach(async () => {
     hook.duringDelete = null;
-    await db.delete(activityLog);
-    await db.delete(agents);
-    await db.delete(companies);
+    const ids = created.splice(0);
+    if (ids.length === 0) return;
+    await db.delete(activityLog).where(inArray(activityLog.companyId, ids));
+    await db.delete(agents).where(inArray(agents.companyId, ids));
+    await db.delete(companies).where(inArray(companies.id, ids));
   });
 
   afterAll(async () => {
@@ -62,6 +66,7 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer, on
 
   async function seedCompany(): Promise<Seeded> {
     const companyId = randomUUID();
+    created.push(companyId);
     await db.insert(companies).values({ id: companyId, name: "Deleted", issuePrefix: `D${companyId.replaceAll("-", "").slice(0, 8)}` });
     const [agent] = await db.insert(agents).values({ companyId, name: "Lead", status: "terminated", lifecycleState: "terminated" }).returning();
     await logActivity(db, { companyId, actorType: "user", actorId: "board", action: "company.created", entityType: "company", entityId: companyId });

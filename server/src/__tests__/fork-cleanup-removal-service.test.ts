@@ -3,7 +3,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   applyPendingMigrations,
@@ -60,25 +60,29 @@ describeEmbeddedPostgres("cleanup removal services, with no saved run history", 
     configureAgentLifecycle(db, { requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => "complete" });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
+  // Only what this file created is cleaned up: an external test database may hold other rows.
+  const created: string[] = [];
   afterEach(async () => {
     vi.restoreAllMocks();
-    await db.delete(chatEndpoints);
-    await db.delete(chatDiscordCommandOwners);
-    await db.delete(toolConnections);
-    await db.delete(toolApplications);
-    await db.delete(heartbeatRunEvents);
-    await db.delete(activityLog);
-    await db.delete(issueReadStates);
-    await db.delete(issueComments);
-    await db.delete(issueExecutionDecisions);
-    await db.delete(documentRevisions);
-    await db.delete(documents);
-    await db.delete(companySkills);
-    await db.delete(heartbeatRuns);
-    await db.delete(issues);
-    await db.delete(routines);
-    await db.delete(agents);
-    await db.delete(companies);
+    const ids = created.splice(0);
+    if (ids.length === 0) return;
+    await db.delete(chatEndpoints).where(inArray(chatEndpoints.companyId, ids));
+    await db.delete(chatDiscordCommandOwners).where(inArray(chatDiscordCommandOwners.companyId, ids));
+    await db.delete(toolConnections).where(inArray(toolConnections.companyId, ids));
+    await db.delete(toolApplications).where(inArray(toolApplications.companyId, ids));
+    await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, ids));
+    await db.delete(activityLog).where(inArray(activityLog.companyId, ids));
+    await db.delete(issueReadStates).where(inArray(issueReadStates.companyId, ids));
+    await db.delete(issueComments).where(inArray(issueComments.companyId, ids));
+    await db.delete(issueExecutionDecisions).where(inArray(issueExecutionDecisions.companyId, ids));
+    await db.delete(documentRevisions).where(inArray(documentRevisions.companyId, ids));
+    await db.delete(documents).where(inArray(documents.companyId, ids));
+    await db.delete(companySkills).where(inArray(companySkills.companyId, ids));
+    await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, ids));
+    await db.delete(issues).where(inArray(issues.companyId, ids));
+    await db.delete(routines).where(inArray(routines.companyId, ids));
+    await db.delete(agents).where(inArray(agents.companyId, ids));
+    await db.delete(companies).where(inArray(companies.id, ids));
   });
 
   afterAll(async () => {
@@ -88,6 +92,7 @@ describeEmbeddedPostgres("cleanup removal services, with no saved run history", 
 
   async function seedFixture() {
     const companyId = randomUUID();
+    created.push(companyId);
     const agentId = randomUUID();
     const issueId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
