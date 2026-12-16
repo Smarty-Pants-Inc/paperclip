@@ -6072,6 +6072,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     item.kind === "task_created" ? [item.task.id] : item.kind === "task_handoff" ? [item.handoff.issueId] : [])) : null;
   const visibleThreadItems = tailTaskIds?.size ? threadItems.filter(item =>
     item.kind !== "task_created" || item.originRunId !== tailRunId || !tailTaskIds.has(item.task.id)) : threadItems;
+  const runnerRowIds = useMemo(() => new Set(runnerSegmentsById.keys()), [runnerSegmentsById]);
   const tailHeader = <TaskChatRunnerHeader
     hasContent={taskChatRunHasContent(paperclipRunnerTimelineItems(tailItems))}
     runId={tailRunId}
@@ -6196,6 +6197,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
                         pinnedInputIds={pinnedInputIds}
+                        runnerRowIds={runnerRowIds}
                         inputHeardPoints={inputHeardPoints}
                         runOutputRuns={placementItemRuns}
                         attachments={attachments}
