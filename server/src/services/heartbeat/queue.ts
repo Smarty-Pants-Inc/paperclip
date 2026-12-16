@@ -5927,8 +5927,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            // Ours: a person's MESSAGE that releases the hold of a stopped Pi run keeps the task's session when the shared keep rule and the hold-release vetoes agree (the
+            // same person, no Stop or Pause evidence, a failed or sealed system-cancelled run, no external chat). A person's Retry, a wake that asked for a new session
+            // (/new, an accepted plan) and every other case keep the reset exactly as before.
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) {
+              if (!opts.taskRetryRequestId && !opts.failedRunId && enrichedContextSnapshot.forceFreshSession !== true
+                  && await (await import("../native-runtime/hold-release-keeps-session.js")).holdReleaseKeepsSession(tx as unknown as Db, {
+                    companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: explicitContinuation.previousRunId,
+                    releasedByPerson: opts.requestedByActorType === "user" ? (opts.requestedByActorId ?? "") : undefined }))
+                enrichedContextSnapshot.keptSessionContinuation = true;
+              else enrichedContextSnapshot.forceFreshSession = true;
+            }
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
