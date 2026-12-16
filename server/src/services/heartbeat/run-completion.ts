@@ -112,6 +112,7 @@ import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
 import { setupCommandFailureResultJson } from "../workspace-setup-command-failure.js";
 import { confirmKeptSkillVersions as confirmKeptSkillVersionsFor } from "./skill-version-continuity.js";
+import { sharedAudienceForSave } from "../managed-ai-session-personal-use.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -712,6 +713,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             nextSessionState.params,
             configuredModel,
             sessionConfigMetadata,
+            // No record if it cannot be computed: the next person then starts over (fail closed), and the run still completes.
+            sessionConfigMetadata.sharedAudience ? await sharedAudienceForSave(db, { companyId: agent.companyId,
+              runId: finalizedRun.id, carry: sessionConfigMetadata.sharedAudience }).catch(() => null) : null,
           ),
           sessionDisplayId: nextSessionState.displayId,
           lastRunId: finalizedRun.id,
@@ -1987,6 +1991,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                 previousSessionParams,
                 configuredModel,
                 sessionConfigMetadata,
+                sessionConfigMetadata.sharedAudience ? await sharedAudienceForSave(db, { companyId: agent.companyId,
+                  runId: failedRun.id, carry: sessionConfigMetadata.sharedAudience }).catch(() => null) : null,
               ),
             sessionDisplayId:
               goalCheckpointSession.current?.displayId ??

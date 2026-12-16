@@ -24,6 +24,16 @@ export function managedAiIdentityUser(grant: { kind: string }, responsibleUserId
 }
 
 /**
+ * An organization grant's shared identity (`<grant>:shared:<rest>`) in the form that names a person, as builds before
+ * the shared identity wrote it and as saved sessions, fingerprints and SSH scopes still carry it, so that the build
+ * before reads them unchanged. Any other identity is returned as it is.
+ */
+export function managedAiPersonIdentity(identity: string, person: string | null | undefined): string {
+  const parts = /^([^:]+):shared:(.+)$/.exec(identity);
+  return parts && person ? `${parts[1]}:${person}:${parts[2]}` : identity;
+}
+
+/**
  * The person a stored identity named, when it is the same organization-grant identity saved while identities
  * still carried the responsible user: `<grant>:<user>:<same rest>` for the current `<grant>:shared:<rest>`.
  */

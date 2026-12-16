@@ -1,10 +1,11 @@
 import { managedAiHomeEnvironment, managedAiSessionFingerprintConfig as adapterSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
-import { managedAiIdentityUser } from "./ai-connection-session.js";
+import { managedAiIdentityUser, managedAiPersonIdentity } from "./ai-connection-session.js";
 
 /**
  * The managed AI connection as a saved session sees it. An organization grant's identity names no person
- * (`<grant>:shared:...`), so the responsible user, which the account attribution still carries for usage,
- * is not a session input either: a different person writing continues the same conversation.
+ * (`<grant>:shared:...`), but a saved session's fingerprint still names the person it was written for, exactly as
+ * the build before wrote it, so that build keeps the session for its own writer. Another person continues it only
+ * through the shared-audience decision (managed-ai-session-personal-use.ts), which matches it as that writer's.
  */
 export function managedAiSessionFingerprintConfig(
   config: Record<string, unknown>,
@@ -12,10 +13,11 @@ export function managedAiSessionFingerprintConfig(
 ): Record<string, unknown> {
   const fingerprint = adapterSessionFingerprintConfig(config, managedHome);
   const managed = fingerprint.managedAiConnection as Record<string, unknown> | undefined;
-  return typeof managed?.grantId === "string" && typeof managed.sessionIdentity === "string"
-    && managed.sessionIdentity.startsWith(`${managed.grantId}:shared:`)
-    ? { ...fingerprint, managedAiConnection: { ...managed, responsibleUserId: null } }
-    : fingerprint;
+  if (typeof managed?.grantId !== "string" || typeof managed.sessionIdentity !== "string"
+    || !managed.sessionIdentity.startsWith(`${managed.grantId}:shared:`)) return fingerprint;
+  const person = typeof managed.responsibleUserId === "string" ? managed.responsibleUserId : null;
+  const sessionIdentity = managedAiPersonIdentity(managed.sessionIdentity, person);
+  return { ...fingerprint, managedAiConnection: { ...managed, identity: sessionIdentity, sessionIdentity } };
 }
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";

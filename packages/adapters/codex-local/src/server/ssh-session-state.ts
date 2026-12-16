@@ -5,6 +5,7 @@ export async function prepareCodexSshSessionState(input: {
   companyId: string;
   agentId: string;
   accountIdentity: string;
+  accountIdentityAliases?: readonly string[];
   executionIdentity: unknown;
   runId: string;
   saved: Record<string, unknown>;

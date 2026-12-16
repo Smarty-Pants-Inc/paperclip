@@ -22,7 +22,7 @@ import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } f
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
-import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { suspendedManagedAiAccountCompatible } from "../managed-ai-session-personal-use.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
@@ -314,13 +314,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       });
     }
     const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
-    if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
-      savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
-      managedAiRuntime.sessionIdentity,
-      managedAiRuntime.identity,
-      // The same run, suspended while an organization grant's identity still named its responsible user.
-      managedAiRuntime.sharedIdentity === true,
-    )) {
+    // The same account, and for an organization grant the same person or two who could reach no personal credential.
+    if (persistedNativeExecutionInput && !await suspendedManagedAiAccountCompatible(db, {
+      companyId: agent.companyId, saved: savedAiAccount, managedAiRuntime, responsibleUserId,
+      since: run.startedAt ?? run.createdAt,
+    })) {
       throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
     }
     Object.assign(resolvedConfig, managedAiRuntime.config);

@@ -12311,6 +12311,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   managedAiCredentialHome?: string;
   managedAiCredentialIdentity?: string;
   managedAiAccountIdentity?: string;
+  /** This person's earlier name of the same account, for a task saved under it (managedAiAccountIdentityAliases). */
+  managedAiAccountIdentityAliases?: readonly string[];
   /** The Google account of an Antigravity subscription grant (Runner compares only its digest). */
   managedAiAccountEmail?: string;
   managedAiCredentialWriteback?: ManagedAiCredentialWritebackBinding;
@@ -13123,6 +13125,7 @@ async function executePaperclipNativeSessionAttempt(
           attachedRunId: input.execution.binding.runId,
           selectedSessionId: nativeSessionKey(input.execution),
           accountIdentity: input.managedAiAccountIdentity ?? input.managedAiCredentialIdentity,
+          accountIdentityAliases: input.managedAiAccountIdentityAliases,
         });
     }
   }
@@ -19411,6 +19414,8 @@ export async function createRunnerdBackend(input: {
   managedAiCredentialHome?: string;
   managedAiCredentialIdentity?: string;
   managedAiAccountIdentity?: string;
+  /** This person's earlier name of the same account, for a task saved under it (managedAiAccountIdentityAliases). */
+  managedAiAccountIdentityAliases?: readonly string[];
   /** The Google account of an Antigravity subscription grant (Runner compares only its digest). */
   managedAiAccountEmail?: string;
   managedAiCredentialWriteback?: ManagedAiCredentialWritebackBinding;

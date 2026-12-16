@@ -13,6 +13,20 @@ export function managedAiHomeEnvironment(home: string): Record<string, string> {
   };
 }
 
+/**
+ * Other names of the account a managed AI connection signs in as: an organization grant's shared identity
+ * (`<grant>:shared:<rest>`) was saved before as `<grant>:<person>:<rest>` for the person now responsible. Only that
+ * person's own earlier name: never another person's.
+ */
+export function managedAiAccountIdentityAliases(account: unknown): string[] {
+  const managed = account && typeof account === "object" ? account as Record<string, unknown> : {};
+  const { grantId, sessionIdentity, responsibleUserId } = managed;
+  if (typeof grantId !== "string" || typeof sessionIdentity !== "string" || typeof responsibleUserId !== "string"
+    || !responsibleUserId || responsibleUserId.includes(":")) return [];
+  const prefix = `${grantId}:shared:`;
+  return sessionIdentity.startsWith(prefix) ? [`${grantId}:${responsibleUserId}:${sessionIdentity.slice(prefix.length)}`] : [];
+}
+
 /** Only the server-created credential home is volatile; retain all other config. */
 export function managedAiSessionFingerprintConfig(
   config: Record<string, unknown>,

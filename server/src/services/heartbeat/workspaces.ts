@@ -16,6 +16,7 @@ import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
 import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
@@ -2129,6 +2130,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
+  SHARED_AUDIENCE_KEY,
 ]);
 
 export const WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY = "configFingerprint";
@@ -2165,6 +2167,8 @@ type EffectiveRunWorkspaceConfigCategory =
 
 export type EffectiveRunSessionConfigMetadata = {
   aiCredentialIdentity?: string;
+  /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
+  sharedAudience?: SharedAudienceCarry;
   version: typeof EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION;
   fingerprint: string;
   categories: EffectiveRunSessionConfigCategory[];
@@ -3234,9 +3238,14 @@ export function attachPaperclipSessionMetadataToSessionParams(
   sessionParams: Record<string, unknown> | null | undefined,
   configuredModel: string | null,
   configMetadata?: EffectiveRunSessionConfigMetadata | null,
+  /** Computed by this save only (sharedAudienceForSave); a record carried in from earlier params is never kept. */
+  sharedAudience?: SharedAudienceRecord | null,
 ) {
-  if (!configuredModel && !configMetadata) return sessionParams ?? null;
+  const staleAudience = sessionParams != null && SHARED_AUDIENCE_KEY in sessionParams;
+  if (!configuredModel && !configMetadata && !sharedAudience && !staleAudience) return sessionParams ?? null;
   const next = { ...(sessionParams ?? {}) };
+  delete next[SHARED_AUDIENCE_KEY];
+  if (sharedAudience) next[SHARED_AUDIENCE_KEY] = sharedAudience;
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
   if (configMetadata) {
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
