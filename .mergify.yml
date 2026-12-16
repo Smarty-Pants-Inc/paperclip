@@ -1,4 +1,4 @@
-# Merge queue for the fix-line branch only. Its checks are commit statuses posted for each PR head.
+# Merge queue for the fix-line and future-line branches. Its checks are commit statuses posted for each PR head.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
@@ -132,6 +132,25 @@ queue_rules:
               - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session-store|redaction)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
+    merge_conditions: []
+  # future-line: the boat-image, boat-real-run and size checks are posted only for PRs into fix-line, so this
+  # rule does not require them. One rule serves every PR: review, and Paperclip Review when labelled v2-review.
+  - name: future-line
+    batch_size: 1
+    merge_method: merge
+    queue_conditions:
+      - base = future-line
+      - -draft
+      - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
+      - check-success = review
+      - or:
+          - -label = v2-review
+          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      - or:
+          - check-success = Migration snapshots kept
+          - -files ~= ^packages/db/src/migrations/
+      - check-success = deterministic-check
     merge_conditions: []
 priority_rules:
   - name: revert
