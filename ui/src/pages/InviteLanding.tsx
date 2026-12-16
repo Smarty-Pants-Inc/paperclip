@@ -314,8 +314,13 @@ export function InviteLandingPage() {
     !sessionQuery.data &&
     invite?.allowedJoinTypes !== "agent";
   const showsAgentForm = invite?.inviteType !== "bootstrap_ceo" && invite?.allowedJoinTypes === "agent";
+  // `invite` must be loaded: while it is still undefined every term below that
+  // reads `invite?.…` is false-y, so the membership gate (`isCheckingExistingMembership`)
+  // is open and the mutation would run with no invite, failing client-side with
+  // "Invite not found" before any request is sent.
   const shouldAutoAcceptHumanInvite =
     Boolean(sessionQuery.data) &&
+    Boolean(invite) &&
     !showsAgentForm &&
     invite?.inviteType !== "bootstrap_ceo" &&
     (!inviteJoinRequestStatus || canCompleteAcceptedHumanInvite) &&

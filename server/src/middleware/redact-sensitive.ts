@@ -1,4 +1,7 @@
 import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { stripSecretBearingUrlParts } from "../credential-names.js";
+
+export { stripSecretBearingUrlParts };
 
 // Redaction for HTTP log payloads.
 //
@@ -35,6 +38,9 @@ const SENSITIVE_KEYS = new Set<string>([
   // the durable half: the path list in http-log-redaction.ts only ever covers
   // shapes someone has already seen leak.
   "credentialvalues",
+  // A company's instructions prefix is Board-owned policy text. A rejected save (an oversized paste, a validation
+  // error) must not copy the draft into a failure log line.
+  "instructionsprefix",
   "password",
   "currentpassword",
   "newpassword",
@@ -148,27 +154,6 @@ function isSensitiveKey(key: string): boolean {
 
 function isUrlishKey(key: string): boolean {
   return URLISH_KEYS.has(key.toLowerCase());
-}
-
-export function stripSecretBearingUrlParts(value: string): string {
-  const suffixStart = value.search(/[?#]/);
-  const withoutQueryOrFragment =
-    (suffixStart === -1 ? value : value.slice(0, suffixStart)).replace(
-      /(^|^[a-z][a-z\d+.-]*:\/\/[^/]*)(\/(?:(?:api\/)?invites\/(?![^/]+\/revoke(?:\/|$))|invite\/))[^/]+/i,
-      "$1$2[REDACTED]",
-    );
-
-  try {
-    const url = new URL(withoutQueryOrFragment);
-    if (!url.username && !url.password) return withoutQueryOrFragment;
-    url.username = "";
-    url.password = "";
-    return url.toString();
-  } catch {
-    // Request URLs are normally origin-form paths rather than absolute URLs.
-    // They still need the same query/fragment policy as URL-valued payloads.
-    return withoutQueryOrFragment;
-  }
 }
 
 function isCredentialShapedKey(key: string): boolean {

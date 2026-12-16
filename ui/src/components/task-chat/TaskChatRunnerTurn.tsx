@@ -212,8 +212,9 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   </TaskChatAnswerIdentity>;
 }
 
-function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer, hideBubble }: {
+function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, before, footer, hideBubble }: {
   item: TaskChatMessageItem;
+  anchorId: string;
   commentAnchorId?: string;
   streaming: boolean;
   before: ReactNode;
@@ -243,7 +244,9 @@ function TaskChatRunnerReply({ item, commentAnchorId, streaming, before, footer,
   }, [streaming, item.text]);
   if (hideBubble) return <>{before}</>;
   return (
-    <div className="w-full" data-testid="task-chat-final-response">
+    // The answer's own anchor keeps the reader's line when work is drawn above
+    // it or the reply moves into another segment of the same turn.
+    <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId} data-thread-anchor-moves="">
       {before}
       <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
         <MarkdownWordStreaming.Provider value={streaming}>
@@ -274,6 +277,7 @@ function RunnerTurnContent({
   nativeStopMarkerId,
   savedStopMarkerId,
   finalCommentAnchorId,
+  savedResponseAnchorIds,
   savedResponses,
   readReceipt,
   status,
@@ -292,9 +296,11 @@ function RunnerTurnContent({
   pendingWaitLabel = null,
   waitSummary = null,
   continuedAfterSteering = false,
+  endingOwnedElsewhere = false,
   personStopped = false,
   footerNotice,
   footerRetry,
+  stopReturnNotice = null,
   showHeader = true,
   header,
   turnId = `${runId}:turn`,
@@ -315,6 +321,8 @@ function RunnerTurnContent({
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
+  /** Saved earlier answers in this segment whose standalone permalink was removed. */
+  savedResponseAnchorIds?: readonly string[];
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
@@ -345,9 +353,13 @@ function RunnerTurnContent({
   waitSummary?: string | null;
   /** The visible tail resumes the same native run after an accepted steer. */
   continuedAfterSteering?: boolean;
+  /** A failed attempt whose ending the recovery or the retry that followed owns: no ending of its own. */
+  endingOwnedElsewhere?: boolean;
   personStopped?: boolean;
   footerNotice?: TaskChatAnswerNotice;
   footerRetry?: ReactNode;
+  /** After a Stop: the one line that says the person's queued messages are back in the input box. */
+  stopReturnNotice?: string | null;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
   /** The page's already-computed shared header stays at its base location. */
@@ -441,7 +453,12 @@ function RunnerTurnContent({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  const showFooter = Boolean((terminal || pendingWait) &&
+  // A saved failure receipt (a persisted end-state message, not a generated marker) is that run's own
+  // ending: it keeps the footer even when the recovery or a retry owns the run's status (the page
+  // defers to the receipt). Generated endings give way.
+  const savedReceipt = footerNotice?.kind === "message" && Boolean(footerNotice.endStateRunId);
+  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped && !savedReceipt);
+  const showFooter = ownsEnding && Boolean((terminal || pendingWait) &&
     (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
   // Only this segment's timed Stop footer replaces a saved marker. A wait
   // or another notice can occupy the footer without rendering that label.
@@ -458,7 +475,15 @@ function RunnerTurnContent({
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
-  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
+  // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
+  // work from the same disclosure as an answered run's.
+  // Once the person opens it, the read work stays under this fold (the read settled: no message), so
+  // that one click shows the work and the fold closes again, as an answered run's does.
+  const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
+    !carriesTaskCards && Boolean(workHistory?.label) &&
+    (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
+  const workDisclosure = completedDisclosure || failedWorkDisclosure;
+  const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
@@ -483,7 +508,7 @@ function RunnerTurnContent({
       data-thread-anchor={row.id}
     >
       <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-      {disclosureRow && completedDisclosure ? <TaskChatRunnerTimeline
+      {disclosureRow && workDisclosure ? <TaskChatRunnerTimeline
         turnId={`${turnId}:${row.id}`}
         rows={[row]}
         completed
@@ -511,11 +536,29 @@ function RunnerTurnContent({
   // The compact disclosure can fetch omitted work, but that work must render
   // back through its authored slots, not as one block above the reply.
   if (compactWorkDisclosure && !historyDisclosurePhaseId) {
-    parts.push({ key: "inspect-work-history", content: <TaskChatRunnerTimeline
-      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
+    // Compactions split the folded work: each span opens the full history, and each divider is drawn
+    // where it happened, as in the full read.
+    const spans = workHistory?.spans?.length ? workHistory.spans : [{ label: workHistory?.label, divider: undefined }];
+    for (const [index, span] of spans.entries()) {
+      if (span.label) parts.push({ key: index ? `inspect-work-history:${index}` : "inspect-work-history", content: <TaskChatRunnerTimeline
+        key={`${turnId}:${index}`} turnId={index ? `${turnId}:span:${index}` : turnId} rows={[]} completed
+        history={workHistory && { ...workHistory, label: span.label }} renderChild={() => null}
+        expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+      if (span.divider) parts.push({ key: span.divider.id, authoredAtMs: taskChatAuthoredAt(span.divider), timeline: true,
+        content: renderRow(span.divider) });
+    }
+  }
+  // A failed run read in compact form keeps only its prose: all of it, in authored order, sits once
+  // under the one disclosure that can read the run's full history.
+  const failedProseUnderOneFold = failedWorkDisclosure && compactWorkDisclosure && Boolean(historyDisclosurePhaseId) &&
+    timelineRows.every(row => row.kind === "activity_phase");
+  if (failedProseUnderOneFold) {
+    const firstAt = taskChatAuthoredAt(timelineRows[0]!);
+    parts.push({ key: "inspect-work-history", authoredAtMs: firstAt, timeline: true, content: <TaskChatRunnerTimeline
+      key={turnId} turnId={turnId} rows={timelineRows} completed history={workHistory} renderChild={renderTimelineChild}
       expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
   }
-  for (const row of timelineRows) {
+  for (const row of failedProseUnderOneFold ? [] : timelineRows) {
     if (row.kind !== "activity_phase") {
       parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row), taskChatAuthoredEventSeq(row)), timeline: true, content: renderRow(row) });
       continue;
@@ -542,7 +585,10 @@ function RunnerTurnContent({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
+      // In a failed run read in compact form, every fold that can open reads the full history; only
+      // the last one carries the work label.
+      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1
+        ? workHistory : failedWorkDisclosure && compactWorkDisclosure && workHistory ? { ...workHistory, label: undefined } : undefined;
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
   }
@@ -566,24 +612,29 @@ function RunnerTurnContent({
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, {
       key: reply.id, answerId: reply.id, authoredAtMs,
       placement: answerFor(reply.id) ? undefined : placeWorkAt(authoredAtMs),
-      content: <div className="w-full" data-testid="task-chat-saved-response">
+      content: <div className="w-full" data-testid="task-chat-saved-response"
+        id={savedResponseAnchorIds?.includes(reply.id) ? `comment-${reply.id}` : undefined}>
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
-            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
+            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} runClock={finalRunClock} />
           } />
       </div>,
     });
   }
-  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length);
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length) ||
+    compactWorkDisclosure;
   // A response wake can complete the answer while leaving the conversation open.
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
-  // and later reports success. Keep the answer's reserved slot, not a second ending.
+  // and later reports success. A failed or cancelled run also owns its ending:
+  // its saved final never adds a second "Worked for" line under "Couldn't finish".
+  // Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
+    // The native completion ends the answer in every view; saving it keeps that time.
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
@@ -599,6 +650,7 @@ function RunnerTurnContent({
       part.authoredAtMs !== undefined && part.authoredAtMs > finalAuthoredAt);
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, { key: "response-shell", answerId: finalId, placement: answerFor(finalId!) ? undefined : placeWorkAt(finalAuthoredAt), content: <TaskChatRunnerReply
       item={{ ...response, interstitial: false, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso, authorName: agentName ?? undefined, agentIcon, agent }}
+      anchorId={response.id}
       commentAnchorId={finalId === finalCommentAnchorId ? finalCommentAnchorId : undefined}
       streaming={!terminal && Boolean(response.streaming)} footer={answerFooter}
       hideBubble={nativeMarkerResponse || (savedMarkerResponse && replacesSavedStopMarker)}
@@ -641,6 +693,7 @@ function RunnerTurnContent({
         parts={parts} renderParts={renderParts}
       />
       {footer}
+      {stopReturnNotice ? <p className="px-1 pt-1 text-xs text-muted-foreground" data-testid="task-chat-stop-returned">{stopReturnNotice}</p> : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>

@@ -865,7 +865,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     and(eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
     row => runOwner(row.heartbeatRunId)),
   leaseKind("environment_retained_hold", "Retained / reusable hold", "workspace_preservation",
-    eq(environmentLeases.status, "retained"), () => ({ kind: "none" }), [1, 7]),
+    eq(environmentLeases.status, "retained"), () => ({ kind: "none" }), [7]),
   {
     // Shared path since Phase 2: a sandbox the orphaned-run-lease settle
     // stopped and kept is destroyed once nothing references it. Only

@@ -16,6 +16,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
 import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
+import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
@@ -33,7 +34,7 @@ import {
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
-import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
+import { hasAssignedMcpGateway, resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
@@ -45,7 +46,7 @@ import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
 import {
-  ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, resolveExecutionRunAdapterConfig,
+  ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
 } from "./run-preparation.js";
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
@@ -185,7 +186,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? "unsupported_harness" as const : preconfiguredHome && initialHarness === "codex_local" ? "unsupported_home_mode" as const : undefined;
   const observabilitySnapshot: ResolvedAgentObservability = await agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
     .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"));
-  const identityRedactor = createAgentIdentityRedactor();
+  const identityRedactor = attachRunOutputRedactor(run.id, createAgentIdentityRedactor());
   const earlyObservability = unsupportedObservability === undefined && observabilityKind(initialHarness)
     ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(initialHarness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;
   identityRedactor.values.push(...observabilitySecretValues(earlyObservability));
@@ -484,7 +485,17 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const [preparedSkills, preparedAssignments, preparedInstructions] = await Promise.allSettled([
     skillsPreparation,
     assignmentsPreparation,
-    assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
+    assignmentsPreparation.then(() => time("configuration_connection_instructions", async () => {
+      // Tell the run about a permitted connection the left-out rule drops for its health (optional: a failed read leaves the
+      // notice out). The two reads are independent, so they run together, each in its own span; both settle before an error.
+      const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id }, gateway = hasAssignedMcpGateway(db);
+      const [leftOutForHealth, snapshot] = await Promise.allSettled([preconfiguredHome || !gateway ? [] : time("configuration_connection_health",
+        () => connectionsLeftOutForHealth({ db, agent, runId: run.id })).catch((error) => {
+          logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
+          return []; }), gateway ? time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding)) : resolveAssignedConnectionInstructionsForRun(db, binding)]);
+      if (snapshot.status === "rejected") throw snapshot.reason;
+      return { snapshot: snapshot.value, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
+    })),
   ]);
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
   if (preparedAssignments.status === "rejected") throw preparedAssignments.reason;
@@ -523,7 +534,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     mcpAppContext: await mcpAppContextPreparation,
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
-    resolve: async () => preparedInstructions.value,
+    resolve: async () => preparedInstructions.value.snapshot,
+    leftOutForHealth: preparedInstructions.value.leftOutForHealth,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)

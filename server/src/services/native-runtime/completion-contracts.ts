@@ -6,6 +6,7 @@ import { completionContracts } from "@paperclipai/db";
 import type { NativeCompletionSource, StrictCompletionContractInput } from "../../vendor/paperclip-runner/index.js";
 
 import { nativeSha256 } from "./canonical.js";
+import { trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import { isConversation, type ConversationIdentity } from "../agent-conversations.js";
 
 export const NATIVE_COMPLETION_CONTRACT_SCHEMA = "paperclip.completion-contract.v1";
@@ -60,7 +61,8 @@ export function nativeCompletionRequestsWithSources(
     ], sources: [null] };
   }
   const entries = comments.flatMap((comment, index) => {
-    const body = comment.body.trim();
+    // A request of several lines keeps its bytes; a one-line request is trimmed.
+    const body = trimMessageBody(comment.body);
     if (body) return [{ request: body, source: comment.id ? nativeCompletionSource("comment", comment.id, body) : null }];
     // A file-only message has an independent inspection requirement.
     return comment.attachments?.length
@@ -101,7 +103,7 @@ export function buildNativeCompletionContract(
     options.immediateRequests ??
     (options.immediateRequest == null ? [] : [options.immediateRequest])
   )
-    .map((request) => request.trim())
+    .map(trimMessageBody)
     .filter((request) => request.length > 0);
   const humanResponseId = options.humanResponseId?.trim();
   const hasFollowUp = immediateRequests.length > 0 || Boolean(humanResponseId);

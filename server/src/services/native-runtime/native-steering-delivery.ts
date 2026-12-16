@@ -5,7 +5,7 @@ import { conflict, forbidden } from "../../errors.js";
 import type { SteerQueuedCommentInput } from "../../modules/wake-queue/index.js";
 import type { AuthorizationActor } from "../authorization.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, subscribeNativeCommandOwnerAttachment,
   waitForNativeCommandAck, type NativeCommandOwner } from "./native-command-delivery.js";
@@ -206,7 +206,7 @@ export type NativeSteeringLiveRun = { companyId: string; issueId: string; agentI
 
 export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   deliver: (command: NativeSteeringCommand, owner: NativeCommandOwner) => Promise<Exclude<NativeSteeringCommand["state"], "pending">>,
-  options: { reconsiderLiveRuns?: (runs: NativeSteeringLiveRun[]) => Promise<void> } = {}) {
+  options: { reconsiderLiveRuns?: (runs: NativeSteeringLiveRun[], signal: AbortSignal) => Promise<void> } = {}) {
   const worker = coordinator.register(topic, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
@@ -242,17 +242,34 @@ export function registerNativeSteeringDelivery(db: Db, coordinator: ReturnType<t
       }));
       const failures = deliveries.filter(result => result.status === "rejected");
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Native steering delivery is pending");
-      if (options.reconsiderLiveRuns) {
-        const live = await db.select({ companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.nativeIssueId,
-          agentId: heartbeatRuns.agentId }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
-          eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-          .where(and(inArray(heartbeatRuns.id, ids), liveOwner(bootId), eq(heartbeatRuns.status, "running")));
-        await options.reconsiderLiveRuns(live.flatMap(run => run.issueId ? [{ companyId: run.companyId, issueId: run.issueId,
-          agentId: run.agentId }] : []));
-      }
     },
     hasPending: async () => false,
   });
-  const unsubscribe = subscribeNativeCommandOwnerAttachment(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe?.(); await worker.stop(); } };
+  const reconsider = options.reconsiderLiveRuns;
+  const automatic = reconsider && coordinator.register(DELIVERY_QUEUES.nativeAutomaticSteering, {
+    retryMs: 1000, runDuringDrain: true,
+    async run(signal) {
+      const ids = [...activeNativeExecutionRunIds];
+      if (!ids.length) return;
+      const { bootId } = await currentNativeControllerIdentity();
+      const live = await db.select({ companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.nativeIssueId,
+        agentId: heartbeatRuns.agentId }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+        .where(and(inArray(heartbeatRuns.id, ids), liveOwner(bootId), eq(heartbeatRuns.status, "running")));
+      signal.throwIfAborted();
+      await reconsider(live.flatMap(run => run.issueId ? [{ companyId: run.companyId, issueId: run.issueId,
+        agentId: run.agentId }] : []), signal);
+    },
+    hasPending: async () => false,
+  });
+  const unsubscribeWake = automatic && subscribeDeliveryWork(db, topic, automatic.wake);
+  const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(() => { worker.wake(); automatic?.wake(); });
+  return {
+    ready: Promise.all([worker.ready, automatic?.ready]),
+    async stop() {
+      unsubscribeWake?.();
+      unsubscribeAttachment?.();
+      await Promise.all([worker.stop(), automatic?.stop()]);
+    },
+  };
 }

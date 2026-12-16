@@ -22,6 +22,12 @@ import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
 
 /** Poll while the server reports `starting`; outages are polled by `lib/connectivity`. */
 const SERVER_STARTING_POLL_MS = 5_000;
+/**
+ * Re-read access while a signed-in account has none. A membership can become
+ * active elsewhere (an invite accepted in another tab or on another device),
+ * and nothing else on this page would notice it without a reload.
+ */
+const MEMBERSHIP_RECHECK_MS = 3_000;
 
 export function CloudAccessError({
   temporary,
@@ -77,6 +83,8 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   const queryClient = useQueryClient();
   const connectivity = useConnectivityStore();
   const [hasOpenedBoard, setHasOpenedBoard] = useState(false);
+  // Set from the previous render's answer: the reads below decide it.
+  const [awaitingMembership, setAwaitingMembership] = useState(false);
   // The board cannot open without these checks, so transient failures retry
   // until they succeed (never a 401/403). During an outage the retries pause
   // and the connectivity store's single probe loop decides when to resume.
@@ -103,6 +111,9 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     enabled: isAuthenticatedMode,
     retry: retryWhileTransient,
     retryDelay: reconnectDelayFor,
+    // The session carries the board bootstrap (access and companies), so one
+    // read moves the gate and the company list together.
+    refetchInterval: awaitingMembership ? MEMBERSHIP_RECHECK_MS : false,
   });
 
   useEffect(() => {
@@ -122,6 +133,8 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     enabled: isAuthenticatedMode && !isBootstrapPending && !!sessionQuery.data,
     retry: retryWhileTransient,
     retryDelay: reconnectDelayFor,
+    // Without a bootstrap the session read does not carry access; read it here.
+    refetchInterval: awaitingMembership && !bootstrap ? MEMBERSHIP_RECHECK_MS : false,
   }, bootstrap ? { identity: bootstrap, data: bootstrap.boardAccess, updatedAt: sessionQuery.dataUpdatedAt } : undefined);
   const claimMutation = useMutation({
     mutationFn: () => accessApi.claimBootstrapAdmin(),
@@ -159,6 +172,19 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
     if (!canAccessBoard) setHasOpenedBoard(false);
     else if (healthQuery.data?.status === "ok") setHasOpenedBoard(true);
   }, [canAccessBoard, healthQuery.data?.status]);
+  // Signed in, checked, and no access: the no-access page below.
+  const showsNoAccess = !isLoading && !blockingError && !isWaitingForConnection
+    && !(isServerStarting && !hasOpenedBoard) && !isBootstrapPending && !!sessionQuery.data && !hasBoardAccess;
+  const hasBootstrap = !!bootstrap;
+  useEffect(() => {
+    if (showsNoAccess === awaitingMembership) return;
+    // Access arrived through the plain access read, which does not carry the
+    // company list: read that list again too.
+    if (!showsNoAccess && canAccessBoard && !hasBootstrap) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    }
+    setAwaitingMembership(showsNoAccess);
+  }, [showsNoAccess, awaitingMembership, canAccessBoard, hasBootstrap, queryClient]);
   // A restarting server answers health with `starting`. Hand that to the
   // connectivity store so the app-level banner shows and its probe loop
   // refreshes everything once health reports `ok`.

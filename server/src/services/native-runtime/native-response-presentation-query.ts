@@ -128,7 +128,7 @@ function candidateQuery(scope?: NativeResponsePresentationScope, after?: string)
               and(sql`${result.continuation}->>'kind' = 'same_agent'`,
                 sql`${decision.reasonCode} = 'live_continuation_registered'`),
               and(sql`${result.continuation}->>'kind' = 'monitor'`,
-                sql`${decision.reasonCode} in ('scheduled_monitor_waiting', 'scheduled_monitor_dispatched', 'scheduled_monitor_preserved')`),
+                sql`${decision.reasonCode} in ('scheduled_monitor_waiting', 'scheduled_monitor_dispatched', 'scheduled_monitor_preserved', 'scheduled_monitor_cleared')`),
             )),
           )),
       ),

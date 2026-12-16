@@ -17,7 +17,8 @@ pub use runner::{
 };
 pub(crate) use state::{
     create_private_temporary_file, open_private_regular_file, redact_sensitive_text_values,
-    redact_text, sanitize_value, validate_semantic_tool_input, verify_private_directory,
+    redact_text, sanitize_value, validate_external_assignment_payload,
+    validate_semantic_tool_input, verify_private_directory,
 };
 pub use state::{
     Command, CommandDisposition, DurableState, DurableStateStore, EventPriority,
@@ -51,6 +52,8 @@ pub const PROVIDER_ATTACH_REFUSED: &str = "provider_attach_refused";
 /// The saved provider session still owns a side-effecting tool call without a
 /// recorded result. Replacing the session could repeat or lose that action.
 pub const PROVIDER_SIDE_EFFECT_PENDING: &str = "provider_side_effect_pending";
+
+pub const DISPLAY_ACTIVITY_REFUSED: &str = "display_activity_refused";
 
 /// The runner closed this run's provider session after a turn start whose
 /// prompt may have reached the provider. No later `turn.start` of the same run

@@ -26,7 +26,7 @@ function stageBody(stageName: string): string {
 it("copies installed dependencies as their own linked layer, before the per-commit app files", () => {
   const production = stageBody("production");
   const dependencies = production.search(/^COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --from=deps \/app\/node_modules \/app\/node_modules$/m);
-  const app = production.search(/^COPY --chown=node:node --exclude=node_modules --from=build \/app \/app$/m);
+  const app = production.search(/^COPY --link --chown=\$\{USER_UID\}:\$\{USER_GID\} --exclude=node_modules --from=build \/app \/app$/m);
   expect(dependencies, "dependencies must come from the deps stage with --link").toBeGreaterThanOrEqual(0);
   expect(app, "the app copy must leave out the root node_modules").toBeGreaterThan(dependencies);
   // A copy of all of /app from the build stage would put the dependencies

@@ -68,10 +68,12 @@ queries inside transactions and reserved or dedicated connections. Check the
 provider's configuration before you enable it. Preparation caches statement
 metadata, not query results. Unset preserves the existing ORM behavior and the
 driver default for tagged SQL. Explicit per-query options still apply.
-Each database client prepares at most 1,000 distinct statements and skips
-statements longer than 8 KB. If a prepared statement fails because the pooler's copy is
-stale after a schema change or was lost, Paperclip stops preparing that
-statement and retries it once unprepared.
+Each database client and its private pools admit up to 1,000 distinct SQL
+texts for preparation. The usual limit is 8,192 characters. One slot can
+hold an application-marked SELECT up to 22,528 characters. If a prepared
+statement fails because the pooler's copy is stale after a schema change or
+was lost, Paperclip stops preparing that statement and retries it once
+unprepared. The long SELECT slot is not reused after demotion.
 
 Related optional client tuning: `DATABASE_POOL_MAX`, `DATABASE_IDLE_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS`, `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, `DATABASE_MAX_LIFETIME_SECONDS`, `DATABASE_APPLICATION_NAME`. Driver defaults apply when unset, except that idle pooled connections close after 60 seconds (`DATABASE_IDLE_TIMEOUT_SECONDS=0` keeps them open), each address of the database host gets 2 seconds to answer a connection attempt, and the server's main pool reports `application_name=paperclip:<boot id>` (other pools use names that start with `paperclip`). See [Connection pool settings](#connection-pool-settings).
 

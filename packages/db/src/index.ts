@@ -39,6 +39,7 @@ export {
   type Db,
   afterTransactionCommit,
 } from "./client.js";
+export { LONG_PREPARED_SELECT_HINT } from "./prepared-queries.js";
 export {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,

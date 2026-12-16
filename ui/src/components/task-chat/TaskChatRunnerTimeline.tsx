@@ -32,7 +32,8 @@ function commandLabel(count: number, name?: string | null) {
 }
 
 export function compactWorkLabel(marks: readonly RunWorkMark[] | undefined, start = -Infinity, end = Infinity) {
-  return workLabel(marks?.filter(mark => Date.parse(mark.at) >= start && Date.parse(mark.at) < end));
+  // A compaction divides the work; it is not work of its own.
+  return workLabel(marks?.filter(mark => mark.kind !== "compaction" && Date.parse(mark.at) >= start && Date.parse(mark.at) < end));
 }
 
 function workLabel(work: readonly RunWorkMark[] | undefined) {
@@ -56,7 +57,7 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
   return useMemo(() => {
     // Until the read has drawn a line, the ordinary disclosure stays: it still opens the full history.
     if (!compact || !reasoning?.length) return undefined;
-    const marks = compact.marks.filter(mark => mark.kind !== "reasoning");
+    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction");
     const thoughts = reasoning.map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));
@@ -186,8 +187,7 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
       </ActivityDisclosureButton>}
       <div id={controls} className="contents">
         {expanded && historyMessage && <div role="status" className="text-xs text-muted-foreground">{historyMessage}</div>}
-        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row)
-          && !(row.kind === "activity_phase" && row.interstitial) ? null : (
+        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row) ? null : (
           <div key={row.id} className="min-w-0" data-testid="task-chat-turn-timeline-row"
             data-timeline-row-id={row.id} data-thread-anchor={row.id}>
             {(fold || inlineFragment) && row.kind === "activity_phase" ? <>

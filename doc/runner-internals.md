@@ -187,11 +187,12 @@ against the managed gateway connection's OpenAI-compatible `/v1/models` list.
 The connection's own URL and authentication are used, not model hints saved in
 its configuration. A model absent from a successfully loaded list returns 422
 before any settings, comments, or audit records are saved. Lists are cached in
-memory for five minutes per gateway URL; concurrent checks share a request.
-The request has a three-second deadline. If the gateway is unavailable or its
-list is invalid, saving remains available (fail open), with one warning per
-cached outage. Unmanaged providers and router-owned model selection retain
-their existing validation.
+memory for five minutes per connection and URL. Chat open and active use warm the
+list in the background. Explicit settings writes can wait for a shared refresh
+outside the write transaction, with a three-second gateway request deadline.
+Sending a message never waits for a refresh: a missing or expired list allows
+the send. An unavailable or invalid list allows both operations and logs a warning.
+Unmanaged providers and router-owned model selection retain their existing validation.
 
 Agent configuration uses the same section layout across adapters: model and
 provider belong to **Adapter**, environment variables have their own section,
@@ -366,12 +367,19 @@ Pin the resolved releases at image build time for reproducibility and refresh
 the runner's qualification versions and binary digests together with those pins.
 The ACP bridges remain separately qualified protocol dependencies.
 
-Native discovery checks `/opt/paperclip-runner/bin`, then `$HOME/.local/bin`,
+On a newly acquired sandbox, native startup tries the fixed
+`/opt/paperclip-runner/bin/paperclip-runnerd` location first. If the file and its
+ancestors are protected from writes by the command user and the file matches the
+controller's runner SHA-256, one sandbox call reads build metadata and installed
+pack inventory and creates the workspace launch link. The workspace launch
+path is unchanged for recovery. If the fixed-path check does not qualify,
+startup falls back to normal discovery and staging.
+
+Normal discovery checks `/opt/paperclip-runner/bin`, then `$HOME/.local/bin`,
 then PATH. Any preferred-directory entry must launch the same shared CLI that
 normal adapters use. Discovery picks the first executable; it does not compare
-versions across directories. With these artifacts preinstalled, startup links
-and verifies them without uploading a binary or installing packages. Deploy
-the updated sandbox image with the matching runner qualification changes.
+versions across directories. With matching artifacts preinstalled, startup links
+and verifies them without uploading a binary or installing packages.
 
 When the provider allows concurrent sync operations, native startup prepares the
 runner and the default image Codex harness together, with at most two operations
@@ -412,6 +420,17 @@ keeps that exact identity; compatibility is a fresh-launch selection rule.
 Older packs without the declaration retain content verification until the image
 is updated. Selected ACPX agent profile checks remain in force.
 Daytona detects gzip/zstd headers and skips redundant transport compression.
+
+### Managed Pi chat selection
+
+A managed Pi pack can seal each gateway protocol's chat models and their
+reasoning levels. The `pi_rpc` model list returns them, and the chat picker
+offers only the model's own levels. When the chat binds one pack, PATCH and every
+message's comment POST refuse, before saving or enqueuing, a level the model does
+not offer and, in a chat without runs, a model the pack does not list. Send makes
+no gateway call; it checks the gateway list only from a fresh cache. A retry of an
+accepted message keeps its receipt; while the chat is paused, it leaves the
+message owed. Otherwise Pi owns any refusal after Send.
 
 ### Daytona duplex close receipts
 

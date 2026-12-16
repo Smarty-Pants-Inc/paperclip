@@ -58,9 +58,12 @@ export async function listExternalReviewWaits(
   ) => (traceSubPhase ? traceSubPhase(subPhase, work) : work(() => undefined));
 
   const candidates = await runSubPhase("external_waits.candidates", async (setAttrs) => {
-    // Materialize active chat endpoints for this company once so companies
-    // without active endpoints short-circuit immediately and issues assigned
-    // to non-chat agents never probe conversations, status decisions, or runs.
+    // Materialize usable chat endpoints for this company once so companies
+    // without them short-circuit immediately and issues assigned to non-chat
+    // agents never probe conversations, status decisions, or runs. A
+    // `verifying` endpoint (setup test) is usable here as it is for the
+    // finalizer: the authorization read below still accepts it only for
+    // deliveries of the current setup test.
     const activeEndpoints = db.$with("external_wait_active_endpoints").as(
       db
         .select({
@@ -70,7 +73,7 @@ export async function listExternalReviewWaits(
         .from(chatEndpoints)
         .where(and(
           eq(chatEndpoints.companyId, companyId),
-          sql`${chatEndpoints.status} = 'active'`,
+          sql`${chatEndpoints.status} in ('active', 'verifying')`,
         )),
     );
 

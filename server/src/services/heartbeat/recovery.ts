@@ -3,7 +3,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./run-terminal-statuses.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
-import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
+import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
@@ -13,7 +13,6 @@ import { noteReattachRunsClaimed, notifyReattachHandOver } from "./reattach-phas
 import { NATIVE_RETAINED_OWNER_WAIT } from "../native-runtime/native-controller-recovery.js";
 import { nativeEnvironmentSettlementDisposition, nativeEnvironmentSettlementWork } from "../native-runtime/native-environment-settlement-work.js";
 import { nativeWorkspaceFinalizationWork } from "../native-runtime/native-workspace-finalization-work.js";
-import { attemptNativeWorkspaceFinalization } from "../native-runtime/native-workspace-finalizer.js";
 import { retainedNativeSessionCleanupWork } from "../native-runtime/retained-native-session-cleanup-work.js";
 import { reconcileRetainedNativeSessionCleanups } from "../native-runtime/retained-native-session-cleanup.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
@@ -93,11 +92,13 @@ import { logger } from "../../middleware/logger.js";
 import {
   claimNativeRestartRecoveries,
   closeIdleWarmNativeSessionsForRestart,
+  warnIdleWarmNativeSessionsLeftAtShutdown,
   currentNativeControllerIdentity,
   dispatchNativeSessionResumptions,
   detachNativeSessionsForRestart,
   isNativeSessionId,
   NATIVE_RESTART_RECOVERY_FAILED,
+  PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
   readNativeWorkspaceSyncReference,
   type NativeRestartRecoveryClaim,
   reconcileNativeFinalizations,
@@ -168,6 +169,10 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   "getAgent" | "appendRunEvent" | "setRunStatusIfRunning" |
   "setWakeupStatus" | "releaseIssueExecutionAndPromote" | "finalizeAgentStatus"> {
   enterShutdown: () => void;
+  /** A run whose live turn a task Pause stopped, finalized here: send its owed restart. */
+  resumeTurnStoppedRun?: (runId: string) => Promise<void>;
+  /** A run whose live turn an agent Pause stopped, finalized here: restart its work if the agent was resumed. */
+  resumeAgentPauseTurnStop?: (run: { companyId: string; agentId: string; runId: string }) => Promise<void>;
   getRun: (runId: string, options?: Parameters<ReturnType<typeof createHeartbeatRunState>["getRun"]>[1]) => Promise<
     Awaited<ReturnType<ReturnType<typeof createHeartbeatRunState>["getRun"]>> | null
   >;
@@ -243,6 +248,32 @@ const PENDING_CLEANUP_SWEEP_PAGE_SIZE = 20;
 // An environment delete tries each of that environment's cleanups once, from
 // one snapshot, so the request does not stop after a sweep page.
 const ENVIRONMENT_CLEANUP_RETRY_LIMIT = 1_000;
+// A provider stop takes seconds. Stop this many sandboxes at once, and drain up
+// to this many full pages in one pass, so a large backlog (a paused agent with
+// dozens of sandboxes) is not stopped one sandbox at a time.
+const PENDING_CLEANUP_SWEEP_CONCURRENCY = 8;
+const PENDING_CLEANUP_SWEEP_MAX_PAGES = 10;
+
+/** Run `work` for every row with bounded concurrency. Rows that name the same
+ * provider resource run in their listed order, never at the same time. Every
+ * row runs; the first failure is rethrown after all have settled. */
+async function forEachPendingCleanupResource<Row extends { id: string; provider: string | null; providerLeaseId: string | null }>(
+  rows: readonly Row[], work: (row: Row) => Promise<void>,
+) {
+  const groups = new Map<string, Row[]>();
+  for (const row of rows) {
+    const key = row.provider && row.providerLeaseId ? `${row.provider}\0${row.providerLeaseId}` : `lease\0${row.id}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  const queue = [...groups.values()];
+  const failures: unknown[] = [];
+  await Promise.all(Array.from({ length: Math.min(PENDING_CLEANUP_SWEEP_CONCURRENCY, queue.length) }, async () => {
+    for (let group = queue.shift(); group; group = queue.shift()) {
+      for (const row of group) await work(row).catch(error => { failures.push(error); });
+    }
+  }));
+  if (failures.length) throw failures[0];
+}
 
 const pendingCleanupAttemptsInFlight = new Set<string>();
 
@@ -518,16 +549,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     );
   }
 
-  async function prepareHotRestartShutdown(
-    signal: "SIGINT" | "SIGTERM",
-    now = new Date(),
-    abort?: AbortSignal,
-  ) {
+  /** Closes idle warm sessions with their saves. Shutdown runs it even when no hot-restart snapshot is taken. */
+  async function closeIdleWarmSessionsForShutdown(abort?: AbortSignal) {
     enterShutdown();
     const idleSessions = await closeIdleWarmNativeSessionsForRestart({ abort });
     if (idleSessions.failed > 0) {
       logger.warn({ idleSessions }, "idle native session cleanup failed before controller shutdown");
     }
+    // A sweep cut by its deadline already named the owners it did not reach.
+    if (!abort?.aborted) warnIdleWarmNativeSessionsLeftAtShutdown();
+    return idleSessions;
+  }
+
+  async function prepareHotRestartShutdown(
+    signal: "SIGINT" | "SIGTERM",
+    now = new Date(),
+    abort?: AbortSignal,
+  ) {
+    await closeIdleWarmSessionsForShutdown(abort);
     abort?.throwIfAborted();
     let intent: Awaited<ReturnType<typeof readHotRestartIntent>>;
     try {
@@ -1021,6 +1060,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         runId: nativeRunFinalizations.runId,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        failureDetail: nativeRunFinalizations.failureDetail,
       })
       .from(nativeRunFinalizations)
       .innerJoin(
@@ -1040,10 +1080,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     for (const scheduled of scheduledNativeRetries) {
       if (scheduled.nextAttemptAt) {
-        scheduleNativeSessionResumeDispatch(
-          scheduled.runId,
-          scheduled.nextAttemptAt,
-        );
+        if (parseObject(scheduled.failureDetail).restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+          scheduleNativeSessionResumeDispatch(scheduled.runId, scheduled.nextAttemptAt, "restart");
+        } else {
+          scheduleNativeSessionResumeDispatch(scheduled.runId, scheduled.nextAttemptAt);
+        }
       }
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();
@@ -1414,9 +1455,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (await suspendNativeRunForShutdown(run, signal, now, nativeController.bootId)) restartSuspendedRunIds.push(run.id);
         return;
       }
+      // A portable task's setup keeps its preparation lease and is reclaimed by
+      // the next controller. With cross-process work (a separate controller takes
+      // over), any other setup that has not reached provider work (still legacy
+      // and preparing, as a person's just-claimed message is) is handed over too,
+      // not interrupted: there the interrupted setup's continuation is left to
+      // this draining process. The next controller's recovery revokes it and
+      // continues it in the server-restart lane, as after a crash.
       if (agent.adapterType === "paperclip_runner" && run.runtimeMode === "legacy" && run.scopeKind === "issue" &&
           run.issueId && run.executionStage === "preparing" && run.controllerBootId === legacyControllerBootId &&
-          await handoffLegacyControllerPreparation(db, run, portableTaskPreparationLeaseId(db, run),
+          await handoffLegacyControllerPreparation(db, run, crossProcessWorkEnabled()
+            ? sql<string>`coalesce((${portableTaskPreparationLeaseId(db, run)})::text, 'setup_before_provider_work')`
+            : portableTaskPreparationLeaseId(db, run),
             () => markHandedOffByThisController(run.id))) {
         restartSuspendedRunIds.push(run.id);
         return;
@@ -1674,6 +1724,19 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   // The defer never writes the attempt count, so a long provider outage never
   // consumes a finite retry. The status guard keeps the write on a lease that is
   // still pending_cleanup.
+  /** A pausing or terminating agent waits for its runs' sandboxes. Once the sweep
+   * settled the last lease of a run, wake that agent's stop to look again now,
+   * as the run's own release does, not after its retry backoff. */
+  async function wakeStoppingAgentAfterSweep(runId: string, companyId: string) {
+    const [run] = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+    if (!run) return;
+    const [unsettled] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId),
+      inArray(environmentLeases.status, ["active", "pending_cleanup"]))).limit(1);
+    if (!unsettled) await db.transaction(tx => wakeStoppingAgentLifecycle(tx as unknown as Db, run.agentId));
+  }
+
   async function deferPendingCleanupLease(leaseId: string): Promise<void> {
     const now = new Date();
     await db
@@ -1942,7 +2005,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "warm_sandbox_expiry_failed" }, "warm sandbox expiry failed; a later sweep retries");
     });
 
-    const rows = await db
+    const selectPage = () => db
       .select()
       .from(environmentLeases)
       .where(
@@ -1960,16 +2023,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
     let destroyed = 0;
     let capped = 0;
-    for (const row of rows) {
-      if (pendingCleanupAttemptsInFlight.has(row.id)) continue;
-      if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) continue;
+    let swept = 0;
+    let claimedAny = false;
+    const sweepRow = async (row: Awaited<ReturnType<typeof selectPage>>[number]) => {
+      if (pendingCleanupAttemptsInFlight.has(row.id)) return;
+      if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
         await deferPendingCleanupLease(row.id);
-        continue;
+        return;
       }
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, row))) {
         await deferPendingCleanupLease(row.id);
-        continue;
+        return;
       }
       const metadata = { ...(row.metadata ?? {}) } as Record<string, unknown>;
       const attempts = readPendingCleanupRetryAttempts(metadata);
@@ -1978,7 +2043,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         ? await environmentsSvc.getById(row.environmentId)
         : null;
       const lease = await environmentsSvc.getLeaseById(row.id);
-      if (!lease) continue;
+      if (!lease) return;
 
       // An orphan ephemeral lease keeps its provider, its provider lease id, and
       // its sandbox config in the lease row. A failed acquire records it, and its
@@ -2022,7 +2087,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // newer lease that has a ready provider. The defer bumps `updatedAt`
         // only, so it consumes no finite retry attempt.
         await deferPendingCleanupLease(row.id);
-        continue;
+        return;
       }
 
       // Atomically claim the attempt before the retry. Only the winning sweep
@@ -2032,7 +2097,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // escalation threshold while attempt identities remain unique.
       const claimed = await claimPendingCleanupRetryAttempt(row.id, attempts,
         manualRetry ? { previousId: metadata.pendingCleanupManualAttemptId } : undefined);
-      if (!claimed) continue;
+      if (!claimed) return;
       pendingCleanupAttemptsInFlight.add(row.id);
       lease.metadata = { ...lease.metadata, pendingCleanupAttemptId: claimed };
       let activeRenewal: Promise<void> | null = null;
@@ -2169,11 +2234,25 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           const run = await getRun(lease.heartbeatRunId!);
           if (run) await resumeRemoteStopComments(run);
         })().catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after cleanup retry"));
+        await wakeStoppingAgentAfterSweep(lease.heartbeatRunId, lease.companyId).catch(() =>
+          logger.warn({ leaseId: lease.id }, "could not wake the agent's stop after its sandbox cleanup"));
       }
+      claimedAny = true;
+    };
+
+    // Each lease is fenced by its own atomic claim, so independent sandboxes stop
+    // at the same time instead of one after another; leases on one provider
+    // resource still go in order. A full page drains the next one in this pass.
+    for (let page = 0; page < (manualRetry ? 1 : PENDING_CLEANUP_SWEEP_MAX_PAGES); page++) {
+      const rows = await selectPage();
+      swept += rows.length;
+      claimedAny = false;
+      await forEachPendingCleanupResource(rows, sweepRow);
+      if (rows.length < (opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE) || !claimedAny) break;
     }
 
     if (deferredFlushFailed) throw new Error("Deferred orphan cleanup flush failed");
-    return { swept: rows.length, destroyed, capped };
+    return { swept, destroyed, capped };
   }
 
   async function nativeProcessIsLocal(run: HeartbeatRun) {
@@ -2301,6 +2380,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           : undefined,
       },
     ).catch(() => undefined);
+    // Its executor ended before this finalization, so it could not restart the stopped work.
+    if (settledRun?.resultJson?.treeHoldTurnStop) await dependencies.resumeTurnStoppedRun?.(input.runId).catch(() => undefined);
+    if (settledRun?.resultJson?.pauseTurnStop) await dependencies.resumeAgentPauseTurnStop?.({ companyId: input.companyId,
+      agentId: input.agentId, runId: input.runId }).catch(() => undefined);
   }
 
   function cleanupRetainedNativeSession(input: { companyId: string; runId: string }) {
@@ -2316,12 +2399,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   const nativeWorkspaceFinalization = nativeWorkspaceFinalizationWork(db, {
     environmentRuntime, pluginWorkerManager: dependencies.pluginWorkerManager,
     onWorkspaceSettled: settleRecoveredNativeWorkspace,
-    attempt: input => {
-      const operation = attemptNativeWorkspaceFinalization(input);
-      const tracked = operation.then(() => undefined, () => undefined);
+    // The shutdown drain waits for each attempt with its failure record and run settlement, not only the attempt.
+    track: work => {
+      const tracked = work.then(() => undefined, () => undefined);
       activeRunExecutionPromises.add(tracked);
       void tracked.then(() => activeRunExecutionPromises.delete(tracked));
-      return operation;
     },
   });
 
@@ -2360,7 +2442,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // Due remote retries re-enter the existing restart-recovery owner, which
     // verifies the saved checkpoint, controller lease, and remote target.
     const retryableNativeProcesses = await db
-      .select({ run: heartbeatRuns, nextAttemptAt: nativeRunFinalizations.nextAttemptAt })
+      .select({
+        run: heartbeatRuns,
+        nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        failureDetail: nativeRunFinalizations.failureDetail,
+      })
       .from(heartbeatRuns)
       .innerJoin(
         nativeRunFinalizations,
@@ -2380,8 +2466,20 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    for (const { run, nextAttemptAt } of retryableNativeProcesses) {
+    for (const { run, nextAttemptAt, failureDetail } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
+      // Runs routed to restart-only while waiting on a live warm predecessor belong
+      // exclusively to restart recovery, even when they have no PID/PGID.
+      if (parseObject(failureDetail).restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+        if (nextAttemptAt && nextAttemptAt > now) {
+          scope.onDeferredDeadline?.(nextAttemptAt.getTime());
+          scheduleNativeSessionResumeDispatch(run.id, nextAttemptAt, "restart");
+          continue;
+        }
+        if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
+        remoteRetryRunIds.push(run.id);
+        continue;
+      }
       if (!run.processPid && !run.processGroupId) {
         claimableNativeRunIds.add(run.id);
         continue;
@@ -3302,6 +3400,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     sweepPendingCleanupLeases,
     markNativeOwnershipUnverified,
     prepareHotRestartShutdown,
+    closeIdleWarmSessionsForShutdown,
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart,
     reapOrphanedRuns,

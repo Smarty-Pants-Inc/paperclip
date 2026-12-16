@@ -52,7 +52,7 @@ import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance } from "./assigned-work-invariant.js";
+import { continuationAllowance, SETTLING_MAX_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -134,6 +134,8 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -145,6 +147,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { projectGitAuthorizationService } from "../project-git-authorization.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
@@ -858,8 +861,9 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
+  // A process that exited with an error code by itself would fail the same way again.
   if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
-      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
+      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode)) || (latestRun && isUnclassifiedExitFailure(latestRun))) {
     return {
       kind: "non_retryable",
       maxAttempts: 0,
@@ -983,6 +987,13 @@ function isStrandedIssueRecoveryIssue(
   issue: Pick<RecoveryIssue, "originKind">,
 ) {
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
+}
+
+function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
+  const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
+  const holds = parseObject(evidence.pauseStop).holds;
+  return isGovernancePauseStop({ status: latestRun.status, resultJson: evidence })
+    && Array.isArray(holds) && holds.includes("manual");
 }
 
 /**
@@ -2484,15 +2495,6 @@ export function recoveryService(
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
       ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
-  }
-
-  async function isCompanyPaused(companyId: string) {
-    const company = await db
-      .select({ status: companies.status })
-      .from(companies)
-      .where(eq(companies.id, companyId))
-      .then((rows) => rows[0] ?? null);
-    return company?.status === "paused";
   }
 
   async function readInvocationBudgetBlock(
@@ -5039,7 +5041,9 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
-          isNull(issues.hiddenAt),
+          // A hidden Agent Chat is still its person's live conversation: it stays a candidate so a message held
+          // while its agent was paused is delivered on resume; nothing else below runs for it.
+          or(isNull(issues.hiddenAt), isNotNull(issues.conversationAgentId)),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
           notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
             eq(caseHandoffs.companyId, issues.companyId),
@@ -5106,7 +5110,9 @@ export function recoveryService(
 
     for (const issue of candidates) {
       if (handledIssueIds.has(issue.id)) continue;
-      if (await isCompanyPaused(issue.companyId)) {
+      const [company] = await db.select({ status: companies.status, lastResumedAt: companies.lastResumedAt })
+        .from(companies).where(eq(companies.id, issue.companyId));
+      if (company?.status === "paused") {
         result.skipped += 1;
         continue;
       }
@@ -5147,7 +5153,7 @@ export function recoveryService(
           }
         }
       }
-      if (isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;
@@ -5256,6 +5262,18 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // The company can be active before lifecycle clears its holds from the agent.
+      // Give lifecycle time to settle instead of making the board own the task.
+      if (!agentInvokable && agent?.companyId === issue.companyId && company?.status === "active" && company.lastResumedAt &&
+        (agent.lifecycleState === "pausing" || (agent.lifecycleState === "paused" && agent.lifecycleHolds.length > 0)) &&
+        agent.lifecycleHolds.every(hold => hold === "company_paused" || hold === "company_archived")) {
+        const until = company.lastResumedAt.getTime() + SETTLING_MAX_MS;
+        if (Date.now() < until) {
+          opts?.onDeferredDeadline?.(until);
+          result.skipped += 1;
+          continue;
+        }
+      }
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -5272,7 +5290,8 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
-        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId)
+          || (agent.lifecycleHolds.includes("manual") && isManualPauseStop(latestRun)))
       ) {
         result.skipped += 1;
         continue;
@@ -5706,6 +5725,9 @@ export function recoveryService(
             agentId,
             acceptedInteractionResolvedAt,
           );
+          // A person's Stop of the run this would retry is the person's move (seam 0260), also on an in_review
+          // task, whose earlier check reads only a review participant's run.
+          if (isOperatorCancelledRun(latestPostResolutionRun, agentId)) { result.operatorCancelExempted += 1; continue; }
           if (
             classifyContinuationFailure(latestPostResolutionRun).kind ===
             "deliberate_wait_without_target"
@@ -7225,6 +7247,9 @@ export function recoveryService(
       return { terminalized: false, status: current?.status ?? run.status };
     }
 
+    // The run left running without writeRunStatus: wake its workspace-busy
+    // waiters now that the end has committed.
+    await wakeWorkspaceWaitersAfterRunEnded(db, run.id);
     // Telemetry is best-effort background work; it must not delay clearing
     // the stale lock below, so fire it and do not await it.
     void emitAgentTaskRun(db, updated);

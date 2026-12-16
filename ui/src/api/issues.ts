@@ -480,7 +480,8 @@ export const issuesApi = {
     api.post<{ runId: string; resultId: string | null; status: "queued" }>(`/issues/${id}/recovery-actions/resume-workspace-finalization`, data),
   retryWorkspaceExport: (id: string, data: { actionId: string; runId: string; repairNote: string }) =>
     api.post<{ runId: string; resultId: string; leaseId: string; status: "queued" }>(`/issues/${id}/recovery-actions/retry-workspace-export`, data),
-  retryTask: (issueId: string, body: { idempotencyKey: string; observedRunId: string | null; retryAction?: "move_forward" }) =>
+  retryTask: (issueId: string, body: { idempotencyKey: string; observedRunId: string | null; retryAction?: "move_forward";
+    modelCorrection?: import("@paperclipai/shared").TaskRetryModelCorrection }) =>
     api.post<{ requestId: string | null; accepted: boolean; stale: boolean; alreadyMovedOn?: boolean;
       refused?: { reason: string; message: string };
       scheduledRetry?: { outcome: "promoted" | "already_promoted" | "gate_suppressed" | "waiting" | "no_scheduled_retry"; message: string };
@@ -639,9 +640,9 @@ export const issuesApi = {
   steerQueuedComment: (
     id: string,
     commentId: string,
-    data: { queueId: string; targetRunId: string; revision: string },
+    data: { queueId: string; targetRunId: string; revision: string; automatic?: boolean },
   ) =>
-    api.post<IssueQueuedCommentQueue>(
+    api.post<IssueQueuedCommentQueue & { steerPendingCommentId?: string }>(
       `/issues/${id}/queued-comments/${commentId}/steer`,
       data,
     ),
@@ -777,12 +778,16 @@ export const issuesApi = {
     clientRequestId?: string,
     nativeCommand?: "swarm",
     chatDelivery?: ChatDelivery,
+    literalBody?: boolean,
+    resubmittedCommentIds?: readonly string[],
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
+        ...(literalBody ? { literalBody: true } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
+        ...(resubmittedCommentIds?.length ? { resubmittedCommentIds } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),

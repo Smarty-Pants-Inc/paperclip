@@ -9,6 +9,15 @@ const recoveryResultKeys = [
   "personStop", // Seam 0260: the turn-only Stop's mark (0233), read by isOperatorCancelledRun.
 ] as const;
 
+const pauseStopEvidence = sql`case when jsonb_typeof(${heartbeatRuns.resultJson}->'pauseStop') = 'object'
+  then jsonb_build_object('pauseStopEvidence', jsonb_build_object(
+    'cancellation', jsonb_build_object(
+      'reason', ${heartbeatRuns.resultJson}->'cancellation'->'reason',
+      'expected', ${heartbeatRuns.resultJson}->'cancellation'->'expected',
+      'initiator', jsonb_build_object('type', ${heartbeatRuns.resultJson}->'cancellation'->'initiator'->'type')),
+    'pauseStop', jsonb_build_object('holds', ${heartbeatRuns.resultJson}->'pauseStop'->'holds')))
+  else '{}'::jsonb end`;
+
 export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`
   case
     when ${heartbeatRuns.resultJson} is null then null
@@ -19,6 +28,6 @@ export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`
       from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
         then ${heartbeatRuns.resultJson} else '{}'::jsonb end) as field(key, value)
       where field.key in (${sql.join(recoveryResultKeys.map(key => sql`${key}`), sql`, `)})
-    )
+    ) || ${pauseStopEvidence}
   end
 `;

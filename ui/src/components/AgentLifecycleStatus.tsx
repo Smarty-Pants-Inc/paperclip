@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { agentsApi } from "../api/agents";
 import { queryKeys } from "../lib/queryKeys";
+import { formatDateTime } from "../lib/utils";
 import type { Agent, AgentLifecycleState } from "@paperclipai/shared";
 import { Loader2, Pause } from "lucide-react";
 import { Badge } from "./ui/badge";
@@ -41,7 +42,9 @@ export function useAgentLifecycleStatus(agent?: Agent) {
     queryFn: () => agentsApi.get(agent!.id, agent!.companyId),
     enabled: Boolean(agent),
     select: current => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt, lifecycleState: current.lifecycleState,
-      lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError }),
+      lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError,
+      lifecycleEnvironmentRetryAt: current.lifecycleEnvironmentRetryAt,
+      lifecycleEnvironmentRetryStatus: current.lifecycleEnvironmentRetryStatus }),
     refetchInterval: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),
   });
 }
@@ -82,7 +85,7 @@ export function AgentPausePill({ state }: { state?: PauseState }) {
 }
 
 export function AgentLifecycleStatus({ agent, onRetry, retryPending, refreshError = false }: {
-  agent: Pick<Agent, "lifecycleState" | "lifecycleError">;
+  agent: Pick<Agent, "lifecycleState" | "lifecycleError" | "lifecycleEnvironmentRetryAt" | "lifecycleEnvironmentRetryStatus">;
   onRetry: () => void;
   retryPending: boolean;
   refreshError?: boolean;
@@ -90,22 +93,32 @@ export function AgentLifecycleStatus({ agent, onRetry, retryPending, refreshErro
   const inline = !agent.lifecycleError && (agent.lifecycleState === "pausing" || agent.lifecycleState === "resuming");
   const phase = inline ? undefined : pendingPhase(agent.lifecycleState);
   if (!phase && !refreshError) return null;
+  const nextTryAt = agent.lifecycleState === "verifying" ? agent.lifecycleEnvironmentRetryAt : undefined;
+  const retryStatus = agent.lifecycleState === "verifying" ? agent.lifecycleEnvironmentRetryStatus : undefined;
+  const retryLabel = retryStatus === "checking" ? "Checking now"
+    : retryStatus === "due" ? "Retry due"
+    : nextTryAt ? "Waiting for environment" : undefined;
+  const showFailure = Boolean(agent.lifecycleError && !retryLabel);
   return <div role="status" aria-live="polite" className="space-y-2 text-sm">
     {refreshError && <p className="text-destructive">Could not refresh agent lifecycle status.</p>}
     {phase && <div className="flex flex-wrap items-center gap-2">
-      <Badge variant={agent.lifecycleError ? "destructive" : "secondary"}>
-        {!agent.lifecycleError && <Loader2 aria-hidden="true" className="mr-1 size-3 animate-spin motion-reduce:animate-none" />}
-        {agent.lifecycleError ? failedPhases[agent.lifecycleState as keyof typeof failedPhases] : phase[0]}
+      <Badge variant={showFailure ? "destructive" : "secondary"}>
+        {(!agent.lifecycleError || retryStatus === "checking") && <Loader2 aria-hidden="true" className="mr-1 size-3 animate-spin motion-reduce:animate-none" />}
+        {retryLabel ? "Verifying" : showFailure ? failedPhases[agent.lifecycleState as keyof typeof failedPhases] : phase[0]}
       </Badge>
-      {!agent.lifecycleError && phase[1] && <span className="text-muted-foreground">{phase[1]}</span>}
+      {retryLabel ? <span className="font-medium">{retryLabel}</span>
+        : !agent.lifecycleError && phase[1] && <span className="text-muted-foreground">{phase[1]}</span>}
     </div>}
-    {phase && agent.lifecycleError && <div className="flex flex-wrap items-center gap-2 text-destructive">
-      <span>{agent.lifecycleError}</span>
-      <Button variant="outline" size="sm" disabled={retryPending} onClick={onRetry}>
-        {retryPending ? "Retrying…" : "Retry now"}
-      </Button>
+    {phase && agent.lifecycleError && <div className={retryLabel ? "text-muted-foreground" : "text-destructive"}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span>{retryStatus ? "Last attempt: " : ""}{agent.lifecycleError}</span>
+        <Button variant="outline" size="sm" disabled={retryPending} onClick={onRetry}>
+          {retryPending ? "Retrying…" : "Retry now"}
+        </Button>
+      </div>
+      {nextTryAt && <p>Next try at <time dateTime={nextTryAt}>{formatDateTime(nextTryAt, { includeSeconds: true, includeYear: false, includeTimeZone: true })}</time></p>}
     </div>}
-    {phase && agent.lifecycleError && <p className="text-muted-foreground">{agent.lifecycleState === "verifying" || agent.lifecycleState === "resuming"
+    {phase && showFailure && <p className="text-muted-foreground">{agent.lifecycleState === "verifying" || agent.lifecycleState === "resuming"
       ? "Retry now checks the saved configuration again immediately."
       : "Paperclip retries automatically; Retry now checks again immediately."}</p>}
   </div>;

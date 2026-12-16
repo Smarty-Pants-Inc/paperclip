@@ -10,6 +10,13 @@ export const NATIVE_SANDBOX_DISK_FULL_ACTION =
   + "a new computer has the same disk size, and the same work would fill it again. Ask the agent to use less disk space, "
   + "for example by deleting build output, caches or dependencies it no longer needs, then press Retry.";
 
+/** Ours: a turn whose Runner died on a full disk keeps its ordinary failure code, so the task's usual automatic
+ * continuation still applies (it starts on a fresh computer); only the message names the full disk. */
+export const NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE =
+  "The agent filled the disk of its computer, so its runner stopped during this turn. Paperclip continues the task the "
+  + "usual way. If the same work fills the disk again, ask the agent to use less disk space, for example by deleting build "
+  + "output, caches or dependencies it no longer needs.";
+
 const CODES_THAT_KEEP_THEIR_MEANING: ReadonlySet<string> = new Set([
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   "native_permission_declined",
@@ -21,6 +28,8 @@ const CODES_THAT_KEEP_THEIR_MEANING: ReadonlySet<string> = new Set([
   "native_provider_side_effect_pending",
   "native_provider_startup_rejected",
   "native_event_replay_conflict",
+  // Ours (T11c): a refused stale or missing checkpoint keeps its own stop.
+  "native_checkpoint_resume_refused",
   "native_session_cleanup_quarantined",
   "native_governed_wait_settlement_pending",
   "native_predecessor_retirement_unproven",

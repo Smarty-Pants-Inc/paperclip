@@ -18,6 +18,14 @@ export const PRE_DRAIN_SHUTDOWN_BUDGET_MS = 20_000;
 export const POST_DRAIN_SHUTDOWN_BUDGET_MS = 20_000;
 /** Bound for a single late teardown step that runs outside the shared budget. */
 export const LATE_SHUTDOWN_STEP_TIMEOUT_MS = 5_000;
+/**
+ * Workspace repairs still running after their pre-drain stop timed out are
+ * joined again before the application and database teardown, for at most this
+ * long (as long as the run execution finalizer drain). A repair that ends
+ * within it never sees the teardown; a stalled one no longer holds the exit
+ * until the platform kills the process.
+ */
+export const WORKSPACE_REPAIR_JOIN_TIMEOUT_MS = 30_000;
 
 /** Smarty seam: the shared pre-drain budget by env, so the restart
  * sweep can suspend every idle owner. Unset, invalid or below stock = stock's 20 s; at most 10 min. */
@@ -104,6 +112,16 @@ function createShutdownStepBudget(input: {
   };
 }
 
+/**
+ * The part of the pre-drain budget that every step before the hot-restart
+ * session close shares: stock's 20 s, and never more than half the budget.
+ * The rest belongs to the session close alone, so a stalled worker stop can no
+ * longer leave it 0 ms with idle owners unreached.
+ */
+export function preDrainStopsBudgetMs(budgetMs: number): number {
+  return Math.min(PRE_DRAIN_SHUTDOWN_BUDGET_MS, Math.floor(budgetMs / 2));
+}
+
 export function createPreDrainShutdownBudget(input: {
   signal: "SIGINT" | "SIGTERM";
   budgetMs?: number;
@@ -111,8 +129,12 @@ export function createPreDrainShutdownBudget(input: {
   now?: () => number;
 }) {
   const budgetMs = input.budgetMs ?? preDrainShutdownBudgetMs();
-  input.log.info({ signal: input.signal, budgetMs }, "pre-drain shutdown budget");
-  return createShutdownStepBudget({ ...input, budgetMs });
+  const stopsBudgetMs = preDrainStopsBudgetMs(budgetMs);
+  input.log.info({ signal: input.signal, budgetMs, stopsBudgetMs }, "pre-drain shutdown budget");
+  // Both deadlines start now: whatever the stops use, the session close keeps
+  // at least budgetMs - stopsBudgetMs of the whole budget.
+  const stops = createShutdownStepBudget({ ...input, budgetMs: stopsBudgetMs });
+  return { ...createShutdownStepBudget({ ...input, budgetMs }), stops };
 }
 
 /** Each step after the run drain gets only what is left of one shared deadline. */
@@ -377,7 +399,10 @@ export async function coordinateHeartbeatSchedulerShutdown<
 >(input: {
   signal: "SIGINT" | "SIGTERM";
   prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<TPreparation>) | null;
-  waitForHeartbeatSchedulerIdle: () => Promise<void>;
+  /** False when the scheduler did not become idle within its bound. */
+  waitForHeartbeatSchedulerIdle: () => Promise<void | boolean>;
+  /** Closes the idle warm sessions with their saves, without a hot-restart snapshot. */
+  closeIdleSessions?: ((signal: "SIGINT" | "SIGTERM") => Promise<unknown>) | null;
 }): Promise<{
   hotRestart: TPreparation | null;
   preparationError: unknown;
@@ -390,9 +415,22 @@ export async function coordinateHeartbeatSchedulerShutdown<
   // Quiesce any callback that was already in flight before querying running
   // rows for the shutdown snapshot, otherwise a late queue claim can create a
   // run that is absent from both the snapshot and the selective drain set.
-  await input.waitForHeartbeatSchedulerIdle();
+  const idle = await input.waitForHeartbeatSchedulerIdle() !== false;
 
-  if (input.prepareHotRestartShutdown) {
+  // Without quiescence a snapshot could miss a late claim, so none is taken:
+  // the full graceful run drain that follows selects every running row. The
+  // idle warm sessions are still closed with their saves; any the close leaves
+  // is named in a warning.
+  if (!idle) {
+    if (input.prepareHotRestartShutdown) {
+      preparationError = new Error("heartbeat scheduler did not become idle; hot-restart snapshot skipped, idle sessions closed");
+    }
+    try {
+      await input.closeIdleSessions?.(input.signal);
+    } catch (err) {
+      preparationError = err;
+    }
+  } else if (input.prepareHotRestartShutdown) {
     try {
       hotRestart = await input.prepareHotRestartShutdown(input.signal);
     } catch (err) {
@@ -403,7 +441,7 @@ export async function coordinateHeartbeatSchedulerShutdown<
   return {
     hotRestart,
     preparationError,
-    waitedForSchedulerIdle: true,
+    waitedForSchedulerIdle: idle,
   };
 }
 

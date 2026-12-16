@@ -105,7 +105,7 @@ export {
   pipelineAutomationExecutions,
 } from "./pipeline_cases.js";
 export { pipelineCaseEvents } from "./pipeline_case_events.js";
-export { issueWorkProducts } from "./issue_work_products.js";
+export { issueWorkProducts, type WorkProductRegistrationProvenance } from "./issue_work_products.js";
 export { labels } from "./labels.js";
 export { issueLabels } from "./issue_labels.js";
 export { issueApprovals } from "./issue_approvals.js";
@@ -245,6 +245,15 @@ export { chatDiscordCommandOwners } from "./chat_discord_command_owners.js";
 export { chatTelegramDraftIds } from "./chat_telegram_draft_ids.js";
 export { chatVoiceSessions, chatVoiceToolCalls, chatVoiceReplies } from "./chat_voice_sessions.js";
 export { chatGitHubConfigurations, chatGitHubRegistrations, chatGitHubReviews } from "./chat_github.js";
+export {
+  chatGitHubReleases,
+  chatGitHubReleaseIntents,
+  chatGitHubReleaseEdges,
+  chatGitHubReleaseHeadClaims,
+  chatGitHubReleasePolicyApplications,
+  chatGitHubReleaseTransfers,
+  chatGitHubReleaseAlarms,
+} from "./chat_github_release.js";
 
 export { aiConnectionDefaults } from "./ai_connection_defaults.js";
 export { aiProviderDefaults } from "./ai_provider_defaults.js";

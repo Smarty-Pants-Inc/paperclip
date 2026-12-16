@@ -25,6 +25,8 @@ import {
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
+import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
+import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -109,6 +111,7 @@ import type { createHeartbeatRunState, getAdapterSessionCodec } from "./run-stat
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
 import { setupCommandFailureResultJson } from "../workspace-setup-command-failure.js";
+import { confirmKeptSkillVersions as confirmKeptSkillVersionsFor } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -218,6 +221,25 @@ export interface FailHeartbeatRunSetupInput {
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
   readFailureReportSecrets: () => string[];
+}
+
+/**
+ * The run's response is chosen from its accepted result as written, as recovery chooses it: the run's stored copy is
+ * masked, with its summary bounded to the protocol's limit. The reply resolver masks only the text it posts.
+ */
+async function withAcceptedNativeResult(
+  db: Db,
+  run: { id: string; companyId: string },
+  resultJson: Record<string, unknown> | null | undefined,
+): Promise<Record<string, unknown> | null | undefined> {
+  if (!resultJson || !parseObject(resultJson.nativeResult).schema) return resultJson;
+  const [accepted] = await db.select({ resultJson: nativeRunResults.resultJson }).from(nativeRunFinalizations)
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+      eq(nativeRunResults.schemaStatus, "accepted")))
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  const result = parseObject(accepted?.resultJson).result;
+  return result && typeof result === "object" ? { ...resultJson, nativeResult: result } : resultJson;
 }
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
@@ -534,6 +556,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   // that, so it needs the durable, matching native start before keeping a receipt.
   async function sessionConfigReceipt(run: Run, metadata: Record<string, unknown> | undefined, completed: boolean) {
     if (!metadata) return {};
+    await confirmKeptSkillVersions(run, metadata);
     if (!completed) {
       const [started] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
@@ -547,6 +570,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     return { configFreshness: metadata };
   }
 
+  /**
+   * smarty-dev#25608: record a kept session across a skill edit only when the run ended
+   * on the saved provider session. A replacement after a failed exact resume, a refused
+   * warm attach or an unproven outcome records nothing (fails closed).
+   */
+  async function confirmKeptSkillVersions(run: Run, metadata: Record<string, unknown>) {
+    const [saved] = await db.select({
+      providerSessionId: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,providerSessionId}'`,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+    confirmKeptSkillVersionsFor(metadata, saved?.providerSessionId ?? null);
+  }
+
   async function completeRun(input: CompleteHeartbeatRunInput) {
     const { run, agent, issueId, issueRef, signal, output, session, readFailureReportSecrets, adapterResult, sessionCodec, taskSessionForRun, sessionCompaction,
       configFreshnessResultMetadata, runLedgerScope, currentUserRedactionOptions,
@@ -554,6 +589,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata } = session;
     const { handle, outputProgressState, flushOutputProgress } = output;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, true);
+    const keptSkillVersions = parseObject(configFreshnessResultMetadata?.session).skillVersionsUpdated;
+    if (Array.isArray(keptSkillVersions) && keptSkillVersions.length > 0) {
+      await onLog("stdout", `[paperclip] Kept the saved session; updated skills loaded their new files: ${keptSkillVersions
+        .map(change => String(parseObject(change).key)).join(", ")}.\n`);
+    }
     const processCancellation =
       processRunCancellationSettlements.get(run.id) ??
       failedProcessRunCancellations.get(run.id);
@@ -1043,8 +1083,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           livenessRun.contextSnapshot,
           externalChatPresentationAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         );
+        const responseResultJson = livenessRun.runtimeMode === "native"
+          ? await measureRunPhase("response.resolve", () => withAcceptedNativeResult(db, livenessRun, persistedResultJson))
+          : persistedResultJson;
         const resolved = resolveHeartbeatRunResponse({
-          resultJson: persistedResultJson,
+          resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
             await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })),
           conversationTurnFinished: Boolean(issueId) && isConversation(issueContext) && livenessRun.status === "succeeded"
@@ -1054,6 +1097,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
+          nativeFinalAnswer: livenessRun.runtimeMode === "native",
+          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
+            ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+              clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
+              eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
+              eq(issueComments.createdByRunId, livenessRun.id))).orderBy(sql`${issueComments.createdAt} desc`, sql`${issueComments.id} desc`)
+            : null,
           existingComment: existingRunComment,
           finalAgentMessage,
           preferFinalResponseOverExistingComment:
@@ -1074,11 +1124,31 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           presentationDecision.sourceEventId === candidate.sourceEventId &&
           hasConfirmedPiPersonStop(livenessRun, candidate.turnId) ? candidate : null;
         let presentationDecisionRecorded = false;
+        if (issueId && !skipRunIssueComment && !stopMarker && livenessRun.runtimeMode === "native" &&
+            livenessRun.status === "succeeded" && isConversation(issueContext) && !externalChatPresentationContext &&
+            acknowledgedSteering(livenessRun.resultJson).length) {
+          const scope = { companyId: livenessRun.companyId, issueId, runId: livenessRun.id };
+          await materializeCommittedSteeredChatReplies(db, scope);
+          // Recovery may have won the same transaction before live completion arrived.
+          const [current] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId),
+            eq(heartbeatRuns.nativeIssueId, scope.issueId)));
+          const saved = runPresentationDecisionSchema.safeParse(current?.resultJson?.presentationDecision);
+          if (saved.success && saved.data.commentId && saved.data.reasonCodes.includes("steered_chat_replies_materialized")) {
+            presentationDecision = saved.data;
+            presentationDecisionRecorded = true;
+          }
+        }
         // A same-run progress note that already says exactly the final answer is that answer: don't post it twice.
-        const sameRunAnswer = issueId && presentationDecision.commentAction === "create" && resolved.text
-          ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, livenessRun.companyId),
-              eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, livenessRun.id),
-              sql`btrim(${issueComments.body}) = ${resolved.text.trim()}`)).limit(1))[0] ?? null
+        // Compared as written (sourceText): the text to post is masked, and two secrets mask alike.
+        // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its
+        // values. The note is trimmed of spaces as btrim did.
+        const answerText = resolved.sourceText?.trim();
+        const sameRunAnswer = !presentationDecisionRecorded && issueId && presentationDecision.commentAction === "create" && answerText
+          ? (await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
+              eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
+              eq(issueComments.createdByRunId, livenessRun.id))).orderBy(issueComments.createdAt, issueComments.id))
+            .find(comment => comment.body.replace(/^ +| +$/g, "") === answerText) ?? null
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
@@ -1092,6 +1162,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             presentationDecisionRecorded = true;
           } else {
             presentationDecision = reuseExistingReplyInsteadOfStopMarker(presentationDecision, presentationDecision.commentId);
+          }
+        }
+        // On a task the committed-response presenter can save this Stop's marker as the run's reply under its
+        // exact receipt (create, final_agent_message, the marker's event). It commits the comment and that decision
+        // together, possibly after this run row was read. This path then finds the comment (as the existing comment
+        // or as the same-run answer) and would record a plain reuse over the receipt, so the page draws "Stopped."
+        // as a reply. Read the recorded decision now, and keep it when it is that exact receipt for this comment.
+        if (!presentationDecisionRecorded && candidate && presentationDecision.chosenSource === "existing_issue_comment" &&
+            presentationDecision.commentAction === "reuse" && typeof presentationDecision.commentId === "string" &&
+            hasConfirmedPiPersonStop(livenessRun, candidate.turnId)) {
+          const [recorded] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, livenessRun.companyId), eq(heartbeatRuns.id, livenessRun.id)));
+          const prior = runPresentationDecisionSchema.safeParse(recorded?.resultJson?.presentationDecision);
+          if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
+              prior.data.sourceEventId === candidate.sourceEventId && prior.data.commentId === presentationDecision.commentId) {
+            presentationDecision = prior.data;
+            presentationDecisionRecorded = true;
           }
         }
 
@@ -1160,6 +1247,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           if (!presentationDecisionRecorded) {
             await persistValidFencedSchemaBlocksOnComment(db, scope.companyId, comment.id, body);
             presentationDecision = materialized(comment.id);
+            // Save the decision before announcing the reply: a chat reads the reply's answer clock from it, and the
+            // reply's comment_added event is the last one that refreshes the chat's runs. A failed write never
+            // withholds the announcement; the write below tries again.
+            try {
+              await recordRunPresentationDecision(db, { ...scope, decision: presentationDecision });
+              presentationDecisionRecorded = true;
+            } catch (err) {
+              logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
+            }
           }
           if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,

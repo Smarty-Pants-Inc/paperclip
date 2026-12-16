@@ -1,12 +1,14 @@
+import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ENVIRONMENT_LEASE_POLICIES, WORKSPACE_SOURCE_VERIFICATION_REASONS, UNRECOVERED_FILES_NOTICE_PREFIX,
   type WorkspaceSourceVerificationFailure } from "@paperclipai/shared";
-import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, remoteWorkspaceCaptureFailureMessage } from "./remote-workspace-snapshot-archive.js";
 
 export const SYSTEM_RECOVERY_POLICY_VERSION = 1;
 export const SYSTEM_RECOVERY_MAX_RETRIES = 5;
-export const SYSTEM_RECOVERY_WINDOW_MS = 30 * 60_000;
+export const SYSTEM_RECOVERY_WINDOW_MS = HELD_RECOVERY_BOUND_MS;
 export function infrastructureRetryDelayMs(retryNumber: number, sample: number) {
   return Math.round(30_000 * 2 ** (retryNumber - 1) * (0.8 + Math.min(1, Math.max(0, sample)) * 0.4));
 }
@@ -45,6 +47,13 @@ export const recoveryFailureCauseSchema = z.object({
 });
 export type RecoveryFailureCause = z.infer<typeof recoveryFailureCauseSchema>;
 
+/** A save's own refusal of a Git setting, kept word for word so the board sees
+ * which repository and which setting. Only the archive's closed grammar fits:
+ * a path inside the workspace and a setting's key or Git file, never a value. */
+export const recoveryRefusalSchema = z.string().max(1024).refine(value =>
+  value.startsWith("remote_workspace_archive_unsupported_git_setting")
+  && remoteWorkspaceCaptureFailureMessage({ message: value }) === value);
+
 export const systemRecoverySchema = z.object({
   schema: z.literal("paperclip.system-recovery.v1"),
   policyVersion: z.literal(SYSTEM_RECOVERY_POLICY_VERSION),
@@ -67,6 +76,7 @@ export const systemRecoverySchema = z.object({
     evidenceFingerprint: z.string(),
     sourceVerification: workspaceSourceVerificationFailureSchema.optional(),
     cause: recoveryFailureCauseSchema.optional(),
+    refusal: recoveryRefusalSchema.optional().catch(undefined),
   }).nullable(),
   preservationOperationIds: z.array(z.string().uuid()),
   freshAttemptRunId: z.string().uuid().nullable(),
@@ -109,7 +119,7 @@ export function reserveSystemRecoveryAttempt(state: SystemRecoveryState, now = D
 /** The caller persists this timestamp. A restart must not recalculate jitter. */
 export function failSystemRecovery(
   state: SystemRecoveryState, failure: SystemRecoveryFailure,
-  options: { now?: number; retryAfterAt?: number; immediate?: boolean; evidenceFingerprint?: string; cause?: RecoveryFailureCause } = {},
+  options: { now?: number; retryAfterAt?: number; immediate?: boolean; evidenceFingerprint?: string; cause?: RecoveryFailureCause; refusal?: string } = {},
 ): SystemRecoveryState {
   const now = options.now ?? Date.now();
   const firstFailureAt = state.firstFailureAt ?? now;
@@ -122,6 +132,7 @@ export function failSystemRecovery(
   const retry = retryable && retryNumber <= SYSTEM_RECOVERY_MAX_RETRIES && nextAttemptAt < deadlineAt;
   const sourceVerification = workspaceSourceVerificationFailureSchema.safeParse(failure.sourceVerification);
   const cause = recoveryFailureCauseSchema.safeParse(options.cause);
+  const refusal = recoveryRefusalSchema.safeParse(options.refusal);
   return { ...state, revision: state.revision + 1, firstFailureAt, deadlineAt,
     providerCooldownAt: options.retryAfterAt ?? null,
     state: retry ? failure.retryClass === "recheck_evidence" ? "awaiting_evidence" : "scheduled" : "exhausted",
@@ -129,6 +140,7 @@ export function failSystemRecovery(
     failure: { code: failure.code, retryClass: failure.retryClass,
       ...(sourceVerification.success ? { sourceVerification: sourceVerification.data } : {}),
       ...(cause.success ? { cause: cause.data } : {}),
+      ...(refusal.success ? { refusal: refusal.data } : {}),
       evidenceFingerprint: options.evidenceFingerprint ?? createHash("sha256").update(`${state.sourceRunId}:${failure.code}`).digest("hex") },
   };
 }
@@ -185,6 +197,8 @@ export function stopProofRearmsSpent(evidence: Record<string, unknown> | null | 
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
+  // R53: a refused Git-state Retry already restored the saved files; only a message continues.
+  if (evidence?.gitStateRestored !== undefined) return GIT_STATE_RESTORED_TEXT;
   // Another Retry cannot release a copyback owner that stopped without reporting.
   if (state.failure?.code === "copyback_stop_unconfirmed")
     return "Recovery of saved work is waiting for the previous server's file copy to stop. "
@@ -198,10 +212,7 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
     return "Saving the agent's files stopped because the sandbox disk is full. Paperclip automatically reclaims safe tool "
       + "and dependency caches, and that did not free enough space. Automatic recovery does not repeat a save that fails the same way. "
       + "Retry saves the files again. The agent's result is kept, and the agent will not repeat its work.";
-  if (state.failure?.cause?.label === "git_operation_in_progress")
-    return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) is still in progress in the workspace. "
-      + "Automatic recovery does not repeat a save that fails the same way. "
-      + "Finish or abort the Git operation, then use Retry to save the files again. The agent's result is kept, and the agent will not repeat its work.";
+  if (gitStateSaveRest(state)) return `${gitStateSaveRestCauseText(state)} ${CONTINUE_FROM_SAVED_STATE_TEXT}`;
   const lostFiles = unrecoverableSavedFilesFailure(state);
   if (lostFiles)
     return `Paperclip cannot recover the unsaved files from the previous run: ${unrecoverableSavedFilesReason(lostFiles)}. `
@@ -250,6 +261,28 @@ export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
     + "Retry continued this task in a new workspace from its recorded work: comments, documents, attachments and pushed commits. "
     + "Files that run did not save or push are not included. Its completed actions stay recorded and are not repeated.";
 }
+
+/** A save refused by the workspace's own Git state on every try. A person cannot repair that state inside the
+ * sandbox, so a person's Retry (or the Retry their message asks for) saves once more and, refused again,
+ * continues from the last saved state (R53). */
+export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "unsupported_git_setting" | null {
+  const label = state?.failure?.cause?.label;
+  return state?.state === "exhausted" && state.failure?.retryClass === "user_action_required" && !state.freshAttemptRunId
+    && (label === "git_operation_in_progress" || label === "unsupported_git_setting") ? label : null;
+}
+
+/** The exact cause of a Git-state save refusal, in plain words. */
+export function gitStateSaveRestCauseText(state: SystemRecoveryState) {
+  return gitStateSaveRest(state) === "git_operation_in_progress"
+    ? "Saving the agent's files stopped because a Git operation (such as a merge or rebase) was still in progress in the workspace."
+    : "Saving the agent's files stopped because a Git repository in the workspace has a setting or file that the save does not carry"
+      + (state.failure?.refusal ? `: ${state.failure.refusal}.` : ".");
+}
+
+export const CONTINUE_FROM_SAVED_STATE_TEXT = "Automatic recovery does not repeat a save that fails the same way. "
+  + "Retry, or your next message, tries the save once more. If it is refused again, the last saved files are restored "
+  + "and a message continues the task there; the files that run did not save are kept aside for recovery, not applied, "
+  + "and the agent will not repeat its completed actions.";
 
 export function isDeterministicRecoveryRefusal(state: Pick<SystemRecoveryState, "state" | "failure"> | null | undefined) {
   return state?.state === "exhausted" && state.failure?.retryClass === "service_required";

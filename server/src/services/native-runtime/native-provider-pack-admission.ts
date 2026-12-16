@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { providerPackProxy, type ProviderPackProxy } from "./provider-pack-compatibility.js";
+import { PI_PACK_ADMISSION_SCHEMA, STOCK_PACK_ADMISSION_SCHEMA, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
 
@@ -14,12 +16,12 @@ type Selection = {
   runnerInstanceId: string;
   environmentLeaseId: string;
   providerPackDigest: string;
-  opencodeProxySha256: string;
+  proxy: ProviderPackProxy;
   sourceRevision: string;
 };
 
-export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId"> & {
-  schema: "paperclip.native-provider-pack-admission.v1";
+export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId" | "proxy"> & ProviderPackProxy & {
+  schema: typeof PI_PACK_ADMISSION_SCHEMA | typeof STOCK_PACK_ADMISSION_SCHEMA;
   stage: "session_admitted";
   authority: "core_verified_selection";
   runId: string;
@@ -94,17 +96,17 @@ export function rememberAdmittedNativeProviderPack(session: NativeSession, input
   if (typeof session.identity !== "function") return unavailable();
   const actual = session.identity();
   if (canonicalProviderPackJson(actual) !== canonicalProviderPackJson(input.identity)) return unavailable();
-  const proxy = input.manifest.payload.artifacts.opencodeProxy?.sha256;
+  const proxy = providerPackProxy(input.manifest.payload);
   const revision = input.manifest.payload.runnerSourceRevision;
   if (!digest.test(input.manifest.digest)
     || input.manifest.digest !== `sha256:${createHash("sha256").update(canonicalProviderPackJson(input.manifest.payload)).digest("hex")}`
-    || !digest.test(proxy ?? "") || !/^[a-f0-9]{40}$/.test(revision)
+    || !proxy || !/^[a-f0-9]{40}$/.test(revision)
     || !input.runnerInstanceId || !input.environmentLeaseId) return unavailable();
   const selected: Selection = {
     admittedRunId: actual.runId,
     companyId: actual.companyId, agentId: actual.agentId, sessionId: actual.sessionId,
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
-    providerPackDigest: input.manifest.digest, opencodeProxySha256: proxy!, sourceRevision: revision,
+    providerPackDigest: input.manifest.digest, proxy, sourceRevision: revision,
   };
   return rememberSelection(session, selected);
 }
@@ -139,20 +141,14 @@ export async function rememberRecoveredNativeProviderPack(db: Db, session: Nativ
   const receipt = value as Record<string, unknown>;
   if (receipt.runnerInstanceId !== input.runnerInstanceId) return refuse("runner_instance_differs");
   if (receipt.runnerEnvironmentLeaseId !== input.environmentLeaseId) return refuse("environment_lease_differs");
-  const keys = new Set(["schema", "stage", "authority", "companyId", "agentId", "runId", "sessionId", "runnerInstanceId",
-    "runnerEnvironmentLeaseId", "providerPackDigest", "opencodeProxySha256", "sourceRevision", "inheritedFromRunId"]);
-  if (Object.keys(receipt).some(key => !keys.has(key)) || receipt.schema !== "paperclip.native-provider-pack-admission.v1"
-    || receipt.stage !== "session_admitted" || receipt.authority !== "core_verified_selection"
-    || receipt.runId !== input.sourceRunId || receipt.companyId !== input.identity.companyId || receipt.agentId !== input.identity.agentId
-    || receipt.sessionId !== input.identity.sessionId || receipt.runnerInstanceId !== input.runnerInstanceId
-    || receipt.runnerEnvironmentLeaseId !== input.environmentLeaseId || !digest.test(String(receipt.providerPackDigest))
-    || !digest.test(String(receipt.opencodeProxySha256)) || !/^[a-f0-9]{40}$/.test(String(receipt.sourceRevision))
-    || (receipt.inheritedFromRunId !== undefined && (typeof receipt.inheritedFromRunId !== "string" || !receipt.inheritedFromRunId))) return refuse("receipt_invalid");
+  const verified = verifiedProviderPackAdmissionReceipt({ ...input.identity, runId: input.sourceRunId,
+    runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId, receipt, state: source?.state });
+  if (!verified) return refuse("receipt_invalid");
+  const { providerPackDigest, sourceRevision, ...proxy } = verified;
   return rememberSelection(session, { admittedRunId: String(receipt.inheritedFromRunId ?? receipt.runId),
     companyId: input.identity.companyId, agentId: input.identity.agentId, sessionId: input.identity.sessionId,
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
-    providerPackDigest: String(receipt.providerPackDigest), opencodeProxySha256: String(receipt.opencodeProxySha256),
-    sourceRevision: String(receipt.sourceRevision) });
+    providerPackDigest, proxy, sourceRevision });
 }
 
 export function admittedNativeProviderPack(session: NativeSession, identity: NativeRunIdentity): NativeProviderPackAdmission | null {
@@ -161,9 +157,10 @@ export function admittedNativeProviderPack(session: NativeSession, identity: Nat
   const actual = session.identity();
   if (canonicalProviderPackJson(actual) !== canonicalProviderPackJson(identity)
     || actual.companyId !== selected.companyId || actual.agentId !== selected.agentId || actual.sessionId !== selected.sessionId) return null;
-  const { admittedRunId, environmentLeaseId, ...identityFields } = selected;
-  return { schema: "paperclip.native-provider-pack-admission.v1", stage: "session_admitted",
-    authority: "core_verified_selection", ...identityFields, runId: actual.runId, runnerEnvironmentLeaseId: environmentLeaseId,
+  const { admittedRunId, environmentLeaseId, proxy, sourceRevision, ...identityFields } = selected;
+  const schema = "piProxySha256" in proxy ? PI_PACK_ADMISSION_SCHEMA : STOCK_PACK_ADMISSION_SCHEMA;
+  return { schema, stage: "session_admitted", authority: "core_verified_selection",
+    ...identityFields, ...proxy, sourceRevision, runId: actual.runId, runnerEnvironmentLeaseId: environmentLeaseId,
     ...(admittedRunId === actual.runId ? {} : { inheritedFromRunId: admittedRunId }) };
 }
 
@@ -190,6 +187,12 @@ export const nativeProviderPackAdmissionFailureCode = postgresErrorCode;
  * retried; a stale claim still returns false and other errors still throw.
  */
 export async function recordNativeProviderPackAdmission(db: Db, input: AdmissionInput): Promise<boolean> {
+  // Pi has no OpenCode artifact capture to request a fenced wait. Its own
+  // checkpoint can still hold the coordinator when session admission arrives.
+  const selection = admitted.get(input.session);
+  if (!input.waitForClaim && selection && "piProxySha256" in selection.proxy) {
+    input = { ...input, waitForClaim: true };
+  }
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await recordNativeProviderPackAdmissionOnce(db, input);

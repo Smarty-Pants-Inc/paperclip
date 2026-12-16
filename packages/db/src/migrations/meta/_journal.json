@@ -3711,6 +3711,55 @@
       "when": 1796989355892,
       "tag": "0531_pi_history_restore_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 532,
+      "version": "7",
+      "when": 1797015416353,
+      "tag": "0532_smooth_stellaris",
+      "breakpoints": true
+    },
+    {
+      "idx": 533,
+      "version": "7",
+      "when": 1797015417353,
+      "tag": "0533_stiff_tyrannus",
+      "breakpoints": true
+    },
+    {
+      "idx": 534,
+      "version": "7",
+      "when": 1797242775877,
+      "tag": "0534_github_review_release",
+      "breakpoints": true
+    },
+    {
+      "idx": 535,
+      "version": "7",
+      "when": 1797256325709,
+      "tag": "0535_github_review_return_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 536,
+      "version": "7",
+      "when": 1797256555458,
+      "tag": "0536_github_review_return_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 537,
+      "version": "7",
+      "when": 1797256569237,
+      "tag": "0537_github_review_return_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 539,
+      "version": "7",
+      "when": 1797339776102,
+      "tag": "0539_run_compaction_index",
+      "breakpoints": true
     }
   ]
 }

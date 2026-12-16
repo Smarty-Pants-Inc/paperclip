@@ -150,7 +150,7 @@
     {
       "path": "schemas/usage.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/usage.schema.json",
-      "sha256": "3061cdadc8a5a94ab53df442daa9a74b6f7b9d738bac2b33016e04e5b2bb1519"
+      "sha256": "ad9f3e1ca03afc8e2b6367fb30bd25fe8a4cedd761e7ca5e2a1fdf4ffc78bf76"
     },
     {
       "path": "schemas/workspace-diff.schema.json",
@@ -190,7 +190,7 @@
     },
     {
       "path": "fixtures/evals/native-execution-seeded.json",
-      "sha256": "05ea9b5fc4b15f6b38a6778d9692edc5b642e79ec6cfc559fa8642c83351399e",
+      "sha256": "af2032743f7e72047121dc07e4079c586781dd247a980ae7474f402e554ee2da",
       "expectation": "accept",
       "compatibilityCase": "canonical"
     },

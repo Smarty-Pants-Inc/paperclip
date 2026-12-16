@@ -1,8 +1,10 @@
-import type { Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, or, sql } from "drizzle-orm";
 import { aiConnectionMetadataSchema, aiRoutingBaseUrl, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { listGatewayModels } from "../services/gateway-models.js";
+import { listGatewayModels, peekGatewayModels } from "../services/gateway-models.js";
+import { readPinnedPiChatModels } from "../services/native-runtime/remote-provider-pack.js";
 import { parseObject } from "./utils.js";
 import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../services/model-policy.js";
@@ -58,22 +60,24 @@ export function isNativePiAgent(agent: { adapterType: string; adapterConfig: unk
   return agent?.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "pi_rpc";
 }
 
+type PolicyAssignee = { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null; runtimeConfig?: unknown };
+/** The provider of the assignee's own bound AI connection, which serves its Pi runs; none for a router pool or no binding. */
+const connectionProvider = (assignee: PolicyAssignee | null) => (binding => binding?.mode === "router" ? null : binding?.provider)(
+  aiRuntimeConnectionBindingSchema.safeParse(parseObject(assignee?.runtimeConfig).aiConnection).data);
+
 /** A new native Pi agent (hire, create, approval) against the deployment's model policy, when it sets one. */
-export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null): void {
+export function assertPiHireModelPolicy(role: unknown, config: Record<string, unknown>, agentId?: string | null, packageKey?: string): void {
   const policy = loadModelPolicy();
   if (!policy) return;
-  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, agentId, model: config.model,
+  assertModelPolicy(policy, { point: "hire", role: typeof role === "string" ? role : null, agentId, packageKey, model: config.model,
     thinking: config.piRpcThinkingLevel });
 }
 
-/** The native create_task and reassign_task tools take an optional `model` and `reasoningLevel` (the same two fields
- * as hire_agent) for a native Pi assignee, and map them to the task's assignee override. Called only for a new
- * assignment, before any write, wake or stop. For a native Pi assignee under a pinned model policy both are
- * required and checked against the table (no pick is inherited); without a pin a named pair still sets the
- * override, and naming one without the other is refused. A person or another adapter takes neither field.
- * Returns the override to save, or undefined (nothing named and nothing required). */
+/** create_task/reassign_task `model` and `reasoningLevel` (as hire_agent) for a native Pi assignee, as its task override, before any
+ * write, wake or stop. Under a pinned policy both are required and checked for the assignee; without one, both or neither. A person
+ * or another adapter takes neither. Returns the override to save, or undefined (nothing named and nothing required). */
 export function nativeToolAssigneeOverrides(
-  assignee: { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  assignee: PolicyAssignee | null,
   pick: { model?: unknown; reasoningLevel?: unknown },
   point: Exclude<ModelPolicyPoint, "hire">,
 ): { adapterConfig: Record<string, unknown> } | undefined {
@@ -92,7 +96,7 @@ export function nativeToolAssigneeOverrides(
   const policy = loadModelPolicy();
   if (policy) {
     try {
-      assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model, thinking: reasoningLevel });
+      assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model, thinking: reasoningLevel, providerFamily: connectionProvider(assignee) });
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       throw unprocessable(`${error.message} Name both model and reasoningLevel in this tool's input (company skill `
@@ -106,20 +110,29 @@ export function nativeToolAssigneeOverrides(
   return overrides;
 }
 
-/** A new assignment of a native Pi agent by another agent: under a model policy the submitted override itself
- * names both the provider/model and the level (nothing is inherited from the assignee), checked against the
- * assignee's role. Other assignees and servers without a policy keep stock behavior. */
+function readPiTaskModelChoice(overrides: unknown) {
+  const config = parseObject(parseObject(overrides).adapterConfig);
+  const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
+  return { model: config.model, thinking };
+}
+
+/** Whether the task override chooses a Pi model or level, rather than inheriting both. */
+export function hasPiTaskModelChoice(overrides: unknown): boolean {
+  const { model, thinking } = readPiTaskModelChoice(overrides);
+  return (typeof model === "string" && model.trim() !== "") || thinking !== undefined;
+}
+
+/** A new assignment of a native Pi agent by another agent: under a model policy the submitted override names both model and
+ * level (nothing inherited), checked for the assignee. Other assignees and servers without a policy keep stock behavior. */
 export function assertAgentTaskModelPolicy(
-  assignee: { id?: string; adapterType: string; adapterConfig: unknown; role?: string | null } | null,
+  assignee: PolicyAssignee | null,
   overrides: unknown,
   point: Exclude<ModelPolicyPoint, "hire">,
 ): void {
   if (!isNativePiAgent(assignee)) return;
   const policy = loadModelPolicy();
   if (!policy) return;
-  const config = parseObject(parseObject(overrides).adapterConfig);
-  const thinking = PI_TASK_LEVEL_KEYS.map(key => config[key]).find(value => !isUnchosenPiTaskLevel(value));
-  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, model: config.model, thinking });
+  assertModelPolicy(policy, { point, role: assignee?.role ?? null, agentId: assignee?.id ?? null, ...readPiTaskModelChoice(overrides), providerFamily: connectionProvider(assignee) });
 }
 
 /** An agent that tasks a native Pi agent chooses the level itself (smarty-dev#22761): an incomplete request
@@ -182,15 +195,43 @@ export function validatePiReasoningSelection(
   }
 }
 
-/** PATCH-only preflight. Call before any persistence transaction, never from
- * synchronous run normalization: a catalog outage must not block a save/run.
- */
-export async function validatePiGatewayModelSelection(
+type PiSelectionAgent = { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown };
+
+type PiChatScope = {
+  id: string;
+  environmentId: () => Promise<string | undefined>;
+  // A Send makes no network call: it reads only a fresh cached gateway list.
+  send?: true;
+};
+
+/** The environment whose pinned pack seals a managed Pi chat's models and levels: an active sandbox outside Kubernetes. */
+export function piChatCatalogEnvironmentId(
+  environment: { id: string; driver: string; status: string } | null | undefined,
+  settings: { general: { executionMode?: string } } | null | undefined,
+): string | undefined {
+  return settings && settings.general.executionMode !== "kubernetes"
+    && environment?.driver === "sandbox" && environment.status === "active" ? environment.id : undefined;
+}
+
+/** The pinned pack's chat models for both gateway protocols, as `paperclip/<id>` with their levels; null without a catalog. */
+export async function piChatCatalogModels(environmentId: string) {
+  const models = new Map<string, readonly string[]>();
+  for (const provider of ["openai", "anthropic"] as const) {
+    for (const [id, levels] of (await readPinnedPiChatModels(provider, environmentId)) ?? []) {
+      const other = models.get(id);
+      // An ID sealed under both protocols offers only the levels both accept.
+      models.set(id, other ? other.filter(level => levels.includes(level)) : levels);
+    }
+  }
+  return models.size ? [...models].map(([id, levels]) => ({ id: `paperclip/${id}`, label: id, levels })) : null;
+}
+
+async function getPiGatewaySelection(
   db: Db,
-  agent: { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown },
+  agent: PiSelectionAgent,
   responsibleUserId: string | null,
-  overrides?: unknown,
-): Promise<void> {
+  overrides: unknown,
+) {
   const saved = parseObject(agent.adapterConfig);
   if (agent.adapterType !== "paperclip_runner" || saved.provider !== "pi_rpc") return;
   const config = overrides === undefined ? saved : projectPaperclipRunnerTaskConfig(
@@ -209,16 +250,66 @@ export async function validatePiGatewayModelSelection(
   if (!selection) return; // Existing connection validation owns access/config errors.
   const route = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai).data?.routing;
   if (!route || !["gateway", "local"].includes(route.kind)) return;
-  const models = await listGatewayModels(aiRoutingBaseUrl(route, "pi_rpc"), async (): Promise<Record<string, string>> => {
+  const headers = async (): Promise<Record<string, string>> => {
     if (route.auth === "none") return {};
     const credential = await service.runtimeCredential(selection);
     return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
-  });
+  };
+  return { config, model: config.model, url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id, headers, protocol: route.protocol };
+}
+
+/** Start a refresh on chat open without holding up the response. */
+export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent, userId: string, overrides: unknown) {
+  const selection = await getPiGatewaySelection(db, agent, userId, normalizePiIssueModelSelection(agent, overrides));
+  if (selection) await listGatewayModels(selection.url, selection.headers, selection.connectionId);
+}
+
+async function piChatHasRun(db: Db, companyId: string, chatId: string) {
+  const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    or(eq(heartbeatRuns.issueId, chatId), eq(heartbeatRuns.nativeIssueId, chatId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${chatId}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${chatId}`),
+  )).limit(1);
+  return !!earlier;
+}
+
+export async function validatePiGatewayModelSelection(
+  db: Db,
+  agent: PiSelectionAgent,
+  responsibleUserId: string | null,
+  overrides?: unknown,
+  managedChat?: PiChatScope,
+): Promise<void> {
+  const send = managedChat?.send;
+  const effectiveOverrides = send ? normalizePiIssueModelSelection(agent, overrides) : overrides;
+  const selection = await getPiGatewaySelection(db, agent, responsibleUserId, effectiveOverrides);
+  if (!selection) return;
+  const { config, model, protocol, url, connectionId, headers } = selection;
+  // A settings write keeps the bounded gateway preflight before persistence. An unknown gateway list allows the
+  // model; the pinned levels below are local and are checked either way.
+  const models = send ? peekGatewayModels(url, connectionId) : await listGatewayModels(url, headers, connectionId);
   // Strip only the managed provider prefix. A namespaced gateway ID retains
   // all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
-  const id = config.model.startsWith("paperclip/") ? config.model.slice("paperclip/".length) : config.model;
+  const id = model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model;
   if (models && !models.has(id)) {
-    throw unprocessable(`Pi cannot use model ${JSON.stringify(config.model)}: not offered by the gateway`);
+    throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: not offered by the gateway`);
+  }
+  const provider = protocol === "responses" ? "openai" : protocol === "messages" ? "anthropic" : null;
+  if (!provider || !managedChat || !model.startsWith("paperclip/")) return;
+  const environmentId = await managedChat.environmentId();
+  if (!environmentId) return;
+  const catalog = await readPinnedPiChatModels(provider, environmentId);
+  if (!catalog) return;
+  const levels = catalog.get(id);
+  if (!levels) {
+    // A chat with runs may keep a model the catalog does not list; only a listed model has levels to check.
+    if (await piChatHasRun(db, agent.companyId, managedChat.id)) return;
+    throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: it is not in the chat catalog for this connection.`);
+  }
+  const level = piRpcThinking(config);
+  if (!levels.includes(level)) {
+    throw unprocessable(`${id} does not offer ${level} reasoning. Choose ${levels.join(", ")}.`);
   }
 }
 

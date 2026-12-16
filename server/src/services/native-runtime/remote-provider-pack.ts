@@ -2,6 +2,8 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { redactSensitiveText } from "../../redaction.js";
+import type { AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
+import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { nativeRunFailureCheck, type NativeRunTrace } from "./native-run-trace.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS, COPILOT_CLOSURE_SHA256, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
@@ -34,6 +36,21 @@ export async function installedNativePiDriverAvailable(): Promise<boolean> {
   }
   await access(join(root, "dist/cli/pi-rpc-command.sh"), constants.R_OK | constants.X_OK);
   return true;
+}
+
+export async function readPinnedPiChatModels(provider: "openai" | "anthropic", environmentId: string) {
+  if (!environmentId) return null;
+  try {
+    const root = providerPackPathForEnvironment(environmentId);
+    if (!root || !isAbsolute(root) || root === "/opt/paperclip-runner/provider-pack") return null;
+    const { resolveRemoteProviderPackSource } = await import("./native-session-executor.js");
+    const models = resolveRemoteProviderPackSource(root, "pi_rpc").manifest.payload.pi_rpc?.chatModels?.[provider];
+    if (!models || typeof models !== "object" || Array.isArray(models)) return null;
+    const rows = Object.entries(models);
+    if (!rows.length || rows.some(([id, levels]) => !id || !Array.isArray(levels) || !levels.length
+      || levels.some(level => typeof level !== "string" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level)))) return null;
+    return new Map(rows);
+  } catch { return null; }
 }
 
 /** Qualified ACPX releases carry their Linux image manifest and daemon. */
@@ -183,8 +200,7 @@ type VerificationCommandResult = {
 export const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\.(?: Boat box archived\.)?$/;
 
 /** The Boat add-on's evidence when it could not confirm a command's result
- * (paperclip-integration packages/boat/src/command-outcome.ts
- * commandPossiblyRanError), or null for any other failure. The plug-in RPC
+ * (its closed "possibly ran" message), or null for any other failure. The plug-in RPC
  * carries only the message of an environmentExecute error (worker-rpc-host.ts
  * sends no error data for it), so the add-on's closed message is read here.
  * not_recorded: Boat's own command history after the timeout does not hold
@@ -323,9 +339,11 @@ export async function useVerifiedPreinstalledRemoteProviderPack(input: {
 const ADMISSION_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 const ADMISSION_REVISION_RE = /^[a-f0-9]{40}$/;
 const ADMISSION_EPOCH_RE = /^[a-f0-9-]{36}$/;
+export const PI_PACK_ADMISSION_SCHEMA = "paperclip.native-pi-provider-pack-admission.v1";
+export const STOCK_PACK_ADMISSION_SCHEMA = "paperclip.native-provider-pack-admission.v1";
 const ADMISSION_RECEIPT_KEYS = new Set([
   "schema", "stage", "authority", "companyId", "agentId", "runId", "sessionId", "runnerInstanceId",
-  "runnerEnvironmentLeaseId", "providerPackDigest", "opencodeProxySha256", "sourceRevision", "inheritedFromRunId",
+  "runnerEnvironmentLeaseId", "providerPackDigest", "sourceRevision", "inheritedFromRunId",
 ]);
 
 /**
@@ -342,7 +360,7 @@ export function verifiedProviderPackAdmissionReceipt(input: {
   sessionId: string;
   runnerInstanceId: string;
   environmentLeaseId: string;
-}): { providerPackDigest: string; opencodeProxySha256: string; sourceRevision: string } | null {
+}): AdmittedProviderPackReceipt | null {
   if (!input.state || typeof input.state !== "object" || Array.isArray(input.state)) return null;
   const state = input.state as Record<string, unknown>;
   if (Object.keys(state).sort().join(",") !== "admissionEpoch,schema,state"
@@ -353,8 +371,11 @@ export function verifiedProviderPackAdmissionReceipt(input: {
   }
   if (!input.receipt || typeof input.receipt !== "object" || Array.isArray(input.receipt)) return null;
   const receipt = input.receipt as Record<string, unknown>;
-  if (Object.keys(receipt).some(key => !ADMISSION_RECEIPT_KEYS.has(key))
-    || receipt.schema !== "paperclip.native-provider-pack-admission.v1"
+  const isPi = receipt.schema === PI_PACK_ADMISSION_SCHEMA;
+  const proxyKey = isPi ? "piProxySha256" : "opencodeProxySha256";
+  const proxy = receipt[proxyKey];
+  if (Object.keys(receipt).some(key => key !== proxyKey && !ADMISSION_RECEIPT_KEYS.has(key))
+    || (!isPi && receipt.schema !== STOCK_PACK_ADMISSION_SCHEMA)
     || receipt.stage !== "session_admitted"
     || receipt.authority !== "core_verified_selection"
     || receipt.companyId !== input.companyId
@@ -364,14 +385,14 @@ export function verifiedProviderPackAdmissionReceipt(input: {
     || receipt.runnerInstanceId !== input.runnerInstanceId
     || receipt.runnerEnvironmentLeaseId !== input.environmentLeaseId
     || typeof receipt.providerPackDigest !== "string" || !ADMISSION_DIGEST_RE.test(receipt.providerPackDigest)
-    || typeof receipt.opencodeProxySha256 !== "string" || !ADMISSION_DIGEST_RE.test(receipt.opencodeProxySha256)
+    || typeof proxy !== "string" || !ADMISSION_DIGEST_RE.test(proxy)
     || typeof receipt.sourceRevision !== "string" || !ADMISSION_REVISION_RE.test(receipt.sourceRevision)
     || (receipt.inheritedFromRunId !== undefined && (typeof receipt.inheritedFromRunId !== "string" || !receipt.inheritedFromRunId))) {
     return null;
   }
   return {
     providerPackDigest: receipt.providerPackDigest,
-    opencodeProxySha256: receipt.opencodeProxySha256,
+    ...(isPi ? { piProxySha256: proxy } : { opencodeProxySha256: proxy }),
     sourceRevision: receipt.sourceRevision,
   };
 }

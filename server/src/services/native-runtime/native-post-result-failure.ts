@@ -1,3 +1,4 @@
+import { databaseClientErrorCode } from "@paperclipai/db";
 import { NativeSessionCloseUnrecoverableError } from "../../vendor/paperclip-runner/index.js";
 
 /**
@@ -35,6 +36,30 @@ export function nativePostResultFailureCategory(error: unknown): NativePostResul
     // shutdown. This is not an ownership loss.
     : closeUnrecoverable(error) ? "runner_settlement_incomplete"
     : "execution_failure";
+}
+
+const POST_RESULT_ERROR_CODES = new Set([
+  "ENOENT", "EACCES", "EPERM", "EIO", "ECONNRESET", "ETIMEDOUT", "EPIPE",
+  "native_session_close_unrecoverable", "native_provider_recovery_deadline",
+]);
+const POST_RESULT_DATABASE_CONNECTION_CODES = new Set([
+  "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+]);
+
+/** Event-only metadata. Never inspect a message, stack, query, or SQL parameters. */
+export function nativePostResultFailureEventCodes(error: unknown): { failureCode?: string; sqlState?: string } {
+  const result: { failureCode?: string; sqlState?: string } = {};
+  for (let current = error, depth = 0; current instanceof Error && depth < 4; depth++, current = current.cause) {
+    const databaseCode = databaseClientErrorCode(current);
+    if (typeof databaseCode === "string" && /^[0-9A-Z]{5}$/.test(databaseCode)) {
+      result.sqlState ??= databaseCode;
+    } else if (typeof databaseCode === "string" && POST_RESULT_DATABASE_CONNECTION_CODES.has(databaseCode)) {
+      result.failureCode ??= databaseCode;
+    }
+    const code = (current as NodeJS.ErrnoException).code;
+    if (typeof code === "string" && POST_RESULT_ERROR_CODES.has(code)) result.failureCode ??= code;
+  }
+  return result;
 }
 
 /** Read the diagnostic from an error or its causes; only the closed labels pass. */

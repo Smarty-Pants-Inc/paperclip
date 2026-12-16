@@ -193,7 +193,7 @@ export function onboardingSeedService(db: Db) {
           status: "idle",
           spentMonthlyCents: 0,
           lastHeartbeatAt: null,
-        }, { createdByUserId: actorUserId });
+        }, { createdByUserId: actorUserId, systemModelDefaults: !useCloudTrial });
         agentId = created.id;
         try {
           const telemetryClient = getTelemetryClient();

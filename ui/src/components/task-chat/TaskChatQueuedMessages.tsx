@@ -48,14 +48,14 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
+import { extractImageRefs } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import {
   queuedMessageAutoSteerDeadline,
   queuedMessageAutoSteerEligible,
   queuedMessageAutoSteerKey,
 } from "./queued-message-auto-steer";
-import { isQueuedInterruptHandoff, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
+import { isQueuedInterruptHandoff, queuedInterruptUnavailableReason, type DisplayIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -202,6 +202,8 @@ export function resolveQueuedMessageSender(params: {
 
 export interface TaskChatQueuedMessagesProps {
   agentStarting?: boolean; stopPending?: boolean;
+  /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
+  joinsLiveReply?: boolean;
   conversationMode?: boolean;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
@@ -216,7 +218,7 @@ export interface TaskChatQueuedMessagesProps {
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onEdit: (commentId: string) => void;
   onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
-  onSteer: (commentId: string, revision: string) => Promise<void>;
+  onSteer: (commentId: string, revision: string, automatic?: boolean) => Promise<void | "pending">;
   onInterrupt?: (commentId: string) => Promise<IssueQueuedCommentQueue | void>;
   onDiscard: (commentId: string, revision: string) => Promise<void>;
   /** The queued message open in the editor; its automatic send waits for the save. */
@@ -230,13 +232,14 @@ export interface TaskChatQueuedMessagesProps {
 }
 
 function SortableQueuedMessage({
-  agentStarting, stopPending, waitingForRun,
+  agentStarting, stopPending, waitingForRun, joinsLiveReply,
   conversationMode,
   entry,
   queue,
   sender,
   busy,
   queueMutationDisabled,
+  hasReorderPeer,
   action,
   autoSteerSecondsLeft,
   onEdit,
@@ -245,13 +248,14 @@ function SortableQueuedMessage({
   onDiscard,
   onCancelAutoSteer,
 }: {
-  agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean;
+  agentStarting?: boolean; stopPending?: boolean; waitingForRun: boolean; joinsLiveReply?: boolean;
   conversationMode?: boolean;
   entry: IssueQueuedCommentEntry;
   queue: IssueQueuedCommentQueue;
   sender: QueuedMessageSender | null;
   busy: boolean;
   queueMutationDisabled: boolean;
+  hasReorderPeer: boolean;
   action: QueueAction;
   /** Seconds until this message is steered automatically, or null when it waits in the queue. */
   autoSteerSecondsLeft: number | null;
@@ -262,15 +266,24 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
+  const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
+  const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
+    (queue.steeringDisposition !== "available" && onInterrupt);
+  const interruptUnavailableReason = queue.targetRunId && showHandoff
+    ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
+    : null;
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
-  const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
+  // A standalone image line leaves the text only when a thumbnail below shows
+  // it; any other image keeps its source text, so the preview is never blank.
+  const thumbnails = new Set(images.map(image => image.url));
+  const preview = body.split("\n")
+    .filter((line) => { const refs = extractImageRefs(line); return refs.length === 0 || !refs.every(ref => thumbnails.has(ref.url)); })
+    .join("\n").replace(/\s+/g, " ").trim();
   const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
-  const sortable = useSortable({
-    id: entry.comment.id,
-    disabled: queueMutationDisabled || immutableResponse,
-  });
+  const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
+  const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
     transition: sortable.transition,
@@ -283,6 +296,44 @@ function SortableQueuedMessage({
       : queue.steeringDisposition === "temporarily_unavailable"
         ? "Steering is temporarily unavailable"
         : "Steer this message into the active turn";
+
+  const deliveryAction = showDeliveryAction ? (interruptUnavailableReason ? (
+        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
+      ) : showHandoff ? (
+        <button
+          type="button"
+          onClick={onInterrupt}
+          aria-label={!queue.targetRunId ? "Send queued messages" : undefined}
+          disabled={busy || !queue.queueId || !onInterrupt}
+          title={queue.targetRunId ? "Interrupt the active turn and send queued messages" : "Send queued messages now"}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+          data-testid={`task-chat-queued-interrupt-${entry.comment.id}`}
+        >
+          {action === "interrupt" ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+          ) : (
+            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
+          )}
+          {queue.targetRunId ? "Interrupt" : "Send"}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={onSteer}
+          disabled={steerDisabled}
+          title={steerTitle}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+          data-testid={`task-chat-queued-steer-${entry.comment.id}`}
+        >
+          {action === "steer" ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+          ) : (
+            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
+          )}
+          Steer
+        </button>
+      )
+  ) : null;
 
   return (
     <div
@@ -300,7 +351,7 @@ function SortableQueuedMessage({
         ref={sortable.setActivatorNodeRef}
         {...sortable.attributes}
         {...sortable.listeners}
-        disabled={queueMutationDisabled || immutableResponse}
+        disabled={reorderDisabled}
         aria-label={`Reorder queued message: ${label || "Images"}`}
         className="flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
       >
@@ -316,6 +367,7 @@ function SortableQueuedMessage({
           replayContent="work"
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
+          invisibleConstructs={false}
           mediaMode="omit"
         >{label}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">
@@ -352,8 +404,19 @@ function SortableQueuedMessage({
         </Tooltip>
       ) : null}
 
-      {stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
-        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Sends when the agent starts" : "Queued"}</span>
+      {/* A starting run's first turn takes these messages: they join this turn, they are not queued behind it. */}
+      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : entry.steeringPending ? (
+        <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
+      ) : entry.automaticHold ? (
+        // Not sent into the live reply: it waits for its own next run. The person can still Steer the held message
+        // in; one queued behind it is not the queue's head, so no delivery action is offered for it.
+        <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
+          <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
+          {entry.automaticHold === "next_run" ? deliveryAction : null}
+        </span>
+      ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
+        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
+          : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -379,41 +442,7 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : (queue.targetRunId || queue.state === "deferred") && (!queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
-        (queue.steeringDisposition !== "available" && onInterrupt) ? (
-        <button
-          type="button"
-          onClick={onInterrupt}
-          aria-label={!queue.targetRunId ? "Send queued messages" : undefined}
-          disabled={busy || !queue.queueId || !onInterrupt}
-          title={queue.targetRunId ? "Interrupt the active turn and send queued messages" : "Send queued messages now"}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
-          data-testid={`task-chat-queued-interrupt-${entry.comment.id}`}
-        >
-          {action === "interrupt" ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-          ) : (
-            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
-          )}
-          {queue.targetRunId ? "Interrupt" : "Send"}
-        </button>
-      ) : (
-        <button
-          type="button"
-          onClick={onSteer}
-          disabled={steerDisabled}
-          title={steerTitle}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
-          data-testid={`task-chat-queued-steer-${entry.comment.id}`}
-        >
-          {action === "steer" ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-          ) : (
-            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
-          )}
-          Steer
-        </button>
-      ))}
+      ) : deliveryAction}
 
       <button
         type="button"
@@ -469,7 +498,7 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
 }
 
 function TaskChatQueuedMessageQueue({
-  agentStarting, stopPending,
+  agentStarting, stopPending, joinsLiveReply,
   conversationMode,
   executionRecoveryPending = true,
   heldRequest = true,
@@ -517,6 +546,8 @@ function TaskChatQueuedMessageQueue({
   const [reordering, setReordering] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [visibleError, setVisibleError] = useState<string | null>(null);
+  // The message a delivery error is about. It stays shown while that message is still queued (#26309).
+  const errorCommentId = useRef<string | null>(null);
   // One failed attempt per message revision, never a single last-error slot.
   // Succeeding B cannot clear A; editing A cannot retry its superseded body.
   const [deliveryFailures, setDeliveryFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -527,7 +558,10 @@ function TaskChatQueuedMessageQueue({
       const next = new Map([...current].filter(([key]) => currentKeys.has(key)));
       return next.size === current.size ? current : next;
     });
-    if (entries.length === 0) setVisibleError(null);
+    if (errorCommentId.current ? !queue.entries.some(entry => entry.comment.id === errorCommentId.current) : entries.length === 0) {
+      errorCommentId.current = null;
+      setVisibleError(null);
+    }
   }, [queue.entries, entries.length]);
   const [deferredStatus, setDeferredStatus] = useState<{ queueId: string | null; message: string } | null>(null);
   const sensors = useSensors(
@@ -636,6 +670,7 @@ function TaskChatQueuedMessageQueue({
     const to = next.findIndex((entry) => entry.comment.id === activeCommentId);
     setEntries(next);
     setReordering(true);
+    errorCommentId.current = null;
     setVisibleError(null);
     setAnnouncement(
       `Moved queued message to position ${to + 1} of ${next.length}.`,
@@ -682,6 +717,7 @@ function TaskChatQueuedMessageQueue({
       : [];
     // Pending is not delivered. Keep deliberate waits until the response.
     setPending({ commentId, action });
+    errorCommentId.current = null;
     setVisibleError(null); setDeferredStatus(null);
     setAnnouncement(
       action === "steer"
@@ -691,8 +727,15 @@ function TaskChatQueuedMessageQueue({
           : "Discarding queued message.",
     );
     try {
-      if (action === "steer") await onSteer(commentId, actionQueue.revision);
-      else if (action === "interrupt") {
+      if (action === "steer") {
+        const result = automatic
+          ? await onSteer(commentId, actionQueue.revision, true)
+          : await onSteer(commentId, actionQueue.revision);
+        if (result === "pending") {
+          setAnnouncement("Steer recorded. The message is still queued.");
+          return;
+        }
+      } else if (action === "interrupt") {
         const updatedQueue = await onInterrupt?.(commentId);
         if ((updatedQueue?.state === "queued" || updatedQueue?.state === "deferred") && !isQueuedInterruptHandoff(updatedQueue)) {
           for (const entry of updatedQueue.entries) optimisticDeliveryIds.current.delete(entry.comment.id);
@@ -734,6 +777,7 @@ function TaskChatQueuedMessageQueue({
       }
       setAnnouncement("");
       if (action === "steer" && queueActionErrorCode(error) === "queued_comment_order_mismatch") {
+        errorCommentId.current = commentId;
         setVisibleError("An earlier message is waiting. Send or discard it first. Your message is still queued.");
         return;
       }
@@ -747,6 +791,7 @@ function TaskChatQueuedMessageQueue({
       }
       if (automatic && error instanceof ApiError && error.status === 409) return;
       const code = queueActionErrorCode(error);
+      errorCommentId.current = commentId;
       setVisibleError(
         code === "queued_comment_already_dispatching"
           ? "Too late to discard: this message is already being sent."
@@ -810,7 +855,7 @@ function TaskChatQueuedMessageQueue({
             });
             return (
               <SortableQueuedMessage
-                agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun}
+                agentStarting={agentStarting} stopPending={stopPending} waitingForRun={waitingForRun} joinsLiveReply={joinsLiveReply}
                 conversationMode={conversationMode}
                 key={entry.comment.id}
                 entry={entry}
@@ -818,6 +863,7 @@ function TaskChatQueuedMessageQueue({
                 sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
+                hasReorderPeer={ids.length > 1}
                 action={action}
                 autoSteerSecondsLeft={(() => {
                   const deadline = autoSteerDeadlines.get(entry.comment.id);

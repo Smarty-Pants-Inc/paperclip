@@ -9,6 +9,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { runBoundIssueContextSnapshotProjection, runBoundIssueReference } from "./issue-creation-source.js";
 import { reportFinalizedRunDiagnostics, runDiagnosticArchiveColumns, type FinalizedRunDiagnosticsInput } from "./run-platform-diagnostics.js";
+import { releaseRunProtectedText } from "./run-protected-text.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = FinalizedRunDiagnosticsInput & Pick<HeartbeatRun,
@@ -130,6 +131,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   agent_paused: "task_changed",
   issue_reassigned: "task_changed",
   issue_assignee_changed: "task_changed",
+  interaction_addressee_cannot_run: "waiting_for_person",
   issue_terminal_status: "task_changed",
   issue_not_in_progress: "task_changed",
   issue_execution_lock_changed: "task_changed",
@@ -250,6 +252,8 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
   ) {
     return;
   }
+  // Every path that ends a run reports it here: this process drops the run's protected text and keeps none registered later.
+  if (["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) releaseRunProtectedText(run.id);
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();

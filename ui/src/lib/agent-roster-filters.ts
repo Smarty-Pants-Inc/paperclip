@@ -1,6 +1,7 @@
 import type { Agent, AiConnectionList } from "@paperclipai/shared";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { pendingAgentSetupDisplayAdapter } from "./agent-setup-choice";
+import { agentDisplayStatus } from "./agent-status-presentation";
 import { agentConnection, agentDefaultModel, bulkAgentHarness } from "./bulk-agent-settings";
 
 export const agentRosterFilterFields = ["model", "status", "harness", "connection"] as const;
@@ -21,6 +22,7 @@ export function buildAgentRosterIndex(agents: readonly Agent[], accounts?: AiCon
     const pending = pendingAgentSetupDisplayAdapter(agent);
     const harness = pending ?? bulkAgentHarness(agent);
     const model = agentDefaultModel(agent);
+    const status = agentDisplayStatus(agent);
     const binding = agentConnection(agent);
     let connection: AgentRosterOption;
     if (pending) connection = { value: "unconfigured", label: "Not configured" };
@@ -33,7 +35,7 @@ export function buildAgentRosterIndex(agents: readonly Agent[], accounts?: AiCon
       harness: { value: harness, label: getAdapterLabel(harness) },
       model: pending ? { value: "unconfigured", label: "Not available yet" }
         : model ? { value: `model:${model}`, label: model } : { value: "default", label: "Harness default" },
-      status: { value: agent.status, label: agent.status.charAt(0).toUpperCase() + agent.status.slice(1) },
+      status: { value: status, label: status.charAt(0).toUpperCase() + status.slice(1) },
       connection,
     };
     byAgentId.set(agent.id, values);

@@ -23,6 +23,11 @@ const ownerRow = ({ companyId, runId, owner }: NativeCommandOwnerTarget) => and(
   eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
   eq(nativeRunFinalizations.controllerBootId, owner.bootId), eq(nativeRunFinalizations.controllerGeneration, owner.generation));
 
+export function nativeCommandOwnerLiveCondition(target: NativeCommandOwnerTarget) {
+  return sql`exists (select 1 from ${nativeRunFinalizations} where ${ownerRow(target)}
+    and ${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp())`;
+}
+
 /** The owner check for every write an owner makes on a run's commands, in two steps.
  * First, before the issue and run locks, lock the run's coordinator row for this boot
  * and generation. There is no time in this statement: a clock read in a locking

@@ -46,6 +46,7 @@ import {
 import { budgetService } from "./budgets.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
+import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService } from "./issues.js";
 
 export const PENDING_INTERACTION_STATUSES = ["pending"] as const;
@@ -656,8 +657,12 @@ async function loadReviewAndInteractionPreLane(
       return result;
     };
 
+    // The dispatch gate refuses an addressee that is not the task's assignee, so
+    // its card reaches a person the same way a card for a stuck agent does.
+    const refusedCardIds = await addresseeRefusedCardIds(readDb, companyId,
+      interactionRows.filter((row) => row.addresseeAgentId !== null && isAgentInvokable(row.addresseeAgentId)));
     const boardInteractionRows = interactionRows.filter((row) =>
-      row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId),
+      row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId) || refusedCardIds.has(row.id),
     );
     let newestSettledConfirmationAt = initialSettledConfirmations;
     if (!hasUnaddressedConfirmation && hasAgentAddressedConfirmation) {

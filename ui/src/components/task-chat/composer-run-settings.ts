@@ -18,7 +18,7 @@ export const EFFORT_LABELS: Record<string, string> = {
 };
 
 const MODEL_ADAPTERS = new Set([
-  "claude_local", "codex_local", "opencode_local", "pi_local", "pi_rpc", "kimi_local",
+  "claude_local", "codex_local", "opencode_local", "pi_local", "kimi_local",
   "gemini_local", "cursor", "cursor_cloud", "grok_local", "hermes_local", "paperclip_runner",
 ]);
 
@@ -54,7 +54,6 @@ export function composerDefaultModel(agent: Agent | undefined): string {
 
 export function composerCatalogProvider(agent: Agent | undefined): string | undefined {
   if (!agent) return undefined;
-  if (agent.adapterType === "pi_rpc") return "pi_rpc";
   if (agent.adapterType === "paperclip_runner") return String(agent.adapterConfig.provider ?? "codex");
   if (agent.adapterType !== "opencode_local") return undefined;
   const binding = aiConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data;
@@ -63,13 +62,24 @@ export function composerCatalogProvider(agent: Agent | undefined): string | unde
     ? "openrouter" : undefined;
 }
 
-export function composerEfforts(agent: Agent | undefined, model: string, catalogIds: readonly string[]): readonly string[] {
+/** `piLevels`: the pinned pack's levels per Pi chat model; null when the server lists no pinned catalog;
+ * undefined while discovery has not answered. */
+export function composerEfforts(agent: Agent | undefined, model: string, catalogIds: readonly string[],
+  piLevels?: ReadonlyMap<string, readonly string[]> | null): readonly string[] {
   if (!agent) return [];
   const effectiveModel = model.trim() || (agent.adapterType === "grok_local" ? DEFAULT_GROK_LOCAL_MODEL
     : agent.adapterType === "kimi_local" ? DEFAULT_KIMI_LOCAL_MODEL : "");
   if (!effectiveModel) return [];
-  // Pi RPC's connection owns its models; startup admits the exact requested level.
-  if (composerCatalogProvider(agent) === "pi_rpc") return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  // Pi RPC offers a listed model's pack levels. Only a confirmed absent catalog offers every level (startup admits
+  // the exact requested one); unknown levels, or a model the catalog does not list, offer none.
+  if (composerCatalogProvider(agent) === "pi_rpc") {
+    // A bare chat model takes the saved model's provider, as the server qualifies it.
+    const saved = typeof agent.adapterConfig.model === "string" ? agent.adapterConfig.model : "";
+    const qualified = /[\s/]/.test(effectiveModel) || !/^[^/\s]+\/\S+$/.test(saved) ? effectiveModel : `${saved.slice(0, saved.indexOf("/"))}/${effectiveModel}`;
+    // The pinned catalog governs only managed (paperclip/) models.
+    if (piLevels === null || (piLevels && !qualified.startsWith("paperclip/"))) return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    return piLevels?.get(qualified) ?? [];
+  }
   const pool = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data?.mode === "router";
   if (pool && agent.adapterType === "paperclip_runner") return isCodexLocalKnownModel(effectiveModel) ? codexLocalReasoningEffortsForModel(effectiveModel) : /^claude-/.test(effectiveModel) ? claudeLocalReasoningEffortsForModel(effectiveModel) : [];
   if (agent.adapterType === "codex_local" || (agent.adapterType === "paperclip_runner" && composerCatalogProvider(agent) === "codex")) {
@@ -131,7 +141,7 @@ export function readComposerRunSettings(overrides: IssueAssigneeAdapterOverrides
 }
 
 function composerEffortKey(adapterType: string | undefined, adapterConfig?: Agent["adapterConfig"]): string | null {
-  if (adapterType === "pi_rpc" || (adapterType === "paperclip_runner" && adapterConfig?.provider === "pi_rpc")) return "piRpcThinkingLevel";
+  if (adapterType === "paperclip_runner" && adapterConfig?.provider === "pi_rpc") return "piRpcThinkingLevel";
   if (adapterType === "codex_local" || adapterType === "paperclip_runner") return "modelReasoningEffort";
   if (adapterType === "claude_local" || adapterType === "kimi_local") return "effort";
   if (adapterType === "grok_local") return "reasoningEffort";

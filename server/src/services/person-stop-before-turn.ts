@@ -6,11 +6,13 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { logger } from "../middleware/logger.js";
+import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -196,6 +198,28 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
   });
 }
 
+/** A person's Stop of a run still waiting in line: the messages that woke it go back to them. */
+export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
+  await returnWakeComments(db, queued, stop);
+  // The run can start between the request's read and that write, which then matches no row. Settle the same
+  // press as a Stop before the first turn, in the routed Stop's lock order: issue, its queued wakes, then the run.
+  // Only a running run with no cancellation recorded qualifies. A run that something else ended (a retry took
+  // its input) or already fenced (a budget pause, even while it still runs) keeps that settlement and its input.
+  // A deadlock that PostgreSQL resolves by rolling this transaction back replays the whole transaction.
+  const issueId = queued.nativeIssueId ?? queued.issueId ?? asRecord(queued.contextSnapshot)?.issueId;
+  if (typeof issueId !== "string") return;
+  await retryTransientLockContention(() => db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, queued.companyId))).for("no key update");
+    const lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: queued.companyId, agentId: queued.agentId, issueId });
+    const [current] = await tx.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
+    const result = asRecord(current?.resultJson);
+    if (current?.status !== "running" || result?.personStop || result?.startupCancellation || result?.cancellation) return;
+    await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
+  }), 3, { shouldRetry: error => postgresErrorCode(error) === "40P01" });
+}
+
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
 export async function settleProviderReturnedStopInput(db: Db, run: Run, returnedIds: string[]) {
   const issueId = run.nativeIssueId ?? run.issueId ?? asRecord(run.contextSnapshot)?.issueId;
@@ -206,28 +230,55 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     if (crossProcessWorkEnabled()) await lockQueuedStopWakes(tx, { companyId: run.companyId, agentId: run.agentId, issueId });
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update");
     const stop = asRecord(current?.resultJson?.personStop);
-    if (!current || typeof stop?.requestedAt !== "string") return;
+    // tracker #25601: a manual Pause interrupts the turn with Stop's interrupt, so Pi hands the steered
+    // messages back too. Pause is not Stop: none goes back to the input box. Each person message waits as
+    // one the paused agent refused (as native-predispatch-input.ts saves), and the Resume sends it once.
+    const paused = typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.pauseTurnStop)?.requestedAt === "string";
+    if (!current || (typeof stop?.requestedAt !== "string" && !paused)) return;
     const ids = [...new Set(returnedIds.filter(isUuidLike))];
     const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId,
-      beforePress: sql<boolean>`${issueComments.createdAt} <= ${stop.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
+      beforePress: paused ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stop?.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
-    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop.userId).map(comment => comment.id));
+    // A task Pause (a subtree pause hold) ends the turn with Stop's interrupt. Unlike a Stop, nothing goes
+    // back to the input box: every person message Pi hands back is held on the run and sent with the
+    // Resume's restart of this work (issue-tree-resume.ts), so nobody has to send it again. While the hold
+    // is active a saved wake would be cancelled, so the run, not a wake, keeps them.
+    if (typeof stop?.requestedAt === "string" && typeof asRecord(current.resultJson?.treeHoldTurnStop)?.holdId === "string") {
+      const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId, agentId: run.agentId,
+        commentIds: comments.map(comment => comment.id) });
+      const known = new Set(comments.map(comment => comment.id.toLowerCase()));
+      const held = ids.map(id => id.toLowerCase()).filter(id => known.has(id) && !delivered.has(id));
+      const saved = Array.isArray(current.resultJson?.treeHoldReturned)
+        ? (current.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
+      const merged = [...new Set([...saved, ...held])];
+      // The run row is locked above; Pi's order is kept, and a replay adds nothing.
+      if (merged.length > saved.length) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+        jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
+      return;
+    }
+    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop?.userId).map(comment => comment.id));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
+    // Only the stopper's own earlier messages go back to their input box. Another person's earlier
+    // message was steered into the stopped turn too: it is admitted again like a later one, never dropped.
+    const readmit = comments.filter(comment => !comment.beforePress || !eligible.has(comment.id));
     // The issue lock serializes admission and replay. Lock only this issue's
     // wakes, once, in id order; never sweep an agent's other issues under it.
-    const wakes = comments.some(comment => !comment.beforePress) ? await tx.select().from(agentWakeupRequests).where(and(
+    const wakes = readmit.length ? await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
     const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId, agentId: run.agentId,
-      commentIds: comments.filter(comment => !comment.beforePress).map(comment => comment.id) });
-    const readmitted = { ...(asRecord(current.resultJson?.personStopReadmitted) ?? {}) };
-    for (const comment of comments.filter(comment => !comment.beforePress)) {
+      commentIds: readmit.map(comment => comment.id) });
+    const readmittedKey = paused ? "pauseReturnedReadmitted" : "personStopReadmitted";
+    const readmitted = { ...(asRecord(current.resultJson?.[readmittedKey]) ?? {}) };
+    const pauseReturned: typeof comments = [];
+    for (const comment of readmit) {
       if (delivered.has(comment.id)) continue;
       const queued = wakes.find(wake => (wake.id === readmitted[comment.id] || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id))
         && (wake.runId ? wake.runId !== run.id : ["queued", "deferred_issue_execution"].includes(wake.status)));
       if (queued) { readmitted[comment.id] = queued.id; continue; }
+      if (paused) { pauseReturned.push(comment); continue; }
       // A marker is custody, not proof of an answer: a cancelled/skipped/failed
       // unbound wake can be replaced. A wake bound to another run is never
       // re-admitted, including while its provider receipt is still in flight.
@@ -240,7 +291,27 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         idempotencyKey: `person-stop-postpress:${run.id}:${comment.id}` }).returning({ id: agentWakeupRequests.id });
       readmitted[comment.id] = wake.id;
     }
-    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    if (paused) {
+      // One saved message per person, in the order Pi handed them back: the page shows them together as
+      // held, and the Resume's one wake adopts every saved message of the task (heartbeat/queue.ts).
+      const ordered = ids.map(id => id.toLowerCase()).flatMap(id => pauseReturned.filter(comment => comment.id === id));
+      for (const author of new Set(ordered.map(comment => comment.authorUserId))) {
+        const theirs = ordered.filter(comment => comment.authorUserId === author).map(comment => comment.id);
+        const payload = withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_commented", forceFreshSession: false },
+          // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's
+          // reason, as for the Pause's own hand-back (native-predispatch-input.ts).
+          executionWait: deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
+            { status: "paused", reason: "paused", savedAtPauseStop: true }) }, theirs);
+        const [wake] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
+          source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
+          requestedByActorType: "user", requestedByActorId: author, payload,
+          idempotencyKey: `pause-returned:${run.id}:${theirs[0]}` }).returning({ id: agentWakeupRequests.id });
+        for (const id of theirs) readmitted[id] = wake.id;
+      }
+      await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+        jsonb_build_object('pauseReturnedReadmitted', ${JSON.stringify(readmitted)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
+    } else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',
         (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine, "provider")})` })
       .where(eq(heartbeatRuns.id, run.id));

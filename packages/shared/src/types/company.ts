@@ -43,6 +43,14 @@ export interface Company {
    */
   budgetOwnerUserId: string | null;
   requireBoardApprovalForNewAgents: boolean;
+  /**
+   * Board-owned text that Paperclip puts first in each new agent's entry
+   * instructions file (hires and creates, supplied or default text) before it
+   * can run. `null` or empty turns it off. An entry that already starts with it
+   * is unchanged; a leading older copy, marked by this text's own first and
+   * last lines, is replaced rather than repeated.
+   */
+  instructionsPrefix?: string | null;
   interactionResolverGovernance: InteractionResolverGovernance;
   feedbackDataSharingEnabled: boolean;
   feedbackDataSharingConsentAt: Date | null;

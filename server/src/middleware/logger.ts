@@ -2,7 +2,7 @@ import pino from "pino";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
-import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
+import { HTTP_LOG_REDACT_PATHS, redactCredentialHeaders } from "./http-log-redaction.js";
 import {
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
@@ -17,6 +17,7 @@ import {
   redactSensitive,
   stripSecretBearingUrlParts,
 } from "./redact-sensitive.js";
+import { boundedErrorSerializer } from "../lib/bounded-log.js";
 
 const sharedOpts = {
   translateTime: "SYS:HH:MM:ss",
@@ -68,15 +69,24 @@ function prettyTransport() {
   return cache[PRETTY_TRANSPORT_KEY];
 }
 
+// An error that defines bounded log fields is logged by them alone, never by its
+// message, fields or cause. Any other error gets pino's standard error serializer
+// unchanged: its message, stack, causes and every own enumerable field. That
+// serializer is not bounded.
+// Read pino's serializer when an error is logged, not when this module loads.
+const errorSerializer = boundedErrorSerializer((error: unknown) => pino.stdSerializers.err(error as Error));
+
 export const logger = isProduction
   ? pino({
       level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "info",
       redact: [...HTTP_LOG_REDACT_PATHS],
+      serializers: { err: errorSerializer },
     })
   : pino(
       {
         level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "debug",
         redact: [...HTTP_LOG_REDACT_PATHS],
+        serializers: { err: errorSerializer },
       },
       prettyTransport(),
     );
@@ -131,6 +141,7 @@ export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
     serializers: {
+      err: errorSerializer,
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentObservabilityHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: "/api/companies/:companyId/observability" };
@@ -159,7 +170,7 @@ export function createHttpLogger(baseLogger: Logger) {
         return {
           ...req,
           ...(headers ? { headers: {
-            ...headers,
+            ...redactCredentialHeaders(headers),
             ...Object.fromEntries(["referer", "referrer"].filter(key => typeof headers[key] === "string")
               .map(key => [key, stripSecretBearingUrlParts(headers[key] as string)])),
           } } : {}),
@@ -184,13 +195,17 @@ export function createHttpLogger(baseLogger: Logger) {
         // same content-free contract on both sides of a webhook request.
         return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
-          : res;
+          : res.headers && typeof res.headers === "object"
+            ? { ...res, headers: redactCredentialHeaders(res.headers as Record<string, unknown>) }
+            : res;
       },
     },
     customLogLevel(_req, res, err) {
       if (err || (res as ServerResponse & { err?: unknown }).err || res.statusCode >= 500) return "error";
       if (_req.readableAborted || !res.writableFinished) return "warn";
-      if (shouldSilenceHttpSuccessLog(_req.method, _req.url, res.statusCode)) {
+      // Match on the full request path: inside a mounted router req.url is
+      // router-relative when the response finishes (/api/x is seen as /x).
+      if (shouldSilenceHttpSuccessLog(_req.method, requestClassificationUrl(_req), res.statusCode)) {
         return "silent";
       }
       if (res.statusCode >= 400) return "warn";

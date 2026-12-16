@@ -31,7 +31,10 @@ export const INITIAL_HEALTHY_OPEN_FRESH_MS = 10_000;
 
 export function isAmbientCompanyQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
   return !!companyId && queryKey[1] === companyId
-    && typeof queryKey[0] === "string" && AMBIENT_COMPANY_QUERY_ROOTS.has(queryKey[0]);
+    && typeof queryKey[0] === "string" && AMBIENT_COMPANY_QUERY_ROOTS.has(queryKey[0])
+    // An open task's own subtask list (its subtask cards) is task state, not a company-wide list: it takes the
+    // fast lane, or another window draws a changed subtask's old status for up to the ambient spacing.
+    && !(queryKey[0] === "issues" && queryKey[2] === "descendants");
 }
 
 export function isAttentionQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
@@ -739,11 +742,13 @@ export function shouldReconcileOnInitialHealthyOpen(
       return false;
     }
   }
-  // A read started before the first subscription can miss a card or queue
-  // change in that gap. These reads reconcile again after the in-flight read settles.
+  // A read started before the first subscription can miss a card, queue or
+  // email thread change in that gap. These reads reconcile again after the
+  // in-flight read settles.
   if (query.state.fetchStatus === "fetching") {
     return startsWithQueryKey(queryKey, ["issues", "interactions"]) ||
-      startsWithQueryKey(queryKey, ["issues", "queued-comments"]);
+      startsWithQueryKey(queryKey, ["issues", "queued-comments"]) ||
+      startsWithQueryKey(queryKey, ["email-thread"]);
   }
   const updatedAt = query.state.dataUpdatedAt;
   if (

@@ -30,16 +30,14 @@ export function taskStatusLabel(status: string): string {
 }
 
 function waitingLabel(attention: IssueBlockerAttention | null | undefined): string {
+  // Stock wording for covered waits: the count, or the one task when it is known.
+  const count = attention?.coveredBlockerCount ?? 0;
+  const one = count === 1 ? attention?.sampleBlockerIdentifier : null;
   if (attention?.reason === "active_child") {
-    if (attention.coveredBlockerCount === 1 && attention.sampleBlockerIdentifier) {
-      return `Blocked · waiting on sub-task ${attention.sampleBlockerIdentifier}`;
-    }
-    return "Blocked · waiting on sub-tasks";
+    return one ? `Blocked · waiting on active sub-task ${one}` : `Blocked · waiting on ${count} active sub-task${count === 1 ? "" : "s"}`;
   }
   if (attention?.reason === "active_dependency") {
-    return attention.sampleBlockerIdentifier
-      ? `Blocked · waiting on dependency ${attention.sampleBlockerIdentifier}`
-      : "Blocked · waiting on dependencies";
+    return one ? `Blocked · covered by active dependency ${one}` : `Blocked · covered by ${count} active ${count === 1 ? "dependency" : "dependencies"}`;
   }
   if (attention?.reason === "stalled_review") return "Blocked · waiting on review";
   // Compact responses can name a blocking task, but not who must act on it.

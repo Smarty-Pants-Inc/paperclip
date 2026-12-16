@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
+import { chatActions, chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
 import { continuesAutomaticallySql } from "../../continuation-cause.js";
@@ -20,6 +20,7 @@ export const responseRunColumns = {
   nativeIssueId: heartbeatRuns.nativeIssueId,
   issueId: heartbeatRuns.issueId,
   status: heartbeatRuns.status,
+  createdAt: heartbeatRuns.createdAt,
   updatedAt: heartbeatRuns.updatedAt,
   continuesAutomatically: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
   // Terminal execution can precede native presentation commit. Until its
@@ -116,6 +117,43 @@ export const runBoundToIssue = (run: SQL, issueId: Value) => sql`(${run}.native_
 export const runWokeForComment = (run: SQL, commentId: SQL) => sql`(${wokeFor(sql`${run}.context_snapshot`, commentId)}
   or exists (select 1 from ${runIdentityContexts} c where c.id = ${run}.active_identity_context_id
     and c.run_id = ${run}.id and c.company_id = ${run}.company_id and c.status = 'accepted' and c.message_id = ${commentId}))`;
+
+/** Whether the message of the identity context aliased `context` arrived over a channel. */
+const inboundMessage = (context: SQL) => sql`exists (select 1 from ${chatMessageLinks} cl
+  where cl.company_id = ${context}.company_id and cl.comment_id = ${context}.message_id and cl.direction = 'inbound')`;
+/** Whether the run aliased `run` continues the comment through its identity
+ * lineage, as chatRunSourceMessageId decides: walking from its active context
+ * through accepted parents of the same person and agent on the issue, the first
+ * message that arrived over a channel is the comment. A run that a person's task
+ * message woke after a stopped run continues that run's request this way. */
+const runContinuesComment = (run: SQL, commentId: SQL, issueId: Value) => sql`exists (with recursive lineage(parent_context_id, message_id, linked, depth) as (
+      select c.parent_context_id, c.message_id, ${inboundMessage(sql`c`)}, 1 from ${runIdentityContexts} c
+      where c.id = ${run}.active_identity_context_id and c.run_id = ${run}.id and c.company_id = ${run}.company_id
+        and c.status = 'accepted' and c.responsible_user_id is not distinct from ${run}.responsible_user_id
+    union all
+      select p.parent_context_id, p.message_id, ${inboundMessage(sql`p`)}, l.depth + 1 from lineage l
+      join ${runIdentityContexts} p on p.id = l.parent_context_id and p.company_id = ${run}.company_id
+        and p.status = 'accepted' and p.responsible_user_id is not distinct from ${run}.responsible_user_id
+      join ${heartbeatRuns} pr on pr.id = p.run_id and pr.company_id = p.company_id and pr.agent_id = ${run}.agent_id
+        and ${runBoundToIssue(sql`pr`, issueId)}
+      where not l.linked and l.depth < 20)
+    select 1 from lineage where linked and message_id = ${commentId})`;
+
+/** Whether the run aliased `run` is a later run of the request whose GitHub
+ * response a status notice settled, so the terminal sweeps may settle it again:
+ * the run woke for one of the request's comments, or it continues the request
+ * through its identity lineage AND published on GitHub for this request. Every
+ * later run of the task inherits the lineage, so a run that published nothing
+ * for the request, such as a failed unrelated question, never replaces its notice. */
+export const runRevisitsRequest = (run: SQL, request: Record<"companyId" | "endpointId" | "deliveryId" | "issueId", SQL>) =>
+  sql`exists (select 1 from ${chatMessageLinks} sl
+    where sl.company_id = ${request.companyId} and sl.endpoint_id = ${request.endpointId}
+      and sl.delivery_id = ${request.deliveryId} and sl.direction = 'inbound'
+      and (${runWokeForComment(run, sql`sl.comment_id`)} or (${runContinuesComment(run, sql`sl.comment_id`, request.issueId)}
+        and exists (select 1 from ${chatActions} pa where pa.company_id = ${request.companyId}
+          and pa.endpoint_id = ${request.endpointId} and pa.delivery_id = ${request.deliveryId}
+          and pa.kind = 'github_review_publication' and pa.status = 'processed'
+          and pa.payload->'session'->>'runId' = ${run}.id::text))))`;
 
 const finishedRequestRunId = (of: Of) => sql<string | null>`(select case
     when ${finishedRunStatusSql(sql`q.status`)} then q.id end

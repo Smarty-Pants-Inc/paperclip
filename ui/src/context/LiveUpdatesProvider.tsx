@@ -1,9 +1,9 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
-import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
+import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
-import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
-import { isLiveReconciledQuery } from "../lib/live-reconcile";
+import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
+import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
@@ -95,11 +95,13 @@ import { agentRouteRef } from "../lib/utils";
 import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
-import { invalidateAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
+import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
+/** Reads that can miss a change made before the socket subscribed while they were in flight. */
+const READ_AGAIN_AFTER_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
@@ -646,8 +648,10 @@ function shouldSuppressRunStatusToastForVisibleIssue(
 
 function runEventMatchesVisibleIssue(context: VisibleIssueRouteContext, payload: Record<string, unknown>): boolean {
   const runId = readString(payload.runId);
+  const issueId = readString(payload.issueId);
   const agentId = readString(payload.agentId);
   return (runId !== null && context.runIds.has(runId)) ||
+    (issueId !== null && context.issueRefs.has(issueId)) ||
     Boolean(agentId && context.assigneeAgentId && agentId === context.assigneeAgentId);
 }
 
@@ -953,6 +957,8 @@ function shouldDeferIssueRefetchForVisibleAgentActivity(
   if (actorType !== "agent" && actorType !== "system") return false;
   if (action !== "issue.updated") return false;
   if (readString(details?.source) === "comment") return false;
+  // Defer only for the reader in front of the task; an unfocused window reads the change now.
+  if (!(options?.isForegrounded ?? isPageForegrounded())) return false;
 
   const context = resolveVisibleIssueRouteContext(
     queryClient,
@@ -965,6 +971,28 @@ function shouldDeferIssueRefetchForVisibleAgentActivity(
     context.issueRefs,
     buildIssueRefsForPayload(entityId, details),
   );
+}
+
+function visibleIssueCommentTarget(
+  queryClient: QueryClient,
+  pathname: string,
+  payload: Record<string, unknown>,
+  options?: VisibleRouteOptions,
+) {
+  if (payload.entityType !== "issue" || payload.action !== "issue.comment_added") return null;
+  const entityId = readString(payload.entityId);
+  const details = readRecord(payload.details);
+  // Signed-in browsers receive the comment ID in notificationDetails. Use it
+  // to read the message, never the truncated text meant for a notification.
+  const detailId = readString(details?.commentId);
+  const commentId = detailId ?? (payload.actorType === "user"
+    ? readString(readRecord(payload.notificationDetails)?.commentId) : null);
+  if (!entityId || !commentId) return null;
+
+  const context = resolveVisibleIssueRouteContext(queryClient, pathname, options);
+  if (!context || (!detailId && !context.conversation)) return null;
+  if (!overlaps(context.issueRefs, buildIssueRefsForPayload(entityId, details))) return null;
+  return { context, commentId };
 }
 
 function shouldDeferVisibleIssueCommentActivity(
@@ -973,28 +1001,7 @@ function shouldDeferVisibleIssueCommentActivity(
   payload: Record<string, unknown>,
   options?: VisibleRouteOptions,
 ): boolean {
-  const entityType = readString(payload.entityType);
-  const entityId = readString(payload.entityId);
-  const action = readString(payload.action);
-  const details = readRecord(payload.details);
-
-  if (entityType !== "issue" || !entityId) return false;
-  if (action !== "issue.comment_added") return false;
-  // Authenticated events omit comment details. Only defer a refetch when
-  // the event contains the ID needed to hydrate the new comment separately.
-  if (!readString(details?.commentId)) return false;
-
-  const context = resolveVisibleIssueRouteContext(
-    queryClient,
-    pathname,
-    options,
-  );
-  if (!context) return false;
-
-  return overlaps(
-    context.issueRefs,
-    buildIssueRefsForPayload(entityId, details),
-  );
+  return visibleIssueCommentTarget(queryClient, pathname, payload, options) !== null;
 }
 
 async function hydrateVisibleIssueComment(
@@ -1003,28 +1010,9 @@ async function hydrateVisibleIssueComment(
   payload: Record<string, unknown>,
   options?: VisibleRouteOptions,
 ) {
-  const entityType = readString(payload.entityType);
-  const action = readString(payload.action);
-  const details = readRecord(payload.details);
-  const commentId = readString(details?.commentId);
-
-  if (entityType !== "issue" || action !== "issue.comment_added" || !commentId)
-    return false;
-
-  const context = resolveVisibleIssueRouteContext(
-    queryClient,
-    pathname,
-    options,
-  );
-  if (!context) return false;
-
-  const entityId = readString(payload.entityId);
-  if (
-    !entityId ||
-    !overlaps(context.issueRefs, buildIssueRefsForPayload(entityId, details))
-  ) {
-    return false;
-  }
+  const target = visibleIssueCommentTarget(queryClient, pathname, payload, options);
+  if (!target) return false;
+  const { context, commentId } = target;
 
   try {
     const comment = await issuesApi.getComment(
@@ -1754,6 +1742,37 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   });
 }
 
+/** Task changes a subtask card draws (status, assignee, title, decision label); comments and tool activity are not. */
+function changesSubtaskCard(action: string | null | undefined): boolean {
+  return action === "issue.created" || action === "issue.updated" || action === "issue.deleted"
+    || action === "issue.status_decision_recorded" || !!action?.startsWith("board.task.");
+}
+
+/**
+ * An open task draws its subtask cards from its descendant list. When one of
+ * those subtasks changes (or a subtask is added under it), refresh the mounted
+ * lists that hold it on the fast lane, not with the company-wide lists' spaced
+ * refresh, so a second window does not keep drawing the subtask's old status.
+ */
+function invalidateDescendantListsHolding(
+  queryClient: QueryClient,
+  companyId: string,
+  subtaskRef: string,
+  parentRefs: readonly string[] = [],
+) {
+  const parents = new Set(parentRefs);
+  // Exact keys (no predicate), so a burst of events for one subtask coalesces into one refresh per list.
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", companyId, "descendants"], type: "active" })) {
+    const root = query.queryKey[3];
+    const rows = query.state.data;
+    const holds = (typeof root === "string" && parents.has(root)) || (Array.isArray(rows) && rows.some((row) => {
+      const record = readRecord(row);
+      return !!record && (readString(record.id) === subtaskRef || readString(record.identifier) === subtaskRef);
+    }));
+    if (holds) queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  }
+}
+
 function hasLocallySubmittedComment(
   queryClient: QueryClient,
   companyId: string,
@@ -1921,6 +1940,7 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId), queryKeys.issues.mentionPoolIndex(companyId)),
     });
+    if (entityId && changesSubtaskCard(action)) invalidateDescendantListsHolding(queryClient, companyId, entityId, subtaskParents);
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }
@@ -2029,7 +2049,19 @@ function invalidateActivityQueries(
           return !!context?.issueRefs.has(entityId) &&
             (context.conversation ? action === "issue.updated" : nativeStatusDecision);
         })();
+      // A steer's receipt carries its own row ids: the queued message moves into the reply on arrival.
+      const steeredActivityId = action === "issue.queued_comment_steered" ? readString(payload.steeredActivityId) : null;
+      const steeredAt = readString(payload.steeredAt);
+      const steeredCommentId = readString(payload.commentInputId) ?? readString(details?.commentId);
+      const steeredTargetRunId = readString(payload.steeredTargetRunId);
       for (const ref of issueRefs) {
+        if (steeredActivityId && steeredAt && steeredCommentId && steeredTargetRunId) {
+          mergeLiveIssueActivity(queryClient, ref, {
+            id: steeredActivityId, companyId, actorType: (actorType ?? "system") as ActivityEvent["actorType"],
+            actorId: actorId ?? "", action: "issue.queued_comment_steered", entityType: "issue", entityId, agentId: null, runId: null,
+            details: { commentId: steeredCommentId, targetRunId: steeredTargetRunId }, createdAt: steeredAt as unknown as Date,
+          });
+        }
         const invalidationOptions =
           selfCommentActivity ||
           visibleIssueAgentActivity ||
@@ -2597,6 +2629,24 @@ function handleLiveEvent(
     return;
   }
 
+  if (event.type === "email.thread.updated") {
+    // A committed change to the task's email messages or sends (`useEmailThread`).
+    const issueId = readString(payload.issueId);
+    if (issueId) {
+      for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
+        void invalidateAfterInFlightRead(queryClient, ["email-thread", expectedCompanyId, ref]);
+      }
+    }
+    return;
+  }
+
+  if (event.type === "browser.task.updated") {
+    // A change to the browser list the reconciler made without task activity (`useTaskBrowsers`).
+    const issueId = readString(payload.issueId);
+    if (issueId) refreshTaskBrowsers(queryClient, issueId);
+    return;
+  }
+
   if (event.type === "cloud_trial.status.updated") {
     queryClient.invalidateQueries({
       queryKey: queryKeys.cloudInference.status(expectedCompanyId),
@@ -2642,12 +2692,10 @@ function handleLiveEvent(
         inboxMineUrgency: options?.inboxMineUrgency,
       },
     );
-    if (
-      shouldDeferVisibleIssueCommentActivity(queryClient, pathname, payload)
-    ) {
+    const action = readString(payload.action);
+    if (action === "issue.comment_added") {
       void hydrateVisibleIssueComment(queryClient, pathname, payload);
     }
-    const action = readString(payload.action);
     const toast =
       (event.toastEligible === true ? buildActivityToast(
         queryClient,
@@ -2961,16 +3009,22 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
         }
-        void queryClient.invalidateQueries({
-          type: "active",
-          predicate: initialHealthyOpen
-            ? (query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query, {
-              now: openAt,
-              isRestoredSavedRead: isRestoredSavedRead(queryClient, query.queryKey),
-              onAttentionSurface: isAttentionSurfaceLocation(pathnameRef.current, searchRef.current),
-            })
-            : isLiveReconciledQuery,
-        }, { cancelRefetch: false });
+        const reconcile = initialHealthyOpen
+          ? (query: Query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query, {
+            now: openAt,
+            isRestoredSavedRead: isRestoredSavedRead(queryClient, query.queryKey),
+            onAttentionSurface: isAttentionSurfaceLocation(pathnameRef.current, searchRef.current),
+          })
+          : isLiveReconciledQuery;
+        // A card, queue or email read already in flight was sent before this subscription, and the reconcile
+        // below joins it. When an invalidation started that read, joining it records no new invalidation, so
+        // nothing reads again after it settles: read once more then, and only then.
+        for (const query of queryClient.getQueryCache().findAll({ type: "active", predicate: reconcile })) {
+          if (READ_AGAIN_AFTER_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
+            readAgainAfterInFlightRead(queryClient, query);
+          }
+        }
+        void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };
 

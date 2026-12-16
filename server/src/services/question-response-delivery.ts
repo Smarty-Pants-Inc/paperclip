@@ -23,6 +23,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -98,7 +99,7 @@ export interface QuestionResponseDeliveryOutcome {
 
 export interface QuestionResponseDeliveryServiceOptions {
   heartbeat: Heartbeat;
-  /** Kept for caller compatibility. Answers never implicitly steer an active turn. */
+  /** Kept for caller compatibility. The wake queue owns steering decisions. */
   steer?: QuestionResponseSteer;
   /** Resolve the original in-flight native input request before considering a continuation run. */
   resolveNativeQuestion?: NativeQuestionResponseResolver;
@@ -520,6 +521,7 @@ export function questionResponseDeliveryService(
     targetTurnId?: string | null;
     adapter: string;
     errorCode?: string | null;
+    ordinaryFallback?: boolean;
   }): Promise<QuestionResponseDeliveryOutcome> {
     const at = now();
     const updated = await db.transaction(async (tx) => {
@@ -587,6 +589,14 @@ export function questionResponseDeliveryService(
         .then((rows) => rows[0] ?? null));
     const result: DeliveryRow = persisted ?? input.delivery;
     if (updated) {
+      const { companyId, issueId, id: interactionId, createdByAgentId: agentId } = input.interaction;
+      if (input.ordinaryFallback && updated.status === "fallback_queued" && updated.deliveryMode === "wake_fallback" &&
+          input.interaction.resolvedByUserId && !input.interaction.resolvedByAgentId && agentId && !crossProcessWorkEnabled()) {
+        // Either claimant can commit; the typed head is not eligible until then.
+        void import("../modules/wake-queue/index.js")
+          .then(({ reconsiderQueuedCommentSteering }) => reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId }))
+          .catch(() => logger.warn({ issueId, interactionId }, "question response steering could not start; answer remains queued"));
+      }
       getTelemetryClient()?.trackDynamic("question_response.delivery", {
         adapter: input.adapter,
         outcome: input.mode ?? "failed",
@@ -1162,8 +1172,8 @@ export function questionResponseDeliveryService(
       }
     }
 
-    // An answer to an older question is new input, not implicit permission to
-    // steer another active turn. Only the queue's explicit Steer action delivers it.
+    // Leave the answer owed to the wake queue. It can take an eligible typed
+    // answer on the current turn only after the fallback commits.
     const steeringErrorCode = successorRunning && externalChatBoundary
       ? "steering_external_chat_context_incompatible" : null;
 
@@ -1259,6 +1269,7 @@ export function questionResponseDeliveryService(
         targetRunId: targetRun?.id ?? null,
         adapter: targetRun?.driverKind ?? adapter,
         errorCode: steeringErrorCode,
+        ordinaryFallback: !externalChatBoundary,
       });
     } catch (error) {
       if (error instanceof DeliveryClaimUnavailableError)
@@ -1290,6 +1301,7 @@ export function questionResponseDeliveryService(
             targetRunId: targetRun?.id ?? null,
             adapter: targetRun?.driverKind ?? adapter,
             errorCode: steeringErrorCode,
+            ordinaryFallback: !externalChatBoundary,
           });
         }
       }

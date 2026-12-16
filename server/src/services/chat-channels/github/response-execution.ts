@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { githubLatestTaskResponseUrl, githubRunReplyState } from "../../chat-run-publications.js";
+import { githubLatestTaskResponseUrl, githubRunPublishedReviewCheck, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
 import { FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
 export { responseRunColumns as githubResponseRunColumns } from "./response-run-state.js";
@@ -19,11 +19,15 @@ export type GitHubResponseExecutionInput = {
 
 const STATUS_TEXT = {
   handled: "This request has been handled. See the response in this conversation.",
+  /** The review's only GitHub publication is its check (summary and inline output off). */
+  handled_check: "This request has been handled. See the Paperclip Review check for the result.",
   paused: "Work is paused. Your request is saved. See the Paperclip task for details.",
   publish_failed: "This turn's reply could not be published. See the Paperclip task for details.",
   ended: "This turn ended without publishing a final response. See the Paperclip task for details.",
   stopped: "This turn stopped before completing. See the Paperclip task for details.",
 } as const;
+/** The status of a request whose run published its review check (githubRunPublishedReviewCheck). */
+export const GITHUB_HANDLED_CHECK_STATUS_TEXT = STATUS_TEXT.handled_check;
 
 const finished = (status: string | undefined) => (FINISHED_RUN_STATUSES as readonly string[]).includes(status ?? "");
 
@@ -69,11 +73,16 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const reply = run && answersRequest ? await githubRunReplyState(db, {
     companyId: input.companyId, endpointId: input.endpointId, issueId: input.issueId, runId: run.id,
   }) : "none";
+  // With summary and inline publication off, the review check this run
+  // published for this request is its only GitHub publication.
+  const reviewCheck = !!run && answersRequest && reply === "none" && await githubRunPublishedReviewCheck(db, {
+    companyId: input.companyId, endpointId: input.endpointId, issueId: input.issueId, runId: run.id, deliveryId: input.deliveryId,
+  });
   const paused = !!run ? input.issueStatus === "blocked" && !answersRequest
     : input.issueStatus === "blocked" && latestRun?.status !== "running";
   const presentationPending = !!run && answersRequest && run.nativePresentationPending && reply === "none";
   const passiveResponseWait = !!run && answersRequest && run.passiveResponseWait && reply === "none";
-  const unanswered = !!run && !presentationPending && reply === "none" && !paused;
+  const unanswered = !!run && !presentationPending && reply === "none" && !reviewCheck && !paused;
   const latestResponse = unanswered ? await latestResponseNotice(db, { companyId: input.companyId,
     endpointId: input.endpointId, issueId: input.issueId, since: input.deliveryCreatedAt, threadId: input.threadId })
     : null;
@@ -86,6 +95,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     presentationPending ? null
     : !run ? paused ? "paused" : null
     : reply === "confirmed" ? "handled"
+    : reviewCheck ? "handled_check"
     : paused ? "paused"
     : latestResponse ? "link"
     : awaitingContinuation || (run.passiveResponseWait && !isMainPullThread(input.threadId) && !taskFinished) ? "waiting"
@@ -94,8 +104,10 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
-    body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    body, outcome, paused, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
+    /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
+    runCreatedAt: run?.createdAt,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
       : paused ? input.deliveryCreatedAt : undefined,
     version: JSON.stringify([latestRun?.id ?? null, latestRun?.status ?? null,

@@ -1,7 +1,7 @@
 import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
 import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
+import { remoteWorkspaceFailureCause, remoteWorkspaceSaveMetFullDisk } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
@@ -226,10 +226,11 @@ export async function attemptNativeWorkspaceFinalization(input: {
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
         // A controller can stop after its final save committed and before this receipt, and cleanup
-        // can then destroy the sandbox. That committed save needs no live allocation.
+        // can then destroy the sandbox. That committed save needs no live allocation, with one
+        // process or several: the next owner took this receipt by the same stop proof either way.
         const unrecoverable = async () => {
-          const saved = crossProcessWorkEnabled() ? await committedRemoteWorkspaceFinalSave(input.db,
-            { companyId: bound.companyId, workspaceId: workspace.id, runId: input.runId }) : null;
+          const saved = await committedRemoteWorkspaceFinalSave(input.db,
+            { companyId: bound.companyId, workspaceId: workspace.id, runId: input.runId });
           if (saved) await ownership.assertHeld();
           return saved ? { status: "succeeded" as const, exitCode: 0,
             system: "Native workspace files were already saved to durable storage.\n", metadata: { remoteWorkspace: saved } }
@@ -265,6 +266,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
             metadata: { remoteWorkspace: saved } };
         } catch (error) {
           await ownership.assertHeld();
+          // Ours: a save that met the full sandbox disk marks the run, as a Runner that died on it does
+          // (native-session-executor.ts), so an exhausted save names the full disk (native-run-finalizer.ts).
+          if (remoteWorkspaceSaveMetFullDisk(error)) await input.db.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ sandboxDiskFull: { observedAt: new Date().toISOString() } })}::jsonb`,
+          }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, bound.companyId),
+            sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`)).catch(() => undefined);
           // The code keeps the retry policy. The redacted remote cause (for
           // example a full sandbox disk or the failed capture step) is named on
           // the operation; other error text stays off the record.
