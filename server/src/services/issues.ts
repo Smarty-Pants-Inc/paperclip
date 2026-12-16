@@ -244,6 +244,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
 import { resolvePluginSandboxProviderConfigSchema } from "./plugin-environment-driver.js";
 import { redactCurrentUserText } from "../log-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import {
   resolveIssueGoalId,
@@ -14043,7 +14044,15 @@ export function issueService(db: Db) {
           ownOrigin: instancePublicOrigin(),
         })
         : body;
-      const redactedBody = redactCurrentUserText(linkedBody, currentUserRedactionOptions);
+      // A run's comment (its final reply, report_progress, an API comment) is stored and published outside the
+      // company: it holds none of the run's registered secret values, masked by the run's own registry as the served
+      // run views are. Other processes' registrations and values under 8 characters count.
+      const maskingRun = actor.runId ? await resolveCommentCreatedByRun(dbOrTx, issue.companyId, actor.runId) : null;
+      const runMaskedBody = maskingRun
+        ? redactRegisteredSecretValues(linkedBody,
+          await createRunSecretRedactionRegistry(dbOrTx as Db).redactionValuesForRun(issue.companyId, maskingRun.id))
+        : linkedBody;
+      const redactedBody = redactCurrentUserText(runMaskedBody, currentUserRedactionOptions);
       if (actor.userId && options?.clientRequestId) {
         const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
