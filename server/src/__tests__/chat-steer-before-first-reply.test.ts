@@ -98,10 +98,11 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await head(f)).toMatchObject({ commentId: f.kiwiId });
   }, 60_000);
 
-  // A person's own Steer of the held message is theirs to make: only automatic delivery waits for the first reply.
-  // The board mutation is driven as the Steer route drives it (requireQueueHead). No live provider session exists
-  // here, so a Steer that passes the queue checks is then refused by delivery; what matters is which check refuses it.
-  it("lets a person Steer a chat message the fence holds, and still refuses it automatically", async () => {
+  // A person's Steer waits for the first reply too: steered in before it, the turn's one reply is credited to both
+  // messages even when it answers only the steered one. The board mutation is driven as the Steer route drives it
+  // (requireQueueHead). No live provider session exists here, so a Steer that passes the queue checks would then be
+  // refused by delivery; what matters is which check refuses it.
+  it("holds a person's Steer of a chat message the fence holds until the first reply, and refuses it automatically", async () => {
     const f = await seed({ kiwiAfterMs: 70_000 });
     const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
     const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
@@ -109,7 +110,9 @@ const support = await getEmbeddedPostgresTestSupport();
       revision: board.revision };
     const code = (error: unknown) => (error as { code?: string; details?: { code?: string } }).code
       ?? (error as { details?: { code?: string } }).details?.code ?? String(error);
-    const manual = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })(input).then(() => "accepted", code);
+    const manualRefusal = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })(input).then(() => null,
+      (error: { message?: string }) => error);
+    const manual = manualRefusal ? code(manualRefusal) : "accepted";
     const automatic = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })({ ...input, automatic: true })
       .then(() => "accepted", code);
     // The background worker's own request (automatic-comment-steering.ts), with the options it sends, is refused at
@@ -118,8 +121,9 @@ const support = await getEmbeddedPostgresTestSupport();
       automaticSteeringInput(input)).then(() => "accepted", code);
     process.stdout.write(`STEER_HELD ${JSON.stringify({ manual, automatic, worker })}\n`);
     expect(worker).toBe("queued_comment_order_mismatch");
-    // The person's Steer clears every queue check and reaches delivery, which only the missing live session refuses.
+    // The person's Steer is refused by the first-reply hold under the queue lock, not by delivery.
     expect(manual).toBe("steering_temporarily_unavailable");
+    expect(manualRefusal?.message).toBe("The agent has not replied yet. This message stays queued for its next turn.");
     expect(automatic).toBe("queued_comment_order_mismatch");
   }, 60_000);
 
