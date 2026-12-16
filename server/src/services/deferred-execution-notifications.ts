@@ -48,6 +48,8 @@ function hint(scope: DeferredExecutionScope) {
 
 export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExecutionScope) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.deferredExecutionReceipts, hint(scope));
+  // A cleared gate may also release a parked review return.
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewWriterReturns, JSON.stringify({ companyId: scope.companyId }));
 }
 
 /** The last gate holding one issue's saved wakes cleared (its run reached a
@@ -60,6 +62,7 @@ export async function notifyDeferredWakesForIssue(tx: object, scope: { companyId
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
   )).limit(25);
   for (const wake of wakes) await notifyDeferredExecutionWork(tx, { companyId: scope.companyId, requestId: wake.id });
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewWriterReturns, JSON.stringify(scope));
 }
 
 export async function notifyNativeStatusWakeWork(tx: object, scope: DeferredExecutionScope) {

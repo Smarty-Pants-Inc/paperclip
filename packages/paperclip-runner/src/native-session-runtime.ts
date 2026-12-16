@@ -356,6 +356,16 @@ export interface NativeSessionGoalControl {
   tokenBudget?: number | null;
 }
 
+export interface FirstTurnInputSizing {
+  /** Bytes of the composed turn text, serialized as it travels in a runner command, with `supplemental` appended. */
+  measure(supplemental: string): number;
+}
+
+/** Bytes `text` adds once nested twice in JSON (the turn text inside the command). */
+function nestedJsonBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(text)), "utf8") - 6;
+}
+
 export interface ExecuteNativeSessionOptions {
   /** The control plane proved the old local runner stopped and charged a recovery attempt. */
   resumeInterruptedTurn?: boolean;
@@ -365,7 +375,13 @@ export interface ExecuteNativeSessionOptions {
    * Seals this run's first-turn input immediately before `turn.start` and
    * returns user messages that arrived while the run was preparing.
    */
-  getFirstTurnQueuedInput?: () => Promise<string | null>;
+  /**
+   * Input joined to the first provider turn. `sizing.measure(text)` returns the
+   * bytes the composed turn command would take with `text` appended (the final
+   * envelope and wake attachments included), so callers can budget against the
+   * runner command limit.
+   */
+  getFirstTurnQueuedInput?: (sizing?: FirstTurnInputSizing) => Promise<string | null>;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
   /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
   clippedChatWakeComment?: { id: string; body: string };
@@ -3729,7 +3745,11 @@ export async function executeNativeSession(
           }
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
             const attachments = await options.prepareWakeAttachmentPrompt?.();
-            const queuedInput = await options.getFirstTurnQueuedInput?.();
+            const composedBase = Buffer.byteLength(JSON.stringify(JSON.stringify(modelEnvelope)), "utf8")
+              + (attachments ? nestedJsonBytes(`\n\n${attachments}`) : 0);
+            const queuedInput = await options.getFirstTurnQueuedInput?.({
+              measure: (supplemental) => composedBase + (supplemental ? nestedJsonBytes(`\n\n${supplemental}`) : 0),
+            });
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;

@@ -1,4 +1,6 @@
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
+import { stageGitHubReviewWriterReturn } from "./chat-channels/github/review-writer-return-stage.js";
+import { notifyReviewWriterReturns } from "./chat-channels/github/review-writer-return.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
@@ -45,6 +47,7 @@ import {
 import {
   githubCommitSchema,
   type GitHubAutomaticEventContext,
+  type GitHubReviewAssessment,
   type GitHubReviewEventContext,
   type GitHubReviewPolicy,
 } from "@paperclipai/shared";
@@ -1490,6 +1493,12 @@ export function githubChatReviewService(
           const operation = action.payload.operation;
           let receipt: Record<string, unknown>;
           let emitProcessedActionMessage = false;
+          // Staged in the processed commit below; ids and digests only.
+          let writerReturn: {
+            review: typeof chatGitHubReviews.$inferSelect;
+            assessment: GitHubReviewAssessment;
+            conclusion: string;
+          } | null = null;
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
               body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
@@ -1799,6 +1808,11 @@ export function githubChatReviewService(
               checkUrl: postedCheck.html_url,
               summaryUrl: summaryReceipt?.html_url ?? null,
             };
+            writerReturn = {
+              review: { ...review, checkId: String(postedCheck.id), checkUrl: postedCheck.html_url },
+              assessment,
+              conclusion,
+            };
           } else throw forbidden("Unknown GitHub publication");
           await lease.commit(async (tx) => {
             // An assessment takes its place in the PR's order in the same
@@ -1815,6 +1829,24 @@ export function githubChatReviewService(
                 updatedAt: new Date(),
               })
               .where(eq(chatActions.id, action.id));
+            if (order)
+              // Lower returns on this PR settle at their next gate.
+              await notifyReviewWriterReturns(tx, { companyId: order.companyId, endpointId: order.endpointId,
+                repositoryId: order.repositoryId, number: order.pullNumber });
+            if (writerReturn)
+              await stageGitHubReviewWriterReturn(tx as unknown as Db, {
+                ...writerReturn,
+                publicationSequence,
+                assessmentActionId: action.id,
+                companyId: action.companyId,
+                endpointId: source.endpoint.id,
+                conversationId: action.conversationId,
+                resourceId: source.resource.id,
+                runtimeGeneration: (source.endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? null,
+                reviewerAgentId: source.agent.id,
+                reviewerIssueId: source.issue.id,
+                reviewerRunId: source.run.id,
+              });
             if (emitProcessedActionMessage) {
               emitChatChannelMessageAfterCommit({
                 endpoint: source.endpoint,
@@ -1891,7 +1923,11 @@ export function githubChatReviewService(
             });
           await lease.commit(async (tx) => {
             // Settling an assessment as failed or cancelled allocates nothing.
-            await lockAssessmentOrder(tx, action);
+            const settledOrder = await lockAssessmentOrder(tx, action);
+            // A settled publication lifts the hold on older returns of this PR.
+            if (settledOrder)
+              await notifyReviewWriterReturns(tx, { companyId: settledOrder.companyId, endpointId: settledOrder.endpointId,
+                repositoryId: settledOrder.repositoryId, number: settledOrder.pullNumber });
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
             await tx
               .update(chatActions)
@@ -1968,5 +2004,27 @@ export function githubChatReviewService(
     ));
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope };
+  /**
+   * Continuing publication authority for a review return: re-run what
+   * publication itself requires for that assessment action (the reviewer's
+   * scope and `assertPublicationAuthority`). Throws when it no longer holds;
+   * returns the repository's current policy. Construct the service on the
+   * gate's transaction so these reads share it.
+   */
+  async function returnPublicationAuthority(assessmentActionId: string, companyId: string) {
+    const [action] = await db.select().from(chatActions).where(and(
+      eq(chatActions.id, assessmentActionId), eq(chatActions.companyId, companyId),
+      eq(chatActions.kind, "github_review_publication"), eq(chatActions.status, "processed"),
+    )).limit(1);
+    const session = action?.payload.session as Session | undefined;
+    if (!action || action.payload.operation !== "assessment" || !session || session.companyId !== companyId)
+      throw forbidden("The review publication is no longer available");
+    const source = await scope(session, true);
+    if (source.endpoint.id !== action.endpointId || source.conversation.id !== action.conversationId ||
+        source.delivery.id !== action.deliveryId)
+      throw forbidden("GitHub publication context changed");
+    await assertPublicationAuthority(source, action);
+    return { policy: source.policy };
+  }
+  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope, returnPublicationAuthority };
 }

@@ -76,6 +76,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
+import { reviewWriterReturnService } from "./services/chat-channels/github/review-writer-return-work.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
@@ -1665,6 +1666,13 @@ async function startServerWithDatabaseTeardown(
     retryMs: 5_000,
     run: signal => caseHandoffDeliveries.sweepPending(signal),
     hasPending: () => caseHandoffDeliveries.hasPending(),
+  });
+  // The review-writer return ledger is the outbox; notifications reduce latency.
+  const reviewWriterReturns = reviewWriterReturnService(db as any, { heartbeat: environmentLeaseCleanupHeartbeat });
+  deliveryWork.register(DELIVERY_QUEUES.chatGitHubReviewWriterReturns, {
+    retryMs: 5_000,
+    run: signal => reviewWriterReturns.sweepPending(signal),
+    hasPending: () => reviewWriterReturns.hasPending(),
   });
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
   let unsubscribeNativeResponsePresentation: (() => void) | undefined;
