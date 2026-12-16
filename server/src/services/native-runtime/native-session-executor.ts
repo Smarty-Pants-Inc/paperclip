@@ -22527,7 +22527,8 @@ async function createRunnerdBackendWithinSessionClaim(
       : sourceRuntimeContext;
   let remotePrepared = false;
   // Set by this run's own runnerd verification (fixed install or staged
-  // binary). The first host preparation after it does not repeat that exec.
+  // binary). Host preparations before this run's first launch dispatch do not
+  // repeat that exec; the dispatch clears it, so a relaunch verifies again.
   let remoteRunnerJustVerified = false;
   // A lease created for this run holds no runtime bundle until its first
   // launch stages one, so that launch skips the on-box presence probe.
@@ -23563,9 +23564,7 @@ async function createRunnerdBackendWithinSessionClaim(
           throw new Error("runner_remote_transport_mode_unresolved");
         }
         try {
-          // Once only: a later preparation (relaunch, recovery) verifies again.
-          if (remoteRunnerJustVerified) remoteRunnerJustVerified = false;
-          else await verifyRemoteRunner(selectedRemoteMode);
+          if (!remoteRunnerJustVerified) await verifyRemoteRunner(selectedRemoteMode);
           await verifyRemoteCodex();
           if (requiresRemoteProviderPack) {
             if (!activeRemoteProviderPackRoot) {
@@ -24319,7 +24318,7 @@ async function createRunnerdBackendWithinSessionClaim(
           onSpawn: input.onSpawn,
           onLog: input.onLog,
           trace: input.trace,
-          onRunnerProcessSpawned: () => resolveRemoteRunnerProcessSpawned?.(),
+          onRunnerProcessSpawned: () => { remoteRunnerJustVerified = false; resolveRemoteRunnerProcessSpawned?.(); },
         })
       : undefined;
   const runnerExecution: NativeExecutionInput = remoteTarget
