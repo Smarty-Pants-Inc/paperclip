@@ -93,44 +93,12 @@ function parkedInputBodySha256(run: { id: string; contextSnapshot?: unknown }): 
   return opening.runId === run.id ? record(opening.bodySha256) : {};
 }
 
-/** Ours: the run drives Pi (the Pi proxy), whose steer Heard evidence arrives after its acknowledgement. */
-export function isPiNativeRun(run: { runnerProfileJson?: unknown } | null | undefined): boolean {
-  return record(record(record(run?.runnerProfileJson).nativeExecutionInput).provider).kind === "pi_rpc";
-}
-
-/**
- * Ours: the narrow queue-state run read carries no result, so a Pi run gets its acknowledged
- * steers added here (one small read, Pi runs only) for the queue view to hide what Pi holds.
- */
-export async function withPiSteerAcknowledgements<T extends { id: string; runnerProfileJson?: unknown; resultJson?: unknown }>(
-  db: Pick<Db, "select">, run: T | null,
-): Promise<T | null> {
-  if (!run || run.resultJson !== undefined || !isPiNativeRun(run)) return run;
-  const [row] = await db.select({ acknowledgements: sql<unknown>`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'` })
-    .from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-  return { ...run, resultJson: { queuedSteeringAcknowledgements: row?.acknowledgements ?? {} } };
-}
-
-/**
- * Ours: steers a live Pi run acknowledged. Pi may lose one before it enters the
- * conversation, so its wake is kept until the run's userMessage entry for it exists
- * (queued-comment-delivery.ts, deliveredQueuedCommentIds). Until then the live run
- * has the message, so queue views and automatic delivery treat it as taken.
- */
-function piAcknowledgedSteerIds(run: { runnerProfileJson?: unknown; resultJson?: unknown }): string[] {
-  if (!isPiNativeRun(run)) return [];
-  return Object.entries(record(record(run.resultJson).queuedSteeringAcknowledgements))
-    .filter(([, receipt]) => record(receipt).status === "acknowledged").map(([id]) => id);
-}
-
 /** Message ids a live run already took into its first turn; queue views hide them. */
-export function firstTurnClaimedCommentIds(run: {
-  id: string; status?: string | null; contextSnapshot?: unknown; runnerProfileJson?: unknown; resultJson?: unknown;
-} | null | undefined): Set<string> {
+export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
   return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run),
-    ...parkedInputTakenIds(run), ...piAcknowledgedSteerIds(run)]);
+    ...parkedInputTakenIds(run)]);
 }
 
 export class ParkedOpeningNotSealedError extends Error {

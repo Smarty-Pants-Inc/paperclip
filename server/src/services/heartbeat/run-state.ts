@@ -401,8 +401,6 @@ const heartbeatRunIssueControlColumns = {
     else null end`,
   runnerProfileJson: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
     then jsonb_build_object('adapterDispatch', jsonb_build_object('adapterType', ${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->'adapterType'))
-      || case when ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->>'kind' = 'pi_rpc'
-        then jsonb_build_object('nativeExecutionInput', jsonb_build_object('provider', jsonb_build_object('kind', 'pi_rpc'))) else '{}'::jsonb end
     else null end`,
 } as const;
 

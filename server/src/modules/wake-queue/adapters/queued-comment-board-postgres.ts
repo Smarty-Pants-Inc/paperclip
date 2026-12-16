@@ -30,7 +30,6 @@ import {
 import {
   deferredWakeIsChatRequest,
   firstTurnClaimedCommentIds,
-  isPiNativeRun,
   firstTurnQueuedCommentIds,
   firstTurnWakeColumns,
   firstTurnWakeContextFields,
@@ -953,18 +952,14 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             const spentQuestionResponse = !crossProcessWorkEnabled() && remainingIds.length > 0 &&
               await readStandaloneQuestionResponse(tx, issue, wake, commentId);
             let nextWake: IssueQueueWake | null = null;
-            // Ours: Pi's acknowledgement only says it queued the steer. It can lose the turn before the
-            // message enters the conversation, so its wake keeps the comment until a run has the entry
-            // (deliveredQueuedCommentIds); ordinary delivery then sends whatever Pi never heard.
-            const keepWake = isPiNativeRun(acknowledgedRun);
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
               nextWake = null;
-            } else if (!keepWake && (remainingIds.length === 0 || spentQuestionResponse)) {
+            } else if (remainingIds.length === 0 || spentQuestionResponse) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
               const reservations = { ...parseObject(wake.payload?.queuedSteeringReservations) };
               delete reservations[commentId];
-              const payload = withQueuedCommentIdsInWakePayload(wake.payload, keepWake ? queuedCommentIdsFromWakePayload(wake.payload) : remainingIds);
+              const payload = withQueuedCommentIdsInWakePayload(wake.payload, remainingIds);
               if (payload.pendingManualSteers) {
                 payload.pendingManualSteers = manualSteers(payload).filter(intent => intent.commentId !== commentId);
               }
@@ -973,15 +968,14 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               }).where(wakeScope).returning();
               nextWake = updated ?? wake;
             }
-            const acknowledgedResult = {
-              ...result,
-              queuedSteeringAcknowledgements: {
-                ...parseObject(result.queuedSteeringAcknowledgements),
-                [commentId]: { status: "acknowledged", queueId: wake.id, turnId, acknowledgedAt: now.toISOString(), afterEventSeq: providerAck?.afterEventSeq ?? acknowledgedRun.nextEventSeq - 1 },
-              },
-            };
             const receipt = tx.update(heartbeatRuns).set({
-              resultJson: acknowledgedResult,
+              resultJson: {
+                ...result,
+                queuedSteeringAcknowledgements: {
+                  ...parseObject(result.queuedSteeringAcknowledgements),
+                  [commentId]: { status: "acknowledged", queueId: wake.id, turnId, acknowledgedAt: now.toISOString(), afterEventSeq: providerAck?.afterEventSeq ?? acknowledgedRun.nextEventSeq - 1 },
+                },
+              },
               updatedAt: now,
             }).where(and(runScope, automaticSend && owner ? automaticOwnerScope(input, owner, automaticSend) : undefined));
             if (automaticSend && owner) {
@@ -994,7 +988,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               details: { commentId, targetRunId, turnId, duplicate: false },
             }, publications);
             return readBoardQueuedComments({
-              executor: tx, issue, actor, activeRun: { ...acknowledgedRun, resultJson: acknowledgedResult },
+              executor: tx, issue, actor, activeRun: acknowledgedRun,
               queueState: nextWake ? { wake: nextWake, state: "deferred", queueRun: null } : null,
               steeringDisposition: lockedDisposition,
             });

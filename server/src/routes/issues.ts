@@ -77,7 +77,7 @@ import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/o
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
-import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput, withPiSteerAcknowledgements } from "../services/native-runtime/first-turn-queued-input.js";
+import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
@@ -19271,7 +19271,7 @@ export function issueRoutes(
     let queue = await queuedCommentQueue.readBoardQueue({
       executor: db,
       issue,
-      activeRun: await withPiSteerAcknowledgements(db, await resolveActiveIssueRun(issue, { queueStateOnly: true })),
+      activeRun: await resolveActiveIssueRun(issue, { queueStateOnly: true }),
       actor,
     });
     // A chat message held by the agent's daily limit has no wake receipt yet:
