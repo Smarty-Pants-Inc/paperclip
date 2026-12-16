@@ -158,6 +158,38 @@ class CheckpointOwnerTakenError extends Error {
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
 
+/** The event's limit for a tool call's output. */
+const TOOL_OUTPUT_MAX = 65_536;
+/**
+ * A running tool call's progress event in place of its output: providers send that output as all of it so far or as
+ * the newest piece, and keep its start or its end when they cut it, and the event does not say which. Only the tool
+ * call's end, with all of its output, is masked and stored.
+ */
+export const TOOL_PROGRESS_OUTPUT_WITHHELD = "Output is shown when the tool call ends.";
+
+/** The shortest known value's rest masked at the start of a tool call's output that may have been cut. */
+const TOOL_OUTPUT_RESUMED_MIN = 6;
+
+/**
+ * Whether a tool call's output may have been cut, at either end: marked cut, ending in the Rust runner's mark, or at a
+ * producer's length cap (64 KiB: the TypeScript runner and the ACP sidecar; 16,384 characters: OpenCode's proxy, which
+ * drops the mark).
+ */
+function toolOutputMayBeCut(raw: Record<string, unknown>): boolean {
+  const output = String(raw.output);
+  return raw.outputTruncated === true || output.endsWith("…[truncated]") || output.length === 16_384
+    || Buffer.byteLength(output) >= 64 * 1024 - 3;
+}
+
+/**
+ * A running tool call's progress event without its output, and without its progress text, which providers build from
+ * the output, its title, status or input (`TOOL_PROGRESS_OUTPUT_WITHHELD` in its place). The tool's name and the
+ * event's other fields are kept.
+ */
+function toolProgressPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  return { ...payload, output: null, progress: TOOL_PROGRESS_OUTPUT_WITHHELD };
+}
+
 /** Production implementation of the runner package's deliberately narrow persistence port. */
 export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #db: Db;
@@ -511,13 +543,18 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     )) throw new Error("native_deferred_observer_terminal_required");
     const terminalItem = /^item\.(completed|failed|cancelled)$/.test(event.eventType);
     const terminalTurn = /^(turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType);
+    // A running tool call's progress event is stored without its output (`toolProgressPayload`); its end is masked whole.
+    const toolExecution = event.payload.schema === "paperclip.tool.execution.v1" && typeof event.payload.executionId === "string";
+    const toolProgress = event.eventType === "tool.execution.progressed" && toolExecution;
+    // Its end carries all of its output: masked as one text, and checked as delivered, as a delta is.
+    const toolCompleted = event.eventType === "tool.execution.completed" && toolExecution;
     // Streamed output is always held per stream: known values and pattern-masked text (a name=value assignment, a token)
     // can be split across deltas, and only the joined text shows them.
     // The text a stream holds back is stored with each event, encrypted, so a port that replaces this one (a controller
     // restart) restores it and settles it once.
     let held: StoredSecretVersionMaterial | null = null;
     let sourceDigest: string | null = null;
-    if (event.eventType === "item.delta" || terminalItem || terminalTurn) {
+    if (event.eventType === "item.delta" || terminalItem || terminalTurn || toolProgress || toolCompleted) {
       const key = `${event.sourceInstanceId}:${event.sourceEventId}`;
       // Awaited only until restored and only for a re-delivery, so a stream's deltas queue in order with no wait.
       if (!this.#heldRestored) await this.#restoreHeldOutput();
@@ -536,8 +573,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         // sequence, and the same digest of the event as sent (a row without a digest predates it).
         // The stored event itself, delivered again (a recovery re-appends what `replayEvents` returned, with the tails
         // the server added), is that event too.
+        // Otherwise it must be shown to be the same event as sent: without a digest (a row stored before digests, or no
+        // key) it cannot be, and is refused.
         const storedReplay = originalSha === nativeSha256(stored.event);
-        if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || (stored.digest !== null && stored.digest !== sourceDigest))) {
+        if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || stored.digest === null || stored.digest !== sourceDigest)) {
           throw new Error("native_event_source_payload_conflict");
         }
         event = stored.event;
@@ -545,6 +584,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
         event = { ...event, payload: event.eventType === "item.delta"
           ? this.#identityRedactor.delta(stream, validated.event.payload, event.itemId)
+          : toolProgress ? toolProgressPayload(event.payload)
+          : toolCompleted ? this.#toolCompletedPayload(event, validated.event.payload)
           : this.#identityRedactor.settleDeltas(
             terminalTurn ? (event.eventType.startsWith("session.") ? `${event.sourceInstanceId}:` : `${event.sourceInstanceId}:${event.turnId}:`) : stream,
             event.payload, terminalTurn,
@@ -566,8 +607,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     }
     // Every event the run stores carries the streams' held output as it stands after it (none: nothing is held), so a
     // new port restores exactly the state of the last stored event, a tool call or a status event included.
-    if (!(event.eventType === "item.delta" || terminalItem || terminalTurn)) held = this.#encryptHeldOutput();
+    if (!(event.eventType === "item.delta" || terminalItem || terminalTurn || toolProgress || toolCompleted)) {
+      held = this.#encryptHeldOutput();
+    }
     event = redactRunnerApiEvent(event);
+    // Masking can lengthen text (a value becomes the marker): the event stored must still be a valid event, or a replay
+    // and the run log would drop it. Refused, not stored, when it is not.
+    if ((toolProgress || toolCompleted) && !validatePrpEvent(event).ok) throw new Error("native_event_redacted_schema_invalid");
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,
@@ -934,6 +980,26 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       this.#identityRedactor.restoreHeldState(state);
     })().then(() => { this.#heldRestored = true; }, (error: unknown) => { this.#heldRestore = null; throw error; });
     return this.#heldRestore;
+  }
+
+  /**
+   * A tool call's end: its output (all of it, as its provider kept it) masked as one text, as streamed text is (a
+   * registered value, a name's assignment, a token), and kept within the event's output limit.
+   */
+  #toolCompletedPayload(event: PrpEvent, raw: Record<string, unknown>): Record<string, unknown> {
+    if (typeof raw.output !== "string") return event.payload;
+    const key = `${event.sourceInstanceId}:tool:${String(raw.executionId)}:completed`;
+    this.#identityRedactor.finish(key);
+    // Providers cut long output at its start or its end, and a later step can lose the mark, so an output that may have
+    // been cut anywhere can start inside a value: a known value's rest of 6 or more characters at its start is masked (a
+    // heading's dashes, at most 5, are not). An output that cannot have been cut starts with its own text: only whole
+    // values are masked there.
+    const output = this.#identityRedactor.chunk(key, raw.output, true, toolOutputMayBeCut(raw) ? TOOL_OUTPUT_RESUMED_MIN : false)
+      + this.#identityRedactor.finish(key);
+    if (output.length <= TOOL_OUTPUT_MAX) return { ...event.payload, output };
+    // Masked text grown past the limit: its end is cut to fit (the text is masked; only length is lost), and the
+    // event is marked cut.
+    return { ...event.payload, output: output.slice(0, TOOL_OUTPUT_MAX), outputTruncated: true };
   }
 
   /** The stored event of a source event that was stored before this port, if this is one, and its source digest. */

@@ -178,13 +178,13 @@ function replaceValues(text: string, values: readonly string[]): string {
   return values.reduce((result, value) => result.split(value).join(REDACTED_EVENT_VALUE), text);
 }
 
-function resumedSuffixLength(text: string, candidates: readonly string[]): number {
+function resumedSuffixLength(text: string, candidates: readonly string[], minimum = MIN_RESUMED_SUFFIX_LENGTH): number {
   let longest = 0;
   for (const value of candidates) {
-    for (let size = value.length - 1; size >= MIN_RESUMED_SUFFIX_LENGTH && size > longest; size--) {
+    for (let size = value.length - 1; size >= minimum && size > longest; size--) {
       const suffix = value.slice(-size);
       if (text.startsWith(suffix)) { longest = size; break; }
-      if (text.length >= MIN_RESUMED_SUFFIX_LENGTH && text.length > longest && suffix.startsWith(text)) { longest = text.length; break; }
+      if (text.length >= minimum && text.length > longest && suffix.startsWith(text)) { longest = text.length; break; }
     }
   }
   return longest;
@@ -382,7 +382,10 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     // `shapes`: also hold back a trailing run of non-space characters (a sensitive name, "=", a quote and a value, or a
     // token) until the next chunk or finish, then pattern-mask the emitted text with its context. Matching needs the
     // name and the value, or the whole token, in one text; a chunk boundary would otherwise split them.
-    chunk(stream: string, chunk: string, shapes = false): string {
+    // `resume`: a stream's first text may start inside a known value (it resumes a cut text). A number: the shortest
+    // value's rest read so at the start of a text received whole (the edge rule of masking one text: a shorter rest is
+    // ordinary text, such as a heading's dashes); false: never.
+    chunk(stream: string, chunk: string, shapes = false, resume: boolean | number = true): string {
       let text = (pending.get(stream) ?? "") + chunk;
       const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const overflow = shapes ? overflowing.get(stream) : undefined;
@@ -419,9 +422,10 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           text = text.slice(stop + straddle.extra);
         }
       }
-      const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
-      const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
-      if (resumes && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
+      const resumes = options.maskResumedSuffixes === true && resume !== false && !seenStreams.has(stream);
+      const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates, typeof resume === "number" ? resume : undefined) : 0,
+        maskedPending.get(stream) ?? 0);
+      if (resumes && resume === true && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
         && candidates.some((value) => value.indexOf(text, 1) !== -1)) {
         pending.set(stream, text);
         return "";
@@ -496,19 +500,25 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       shapeContext.set(stream, ((shapeContext.get(stream) ?? "") + REDACTED_EVENT_VALUE).slice(-SHAPE_CONTEXT_CHARS));
       overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, carry: "", dropped: "", knownRest: "",
         tentative: "" });
-      return released + redactor.chunk(stream, text.slice(overflowFrom.index), true);
+      return released + redactor.chunk(stream, text.slice(overflowFrom.index), true, resume);
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
-      const held = pending.get(stream);
-      const heldMasked = maskedPending.has(stream);
-      const knownAt = knownPending.get(stream);
+      const whole = pending.get(stream);
+      const maskedLength = maskedPending.get(stream);
       const shaped = shapeContext.has(stream);
       pending.delete(stream);
       maskedPending.delete(stream);
-      knownPending.delete(stream);
       overflowing.delete(stream);
-      if (held && heldMasked) return REDACTED_EVENT_VALUE;
+      // A held text that starts with a value's masked rest: the rest is the marker, and the text after it is released as
+      // any held text is.
+      const maskedRest = whole && maskedLength !== undefined ? Math.min(maskedLength, whole.length) : 0;
+      const held = whole?.slice(maskedRest);
+      const knownPosition = knownPending.get(stream);
+      const knownAt = knownPosition === undefined ? undefined : Math.max(0, knownPosition - maskedRest);
+      knownPending.delete(stream);
+      const marker = maskedRest > 0 ? REDACTED_EVENT_VALUE : "";
+      if (marker && !held) return marker;
       // A pattern-mask hold is ordinary text at the item's end: released, pattern-masked with its context. Known values
       // in it (a registered value as its last word) are masked first, and a value cut off after a sensitive name's
       // opening quote is masked. A known value's start at its end follows the known-value rule on its own.
@@ -519,12 +529,12 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           `${head}${REDACTED_EVENT_VALUE}`), replaceValues(text, knownForms()));
         const released = shapeMask(stream, masked) + (start.length < 8 ? start : REDACTED_EVENT_VALUE);
         shapeContext.delete(stream);
-        return released;
+        return marker + released;
       }
       shapeContext.delete(stream);
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
       // ordinary endings such as a dash; longer interrupted fragments stay hidden.
-      return held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
+      return marker + (held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "");
     },
     /** Delta payloads can repeat output under text and provider-specific fields. */
     delta<T>(stream: string, value: T, itemId?: string): T {
