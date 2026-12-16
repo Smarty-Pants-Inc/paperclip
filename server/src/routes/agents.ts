@@ -87,7 +87,6 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
-import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
@@ -7900,8 +7899,7 @@ export function agentRoutes(
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
       // Record before interrupt/dispatch can race Stop: only on a live run, this press adds its own named claim to the
-      // mark (one guarded write; the run row lock orders it against applyPending's lock on the same row). While any
-      // claim is pending, a hand-over bound to the run waits (case-handoffs applyPending) and recovery defers (seam 0260).
+      // mark (one guarded write). While any claim is pending, recovery defers (seam 0260).
       // A mark with no `pending` is a confirmed Stop (or one written before claims): a later press adds no claim to it.
       const claimId = randomUUID(), stopIssueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
       const pendingOf = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)`;
@@ -7910,7 +7908,7 @@ export function agentRoutes(
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
           sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
-      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const publications: ActivityPublication[] = [], left = sql`(${pendingOf} - ${claimId}::text)`;
+      const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
@@ -7925,10 +7923,7 @@ export function agentRoutes(
           if (owed?.deferred && released) replay = released;
           if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
             .onConflictDoNothing({ target: personStopReceipts.runId });
-          // The run outlives this Stop, so apply cancelRun's own pending-intent fence here: a hand-over bound to it is cancelled, not released.
-          if (settlement === "confirmed" && typeof stopIssueId === "string") await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: existing.companyId, issueId: stopIssueId, sourceRunId: runId, reason: "Cancelled by a user", publications });
         });
-        publications.forEach(publishActivity);
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
           .catch(error => logger.warn({ error, runId }, "person Stop could not decide review-path recovery again")); };
       // Seam 0247: his messages still QUEUED behind this run (never delivered) go back to him with the Stop, beside 0237's.
