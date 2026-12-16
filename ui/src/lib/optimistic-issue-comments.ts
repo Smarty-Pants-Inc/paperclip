@@ -55,6 +55,7 @@ export function createOptimisticIssueComment(params: {
   companyId: string;
   issueId: string;
   body: string;
+  bodyFormat?: "plain";
   authorUserId: string | null;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
@@ -71,7 +72,8 @@ export function createOptimisticIssueComment(params: {
     authorUserId: params.authorUserId,
     body: params.body,
     presentation: null,
-    metadata: null,
+    // The same marker the server stores, so the bubble does not change when the saved message arrives.
+    metadata: params.bodyFormat ? { version: 1, sections: [], bodyFormat: params.bodyFormat } : null,
     clientStatus: params.clientStatus ?? "pending",
     queueTargetRunId: params.queueTargetRunId ?? null,
     createdAt: now,

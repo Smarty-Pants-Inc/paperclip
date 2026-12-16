@@ -21,6 +21,7 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { PlainMessageBody } from "@/components/PlainMessageBody";
 import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
   ImageGalleryModal,
@@ -43,6 +44,7 @@ import {
   formatFileSize,
   hydrateAttachmentRefs,
   isImageAttachment,
+  splitPlainMessage,
   stripStandaloneImageEmbeds,
   type AttachmentRef,
 } from "./task-chat-attachments";
@@ -199,11 +201,17 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
-      <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks invisibleConstructs={!human} linkIssueReferences onImageClick={onImageClick}
-        replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
-        {text}
-      </MarkdownBody>
+      {item.bodyFormat === "plain" ? (
+        <PlainMessageBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined} onImageClick={onImageClick}>
+          {text}
+        </PlainMessageBody>
+      ) : (
+        <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
+          softBreaks invisibleConstructs={!human} linkIssueReferences onImageClick={onImageClick}
+          replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
+          {text}
+        </MarkdownBody>
+      )}
       {children}
     </div>
   );
@@ -305,10 +313,14 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
-  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(item.text);
-  const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
-  const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
+  // A plain message is drawn from its stored text untouched; only the file
+  // lines the composer wrote after it show as files instead.
+  const plainParts = item.bodyFormat === "plain" ? splitPlainMessage(item.text) : null;
+  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = plainParts
+    ? { refs: plainParts.files, text: plainParts.text }
+    : extractAttachmentRefs(item.text);
+  const embeddedImageRefs = plainParts ? plainParts.images : extractImageRefs(bodyWithoutAttachmentLinks);
+  const bodyText = plainParts ? plainParts.text : stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     embeddedImageRefs,
