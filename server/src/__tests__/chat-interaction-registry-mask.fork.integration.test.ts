@@ -18,7 +18,7 @@ import {
 } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { OUTBOUND_TEXT_WITHHELD, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { OUTBOUND_FIELD_WITHHELD, OUTBOUND_TEXT_WITHHELD, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { describe } from "vitest";
@@ -204,6 +204,7 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     });
     expect(publications).toHaveLength(2);
     for (const publication of publications) expect(JSON.stringify(publication.payload)).not.toContain("orchidmint");
+    await expectBoardOnly(fixture, publications);
   });
 
   // The reverse: a registered passphrase after a credential label. The label's scan masks only its first word; the
@@ -217,6 +218,42 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     for (const publication of publications) {
       const shown = JSON.stringify(publication.payload);
       for (const word of ["correct", "horse", "battery", "staple"]) expect(shown).not.toContain(word);
+    }
+    await expectBoardOnly(fixture, publications);
+  });
+
+  // A decision whose only question is withheld (both detectors found something in it) is never offered with
+  // Accept and Reject: the card is a notice and a link, and the board's answer settles it and wakes the agent.
+  it("sends a decision whose question is withheld as a link only, and settles it on the board's answer", async () => {
+    const fixture = await seedBoundIssue(["slack", "telegram"]);
+    const { interaction, publications } = await confirmationFromRun(fixture, "Deploy with token: orchidmint now?", async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, "orchidmint");
+    });
+    expect(publications).toHaveLength(2);
+    for (const publication of publications) {
+      expect(JSON.stringify(publication.payload)).not.toContain("orchidmint");
+      expect(publication.payload.interactionId).toBe(interaction.id);
+    }
+    await expectBoardOnly(fixture, publications);
+    await issueThreadInteractionService(db).acceptInteraction(
+      { id: fixture.issueId, companyId: fixture.companyId, projectId: null, goalId: null }, interaction.id, {}, { userId: "board-user" });
+    const wakes = await db.select({ status: chatActions.status, payload: chatActions.payload }).from(chatActions)
+      .where(and(eq(chatActions.kind, "interaction_wakeup"), eq(sql<string>`${chatActions.payload}->>'interactionId'`, interaction.id)));
+    expect(wakes).toEqual([expect.objectContaining({ status: "issued",
+      payload: expect.objectContaining({ agentId: fixture.agentId, interactionStatus: "accepted" }) })]);
+  });
+
+  // The other outcome: a value only one detector finds is masked in place, and the card keeps its buttons.
+  it("keeps the buttons of a card in which only one detector found something", async () => {
+    const fixture = await seedBoundIssue(["slack", "telegram"]);
+    const { publications } = await confirmationFromRun(fixture, "Deploy with orchidmint now?", async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, "orchidmint");
+    });
+    expect(publications).toHaveLength(2);
+    for (const publication of publications) {
+      expect(JSON.stringify(publication.payload)).not.toContain("orchidmint");
+      expect(String(publication.payload.card?.title)).toContain("Deploy with");
+      expect((publication.payload.card?.actions ?? []).filter(action => action.type === "callback").length).toBeGreaterThan(0);
     }
   });
 
@@ -232,6 +269,18 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     const shown = JSON.stringify(publications[0]!.payload);
     for (let size = 4; size <= value.length; size++) expect(shown).not.toContain(value.slice(0, size));
   });
+
+  /** Each card is the withheld notice and a link to the task, with no buttons and no action issued for it. */
+  async function expectBoardOnly(fixture: Awaited<ReturnType<typeof seedBoundIssue>>, publications: Array<typeof chatPublications.$inferSelect>) {
+    for (const publication of publications) {
+      const actions = publication.payload.card?.actions ?? [];
+      expect(actions.filter(action => action.type === "callback")).toEqual([]);
+      expect(actions).toEqual([expect.objectContaining({ type: "link" })]);
+      expect(publication.payload.text).toBe(OUTBOUND_FIELD_WITHHELD);
+    }
+    const issued = await db.select({ kind: chatActions.kind }).from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
+    expect(issued.filter(action => action.kind !== "interaction_wakeup")).toEqual([]);
+  }
 
   // A card whose values cannot be read is withheld. It keeps its interaction and has no buttons, so the board's
   // answer still settles it and wakes the agent.

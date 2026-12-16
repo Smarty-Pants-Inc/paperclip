@@ -405,6 +405,12 @@ export function createRunSecretRedactionRegistry(db: Db) {
 
 /** Published in place of a run's outbound text when the values it must not hold could not be read. */
 export const OUTBOUND_TEXT_WITHHELD = "[withheld: this run's secrets could not be read]";
+/**
+ * Shown in place of an interaction's field that both credential detectors found something in, and as the whole chat
+ * card of such an interaction: it is answered in Paperclip, never from chat. Plain words with no label or value shape,
+ * so a later scan leaves it as it is.
+ */
+export const OUTBOUND_FIELD_WITHHELD = "Part of this request is not shown in chat. Review it in Paperclip.";
 /** The error code of an outbound send refused, with nothing queued, because its run's secrets could not be read. */
 export const OUTBOUND_SECRETS_UNREADABLE = "outbound_secrets_unreadable";
 
@@ -458,7 +464,17 @@ export function maskOutboundDisplayText<T>(value: T, values: string[] | null, ke
  */
 export function maskInteractionDisplayText<T extends { title?: string | null; payload: unknown }>(interaction: T,
   values: string[] | null): T {
-  if (!values) return interaction;
+  return maskInteractionDisplay(interaction, values).interaction;
+}
+
+/**
+ * As `maskInteractionDisplayText`, and whether a field was withheld whole. A card with a withheld field is not answered
+ * from chat: its decision could be made without its question.
+ */
+export function maskInteractionDisplay<T extends { title?: string | null; payload: unknown }>(interaction: T,
+  values: string[] | null): { interaction: T; withheld: boolean } {
+  if (!values) return { interaction, withheld: false };
+  let withheld = false;
   // Both detectors read the text as written: the projection's credential scan (labels such as "token: value", token
   // shapes) and the registered values. Run one after the other, each can hide what the other finds: a registered
   // label word ("token") hides the credential after it, and a credential masked to its first word leaves the rest of a
@@ -467,7 +483,10 @@ export function maskInteractionDisplayText<T extends { title?: string | null; pa
   const mask = (text: string) => {
     const registered = redactRegisteredSecretValues(text, values);
     const scanned = sanitizeCredentialText(text);
-    if (registered !== text && scanned !== text) return OUTBOUND_TEXT_WITHHELD;
+    if (registered !== text && scanned !== text) {
+      withheld = true;
+      return OUTBOUND_FIELD_WITHHELD;
+    }
     return registered !== text ? registered : scanned;
   };
   const visit = (value: unknown, key?: string): unknown => {
@@ -476,8 +495,9 @@ export function maskInteractionDisplayText<T extends { title?: string | null; pa
     if (!value || typeof value !== "object" || value instanceof Date) return value;
     return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, visit(entry, entryKey)]));
   };
-  return { ...interaction, ...(typeof interaction.title === "string" ? { title: mask(interaction.title) } : {}),
+  const masked = { ...interaction, ...(typeof interaction.title === "string" ? { title: mask(interaction.title) } : {}),
     payload: visit(interaction.payload) };
+  return { interaction: masked, withheld };
 }
 
 /** Outbound text with those values masked, or withheld whole when they could not be read. */

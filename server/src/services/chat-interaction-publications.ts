@@ -36,7 +36,7 @@ import type {
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
-import { OUTBOUND_TEXT_WITHHELD, maskInteractionDisplayText, maskOutboundDisplayText, outboundSecretValues } from "./run-secret-redaction.js";
+import { OUTBOUND_FIELD_WITHHELD, OUTBOUND_TEXT_WITHHELD, maskInteractionDisplay, maskOutboundDisplayText, outboundSecretValues } from "./run-secret-redaction.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 import {
   chatQuestionFormActionRecords,
@@ -271,7 +271,12 @@ export async function enqueueIssueInteractionChatPublications(
   const outboundValues = await outboundSecretValues(db as Db, interaction.companyId,
     { runId: interaction.sourceRunId, issueId: interaction.issueId });
   // Masked before the card is built, so a title or label cut to its limit never ends in part of a value.
-  interaction = maskInteractionDisplayText(interaction, outboundValues);
+  const masked = maskInteractionDisplay(interaction, outboundValues);
+  interaction = masked.interaction;
+  // A field withheld whole (both credential detectors found something in it) could be the question itself: such a card
+  // is answered in Paperclip only. It is sent as a review link with no buttons, and keeps its interaction.
+  const answerable = outboundValues !== null && !masked.withheld;
+  const withheldNotice = outboundValues ? OUTBOUND_FIELD_WITHHELD : OUTBOUND_TEXT_WITHHELD;
   const bindings = await db
     .select({
       conversation: chatConversations,
@@ -508,18 +513,19 @@ export async function enqueueIssueInteractionChatPublications(
           conversationId: conversation.id,
           issueId: interaction.issueId,
           idempotencyKey: `interaction:${interaction.id}:${endpoint.id}`,
-          // Masked in its display text only. A card whose values could not be read is withheld: it keeps its
-          // interaction, so the board's answer still settles it and wakes the agent, but it has no buttons.
-          payload: outboundValues ? maskOutboundDisplayText(payload, outboundValues)
-            : projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: OUTBOUND_TEXT_WITHHELD,
-              interaction: { id: interaction.id, card: { kind: "status", title: OUTBOUND_TEXT_WITHHELD,
+          // Masked in its display text only. A card whose values could not be read, or with a field withheld whole, is
+          // sent as a notice and a link: it keeps its interaction, so the board's answer still settles it and wakes the
+          // agent, but it has no buttons.
+          payload: answerable ? maskOutboundDisplayText(payload, outboundValues)
+            : projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: withheldNotice,
+              interaction: { id: interaction.id, card: { kind: "status", title: withheldNotice,
                 actions: taskUrl ? [{ type: "link", label: "Open in Paperclip", url: taskUrl }] : [] } } }),
           state: "pending",
         })
         .onConflictDoNothing()
         .returning();
       // A withheld card issues no buttons.
-      const publication = outboundValues ? rows[0] : undefined;
+      const publication = answerable ? rows[0] : undefined;
       if (publication && endpoint.provider === "imessage-photon" && nativePhotonInteraction(interaction)) {
         const reference = randomBytes(9).toString("base64url");
         await tx.insert(chatActions).values({ companyId: interaction.companyId, endpointId: endpoint.id, conversationId: conversation.id,
