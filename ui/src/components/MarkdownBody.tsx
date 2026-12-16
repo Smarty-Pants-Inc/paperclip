@@ -6,7 +6,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -115,6 +115,14 @@ interface MarkdownBodyProps {
   className?: string;
   style?: React.CSSProperties;
   softBreaks?: boolean;
+  /**
+   * Read constructs that draw nothing (link reference definitions, footnote
+   * definitions and calls, HTML comments and raw HTML) as Markdown; on by
+   * default. Off for a person's own message, which is shown as written: such
+   * a line (a pasted `[Math]::Pow(2,8)`, a `<!-- note -->`) stays visible
+   * text, and a message that would still draw nothing shows its source.
+   */
+  invisibleConstructs?: boolean;
   linkIssueReferences?: boolean;
   /**
    * Linkify bare case identifiers (`PAP-C7`) to the case detail page. Off by
@@ -400,6 +408,19 @@ function isEscapedHtmlCommentPlaceholder(node: MarkdownAstNode) {
   if (node.type !== "text" || typeof node.value !== "string") return false;
   const value = node.value.trim();
   return /^\\?<!--(?:\s*-{0,2}>?)?$/.test(value) || /^&lt;!--(?:\s*-{0,2}(?:&gt;)?)?$/.test(value);
+}
+
+/**
+ * Turns off the micromark constructs that draw nothing (link reference
+ * definitions, GFM footnote definitions and calls, HTML), so their source is
+ * read as text.
+ */
+function remarkNoInvisibleConstructs(this: unknown) {
+  // `this` is the unified processor; its data carries micromark extensions.
+  const data = (this as { data: () => { micromarkExtensions?: unknown[] } }).data();
+  (data.micromarkExtensions ??= []).push({
+    disable: { null: ["definition", "gfmFootnoteDefinition", "gfmFootnoteCall", "gfmPotentialFootnoteCall", "htmlFlow", "htmlText"] },
+  });
 }
 
 function remarkDropHtmlComments() {
@@ -841,6 +862,7 @@ function MarkdownBodyImpl({
   className,
   style,
   softBreaks = true,
+  invisibleConstructs = true,
   linkIssueReferences = true,
   linkCaseReferences = false,
   enableWikiLinks = false,
@@ -914,8 +936,11 @@ function MarkdownBodyImpl({
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
+    if (!invisibleConstructs) {
+      plugins.push(remarkNoInvisibleConstructs);
+    }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks, invisibleConstructs]);
   const components = useMemo<Components>(() => {
     const map: Components = {
     p: ({ node: _node, style: paragraphStyle, children: paragraphChildren, ...paragraphProps }) => (
@@ -1119,8 +1144,21 @@ function MarkdownBodyImpl({
     return map;
   }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
 
+  // A person's message that draws nothing visible shows its source text.
+  // `blankSource` is the text whose rendering was measured as drawing nothing.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [blankSource, setBlankSource] = useState<string | null>(null);
+  const drawsNothing = !invisibleConstructs && blankSource === children;
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (invisibleConstructs || !root || blankSource === children) return;
+    if (children.trim().length > 0 && !root.textContent?.trim()
+      && !root.querySelector("img, video, audio, svg, iframe, canvas, input")) setBlankSource(children);
+  }, [blankSource, children, invisibleConstructs]);
+
   return (
     <div
+      ref={rootRef}
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
         theme === "dark" && "prose-invert",
@@ -1131,14 +1169,14 @@ function MarkdownBodyImpl({
       )}
       style={mergeWrapStyle(style)}
     >
-      <Markdown
+      {drawsNothing ? <p style={{ whiteSpace: "pre-wrap" }}>{children}</p> : <Markdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
         components={components}
         urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
       >
         {children}
-      </Markdown>
+      </Markdown>}
     </div>
   );
 }
