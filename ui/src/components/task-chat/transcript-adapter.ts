@@ -397,10 +397,14 @@ function isRedactedApiCall(record: Record<string, unknown>): record is Record<st
   return record.apiPayloadRedacted === true && typeof record.operationId === "string" && record.data === "***REDACTED***";
 }
 
-/** A redacted Paperclip API call's raw operation: its identity for retry matching, never shown. */
+/**
+ * A redacted Paperclip API call's identity for retry matching, never shown: its raw operation and the digest the
+ * redaction kept of the request, so only the same request matches, not the same route for another task.
+ */
 function redactedApiCallIdentity(input: unknown): string | undefined {
-  return input && typeof input === "object" && !Array.isArray(input) && isRedactedApiCall(input as Record<string, unknown>)
-    ? `api\u0000${(input as { operationId: string }).operationId}` : undefined;
+  if (!input || typeof input !== "object" || Array.isArray(input) || !isRedactedApiCall(input as Record<string, unknown>)) return undefined;
+  const { operationId, apiPayloadSha256 } = input as { operationId: string; apiPayloadSha256?: unknown };
+  return `api\u0000${operationId}\u0000${typeof apiPayloadSha256 === "string" ? apiPayloadSha256 : ""}`;
 }
 
 /**
