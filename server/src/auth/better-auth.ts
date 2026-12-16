@@ -13,6 +13,14 @@ import {
   authVerifications,
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
+import {
+  domainRefusal,
+  emailIsInDomain,
+  isGoogleDiscoveryUrl,
+  oidcClientSecret,
+  readVerifiedIdTokenClaims,
+  refuseUserCreateFromProviderSignIn,
+} from "./oidc-domain.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -47,6 +55,8 @@ type BetterAuthSessionResolver = {
 };
 
 type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & Pick<Auth, "options" | "$context">;
+
+type OidcUserInfo = { sub: string; email: string; emailVerified: boolean; name: string; image?: string };
 
 const oidcUserInfoSchema = z.object({
   sub: z.string().min(1),
@@ -265,10 +275,15 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     );
   }
   const oidc = config.authOidc;
-  const oidcSecret = process.env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET;
+  const oidcSecret = oidc ? oidcClientSecret(oidc) : undefined;
   if (oidc && !oidcSecret) {
     throw new Error("OIDC login requires a client secret in PAPERCLIP_AUTH_OIDC_CLIENT_SECRET");
   }
+  // With an allowed domain, and with self sign-up closed, a person whose own email was never verified (no password
+  // user verifies it) may be linked once the provider has verified the same email in that domain. With sign-up open
+  // that would let someone register a victim's email first and keep the password after the victim signs in, so the
+  // library's local-verification rule stays.
+  const relaxLocalEmailVerification = Boolean(oidc?.allowedDomain) && config.authDisableSignUp === true;
   const disableSecureCookies = shouldDisableSecureAuthCookies({
     deploymentMode: config.deploymentMode,
     deploymentExposure: config.deploymentExposure,
@@ -294,15 +309,17 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       additionalFields: {
         issuer: { type: "string", required: false, input: false, returned: false },
       },
-      ...(oidc ? { accountLinking: { enabled: true, requireLocalEmailVerified: true } } : {}),
+      ...(oidc ? { accountLinking: { enabled: true, requireLocalEmailVerified: !relaxLocalEmailVerification } } : {}),
     },
     databaseHooks: {
+      // An allowed domain makes this the organization's sign-in: it never creates a user, on any path.
+      ...(oidc?.allowedDomain ? { user: { create: { before: refuseUserCreateFromProviderSignIn } } } : {}),
       account: {
         create: {
           before: async (account, context) => {
             if (oidc && account.providerId === oidc.providerId) {
               const user = await context?.context.internalAdapter.findUserById(account.userId);
-              if (user?.emailVerified !== true) return false;
+              if (!relaxLocalEmailVerification && user?.emailVerified !== true) return false;
             }
             return { data: { ...account, issuer: legacyAccountIssuerForCreate(account) } };
           },
@@ -346,6 +363,48 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
 
   if (oidc) {
     const userInfoUrl = oidc.userInfoUrl;
+    const allowedDomain = oidc.allowedDomain;
+    const requireHostedDomainClaim = isGoogleDiscoveryUrl(oidc.discoveryUrl);
+    const fetchUserInfoFromEndpoint: ((tokens: { accessToken?: string }) => Promise<OidcUserInfo | null>) | undefined = userInfoUrl
+      ? async ({ accessToken }) => {
+          if (!accessToken) return null;
+          try {
+            const response = await fetch(userInfoUrl, {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              redirect: "error",
+            });
+            if (!response.ok) return null;
+            const parsed = oidcUserInfoSchema.safeParse(await response.json());
+            if (!parsed.success) return null;
+            const { sub, email, email_verified, name, picture } = parsed.data;
+            return { sub, email, emailVerified: email_verified === true, name: name ?? email, image: picture };
+          } catch {
+            return null;
+          }
+        }
+      : undefined;
+    // With an allowed domain, the claims of the verified ID token decide. The plugin has already verified the token
+    // (signature, issuer, audience, nonce) when it calls this; a token it could not verify never gets here, and
+    // `requireIdTokenVerification` keeps the provider from being built without that verification.
+    const getUserInfo = allowedDomain
+      ? async (tokens: { idToken?: string; accessToken?: string }): Promise<OidcUserInfo | null> => {
+          const claims = readVerifiedIdTokenClaims(tokens.idToken);
+          if (!claims || typeof claims.sub !== "string" || typeof claims.email !== "string") return null;
+          if (domainRefusal(claims, { allowedDomain, requireHostedDomainClaim })) return null;
+          const fromEndpoint = fetchUserInfoFromEndpoint ? await fetchUserInfoFromEndpoint(tokens) : null;
+          if (fetchUserInfoFromEndpoint && (!fromEndpoint || fromEndpoint.email.toLowerCase() !== claims.email.toLowerCase())) return null;
+          if (fromEndpoint && (!fromEndpoint.emailVerified || !emailIsInDomain(fromEndpoint.email, allowedDomain))) return null;
+          return fromEndpoint
+            ? fromEndpoint
+            : {
+                sub: claims.sub,
+                email: claims.email,
+                emailVerified: true,
+                name: typeof claims.name === "string" ? claims.name : claims.email,
+                image: typeof claims.picture === "string" ? claims.picture : undefined,
+              };
+        }
+      : fetchUserInfoFromEndpoint;
     const oidcPlugin = genericOAuth({
       config: [
         {
@@ -354,26 +413,12 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
           accountSubject: ({ profile }) => typeof profile.sub === "string" ? profile.sub : "",
           ...(oidc.authorizationUrl ? { authorizationUrl: oidc.authorizationUrl } : {}),
           ...(oidc.tokenUrl ? { tokenUrl: oidc.tokenUrl } : {}),
-          ...(userInfoUrl
-            ? {
-                getUserInfo: async ({ accessToken }) => {
-                  if (!accessToken) return null;
-                  try {
-                    const response = await fetch(userInfoUrl, {
-                      headers: { Authorization: `Bearer ${accessToken}` },
-                      redirect: "error",
-                    });
-                    if (!response.ok) return null;
-                    const parsed = oidcUserInfoSchema.safeParse(await response.json());
-                    if (!parsed.success) return null;
-                    const { sub, email, email_verified, name, picture } = parsed.data;
-                    return { sub, email, emailVerified: email_verified === true, name: name ?? email, image: picture };
-                  } catch {
-                    return null;
-                  }
-                },
-              }
-            : { requireIdTokenVerification: true }),
+          ...(getUserInfo ? { getUserInfo } : {}),
+          ...(!userInfoUrl || allowedDomain ? { requireIdTokenVerification: true } : {}),
+          // The hint only; the signed `hd` claim and the email are what is checked.
+          ...(allowedDomain && requireHostedDomainClaim
+            ? { authorizationUrlParams: { hd: allowedDomain }, prompt: "select_account" as const }
+            : {}),
           clientId: oidc.clientId,
           clientSecret: oidcSecret,
           scopes: ["openid", "email", "profile"],

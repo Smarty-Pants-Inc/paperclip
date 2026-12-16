@@ -1,4 +1,5 @@
 import { validateManagedCloudBootstrapPrerequisites, validateManagedCloudPrerequisites } from "./managed-cloud-prerequisites.js";
+import { googleOidcFromEnv } from "./auth/oidc-domain.js";
 import { readConfigFile, resolveDeploymentMode } from "./config-file.js";
 import { isCloudManagedInstance } from "./services/cloud-instance.js";
 import { StartupRefusalError } from "./startup-refusals.js";
@@ -260,13 +261,17 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
     userInfoUrl: process.env.PAPERCLIP_AUTH_OIDC_USERINFO_URL,
     clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
+    allowedDomain: process.env.PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN?.trim().replace(/^@/, "") || undefined,
   };
   const oidcFromEnv = authOidcConfigSchema.safeParse(oidcEnv);
   if (!oidcFromEnv.success && Object.values(oidcEnv).some(Boolean)) {
     const fields = oidcFromEnv.error.issues.map((issue) => issue.path.join(".")).join(", ");
     throw new Error(`Invalid PAPERCLIP_AUTH_OIDC_* settings: ${fields}`);
   }
-  const authOidc = oidcFromEnv.success ? oidcFromEnv.data : fileConfig?.auth?.oidc;
+  // The Google settings are the easy path to the same provider. The OIDC settings, when present, win.
+  const authOidc = oidcFromEnv.success
+    ? oidcFromEnv.data
+    : (fileConfig?.auth?.oidc ?? googleOidcFromEnv(process.env) ?? undefined);
   const allowedHostnamesFromEnvRaw = process.env.PAPERCLIP_ALLOWED_HOSTNAMES;
   const allowedHostnamesFromEnv = allowedHostnamesFromEnvRaw
     ? allowedHostnamesFromEnvRaw

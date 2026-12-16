@@ -363,6 +363,11 @@ Set the first four variables to show a provider button on the sign-in page. Set 
 | `PAPERCLIP_AUTH_OIDC_CLIENT_ID` | OAuth client id |
 | `PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL`, `PAPERCLIP_AUTH_OIDC_TOKEN_URL`, `PAPERCLIP_AUTH_OIDC_USERINFO_URL` | Optional explicit endpoints. The discovery document is fetched once at server start, so set these to keep sign-in working when the provider is unreachable then |
 | `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` | OAuth client secret. Startup fails when OIDC is configured without it |
+| `PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN` | Optional. One email domain, for example `example.com`. When set, the provider's ID token must carry a verified email in that domain, the ID token is always verified, and no user is created on any path. With `PAPERCLIP_AUTH_DISABLE_SIGN_UP=true` as well, an account whose own email was never verified (every password account) can be linked on its first sign-in; with sign-up open that rule stays off, because anyone could register an email first |
+
+#### Google
+
+For Google Workspace, set all three of `PAPERCLIP_AUTH_GOOGLE_CLIENT_ID`, `PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET` (from your secret store) and `PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN` instead of the OIDC variables above. They configure the same provider with Google's discovery URL and the button "Sign in with Google". Google stays off unless all three are set, and an allowed domain that is not one plain domain also leaves it off. The signed `hd` claim must equal the allowed domain and so must the email's domain. The OAuth client needs the redirect URI `<public base URL>/api/auth/callback/google`. The `PAPERCLIP_AUTH_OIDC_*` variables win when both sets are present.
 
 ## Secrets
 
