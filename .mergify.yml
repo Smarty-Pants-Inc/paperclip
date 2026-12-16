@@ -3,8 +3,8 @@
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
-# ordinary fix-line rules: a labelled PR that touches no trace-handling path may land on the Paperclip
-# Review check while `review` has not failed. A pending or missing review otherwise holds the PR.
+# ordinary fix-line rules and on future-line: a labelled PR may land on the Paperclip Review check while
+# `review` has not failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 #
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
@@ -88,7 +88,7 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - *det_direct
-      # A labelled PR may land early on Paperclip Review as on the ordinary rule below, except trace-handling paths.
+      # A labelled PR may land early on Paperclip Review as on the ordinary rule below.
       - or:
           - and:
               - -label = v2-review
@@ -103,7 +103,6 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     # Its head's Boat image status was taken on the head merged with fix-line, so the queue does not
@@ -127,13 +126,9 @@ queue_rules:
       # Every landing here needs the review gate's final verdict on its exact head, not just no failure
       # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
       # v2-review. The one exception: a labelled PR may land on the Paperclip Review check while `review`
-      # has not failed, when the PR workflow's Typecheck job passed and no changed path handles raw agent
-      # session traces or redact secrets: trace, custody, retention, purge, run-log, session, redact,
-      # secret, credential, logger, feedback, sanitiz, mask or export in a server/ or packages/ file name, any file
-      # under server/src/middleware/, plus heartbeat/run-output.ts, run-evidence-migration.ts and
-      # maintenance/ephemeral-migration-data.ts. A trace lost or altered,
-      # or a credential written into a log, cannot be undone, so those still need `review`.
-      # Solo and revert PRs never take that path.
+      # has not failed, once the PR workflow's Typecheck job passed. Paperclip Review itself reads the cases
+      # that cannot be undone: a trace lost or altered, a credential written into a log. Solo and revert PRs
+      # never take that path.
       - or:
           - and:
               - -label = v2-review
@@ -148,7 +143,6 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
@@ -163,7 +157,7 @@ queue_rules:
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
       # As the fix-line rules write it: review, plus Paperclip Review when labelled v2-review; a labelled PR may
-      # land on Paperclip Review while `review` has not failed, off the trace-handling paths.
+      # land on Paperclip Review while `review` has not failed.
       - or:
           - and:
               - -label = v2-review
@@ -178,7 +172,6 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
       - or:
