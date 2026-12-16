@@ -11,7 +11,7 @@ import {
 } from "./chat-github-publication-lease.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { maskOutboundText, outboundSecretValues } from "./run-secret-redaction.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import {
   githubReviewAllowsBoardMetadata,
@@ -1489,9 +1489,10 @@ export function githubChatReviewService(
             };
           };
           const operation = action.payload.operation;
-          // What the run wrote is published on GitHub: it holds none of the run's registered secret values.
-          const runValues = await createRunSecretRedactionRegistry(db).redactionValuesForRun(action.companyId, source.run.id);
-          const maskRun = (text: string) => redactRegisteredSecretValues(text, runValues);
+          // What the run wrote is published on GitHub (a reply, a progress update, a formal review, the summary and its
+          // findings): it holds none of the values registered for the run or the task's runs; a failed read withholds it.
+          const runValues = await outboundSecretValues(db, action.companyId, { runId: source.run.id, issueId: source.issue.id });
+          const maskRun = (text: string) => maskOutboundText(text, runValues);
           let receipt: Record<string, unknown>;
           let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {

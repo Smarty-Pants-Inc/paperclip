@@ -18,6 +18,7 @@ import type {
 import type { ChatSdkCallbackEvent, ChatSdkMessageCallbackEvent } from "../../chat-sdk-runtime.js";
 import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
+import { maskOutboundText, outboundSecretValues } from "../../run-secret-redaction.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../../question-response-delivery.js";
@@ -389,7 +390,9 @@ export function createTelegramInteractions(
       const question = interaction.payload.questions[0];
       if (!question || !question.allowOther) return deny(safelyKnown);
 
-      const promptText = `Reply directly to this message with your custom answer for:\n\n${question.prompt}`;
+      // The question is the agent's text: it holds none of the values registered for its run or the task's runs.
+      const promptText = `Reply directly to this message with your custom answer for:\n\n${maskOutboundText(question.prompt,
+        await outboundSecretValues(db, interaction.companyId, { runId: interaction.sourceRunId, issueId: interaction.issueId }))}`;
       const thread =
         event.event.thread ??
         (await runtimeFor(record.endpoint)).thread(
@@ -857,7 +860,8 @@ export function createTelegramInteractions(
                     id: resolved.id,
                     card: {
                       kind: "question",
-                      title: question.prompt,
+                      title: maskOutboundText(question.prompt, await outboundSecretValues(tx as unknown as Db, issue.companyId,
+                        { runId: resolved.sourceRunId, issueId: issue.id })),
                       body: `Answered: ${answerDisplay}.`,
                       actions: [],
                     },

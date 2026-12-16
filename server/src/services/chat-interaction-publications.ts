@@ -36,6 +36,7 @@ import type {
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
+import { OUTBOUND_TEXT_WITHHELD, outboundSecretValues, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 import {
   chatQuestionFormActionRecords,
@@ -265,6 +266,10 @@ export async function enqueueIssueInteractionChatPublications(
       .then((rows) => rows[0] ?? null);
     if (!sourceRun) return [];
   }
+  // The card is the agent's text and leaves the company: it holds none of the values registered for its run or the
+  // task's runs. A failed read publishes a withheld notice in place of the card.
+  const outboundValues = await outboundSecretValues(db as Db, interaction.companyId,
+    { runId: interaction.sourceRunId, issueId: interaction.issueId });
   const bindings = await db
     .select({
       conversation: chatConversations,
@@ -501,7 +506,8 @@ export async function enqueueIssueInteractionChatPublications(
           conversationId: conversation.id,
           issueId: interaction.issueId,
           idempotencyKey: `interaction:${interaction.id}:${endpoint.id}`,
-          payload,
+          payload: outboundValues ? redactRegisteredSecretValues(payload, outboundValues)
+            : projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: OUTBOUND_TEXT_WITHHELD }),
           state: "pending",
         })
         .onConflictDoNothing()
