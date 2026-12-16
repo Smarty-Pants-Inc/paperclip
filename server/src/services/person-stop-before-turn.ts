@@ -13,12 +13,35 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import { assertCancellationRequest, cancellationIntentId } from "./native-runtime/native-cancellation-request.js";
+import { conflict } from "../errors.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** requestId: the press's correlated cancellation request id, if its caller sent one. */
 export type PersonStop = { pressedAt: string; userId: string | null; requestId?: string | null };
+
+/** Paperclip's own rules for a correlated Stop (claimCancellationRequest), checked on the locked run before a
+ * correlated press hands anything back or records itself: a native run only, no earlier plain Stop or other
+ * request's Stop, and the same caller as the reservation it repeats. */
+function assertCorrelatedStop(run: Run, { requestId, userId }: PersonStop) {
+  if (!requestId) return;
+  if (run.runtimeMode !== "native") throw conflict("Correlated Stop requires a native run");
+  assertCancellationRequest(run.resultJson, requestId, true);
+  const reserved = asRecord(run.resultJson?.startupCancellation), actor = asRecord(reserved?.requestedBy);
+  if (reserved && (actor?.type !== "board" || actor.userId !== userId)) throw conflict("Cancellation request belongs to another actor");
+}
+
+/** The same rules as one condition, for a guarded write on the run that takes no locked read first. */
+export function correlatedStopAllowed({ requestId, userId }: PersonStop) {
+  if (!requestId) return sql`true`;
+  const result = sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`, startup = sql`${result}->'startupCancellation'`;
+  return sql`(${heartbeatRuns.runtimeMode} = 'native'
+    and (not ${result} ? 'startupCancellation' or (${startup}->>'cancellationRequestId' = ${requestId}
+      and ${startup}#>>'{requestedBy,type}' = 'board' and ${startup}#>>'{requestedBy,userId}' is not distinct from ${userId}))
+    and (not ${result} ? 'nativeCancellation' or ${result}#>>'{nativeCancellation,intentId}' = ${cancellationIntentId(requestId)}))`;
+}
 
 /** Keep each source's order, including explicit queue reorders. Across sources,
  * use send order, not receipt arrival order: Steer can take a later queued item.
@@ -188,10 +211,11 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
     // Durable dispatch/turn evidence owns this decision. Never call session
     // capabilities/snapshot (provider I/O) with issue/run ownership locked.
     if (current.resultJson?.firstTurnDispatchCommitted || started || finalization?.resultId) return null;
+    assertCorrelatedStop(current, stop);
     const returned = await returnWakeComments(tx as unknown as Db, current, stop, true, lockedWakeIds);
     if (terminal && !returned && !current.resultJson?.personStop) return null;
     // A correlated press records its request id and caller as the cancellation claim does, so the same
-    // request's cancellation finds its own Stop here. An earlier correlated reservation is never replaced.
+    // request's cancellation finds its own Stop here. A correlated reservation is never replaced.
     const reserved = asRecord(current.resultJson?.startupCancellation);
     const startupCancellation = typeof reserved?.cancellationRequestId === "string" ? reserved : {
       requestedAt: pressedAt, beforeNativeSelection: stillPreparing,
@@ -207,20 +231,21 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
 
 /** A person's Stop of a run still waiting in line: the messages that woke it go back to them. */
 export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
-  await returnWakeComments(db, queued, stop);
-  // The run can start between the request's read and that write, which then matches no row. Settle the same
-  // press as a Stop before the first turn, in the routed Stop's lock order: issue, its queued wakes, then the run.
-  // Only a running run with no cancellation recorded qualifies. A run that something else ended (a retry took
-  // its input) or already fenced (a budget pause, even while it still runs) keeps that settlement and its input.
-  // A deadlock that PostgreSQL resolves by rolling this transaction back replays the whole transaction.
   const issueId = queued.nativeIssueId ?? queued.issueId ?? asRecord(queued.contextSnapshot)?.issueId;
-  if (typeof issueId !== "string") return;
+  if (typeof issueId !== "string") { assertCorrelatedStop(queued, stop); await returnWakeComments(db, queued, stop); return; }
+  // In the routed Stop's lock order: issue, its queued wakes, then the run. The run can have started since the
+  // request read it: then the same press settles as a Stop before the first turn. Only a running run with no
+  // cancellation recorded qualifies. A run that something else ended (a retry took its input) or already fenced
+  // (a budget pause, even while it still runs) keeps that settlement and its input. A correlated press that
+  // Paperclip's own rules refuse hands nothing back. A deadlock that PostgreSQL resolves by rolling this
+  // transaction back replays the whole transaction.
   await retryTransientLockContention(() => db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, queued.companyId))).for("no key update");
     const lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: queued.companyId, agentId: queued.agentId, issueId });
     const [current] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
+    if (current?.status === "queued") { assertCorrelatedStop(current, stop); await returnWakeComments(tx as unknown as Db, current, stop); return; }
     const result = asRecord(current?.resultJson);
     if (current?.status !== "running" || result?.personStop || result?.startupCancellation || result?.cancellation) return;
     await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
