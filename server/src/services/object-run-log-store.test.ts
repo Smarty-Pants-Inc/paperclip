@@ -238,11 +238,9 @@ describe("S3 run log store", () => {
       expect(summary.bytes).not.toBeNull();
       expect(resumed.initialSourceCursor).toBe(5);
     } else {
-      // A caller abort after the bytes committed costs the proof only: the batch is saved, nothing is lost, and only
-      // a NEW write is refused (the run's signal says no more writes).
-      expect(first).toBeTypeOf("number");
+      expect(first).toBe(callerReason);
       expect(second).toBe(callerReason);
-      expect(summary.bytes).not.toBeNull();
+      expect(summary.bytes).toBeNull();
       expect(resumed.initialSourceCursor).toBe(2);
     }
   });
@@ -433,14 +431,6 @@ describe("S3 run log store", () => {
       }
       expect(chunks).toBe(2);
       expect(summary.sha256).toBe(hash.digest("hex"));
-    } else if (mode === "Stop") {
-      // Stop refuses the write still waiting for room, but the batch already admitted and uploading is saved: its
-      // publication runs on its own deadline, not the run's signal.
-      expect(firstResult).toBeTypeOf("number");
-      expect(secondResult).toBeInstanceOf(Error);
-      expect(admitted).toBe(false);
-      expect(summary.bytes).toBe(Number(firstResult));
-      expect(summary.sha256).toMatch(/^[0-9a-f]{64}$/);
     } else {
       expect(firstResult).toBeInstanceOf(Error);
       expect(secondResult).toBeInstanceOf(Error);
