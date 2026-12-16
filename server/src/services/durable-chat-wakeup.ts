@@ -4,7 +4,6 @@ import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, ch
 import { and, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
-import { notifyGitHubReviewSettlement } from "./chat-channels/github/review-projection-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 
@@ -295,14 +294,13 @@ export async function recordDeferredChatWakeDecline(db: Db,
     }
     const reason = "settle" in decline ? decline.settle : `retry_exhausted:${decline.retry}`;
     const silent = receipt.createdAt.getTime() < now.getTime() - SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS;
-    if (silent) await notifyGitHubReviewSettlement(tx, scope);
-    else await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });
     await tx.update(agentWakeupRequests).set({ status: "skipped", error: reason, finishedAt: now, updatedAt: now,
       payload: silent
         ? sql`(${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text) || ${JSON.stringify({ [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true })}::jsonb`
         : sql`${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text`,
     }).where(eq(agentWakeupRequests.id, scope.requestId));
     if (silent) return { outcome: "settled" as const, reason, attempts, silent };
+    await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });
     await tx.update(chatDeliveries).set({ redactedError: DECLINED_CHAT_INPUT_NOTICE, updatedAt: now }).where(and(
       eq(chatDeliveries.companyId, scope.companyId), eq(chatDeliveries.state, "processed"),
       sql`${chatDeliveries.id} = (select ${chatActions.deliveryId} from ${chatActions}

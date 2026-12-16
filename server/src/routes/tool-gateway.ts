@@ -246,9 +246,10 @@ async function handleMcpGatewayProtocol(
     if (err instanceof ToolGatewayHttpError) {
       const id = (req.body as { id?: unknown } | undefined)?.id ?? null;
       // Provider tool failures are MCP tool results, not successful calls or
-      // protocol errors. The service has already recorded the failed invocation.
+      // protocol errors. The service has already recorded the failed invocation,
+      // or (arguments the provider refuses before an approval card) recorded nothing.
       if (req.body?.method === "tools/call" &&
-          (err.reasonCode === "tool_error" || isGitHubAccessErrorCode(err.reasonCode))) {
+          (err.reasonCode === "tool_error" || err.reasonCode === "approval_target_invalid" || isGitHubAccessErrorCode(err.reasonCode))) {
         res.json({
           jsonrpc: "2.0",
           id,

@@ -2,6 +2,7 @@ import type {
   RunPresentationDecision,
   RunPresentationSource,
 } from "@paperclipai/shared";
+import { redactNativeReplyText } from "../redaction.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
@@ -195,7 +196,10 @@ export type RunPresentationCommentAction = "reuse" | "create" | "none";
 export type { RunPresentationDecision } from "@paperclipai/shared";
 
 export interface ResolvedHeartbeatRunResponse {
+  /** The text to post. A new comment's text is masked as the run's events are; a reused comment's is as stored. */
   text: string | null;
+  /** The text as chosen, before masking: compare it, never the masked text, with comments already posted. */
+  sourceText?: string | null;
   decision: RunPresentationDecision;
 }
 
@@ -525,7 +529,24 @@ function holdsWholeLines(text: string, part: string): boolean {
  * The returned text is never truncated. Callers may persist only the bounded
  * decision record and materialize the exact text as an issue comment.
  */
-export function resolveHeartbeatRunResponse(input: {
+type HeartbeatRunResponseInput = Parameters<typeof chooseHeartbeatRunResponse>[0];
+
+/**
+ * The run's response, chosen from its original text: every comparison with comments already posted is over the text
+ * as written, never over masked text (two secrets mask alike). The server posts a new comment from it, so that text
+ * is masked as the run's events are; a reused comment's text is returned as stored.
+ */
+export function resolveHeartbeatRunResponse(input: HeartbeatRunResponseInput): ResolvedHeartbeatRunResponse {
+  const resolved = chooseHeartbeatRunResponse(input);
+  return {
+    ...resolved,
+    sourceText: resolved.text,
+    text: resolved.text !== null && resolved.decision.commentAction !== "reuse"
+      ? redactNativeReplyText(resolved.text) : resolved.text,
+  };
+}
+
+function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;

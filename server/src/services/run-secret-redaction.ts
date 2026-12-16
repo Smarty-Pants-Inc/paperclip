@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
-import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactNativeResultText } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
@@ -64,7 +64,9 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
 // forms too (secretOutputForms: escaped, and lines of 8+ characters), each escaped up to twice more, longest first.
 const valueForms = new WeakMap<string[], string[]>();
 const escaped = (form: string) => JSON.stringify(form).slice(1, -1);
-function redactionForms(values: string[]) {
+/** Every form of the values that redaction masks: each value, secretOutputForms (trimmed, each line of 8+ characters,
+ * escaped), each escaped up to twice more; longest first. */
+export function redactionForms(values: string[]) {
   let forms = valueForms.get(values);
   if (!forms) valueForms.set(values, forms = [...new Set([...values, ...secretOutputForms(values)]
     .flatMap(form => [form, escaped(form), escaped(escaped(form))]))].sort((a, b) => b.length - a.length));
@@ -294,6 +296,22 @@ export type PreloadedRunRedactionRow = {
   credentialConnectionName?: string | null;
 };
 
+/**
+ * A run row's runner profile keeps the native session checkpoint as the runner sent it: it is the runner's recovery
+ * record, compared exactly on restart. Its result, terminal-turn fingerprints and wait result can repeat a command
+ * line, so every read that serves a run masks that checkpoint's text as the run's result_json copy is masked, after
+ * the registered values are redacted, so a pattern mask never splits a registered value first.
+ */
+export function withServedSessionCheckpoint<T>(value: T): T {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const profile = (value as { runnerProfileJson?: unknown }).runnerProfileJson;
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return value;
+  const checkpoint = (profile as { sessionCheckpoint?: unknown }).sessionCheckpoint;
+  if (checkpoint === undefined || checkpoint === null) return value;
+  const masked = redactNativeResultText(checkpoint);
+  return masked === checkpoint ? value : { ...value, runnerProfileJson: { ...profile, sessionCheckpoint: masked } };
+}
+
 export function createRunSecretRedactionRegistry(db: Db) {
   const provider = getSecretProvider("local_encrypted");
 
@@ -307,6 +325,14 @@ export function createRunSecretRedactionRegistry(db: Db) {
       })),
     );
     return values.sort((left, right) => right.length - left.length);
+  }
+
+  async function registeredRunValues(companyId: string, runId: string) {
+    const rows = await db.select({ contextSnapshot: registrySnapshot })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    const [toolValues, outputValues] = await Promise.all([valuesForRuns(rows), createRunOutputSecretStore(db).valuesForRun(companyId, runId)]);
+    return [...new Set([...toolValues, ...outputValues])].sort((left, right) => right.length - left.length);
   }
 
   async function valuesForRun(companyId: string, runId: string, viewerUserId: string | null) {
@@ -401,7 +427,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     })));
     return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
       const disclosure = valuesByRun.get(run.id);
-      return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
+      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null));
     });
   }
 
@@ -430,20 +456,21 @@ export function createRunSecretRedactionRegistry(db: Db) {
     },
     /** Masks the run's registered values only. It reads nothing of the run but its registry (no result or connection
      * data), so it fits a write path that only needs the values (tool argument summaries). */
+    /** Masks the values registered for the run in both registries: tool values and output secrets (its environment
+     * secrets among them). */
     registeredValuesRedactorForRun: async (companyId: string, runId: string) => {
-      const rows = await db.select({ contextSnapshot: registrySnapshot })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-      const values = await valuesForRuns(rows);
+      const values = await registeredRunValues(companyId, runId);
       return <T>(value: T): T => redactRegisteredSecretValues(value, values);
     },
+    /** The values registered for the run in both registries, longest first. */
+    registeredRunValues: (companyId: string, runId: string) => registeredRunValues(companyId, runId),
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return <T>(value: T): T => redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);
+      return <T>(value: T): T => withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForRun: async <T>(companyId: string, runId: string, value: T, viewerUserId: string | null = null): Promise<T> => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);
+      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),
