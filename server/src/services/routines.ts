@@ -4,6 +4,7 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyDecisionTargetIssueRemoval } from "./decision-targets.js";
+import { createConcurrencyLimiter } from "./attention-summary-enrichment.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { verifyAppWebhook } from "./app-webhook.js";
 import { authenticateWebhookCreationRun, validateCreationRun } from "./task-creation-provenance.js";
@@ -102,6 +103,10 @@ import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
+// Fires of one routine run one after the other on its row lock, so a few dispatches at a time
+// are enough. This keeps the dedicated clients far under their limit and leaves the main pool
+// to issue creation and the wakeup that the lock holder awaits.
+const ROUTINE_DISPATCH_LOCK_CONCURRENCY = 4;
 const MAX_CATCH_UP_RUNS = 25;
 const MAX_ROUTINE_REVISIONS = 100;
 const ACTIVITY_GATE_IGNORED_ACTIONS = [
@@ -719,6 +724,7 @@ export function routineService(
   } = {},
 ) {
   const issueSvc = issueService(db);
+  const limitDispatchLock = createConcurrencyLimiter(ROUTINE_DISPATCH_LOCK_CONCURRENCY);
   const secretsSvc = secretService(db);
   const instanceSettings = instanceSettingsService(db);
   const runtimeEnv = deps.runtimeEnv ?? process.env;
@@ -1905,7 +1911,9 @@ export function routineService(
     // The routine row lock is held while issue creation and the wakeup await other
     // connections. Take the lock on a dedicated connection: fires of one routine
     // that wait on it then never occupy the main pool, so the holder's own pool
-    // work can always proceed. A handle without a dedicated pool keeps one transaction.
+    // work can always proceed. At most ROUTINE_DISPATCH_LOCK_CONCURRENCY dispatches wait
+    // here at a time; the rest queue in this process, not on the database. A handle
+    // without a dedicated pool keeps one transaction.
     const dispatchInTransaction = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
@@ -2183,7 +2191,7 @@ export function routineService(
       }
     };
     const run = dedicatedDbConnectionStats(db)
-      ? await withDedicatedDbConnection(db, (lockDb) => lockDb.transaction(dispatchInTransaction))
+      ? await limitDispatchLock(() => withDedicatedDbConnection(db, (lockDb) => lockDb.transaction(dispatchInTransaction)))
       : await db.transaction(dispatchInTransaction);
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
