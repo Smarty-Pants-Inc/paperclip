@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { StorageProvider } from "../storage/types.js";
+import { objectJournalUploadSlots } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 
 // A Stop, or a shutdown that drains runs first, aborts the run's execution signal. Log bytes the store had already
@@ -38,8 +39,8 @@ function memory() {
 }
 const run = { companyId: "company", agentId: "agent", runId: "run" };
 const event = (seq: number, chunk = `line ${seq}`) => ({ stream: "stdout" as const, chunk, ts: "2026-10-30T00:00:00Z", seq });
-const store = (m: ReturnType<typeof memory>, flushMs: number) =>
-  createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs, assertWriterAuthority: async () => undefined });
+const store = (m: ReturnType<typeof memory>, flushMs: number, publishAdmittedBytesPastAbort = true) =>
+  createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs, publishAdmittedBytesPastAbort, assertWriterAuthority: async () => undefined });
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 describe("object run log bytes admitted before the run's signal aborts", () => {
@@ -92,4 +93,47 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
     expect((await s.read(handle)).content).toContain("line 1");
     expect((await s.read(handle)).content).not.toContain("line 2");
   }, 30_000);
+
+  // The option is the execution caller's: with it off the store keeps upstream's contract, where the run's signal also cancels publication.
+  it("keeps upstream's contract by default: an aborted run's pending batch is not published", async () => {
+    const m = memory(), s = store(m, 1000, false), stop = new AbortController();
+    const handle = await s.begin({ ...run, signal: stop.signal });
+    const queued = await s.enqueue!(handle, event(1));
+    const committed = queued.committed.then(() => "committed", () => "lost");
+    stop.abort(new Error("Stop"));
+    expect((await s.finalize(handle)).bytes).toBeNull();
+    expect(await committed).toBe("lost");
+  }, 30_000);
+
+  // More writers than upload slots, every run stopped while the last ones still wait for a slot. A slot queue wait is not a publication deadline: every
+  // batch must still be saved, and a fresh reader (another store over the same provider) must see all of it.
+  it("saves every admitted batch when more writers than upload slots are stopped while they queue", async () => {
+    const m = memory(), put = m.provider.putObjectConditional!.bind(m.provider);
+    let release!: () => void, held = 0;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    m.provider.putObjectConditional = async value => {
+      if (value.objectKey.includes("/objects/")) { held++; await gate; }
+      return put(value);
+    };
+    const s = store(m, 20), stops: AbortController[] = [];
+    const writers = 40;
+    const handles = [];
+    for (let i = 0; i < writers; i++) {
+      stops.push(new AbortController());
+      handles.push(await s.begin({ ...run, runId: `wave-${i}`, signal: stops[i]!.signal }));
+    }
+    const slots = objectJournalUploadSlots();
+    expect(writers).toBeGreaterThan(slots);
+    const queued = await Promise.all(handles.map((handle, i) => s.enqueue!(handle, event(i + 1, `wave line ${i + 1}`))));
+    const committed = queued.map(item => item.committed.then(() => "committed", () => "lost"));
+    await vi.waitFor(() => expect(held).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+    for (const stop of stops) stop.abort(new Error("Stop"));
+    await pause(300);
+    release();
+    expect(await Promise.all(committed)).toEqual(Array(writers).fill("committed"));
+    const summaries = await Promise.all(handles.map(handle => s.finalize(handle)));
+    expect(summaries.every(summary => (summary.bytes ?? 0) > 0 && summary.sha256 !== null)).toBe(true);
+    const fresh = store(m, 20);
+    for (const [i, handle] of handles.entries()) expect((await fresh.read(handle)).content).toContain(`wave line ${i + 1}`);
+  }, 60_000);
 });

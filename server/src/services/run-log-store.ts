@@ -655,7 +655,7 @@ export function getRunLogStore() {
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
-    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs", publishAdmittedBytesPastAbort: true,
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();
