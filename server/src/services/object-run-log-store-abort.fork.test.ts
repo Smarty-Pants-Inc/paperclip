@@ -138,4 +138,31 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
     const fresh = store(m, 20);
     for (const [i, handle] of handles.entries()) expect((await fresh.read(handle)).content).toContain(`wave line ${i + 1}`);
   }, 60_000);
+
+  // A takeover: a second writer claims the same log (the successor of a stopped execution) while the first handle's admitted batch is still pending after its Stop.
+  // What the first admitted before its Stop must be in the log; the successor's lines follow; the log is one consistent sequence, read by a cold store.
+  it("a takeover while the stopped execution's admitted batch is pending: the log holds both writers' lines once, read cold", async () => {
+    const m = memory(), first = store(m, 10_000), stop = new AbortController();
+    const one = await first.begin(execution(stop.signal));
+    const queued = await first.enqueue!(one, event(1, "first writer line 1"));
+    const firstOutcome = queued.committed.then(() => "committed", () => "lost");
+    stop.abort(new Error("Stop"));
+    // The successor claims the same log from another store instance (another server process), then writes.
+    const second = store(m, 20);
+    const two = await second.begin({ ...run, signal: new AbortController().signal, publishAdmittedBytesPastAbort: true, previousStore: "s3_segments" });
+    await second.append(two, event(2, "second writer line 2"));
+    const summary = await second.finalize(two);
+    expect(summary.bytes).toBeGreaterThan(0);
+    // The first writer's own flush now runs against a log the successor claimed.
+    const flushed = await first.flushInflightMirrors!().then(() => "flushed", (error: Error) => `refused: ${error.message.slice(0, 80)}`);
+    const outcome = await firstOutcome;
+    process.stdout.write(`TAKEOVER first=${outcome} flush=${flushed}\n`);
+    const cold = store(m, 20);
+    const content = (await cold.read(two)).content;
+    const lines = content.split("\n").filter(line => line.includes("writer line"));
+    expect(content).toContain("second writer line 2");
+    expect(new Set(lines).size, "no line twice").toBe(lines.length);
+    // The first writer's batch is in the log exactly when its own write reported committed.
+    expect(content.includes("first writer line 1")).toBe(outcome === "committed");
+  }, 30_000);
 });
