@@ -21,8 +21,8 @@ const INTERVAL_PAGE_LIMIT = 200;
 /** A run that ends the use of its session. ONE list, used for the source of a keep and for every run between it and the checkpoint's owner:
  * a code that says the session can never be loaded, a refused exact resume (`error` then holds a composite text; the refusal is kept apart), a missing retained
  * sandbox binding, and a turn the provider refused at startup for its model (which rotated the Runner's authority, and no resume takes a refused attach back). */
-async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
-  const judged = await withLostBoxEvidence(tx, run, new Date()) ?? run;
+async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect, asOf: Date): Promise<boolean> {
+  const judged = await withLostBoxEvidence(tx, run, asOf, { keptSession: true }) ?? run;
   return SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
     // The provider ended the session terminally: Paperclip's own selection treats that as an unresumable barrier (native-session-resume.ts), EXCEPT a run the executor
     // lost its BOX (positive evidence: the lease's bound stop receipt, nativeRunLostItsBox, the same predicate the builder uses). Every other veto still applies to it.
@@ -89,7 +89,7 @@ export const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation" as const;
  * same session, no refusal or cannot-continue code, no external chat), and only once per chain: the source run must not itself be a kept-session
  * continuation, and a workspace reconstruction chain stays fresh. It only withdraws the continuation's own fresh request: stock preparation, checkpoint
  * selection, the sandbox and the provider still decide whether the session resumes. */
-export async function continuationKeepsSession(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }): Promise<boolean> {
+export async function continuationKeepsSession(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string; asOf?: Date }): Promise<boolean> {
   const [agent] = await tx.select({ adapterType: agents.adapterType }).from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId))).limit(1);
   const [source] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
@@ -97,7 +97,7 @@ export async function continuationKeepsSession(tx: Db, input: { companyId: strin
   const context = record(source.context);
   if (typeof context.workspaceReconstructionActionId === "string") return false;
   return retryKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, adapterType: agent.adapterType,
-    sourceRunId: input.sourceRunId });
+    sourceRunId: input.sourceRunId, ...(input.asOf ? { asOf: input.asOf } : {}) });
 }
 
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
@@ -111,8 +111,12 @@ export async function continuationKeepsSession(tx: Db, input: { companyId: strin
  * deleted content), checkpoint selection, the sandbox and the provider still decide whether the session resumes. */
 export async function retryKeepsSession(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
+  /** The time the lost-box receipt must precede: the successor's creation. The decision is taken before the successor exists, so callers leave it unset (now); a test that
+   * models an existing successor names its creation. */
+  asOf?: Date;
 }): Promise<boolean> {
   if (input.adapterType !== "paperclip_runner") return false;
+  const asOf = input.asOf ?? new Date();
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   const sessionId = source?.nativeSessionId;
@@ -120,7 +124,7 @@ export async function retryKeepsSession(tx: Db, input: {
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
       // Every run that ends the session's use (a session that cannot be loaded, a refused exact resume, a retained binding that is missing, a refused Pi startup
       // model) is vetoed by ONE function, applied to the source and to every run between it and the checkpoint's owner.
-      || nativeRunBlocksResume(await withLostBoxEvidence(tx, source, new Date()) ?? source) || await sessionVetoed(tx, source)
+      || nativeRunBlocksResume(await withLostBoxEvidence(tx, source, asOf, { keptSession: true }) ?? source) || await sessionVetoed(tx, source, asOf)
       // A workspace reconstruction chain stays fresh for every path (its dispatch requires it).
       || typeof record(source.contextSnapshot).workspaceReconstructionActionId === "string") return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
@@ -131,9 +135,10 @@ export async function retryKeepsSession(tx: Db, input: {
   // here is the run executed). It skips unstarted failed follow-ups back to their source, however many there are. When it returns no earlier run (none, the
   // follow-up itself, or a barrier that is not a succeeded run) the ancestry is unproven and the keep is declined.
   const noWork = checkpoint.sessionId === sessionId && await nativeRunHasNoProviderWork(tx,
-    { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true });
+    { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true, allowRetryableFailure: true });
+  // The search starts strictly OLDER than the source: a later run is never taken for its owner, and the source needs no skipping to be passed.
   const selected = noWork ? await findNativeSessionResumeRun(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
-    normalizedSessionId: sessionId, beforeCreatedAt: new Date(Date.now() + 60_000) }) : null;
+    normalizedSessionId: sessionId, beforeCreatedAt: new Date(Date.now() + 60_000), olderThanRunId: source.id }) : null;
   const inheritedFrom = noWork && checkpoint.runId !== source.id && typeof checkpoint.runId === "string" ? checkpoint.runId : null;
   if (noWork && (selected === null || selected.id === source.id)) return false;
   if ((checkpoint.runId !== source.id && inheritedFrom === null) || checkpoint.sessionId !== sessionId) return false;
@@ -167,12 +172,12 @@ export async function retryKeepsSession(tx: Db, input: {
   const checkpointOwner = noWork ? selected!.id : null;
   // "Settled": strictly EARLIER than the source, succeeded, unrefused, and no run of the session between it and the source made provider progress (a
   // cancelled or unstarted attempt that never took a turn changes nothing).
-  const settled = async (runId: string) => {
+  const settled = async (runId: string, ownedBy: string | null = null) => {
     const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
     // The run whose checkpoint a resume loads: this task's and this session's, ended, and one the BUILDER resumes (nativeRunBlocksResume is the builder's own
     // run-level refusal: a failed run whose session the runner restores is as good an owner as a succeeded one) and no veto applies to it.
     if (!owner || owner.agentId !== input.agentId || (owner.nativeIssueId ?? owner.issueId) !== input.issueId || owner.nativeSessionId !== sessionId
-        || !["succeeded", "failed", "cancelled", "timed_out"].includes(owner.status) || nativeRunBlocksResume(await withLostBoxEvidence(tx, owner, new Date()) ?? owner) || await sessionVetoed(tx, owner)) return false;
+        || !["succeeded", "failed", "cancelled", "timed_out"].includes(owner.status) || nativeRunBlocksResume(await withLostBoxEvidence(tx, owner, asOf, { keptSession: true }) ?? owner) || await sessionVetoed(tx, owner, asOf)) return false;
     // Every bound is taken from the rows themselves, at the database's own precision (never through a JS Date, which keeps milliseconds), and as the same
     // (created_at, id) tuple the paging cursor and the selector use: the owner must be strictly earlier than the source, and the interval is the open range between
     // their tuples (a run with exactly the source's timestamp and a lower id is inside it).
@@ -184,7 +189,9 @@ export async function retryKeepsSession(tx: Db, input: {
     // The WHOLE interval: progress in one SQL test, vetoes page by page in (created_at, id) order to the end. An interval too long to finish is not trusted.
     const interval = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       eq(heartbeatRuns.nativeSessionId, sessionId),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > ${ownerKey} and (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`);
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > ${ownerKey} and (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`,
+      // The run whose checkpoint a resume loads (the selector's) is judged on its own by settled(owner); its progress is not intervening progress for the older pointer's run.
+      ownedBy ? sql`${heartbeatRuns.id} <> ${ownedBy}::uuid` : undefined);
     const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(interval, or(isNotNull(heartbeatRuns.sessionIdAfter),
       sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
@@ -194,7 +201,7 @@ export async function retryKeepsSession(tx: Db, input: {
       const rows: Array<typeof heartbeatRuns.$inferSelect> = await tx.select().from(heartbeatRuns).where(lastId ? and(interval,
         sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${lastId}::uuid and hr.company_id = ${input.companyId}::uuid)`) : interval)
         .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(INTERVAL_PAGE_SIZE);
-      for (const run of rows) if (await sessionVetoed(tx, run)) return false;
+      for (const run of rows) if (await sessionVetoed(tx, run, asOf)) return false;
       if (rows.length < INTERVAL_PAGE_SIZE) return true;
       lastId = rows[rows.length - 1]!.id;
     }
@@ -204,5 +211,5 @@ export async function retryKeepsSession(tx: Db, input: {
   if (savedRunId === source.id || savedRunId === checkpointOwner) return true;
   // The saved pointer LAGS the checkpoint: a retryable failure returns before the failure record is written, so a follow-up that resumed the session and
   // failed owns the checkpoint while the pointer still names the settled run before it. That run must itself be settled.
-  return await settled(savedRunId);
+  return await settled(savedRunId, checkpointOwner);
 }

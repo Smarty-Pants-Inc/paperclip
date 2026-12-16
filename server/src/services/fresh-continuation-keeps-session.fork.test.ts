@@ -62,7 +62,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       startedAt: new Date(finishedAt.getTime() - 10 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 11 * 60_000), responsibleUserId: userId,
       nativePhase: options.retryable ? "retryable_failure" : "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned", ...options.context },
       ...(options.resultJson ? { resultJson: options.resultJson } : {}),
-      runnerProfileJson: { sessionCheckpoint: { sessionId, providerSessionId: "provider-session", identity: { companyId, issueId, runId, agentId, sessionId } } } });
+      runnerProfileJson: { sessionCheckpoint: { sessionId, driverKind: "pi_rpc", providerSessionId: "provider-session", identity: { companyId, issueId, runId, agentId, sessionId } } } });
     await db.insert(nativeRunFinalizations).values(options.retryable
       // The original shape: a same-run resume is scheduled (retryable_failure, due) and nothing claimed it.
       ? { runId, companyId, issueId, phase: "retryable_failure", attempt: 1, recoveryState: "resuming_session", nextAttemptAt: new Date(Date.now() - 120_000),
@@ -231,30 +231,17 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context.forceFreshSession).toBeUndefined();
   }, 120_000);
 
-  // A lost box mid-turn ends the run terminal (native_provider_terminal_failed). POSITIVE evidence that the BOX was lost (the run's lease carries Paperclip's bound stop
-  // receipt, a provider session was established, no failed run terminal; nativeRunLostItsBox) lets the successor keep the session. The same code without that evidence is a
+  // A lost box mid-turn ends the run terminal (native_provider_terminal_failed). POSITIVE evidence that the BOX was lost (the notification transport broke, the executor's
+  // exact-resume verdict, the run's lease carries Paperclip's bound stop receipt, a Pi provider session, no failed run terminal; nativeRunLostItsBox) lets the successor keep the session. The same code without that evidence is a
   // provider-side end and stays a barrier (the coordinator's recoveryMode alone is not evidence).
-  const lostBox = { failureCode: "native_provider_terminal_failed", failureDetail: { replacementDenied: "operator_reconciled", recoveryMode: "exact_checkpoint_resume", recoverable: false, providerSessionEstablished: true, checkpointExists: true } };
+  const lostBox = { failureCode: "native_provider_terminal_failed", failureDetail: { replacementDenied: "operator_reconciled", originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume", recoverable: false, providerSessionEstablished: true, checkpointExists: true } };
   it("keeps the session after a terminal failure that lost its box", async () => {
     const context = await continuationOf(await failedPiRun({ errorCode: "native_provider_terminal_failed", lease: "stopped", finalization: lostBox }));
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
     expect(context.forceFreshSession).toBeUndefined();
   }, 60_000);
-  // Road's red10: the lost box ends B terminal; its restored continuation (hop 1) keeps the session, then fails BEFORE any provider work (the
-  // box is stopped); the continuation of THAT run (hop 2) keeps the session too: a run that never took the session up has not spent the chain's one resume.
-  it("keeps the session across both hops after a lost box: the continuation that failed before any provider work spent nothing", async () => {
-    const f = await failedPiRun({ errorCode: "native_provider_terminal_failed", lease: "stopped", finalization: lostBox });
-    const hop1Context = await continuationOf(f);
-    expect(hop1Context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
-    const [hop1] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
-    await db.update(heartbeatRuns).set({ nativeIssueId: f.issueId, nativeSessionId: f.sessionId, runtimeMode: "native", driverKind: "pi_rpc", status: "failed", errorCode: "adapter_failed",
-      startedAt: new Date(), finishedAt: new Date(), runnerProfileJson: { sessionCheckpoint: { sessionId: f.sessionId, providerSessionId: "provider-session", identity: { companyId, issueId: f.issueId, runId: hop1!.id, agentId, sessionId: f.sessionId } } } })
-      .where(eq(heartbeatRuns.id, hop1!.id));
-    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: hop1!.id })).toBe(true);
-    // The chain still spends its one resume: a continuation that DID take the session up (it has a turn) is spent.
-    await db.insert(heartbeatRunEvents).values({ companyId, runId: hop1!.id, agentId, eventType: "turn.started", seq: 1 });
-    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: hop1!.id })).toBe(false);
-  }, 60_000);
+  // Hop 2 of this chain (the continuation of a continuation that failed before any provider work) is covered through the real builder in
+  // native-runtime/native-session-keep-through-builder.fork.test.ts: hop 1's checkpoint there is the builder's own output, not installed by hand.
 
   // Every lookup of a run is scoped by company: a run of ANOTHER company with the same session and task id strings inside the interval does not count.
   it("a refusal recorded by another company with the same session and task ids does not count", async () => {
@@ -267,8 +254,8 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId })).toBe(true);
   }, 60_000);
 
-  it("starts a new session after a terminal failure with no evidence of a lost box (the plan alone is not evidence)", async () => {
-    const context = await continuationOf(await failedPiRun({ errorCode: "native_provider_terminal_failed", lease: "live", finalization: lostBox }));
+  it("starts a new session after a terminal failure whose provider reported the session ended, even with a stop receipt", async () => {
+    const context = await continuationOf(await failedPiRun({ errorCode: "native_provider_terminal_failed", lease: "stopped", finalization: { ...lostBox, failureDetail: { ...lostBox.failureDetail, originalFailureCode: "provider_exited" } } }));
     expect(context.forceFreshSession).toBe(true);
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 60_000);
