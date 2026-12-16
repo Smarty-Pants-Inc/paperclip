@@ -3,7 +3,10 @@ name: Refresh Lockfile (future-line, once)
 # One-shot writer for future-line's lockfiles, after the first dependency change lands there.
 # It is a copy of refresh-lockfile-fix-line-ongoing.yml with BASE_BRANCH = future-line, and it differs in these ways:
 # - It runs once, on the push to future-line that lands this file. It has no schedule and no dispatch, runs only
-#   on its first attempt, and refuses any later run of this workflow or a push that does not add this file.
+#   on its first attempt, and refuses any later run of this workflow or a push that does not change this file.
+#   The first run (2026-12-16T10:36:19Z) stopped when the REST branch create was refused (HTTP 403); it had only
+#   deleted the stale refresh branch. This version creates the branch with the candidate push, and runs created
+#   at or before that time (RE_ARMED_AFTER) do not count against the one invocation.
 # - It has its own concurrency group.
 # - It also stops while a run of the fix-line refresh workflow is active, or while a refresh pull request for
 #   another base branch is open, because both write the one trusted branch name.
@@ -30,6 +33,7 @@ concurrency:
 env:
   BASE_BRANCH: future-line
   THIS_FILE: .github/workflows/refresh-lockfile-future-line-once.yml
+  RE_ARMED_AFTER: "2026-12-16T10:36:19Z"
   REFRESH_BRANCH: chore/refresh-lockfile
   # Every lockfile this workflow owns: the root one, then the sandbox providers' own
   # lockfiles. Keep it equal to LOCKFILES in .github/scripts/lockfile-trust.mjs and in
@@ -62,21 +66,21 @@ jobs:
           [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = "refs/heads/$BASE_BRANCH" ] || fail "not a push to $BASE_BRANCH"
           [ "$RUN_ATTEMPT" = 1 ] || fail "re-runs are refused"
           [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" =~ [1-9a-f] ]] || fail "push has no earlier $BASE_BRANCH commit: $BEFORE"
-          # A run that did more than skip uses up the one invocation.
+          # A run that did more than skip uses up the one invocation. Runs created at or before RE_ARMED_AFTER do not count.
           earlier="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow refresh-lockfile-future-line-once.yml --limit 100 \
-            --json databaseId,conclusion --jq "[.[] | select(.databaseId != $RUN_ID and .conclusion != \"skipped\")] | length")"
+            --json databaseId,conclusion,createdAt --jq "[.[] | select(.databaseId != $RUN_ID and .createdAt > \"$RE_ARMED_AFTER\" and .conclusion != \"skipped\")] | length")"
           [ "$earlier" = 0 ] || fail "this workflow already ran ($earlier earlier run(s))"
 
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Require that this push adds this file
+      - name: Require that this push changes this file
         env:
           BEFORE: ${{ github.event.before }}
         run: |
           fail() { echo "::error title=Future-line lockfile refresh refused::$1"; exit 1; }
           git fetch --no-tags --depth=1 origin "$BEFORE"
-          git diff --name-status "$BEFORE" "$GITHUB_SHA" | grep -qxF "$(printf 'A\t%s' "$THIS_FILE")" || fail "this push does not add $THIS_FILE"
+          git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -qxF "$THIS_FILE" || fail "this push does not change $THIS_FILE"
 
       # The master refresh force-pushes the same branch name. Stop early, and again before
       # publishing, while a pull request for another base branch uses it.
@@ -252,11 +256,13 @@ jobs:
             git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$1" origin "$2" ||
               fail "$REFRESH_BRANCH is no longer at $1 (another writer changed it). This write was refused. $(note) Stop and tell the lines role."
           }
-          create_branch() {
+          # Create the branch with the candidate push itself. An empty expected value in the lease means "the branch must
+          # not exist": the push creates it, and is refused if any other writer created it first.
+          create_with_candidate() {
             require_no_fix_line_refresh
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent ||
-              fail "Could not create $REFRESH_BRANCH at $GITHUB_SHA. $(note) Stop and tell the lines role."
-            left="created $REFRESH_BRANCH at $GITHUB_SHA"
+            git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:" origin "$HEAD_SHA:refs/heads/$REFRESH_BRANCH" ||
+              fail "Could not create $REFRESH_BRANCH at the candidate $HEAD_SHA (it exists, or the push was refused). $(note) Stop and tell the lines role."
+            left="created $REFRESH_BRANCH at the candidate $HEAD_SHA"
           }
           # Cleanup after a failure is a write too: each delete runs the busy check first and holds a lease to a sha this
           # run wrote (the candidate, else the base tip), so a later writer's ref stays. The log says what stays behind.
@@ -335,12 +341,10 @@ jobs:
             leased_push "$branch_sha" ":refs/heads/$REFRESH_BRANCH"
             left="deleted the stale $REFRESH_BRANCH (it was at $branch_sha)"
           fi
-          # GitHub refuses a new-branch push that carries future-line history, so create the
-          # branch at future-line's tip by API. Create-only: it fails if the branch exists.
-          create_branch
+          # The branch is created by the candidate push, create-only (the API ref create is refused for this token).
+          # The candidate's parent is future-line's tip, so the push adds only the candidate commit.
           trap '[ $? = 0 ] || withdraw' EXIT
-          leased_push "$GITHUB_SHA" "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
-          left="created $REFRESH_BRANCH at $GITHUB_SHA and pushed the candidate $HEAD_SHA to it"
+          create_with_candidate
 
           # The title and body are constant text. Only the branch name (BASE_BRANCH, fixed in env) and the commit sha
           # (GITHUB_SHA) are interpolated: never a log, a path or another environment value.
