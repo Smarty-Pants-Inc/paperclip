@@ -3,7 +3,6 @@
 // ordinary delivery sends it (complete, with its own settings) after the run. Other
 // providers keep consuming the wake at the acknowledgement.
 import { randomUUID } from "node:crypto";
-import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -21,7 +20,6 @@ vi.mock("../services/native-runtime/native-session-executor.js", async (importOr
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-void express;
 
 describeEmbeddedPostgres("a Pi steer keeps its wake until Pi has heard it", () => {
   const h = createIssueQueuedCommentsHarness("paperclip-pi-keeps-wake-");
