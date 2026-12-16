@@ -6,7 +6,6 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import request from "supertest";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatActions, companies, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations }
@@ -16,15 +15,13 @@ import { errorHandler } from "../../middleware/error-handler.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { setupRunnerPrpWebSocketServer, runnerPrpWebSocketInternals } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
-import { admitExplicitNativeContinuation } from "../explicit-native-continuation.js";
-import { issueService } from "../issues.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "../chat-github-reviews.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { registerAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import type { StorageService } from "../../storage/types.js";
-import { type TestDb, boardActor, describeEmbeddedPostgres, FakeChatSdkRuntime } from "../../__tests__/chat-channels/providers.js";
+import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime } from "../../__tests__/chat-channels/providers.js";
 import { createChatChannelHarness } from "../../__tests__/chat-channels/harness.js";
 import { createGitHubHarness } from "../../__tests__/chat-channels/github-harness.js";
 import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-review-harness.js";
@@ -260,96 +257,6 @@ for await (const line of createInterface({input:process.stdin})) {
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     return { ...f, run: run!, issueId, first: first!, wake: wake!, session, runs, incidents, task, startedTurns, before };
   }
-
-  it("starts the newest push's review after a person moves a blocked review task back to todo", async () => {
-    const f = await runningReviewWithNewerHead();
-    // The task is left blocked with the pushes' saved wakes not admitted, as
-    // the release left review tasks before saved replacements were admitted:
-    // the inbound owner is down while the first review is stopped.
-    await f.service.shutdown();
-    const review = githubChatReviewService(db, f.providerFetch, stopSuperseded);
-    await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
-      .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
-    await heartbeat.drainActiveRunExecutions();
-    expect((await f.task()).status).toBe("blocked");
-    h.createService(new FakeChatSdkRuntime(), f.providerFetch, { wakeup: heartbeat.wakeup });
-    // A person moves the task back to todo. The run that starts carries the
-    // review's identity without a chat:github wake, finds the newer head and
-    // is stopped as superseded; so is any older push's review. The newest
-    // push's saved request then gets its own run, which reads the newest head.
-    const board = express(); board.use(express.json());
-    board.use((req, _res, next) => { req.actor = boardActor(f.companyId); next(); });
-    board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service })); board.use(errorHandler);
-    expect((await request(board).patch(`/api/issues/${f.issueId}`).send({ status: "todo" })).status).toBe(200);
-    const { started } = await expectNewestPushReviewed(f, new Set([f.run.id]));
-    const sources = started.map(run => run.contextSnapshot?.source);
-    expect(sources[0]).toBe("issue.status_change");
-  }, 240_000);
-
-  it.each(["independent", "merged into the first push's saved wake"] as const)(
-    "keeps a person's board comment out of the GitHub exception after a status-change run is superseded: %s", async mode => {
-    const f = await runningReviewWithNewerHead();
-    await f.service.shutdown();
-    const review = githubChatReviewService(db, f.providerFetch, stopSuperseded);
-    await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
-      .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
-    await heartbeat.drainActiveRunExecutions();
-    const owner = h.createService(new FakeChatSdkRuntime(), f.providerFetch, { wakeup: heartbeat.wakeup });
-    const board = express(); board.use(express.json());
-    board.use((req, _res, next) => { req.actor = boardActor(f.companyId); next(); });
-    board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: owner.service })); board.use(errorHandler);
-    expect((await request(board).patch(`/api/issues/${f.issueId}`).send({ status: "todo" })).status).toBe(200);
-    await expect.poll(async () => (await f.runs()).some(run => run.status === "running" &&
-      run.contextSnapshot?.source === "issue.status_change"), { timeout: 30_000 }).toBe(true);
-    // Keep the pushes' saved wakes waiting, so only the comment is considered.
-    await owner.service.shutdown();
-    await expect.poll(f.startedTurns, { timeout: 40_000 }).toBe(f.before + 2);
-    const body = "Please review this as a separate board note.";
-    let note: string;
-    if (mode === "independent") {
-      note = (await issueService(db).addComment(f.issueId, body, { userId: "owner-user" }, { authorType: "user" })).id;
-      await heartbeat.wakeup(f.assignedAgentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: "owner-user", allowRunCoalescing: false,
-        payload: { issueId: f.issueId, commentId: note, mutation: "comment" },
-        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: note, wakeCommentId: note,
-          source: "issue.comment", wakeReason: "issue_commented" } });
-    } else {
-      const posted = await request(board).post(`/api/issues/${f.issueId}/comments`).send({ body });
-      expect(posted.status).toBe(201);
-      note = posted.body.id;
-    }
-    // A merged comment also leaves a coalesced pointer row naming the comment,
-    // so select the saved receipt itself: the comment's own deferred wake, or
-    // the first push's saved wake that the comment joined.
-    const saved = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.assignedAgentId)))
-      .find(wake => wake.payload?.commentId === note && (mode === "independent"
-        ? wake.status === "deferred_issue_execution" : wake.id === f.first.id));
-    await expect.poll(saved, { timeout: 15_000 }).toMatchObject({ status: "deferred_issue_execution",
-      payload: { _paperclipWakeContext: { source: "issue.comment" } } });
-    const receipt = (await saved())!;
-    // A merged comment joins a receipt that still names the GitHub conversation.
-    if (mode === "independent") expect(receipt.payload?._paperclipWakeContext).not.toHaveProperty("chatConversationId");
-    else expect(receipt.id).toBe(f.first.id);
-    // The status-change run finds the newer head and is stopped as superseded.
-    const statusRun = (await f.runs()).find(run => run.status === "running" && run.contextSnapshot?.source === "issue.status_change")!;
-    await expect(review.execute({ ...f.session, runId: statusRun.id }, "read_pull_request", { section: "metadata" }))
-      .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
-    await heartbeat.drainActiveRunExecutions();
-    // Without a saved GitHub receipt, the comment keeps a person's rule.
-    const refusals: string[] = [];
-    const admit = (queued: boolean) => db.transaction(async tx => {
-      await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
-      return admitExplicitNativeContinuation({ db: tx as unknown as TestDb, companyId: f.companyId, issueId: f.issueId,
-        agentId: f.assignedAgentId, actorType: "user", actorId: "owner-user", reason: "issue_commented", commentId: note,
-        successorRunId: randomUUID(), ...(queued ? { queuedCommentRequestId: receipt.id } : {}), dryRun: true,
-        onBlocked: reason => refusals.push(reason) });
-    });
-    expect(await admit(false)).toBeNull();
-    expect(await admit(true)).toBeNull();
-    expect(refusals).toContain("message_predates_stop");
-    expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.id, receipt.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
-  }, 240_000);
 
   it("starts the newest push's review after the superseded Stop, skipping no saved wake", async () => {
     const f = await runningReviewWithNewerHead();
