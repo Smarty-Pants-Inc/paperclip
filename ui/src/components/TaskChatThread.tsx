@@ -3206,8 +3206,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const meta = linkedRunMetaById.get(run.id);
         const startedMs = toMs(meta?.startedAt ?? meta?.createdAt ?? run.createdAt);
         const ownInputs = openingInputsByRun.get(run.id)?.questionIds;
+        // A card's answer (drawn as the person's "interaction-response:" message) can be the run's own
+        // input even when the page has not loaded the fact that delivered it; it never counts.
         const sentDuring = Number.isFinite(startedMs) ? projectedComments.filter(comment => comment.authorType === "user" &&
-          !comment.deletedAt && !ownInputs?.has(comment.id) && comment.steeredIntoRunId !== run.id &&
+          !comment.deletedAt && !comment.id.startsWith("interaction-response:") && !ownInputs?.has(comment.id) &&
+          comment.steeredIntoRunId !== run.id &&
           comment.queueTargetRunId !== run.id && inputRunIds.get(comment.id) !== run.id &&
           toMs(comment.createdAt) > startedMs).map(comment => toMs(comment.createdAt)).filter(Number.isFinite) : [];
         const cap = Math.min(...sent, ...sentDuring) - 1;
