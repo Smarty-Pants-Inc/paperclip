@@ -34,7 +34,8 @@ describe.skipIf(!support.supported)("the server line under a shared server run l
     vi.restoreAllMocks();
   });
 
-  const earlierBy = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+  // A time `spans` 60-second spans ago.
+  const earlierBy = (spans: number) => new Date(Date.now() - spans * 60_000);
   // Ids that put the bursting company first in any table or index order, so order alone cannot favour the other.
   const id = (fill: string, last: number) => `${fill.repeat(8)}-${fill.repeat(4)}-4${fill.repeat(3)}-8${fill.repeat(3)}-${fill.repeat(11)}${last}`;
 
