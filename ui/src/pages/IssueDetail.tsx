@@ -528,7 +528,8 @@ type ActionableIssueThreadInteraction =
   | RequestCheckboxConfirmationInteraction;
 type ResolveRecoveryActionOutcome =
   "restored" | "false_positive" | "blocked" | "cancelled";
-type OptimisticChatComment = OptimisticIssueComment & { chatDeliveryPreview?: "steer" | "interrupt" };
+/** chatDeliveryPreview: the delivery the send asked for (Steer, Queue or Interrupt), until the server answers. */
+type OptimisticChatComment = OptimisticIssueComment & { chatDeliveryPreview?: "steer" | "queue" | "interrupt" };
 type IssueDetailComment = (IssueComment | OptimisticChatComment) & {
   serverCreatedAt?: Date | string;
   runId?: string | null;
@@ -5941,8 +5942,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        const preview = chatDelivery?.mode === "queue" ? undefined : chatDelivery?.mode;
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(
