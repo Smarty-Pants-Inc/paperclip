@@ -1655,6 +1655,8 @@ impl CodexProvider {
         self.completion_reconciliation_pending = false;
         self.expected_shutdown = false;
         self.completion_contract = completion_contract;
+        // Ours: the new run's exit diagnostic reports only its own stderr.
+        self.process.begin_run_stderr_record();
         Ok(true)
     }
 
@@ -2886,17 +2888,20 @@ impl CodexProvider {
     /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
     /// After an exit, first read the lines still queued (bounded wait, ends at
     /// stderr close). Ours: then report the supervisor's record, which keeps
-    /// every stderr line any reader took during this turn, in arrival order,
-    /// each redacted from its complete line before its 512-byte cap: the lines
-    /// read by the turn's polling as well as those read while waiting for a reply.
+    /// every stderr line any reader took for this turn, in arrival order, each
+    /// redacted and whole (a longer line is withheld, never cut): the lines
+    /// read by the turn's polling as well as those read while waiting for a
+    /// reply. Whole lines are dropped, oldest first, to fit 4 KiB.
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
-        let joined = self.process.recent_stderr().join("\n");
-        let mut start = joined.len().saturating_sub(4096);
-        while !joined.is_char_boundary(start) {
-            start += 1;
+        let lines = self.process.recent_stderr();
+        let mut first = 0;
+        let mut length = lines.iter().map(|line| line.len() + 1).sum::<usize>();
+        while length > 4096 + 1 && first < lines.len() {
+            length -= lines[first].len() + 1;
+            first += 1;
         }
-        joined[start..].to_owned()
+        lines[first..].join("\n")
     }
 
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.

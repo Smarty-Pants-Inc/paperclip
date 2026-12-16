@@ -32,6 +32,8 @@ use crate::durable::redact_text;
 use crate::local_runner::LocalRunnerError;
 
 const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
+/// Ours: the longest stderr line, after redaction, the exit diagnostic keeps.
+const RECENT_STDERR_LINE_BYTES: usize = 512;
 /// How long, after the shutdown grace, teardown keeps sending KILL to the
 /// processes a supervised process started before it reports them as alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1351,30 +1353,42 @@ impl SupervisedProcess {
         self.shutdown_grace
     }
 
-    /// Diagnostic only: keep the last 40 stderr lines (each capped at 512 bytes).
-    /// Ours: the kept copy is redacted from the complete line before the cap,
-    /// because a secret cut first leaves a fragment the redactor cannot match.
-    /// The queued line itself is not changed.
+    /// Diagnostic only: keep the last 40 stderr lines, each at most 512 bytes.
+    /// Ours: a line is never cut. It is redacted whole and kept whole, so a
+    /// later exact-value mask (such as the server's, for configured secrets)
+    /// still sees every value complete. A line still over 512 bytes after
+    /// redaction is replaced by a marker that carries only its length. The
+    /// queued line itself is not changed.
     fn keep_recent_stderr(&self, line: &str) {
-        let line = redact_text(line);
+        let redacted = redact_text(line);
+        let kept = if redacted.len() <= RECENT_STDERR_LINE_BYTES {
+            redacted
+        } else {
+            format!("[stderr line of {} bytes withheld]", line.len())
+        };
         let mut recent = self.recent_stderr.borrow_mut();
         if recent.len() >= 40 {
             recent.pop_front();
         }
-        let mut end = line.len().min(512);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        recent.push_back(line[..end].to_owned());
+        recent.push_back(kept);
     }
 
-    /// Diagnostic only. Ours: call before each turn starts. The stderr record
-    /// belongs to one turn: a later turn on the same (warm) process starts it
-    /// empty, and lines read before the process's first turn stay with that turn.
+    /// Diagnostic only. Ours: call before each explicit turn starts. A later
+    /// explicit turn of the same run starts the stderr record empty; lines read
+    /// before a run's first turn (process startup, or a warm attachment) stay
+    /// with that turn.
     pub(crate) fn begin_turn_stderr_record(&self) {
         if self.stderr_turn_started.replace(true) {
             self.recent_stderr.borrow_mut().clear();
         }
+    }
+
+    /// Diagnostic only. Ours: call when a new run attaches to this warm process.
+    /// The new run's record starts empty: no line read for an earlier run is
+    /// reported for it.
+    pub(crate) fn begin_run_stderr_record(&self) {
+        self.stderr_turn_started.set(false);
+        self.recent_stderr.borrow_mut().clear();
     }
 
     /// Diagnostic only: the most recent stderr lines taken from the queue by
