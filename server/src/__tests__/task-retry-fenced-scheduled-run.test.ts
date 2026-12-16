@@ -170,35 +170,40 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
     }
   }, 150_000);
 
-  retryTest("joins the run while Stop has only requested cancellation, as the promotion guard still would", async ({ databaseUrl }) => {
-    const { server, sql, gate, waiting, runs, read, click, runsOnce, scheduledId, dispose } = await scheduledRun(databaseUrl);
+  retryTest("leaves no joined receipt, and no accepted or scheduled answer, on a run Stop then cancels", async ({ databaseUrl }) => {
+    const { server, sql, gate, waiting, runs, click, runsOnce, scheduledId, dispose } = await scheduledRun(databaseUrl);
     try {
-      // Hold Stop after its first transaction: executionCancellation is committed, the startupCancellation fence is not.
+      // Hold the write that adds Stop's startupCancellation fence. Before the fix it is Stop's second write, after a first
+      // transaction committed the request alone. After the fix the request and the fence are one write, so none is committed.
       await sql.unsafe(`create trigger retry_fence_gate before update on heartbeat_runs
         for each row when (old.status='scheduled_retry' and new.result_json ? 'startupCancellation'
-          and not coalesce(old.result_json ? 'startupCancellation', false)) execute function held_retry_gate('13680446')`);
-      const fence = await gate(13680446);
+          and not coalesce(old.result_json ? 'startupCancellation', false)) execute function held_retry_gate('13680447')`);
+      const fence = await gate(13680447);
       const stop = server.api<{ status: string }>("POST", `/heartbeat-runs/${scheduledId}/cancel`, {});
-      await waiting(13680446);
-      expect((await sql`select status, result_json->'executionCancellation'->>'state' as requested,
-        result_json ? 'startupCancellation' as fenced from heartbeat_runs where id=${scheduledId}`)[0])
-        .toMatchObject({ status: "scheduled_retry", requested: "requested", fenced: false });
-      // Promotion would still take this run, so admission joins the click to it and commits the receipt. The route
-      // then asks to start the joined run now; that write waits on the run row behind Stop's fence transaction.
+      await waiting(13680447);
+      const held = (await sql`select status, result_json->'executionCancellation'->>'state' as requested,
+        result_json ? 'startupCancellation' as fenced from heartbeat_runs where id=${scheduledId}`)[0];
       let answered = false;
       const pending = click(scheduledId).finally(() => { answered = true; });
-      // A click refused before it joins answers at once; the assertions below report it.
-      await until("joined receipt and its waiting start", async () => answered || (await sql`select 1 from agent_wakeup_requests
-        where run_id=${scheduledId} and reason='task_retry' and status='coalesced'`).length > 0 &&
+      // The click is answered, or is waiting on Stop's transaction.
+      await until("the click answered or waiting on Stop", async () => answered ||
         (await sql`select 1 from pg_locks where locktype='transactionid' and not granted`).length > 0);
-      // Stop then fences and settles the run it was asked to stop; the joined click is ordered before it.
       await fence();
       const answer = await pending;
       expect((await stop).status).toBe("cancelled");
       await sql.unsafe(`drop trigger retry_fence_gate on heartbeat_runs`);
-      expect(answer, JSON.stringify(answer.receipt)).toMatchObject({ status: 202, receipt: { accepted: true, stale: false } });
-      expect(await read(answer.receipt.requestId!)).toMatchObject({ status: "coalesced", run_id: scheduledId });
+      const told = (answer.receipt as { scheduledRetry?: { outcome: string; message: string } }).scheduledRetry;
+      const joined = await sql`select id, status from agent_wakeup_requests
+        where run_id=${scheduledId} and reason='task_retry' and status='coalesced'`;
       expect((await runs()).find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+      // No run is scheduled or started, so the person is not told one is, is not told the click was accepted, and no
+      // receipt says the click joined the run.
+      expect.soft(answer.receipt.accepted, JSON.stringify(answer)).toBe(false);
+      expect.soft(told?.message ?? "", JSON.stringify(answer)).not.toMatch(/remains scheduled|promoted/i);
+      expect.soft(joined, JSON.stringify(answer)).toEqual([]);
+      // Stop's request is never committed without its fence: that is the gap a Retry can join the run in.
+      expect.soft({ status: held!.status, requestedWithoutFence: held!.requested === "requested" && !held!.fenced })
+        .toEqual({ status: "scheduled_retry", requestedWithoutFence: false });
       await runsOnce(scheduledId);
     } finally {
       await dispose();
