@@ -1919,6 +1919,8 @@ export function mergeCoalescedContextSnapshot(
   ) {
     merged.forceFreshSession = true;
   }
+  // A run that ends up fresh is not a kept continuation: it must not spend the chain's one resume.
+  if (merged.forceFreshSession === true) delete merged.keptSessionContinuation;
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
   }
