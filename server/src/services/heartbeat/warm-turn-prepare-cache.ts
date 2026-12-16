@@ -488,7 +488,8 @@ export type WarmTurnPrepareCacheLookupResult =
         | "skill_versions_changed"
         | "fingerprint_read_failed"
         | "wake_comment_skill_mentions"
-        | "fingerprint_changed";
+        | "fingerprint_changed"
+        | "secret_manifest_changed";
       changedFields?: string[];
       detail?: string;
     };

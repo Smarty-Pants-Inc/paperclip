@@ -80,6 +80,32 @@ export async function readExecutionConfigurationRows(db: Db, input: { companyId:
  * Except the bounded agent read below, source locks survive the synchronous handoff.
  * A writer that sampled no native consumer must finish before these reads; we
  * then compare its committed content. No secret is ever resolved a second time. */
+/** Read-only: the consumed secret manifest still names the active, unrevoked versions and bindings it was
+ * resolved from (the dispatch fence's secret checks). A reused preparation that fails this resolves afresh. */
+export async function runtimeSecretManifestIsCurrent(db: Db, companyId: string, manifest: RuntimeSecretManifestEntry[]): Promise<boolean> {
+  for (const entry of manifest) {
+    const revision = entry.dispatchRevision;
+    if (!revision) return false;
+    const [secret] = await db.select({ latestVersion: companySecrets.latestVersion, status: companySecrets.status,
+      deletedAt: companySecrets.deletedAt }).from(companySecrets)
+      .where(and(eq(companySecrets.id, entry.secretId), eq(companySecrets.companyId, companyId)));
+    if (!secret || secret.deletedAt || secret.status !== "active") return false;
+    const [version] = await db.select({ id: companySecretVersions.id, status: companySecretVersions.status,
+      revokedAt: companySecretVersions.revokedAt }).from(companySecretVersions)
+      .where(and(eq(companySecretVersions.secretId, entry.secretId), eq(companySecretVersions.version, entry.version)));
+    if (!version || version.revokedAt || ["disabled", "destroyed"].includes(version.status) || version.id !== revision.versionId
+      || (revision.versionSelector === "latest" && secret.latestVersion !== entry.version)) return false;
+    const admittedBinding = revision.binding;
+    if (admittedBinding) {
+      const table = admittedBinding.kind === "user" ? userSecretDeclarations : companySecretBindings;
+      const [binding] = await db.select().from(table).where(and(eq(table.companyId, companyId),
+        eq(table.targetType, admittedBinding.targetType), eq(table.targetId, admittedBinding.targetId), eq(table.configPath, admittedBinding.configPath)));
+      if (!binding || runtimeSecretBindingConfiguration(binding).fingerprint !== admittedBinding.fingerprint) return false;
+    } else if (entry.bindingId) return false;
+  }
+  return true;
+}
+
 export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awaited<ReturnType<typeof readExecutionConfigurationRows>>,
   manifest: RuntimeSecretManifestEntry[], supersessions: number, ownershipIssueId: string | null = null,
   lockIssue: () => Promise<void> = async () => {}) {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, companySecretBindings, companySecretVersions, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
@@ -71,7 +71,7 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     });
     await db.insert(companySecretBindings).values({ companyId, secretId: secret.id, targetType: "agent", targetId: agentId, configPath: "env.DEPLOY_TOKEN" });
     await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Warm mask fixture", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
-    return { companyId, agentId, issueId, userId };
+    return { companyId, agentId, issueId, userId, secretId: secret.id };
   }
 
   async function runPrepare(f: Awaited<ReturnType<typeof seedFixture>>, warmPrepareCache: WarmTurnPrepareCache) {
@@ -129,5 +129,42 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     expect(warm.redactor?.secretSources).toContain(secretValue);
     expect(warm.redactor?.redact(`token=${secretValue}`)).not.toContain(secretValue);
     expect(warm.redactor?.chunk("stdout", `echo ${secretValue}\n`)).not.toContain(secretValue);
+  });
+
+  // A credential refresh writes a new secret version under the same AI session epoch. A warm
+  // follow-up must resolve the new value, never serve the cached previous one.
+  it("does not reuse a cached environment secret after a same-epoch version refresh", async () => {
+    const oldValue = "deploy-token-before-refresh-0123456789";
+    const newValue = "deploy-token-after-refresh-9876543210";
+    const f = await seedFixture(oldValue);
+    const cache = new WarmTurnPrepareCache();
+    const cold = await runPrepare(f, cache);
+    expect(cold.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+
+    await secretService(db).rotate(f.secretId, { value: newValue, preserveAiSessionEpoch: true });
+
+    const warm = await runPrepare(f, cache);
+    expect(warm.prepared.prepared).toBe(true);
+    if (warm.prepared.prepared) expect((warm.prepared.resolvedConfig.env as Record<string, unknown>).DEPLOY_TOKEN).toBe(newValue);
+    expect(warm.redactor?.secretSources).toContain(newValue);
+  });
+
+  it("does not reuse a cached environment secret whose version was revoked", async () => {
+    const value = "deploy-token-revoked-version-0123456789";
+    const f = await seedFixture(value);
+    const cache = new WarmTurnPrepareCache();
+    const cold = await runPrepare(f, cache);
+    expect(cold.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+
+    await db.update(companySecretVersions).set({ revokedAt: new Date() }).where(eq(companySecretVersions.secretId, f.secretId));
+
+    const served = await runPrepare(f, cache).then(
+      ({ prepared }) => prepared.prepared ? (prepared.resolvedConfig.env as Record<string, unknown>).DEPLOY_TOKEN : undefined,
+      () => undefined,
+    );
+    expect(served).not.toBe(value);
+    expect(cache.size).toBe(0);
   });
 });

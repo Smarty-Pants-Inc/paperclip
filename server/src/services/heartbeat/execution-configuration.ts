@@ -6,7 +6,7 @@ import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, configurationChangedBeforeLaunch,
-  executionEnvironmentConfigurationFingerprint, type PlainLaunchSources } from "./execution-configuration-fence.js";
+  executionEnvironmentConfigurationFingerprint, runtimeSecretManifestIsCurrent, type PlainLaunchSources } from "./execution-configuration-fence.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, projects, type Db, type agents } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
@@ -344,12 +344,18 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }));
   } else if (warmCacheKey) {
     const lookupStartedAtMs = Date.now();
-    const lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
+    let lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
       wakeCommentIds,
       selectedEnvironmentId,
       storedSkillVersions: normalizedStoredSkillVersions,
       savedShadowedSkills,
     });
+    // The revision fingerprint does not see a new or revoked secret version under the same AI session
+    // epoch; the cached resolved values are reused only while their consumed versions and bindings stand.
+    if (lookup.hit && !await runtimeSecretManifestIsCurrent(db, agent.companyId, lookup.snapshot.secretManifest)) {
+      warmCache.invalidate(warmCacheKey);
+      lookup = { hit: false, reason: "secret_manifest_changed" };
+    }
     const lookupEndedAtMs = Date.now();
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
