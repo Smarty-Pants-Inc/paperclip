@@ -27,6 +27,7 @@ import { companySkillsApi } from "../api/companySkills";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
+import { isNativePiAgentConfig, nativePiHireError } from "../lib/native-pi-hire";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
 import { activityApi } from "../api/activity";
@@ -655,6 +656,9 @@ export function AgentDetail() {
         if (saved === false) return null;
       }
       const fresh = await agentsApi.get(agent.id, resolvedCompanyId);
+      // Fork (df2fec67): a native Pi hire names its model and level; never send an incomplete one.
+      const nativePiMissing = nativePiHireError(fresh.adapterType, fresh.adapterConfig);
+      if (nativePiMissing) throw new Error(nativePiMissing);
       return agentsApi.hire(resolvedCompanyId, {
         setupAgentId: fresh.id,
         name: fresh.name,
@@ -671,7 +675,12 @@ export function AgentDetail() {
     onSuccess: (response) => {
       if (!response) return;
       setActionError(null);
-      queryClient.setQueryData(queryKeys.agents.detail(response.agent.id), response.agent);
+      // Fork (57a812b9): refetch a native Pi agent from the GET that redacts inline values.
+      if (isNativePiAgentConfig(response.agent.adapterType, response.agent.adapterConfig)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(response.agent.id) });
+      } else {
+        queryClient.setQueryData(queryKeys.agents.detail(response.agent.id), response.agent);
+      }
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
       if (resolvedCompanyId) {
@@ -1122,7 +1131,9 @@ export function AgentDetail() {
               <Button
                 size="sm"
                 onClick={() => finishSetup.mutate()}
-                disabled={finishSetup.isPending || configSaving}
+                disabled={finishSetup.isPending || configSaving
+                  // Fork (9594d8bf): a saved native Pi draft without model and level stays disabled; unsaved choices are checked on click.
+                  || (!configDirty && nativePiHireError(currentAgent.adapterType, currentAgent.adapterConfig) !== null)}
               >
                 {finishSetup.isPending ? "Finishing…" : "Finish setup"}
               </Button>
