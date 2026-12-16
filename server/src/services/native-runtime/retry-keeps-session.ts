@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, or, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -164,22 +164,39 @@ export async function retryKeepsSession(tx: Db, input: {
   if (savedRunId === null || record(saved?.params).sessionId !== sessionId) return false;
   // The run whose checkpoint a resume would load, when it is not the source: the run Paperclip's own selection skips an unstarted follow-up back to. Its
   // refusal, failure and ordering are checked whatever run the saved pointer names.
-  const checkpointOwner = noWork ? (predecessor ?? inheritedFrom) : null;
+  let checkpointOwner = noWork ? (predecessor ?? inheritedFrom) : null;
+  if (noWork && checkpointOwner === null) {
+    // The selector looks at a bounded window of runs, so a window used up by harmless attempts returns this follow-up as its own barrier. Resolve the owner BEYOND
+    // the window: the newest earlier run of the session (by the same (created_at, id) order) that made provider progress or succeeded. The same rules then
+    // apply to it. When none exists the follow-up has no completed turn to protect and the keep is declined.
+    const sourceKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${source.id}::uuid)`;
+    const [resolved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`,
+      or(eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.sessionIdAfter),
+        sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+          and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`)))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    if (!resolved) return false;
+    checkpointOwner = resolved.id;
+  }
   // "Settled": strictly EARLIER than the source, succeeded, unrefused, and no run of the session between it and the source made provider progress (a
   // cancelled or unstarted attempt that never took a turn changes nothing).
   const settled = async (runId: string) => {
     const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
     if (!owner || owner.status !== "succeeded" || await sessionVetoed(tx, owner)) return false;
-    // Every bound is taken from the rows themselves, at the database's own precision (never through a JS Date, which keeps milliseconds): the owner must be strictly
-    // earlier than the source, and the interval is (owner, source) in (created_at, id) order.
-    const ownerAt = sql`(select hr.created_at from heartbeat_runs hr where hr.id = ${runId}::uuid)`;
-    const sourceAt = sql`(select hr.created_at from heartbeat_runs hr where hr.id = ${source.id}::uuid)`;
-    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), sql`${heartbeatRuns.createdAt} < ${sourceAt}`)).limit(1);
+    // Every bound is taken from the rows themselves, at the database's own precision (never through a JS Date, which keeps milliseconds), and as the same
+    // (created_at, id) tuple the paging cursor and the selector use: the owner must be strictly earlier than the source, and the interval is the open range between
+    // their tuples (a run with exactly the source's timestamp and a lower id is inside it).
+    const ownerKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${runId}::uuid)`;
+    const sourceKey = sql`(select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${source.id}::uuid)`;
+    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`)).limit(1);
     if (!earlier) return false;
     // The WHOLE interval: progress in one SQL test, vetoes page by page in (created_at, id) order to the end. An interval too long to finish is not trusted.
     const interval = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
-      sql`${heartbeatRuns.createdAt} > ${ownerAt} and ${heartbeatRuns.createdAt} < ${sourceAt}`);
+      eq(heartbeatRuns.nativeSessionId, sessionId),
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > ${ownerKey} and (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < ${sourceKey}`);
     const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(interval, or(isNotNull(heartbeatRuns.sessionIdAfter),
       sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
@@ -195,9 +212,6 @@ export async function retryKeepsSession(tx: Db, input: {
     }
     return false;
   };
-  // A follow-up that did no provider work but is itself the session's barrier has an UNPROVEN ancestry: selection looks at a bounded window of runs, so a window
-  // exhausted before the settled run returns the follow-up too. Without proof of whose checkpoint it carries, the keep is declined (a fresh session).
-  if (noWork && selected !== null && selected.id === source.id && inheritedFrom === null) return false;
   if (checkpointOwner !== null && !await settled(checkpointOwner)) return false;
   if (savedRunId === source.id || savedRunId === checkpointOwner) return true;
   // The saved pointer LAGS the checkpoint: a retryable failure returns before the failure record is written, so a follow-up that resumed the session and
