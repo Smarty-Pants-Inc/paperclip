@@ -208,4 +208,27 @@ describe("a person's Stop ends a failed native run's wait for its own resume", (
       }, { timeout: 15_000 }).toBe(true);
     } finally { await heartbeat.drainActiveRunExecutions(); }
   }, 120_000);
+
+  // A press commits a pending claim before its interrupt and relies on its handler to release it. If a hard restart takes the handler, the claim must
+  // not hold the task for ever: past its bound the press is completed, and the person's next message runs.
+  it.each([
+    ["running", { status: "running" }],
+    ["failed", { status: "failed", errorCode: "native_session_interrupted" }],
+  ])("a pending press whose handler is gone ends a %s run's wait past its bound, and the next message is admitted", async (_name, run) => {
+    const { runId, issueId } = await nativeRun({ ...run,
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    const tenMinutesAgo = new Date(Date.now() - 10 * 60_000).toISOString();
+    await db.update(heartbeatRuns).set({ resultJson: { personStop: { requestedAt: tenMinutesAgo, pending: [{ id: "press" }] } } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, executionAgentNameKey: "resume agent", executionLockedAt: new Date(), responsibleUserId: "owner-user" }).where(eq(issues.id, issueId));
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
+    expect(await coordinator(runId)).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    const heartbeat = heartbeatService(db);
+    try {
+      const wake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: "owner-user", payload: { issueId },
+        contextSnapshot: { source: "issue.comment", issueId, taskId: issueId } });
+      expect(wake).not.toBeNull();
+    } finally { await heartbeat.drainActiveRunExecutions(); }
+  }, 120_000);
 });

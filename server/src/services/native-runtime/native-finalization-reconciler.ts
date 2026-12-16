@@ -1,4 +1,4 @@
-import { personStopOutcome, runStoppedByPerson } from "../person-stop-result.js";
+import { personStopOutcome, personStopPendingExpired, runStoppedByPerson } from "../person-stop-result.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
@@ -225,7 +225,8 @@ export async function claimNativeSessionResumptions(input: {
       // one in retryable_failure (a retained-owner wait, no process of its own) would stay due and first in the oldest-first scan for ever. A press still
       // settling is decided again by the Stop route if it finds no turn (the run-end seam marks it deferred): only a confirmed Stop ends the wait.
       if (runStoppedByPerson(row.run)) {
-        if (personStopOutcome(row.run.resultJson) !== "pending") {
+        // A press whose handler died (a hard restart between its claim and its release) is not settling for ever: past the bound it is completed.
+        if (personStopOutcome(row.run.resultJson) !== "pending" || personStopPendingExpired(row.run.resultJson, now)) {
           const wasRunning = row.run.status === "running";
           await notifyExecutionRunWork(tx as unknown as Db, { companyId: row.run.companyId, runId: row.run.id });
           await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,

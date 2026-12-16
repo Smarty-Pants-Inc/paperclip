@@ -13,6 +13,17 @@ export function personStopOutcome(result: unknown): "confirmed" | "pending" | nu
   return Array.isArray(stop.pending) && stop.pending.length ? "pending" : null;
 }
 
+/** The Stop route commits its pending claim, waits up to a minute for the turn, then releases it. A claim older than this bound lost its handler (a
+ * hard restart in that window): the press is no longer settling. Four minutes past the route's own wait. */
+export const PERSON_STOP_PENDING_BOUND_MS = 5 * 60_000;
+
+/** A pending press whose handler is gone: its own request time is past the bound. The person pressed Stop, so it is completed, never resumed. */
+export function personStopPendingExpired(result: unknown, now: Date): boolean {
+  if (personStopOutcome(result) !== "pending") return false;
+  const at = Date.parse(String((result as { personStop?: { requestedAt?: unknown } }).personStop?.requestedAt ?? ""));
+  return Number.isFinite(at) && now.getTime() - at >= PERSON_STOP_PENDING_BOUND_MS;
+}
+
 /** Seam 0260 for a decision made once, at run end. A confirmed Stop holds it for good. While a press is still settling,
  * the decision is recorded as owed on the mark and held; the Stop route decides it again if that press found no turn. */
 export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; companyId: string }) {
