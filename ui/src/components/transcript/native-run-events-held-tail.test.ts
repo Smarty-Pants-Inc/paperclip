@@ -95,8 +95,6 @@ describe("a held word settled after its message", () => {
       toolStarted(2),
       delta(3, "msg_b", "Moving on.", [tail("msg_a", "check_status.")]),
     ]).flatMap((entry) => entry.kind === "assistant" ? [`assistant: ${entry.text}`] : entry.kind.startsWith("tool") ? [entry.kind] : []);
-    expect(rows[0]).toBe("assistant: check_status.");
-    expect(rows.at(-1)).toBe("assistant: Moving on.");
-    expect(rows.length).toBeGreaterThan(2);
+    expect(rows).toEqual(["assistant: check_status.", "tool_call", "assistant: Moving on."]);
   });
 });
