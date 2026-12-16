@@ -6,6 +6,7 @@ import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
 import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { githubPullClosedEvent, settleGitHubReviewsOfClosedPull } from "./review-pull-closed.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
@@ -121,6 +122,12 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       return new Response("accepted", { status: 202 });
     }
     if (request.headers.get("x-github-event") === "pull_request") {
+      // A closed or merged pull request needs no more review: settle its open review rows and end their task.
+      const closed = githubPullClosedEvent(await request.clone().json());
+      if (closed) {
+        await settleGitHubReviewsOfClosedPull(db, endpoint, closed);
+        return new Response("ignored", { status: 200 });
+      }
       const event = githubAutomaticReviewEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
       // Marking a pull request ready does not change its code. When this exact
