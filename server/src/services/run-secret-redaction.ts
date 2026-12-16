@@ -459,9 +459,17 @@ export function maskOutboundDisplayText<T>(value: T, values: string[] | null, ke
 export function maskInteractionDisplayText<T extends { title?: string | null; payload: unknown }>(interaction: T,
   values: string[] | null): T {
   if (!values) return interaction;
-  // The projection's credential scan runs on the text as written first: masking a registered word first ("token")
-  // would hide the label it finds a credential by ("token: value").
-  const mask = (text: string) => redactRegisteredSecretValues(sanitizeCredentialText(text), values);
+  // Both detectors read the text as written: the projection's credential scan (labels such as "token: value", token
+  // shapes) and the registered values. Run one after the other, each can hide what the other finds: a registered
+  // label word ("token") hides the credential after it, and a credential masked to its first word leaves the rest of a
+  // registered passphrase. A field both detectors find something in is withheld whole; otherwise the one that found
+  // something masks it.
+  const mask = (text: string) => {
+    const registered = redactRegisteredSecretValues(text, values);
+    const scanned = sanitizeCredentialText(text);
+    if (registered !== text && scanned !== text) return OUTBOUND_TEXT_WITHHELD;
+    return registered !== text ? registered : scanned;
+  };
   const visit = (value: unknown, key?: string): unknown => {
     if (typeof value === "string") return key && OUTBOUND_DISPLAY_KEYS.has(key) ? mask(value) : value;
     if (Array.isArray(value)) return value.map((item) => visit(item, key));
