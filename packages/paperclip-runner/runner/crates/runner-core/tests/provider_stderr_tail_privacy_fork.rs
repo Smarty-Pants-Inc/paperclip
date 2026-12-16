@@ -1,6 +1,8 @@
-//! Ours (fork-only): the provider_process_exited diagnostic's stderrTail caps
-//! each stderr line at 512 bytes. A credential that straddles that cap must be
-//! redacted from the complete line first, so no part of it is reported.
+//! Ours (fork-only): the provider_process_exited diagnostic's stderrTail never
+//! reports part of a secret, in the run event or in the saved provider state.
+//! A known credential is redacted from the complete line; a line still over
+//! the per-line bound is withheld whole, so an opaque value the runner cannot
+//! recognise (one the server masks by exact value) is never cut into a fragment.
 //! Its own test binary: it sets the agent identity key in the environment.
 
 use std::fs;
@@ -67,7 +69,8 @@ fn provider_config(directory: &Path, script: &str) -> CodexProviderConfig {
     }
 }
 
-fn stderr_tail_after_exit(directory: &Path, script: &str) -> String {
+/// Returns the exit diagnostic's stderrTail and the saved provider state file.
+fn exit_diagnostic_and_saved_state(directory: &Path, script: &str) -> (String, String) {
     let mut executor = CodexCommandExecutor::new(directory);
     executor
         .execute(&command(
@@ -92,29 +95,44 @@ fn stderr_tail_after_exit(directory: &Path, script: &str) -> String {
     let mut events: Vec<PolledEvent> = Vec::new();
     for _ in 0..1000 {
         let batch = executor.poll_events().expect("poll the provider");
-        executor.acknowledge_events(batch.len()).unwrap();
         let exited = batch
             .iter()
             .any(|event| event.payload["code"] == "provider_process_exited");
-        events.extend(batch);
         if exited {
+            // Left unacknowledged, so the diagnostic is still pending in the
+            // saved provider state when it is read below.
+            events.extend(batch);
             break;
         }
+        executor.acknowledge_events(batch.len()).unwrap();
+        events.extend(batch);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     drop(executor);
-    events
+    let tail = events
         .iter()
         .find(|event| event.payload["code"] == "provider_process_exited")
         .expect("the provider's exit is recorded")
         .payload["stderrTail"]
         .as_str()
         .unwrap_or_default()
-        .to_owned()
+        .to_owned();
+    let saved = fs::read_to_string(directory.join("codex-provider-state.json"))
+        .expect("the provider state is saved");
+    (tail, saved)
+}
+
+/// Every 12-byte window of `secret`, the last one included, found in `text`.
+fn pieces_in(secret: &str, text: &str) -> Vec<String> {
+    (0..=secret.len() - 12)
+        .map(|start| &secret[start..start + 12])
+        .filter(|piece| text.contains(piece))
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
-fn a_credential_straddling_the_line_cap_is_not_reported_even_in_part() {
+fn no_piece_of_a_secret_is_reported_or_saved() {
     // The agent identity key: its body line is redacted wherever it appears.
     let key_body = format!("MIIEv{}", "QIBADANBgkqhkiG9w0BAQEFAASC".repeat(8));
     // Set before anything else in this binary runs or reads the environment.
@@ -127,38 +145,76 @@ fn a_credential_straddling_the_line_cap_is_not_reported_even_in_part() {
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOi{}.c2lnbmF0dXJlLXNpZ25hdHVyZS1zaWduYXR1cmU",
         "JwcmluY2lwYWwtMTIzNDU2Nzg5".repeat(10)
     );
+    // An opaque 64-byte configured value: no pattern names it, so only an
+    // exact whole-value mask (the server's) can remove it.
+    let opaque = "q7Rv2mXk9TzL4wPa8NcY3hJd6FsB1uGe5KoQ0iVyZtWnMrHxEbCjSlDgUfApIqOw";
+    assert_eq!(opaque.len(), 64);
     // Each secret starts before byte 512 of its line and ends after it.
     let jwt_line = format!("{} {jwt} end", "j".repeat(470));
     let key_line = format!("{} key {key_body} end", "k".repeat(470));
-    assert!(jwt_line.find(&jwt).unwrap() < 512 && jwt_line.find(&jwt).unwrap() + jwt.len() > 512);
-    assert!(
-        key_line.find(&key_body).unwrap() < 512
-            && key_line.find(&key_body).unwrap() + key_body.len() > 512
-    );
+    let opaque_line = format!("{}{opaque} end", "o".repeat(480));
+    for (line, secret) in [
+        (&jwt_line, &jwt),
+        (&key_line, &key_body),
+        (&opaque_line, &opaque.to_owned()),
+    ] {
+        let at = line.find(secret.as_str()).unwrap();
+        assert!(
+            at < 512 && at + secret.len() > 512,
+            "the secret straddles byte 512"
+        );
+    }
     let directory = temporary_directory("straddle");
-    // One line is read while the runner waits for a reply, the other during the turn.
-    let script =
-        format!("echo '{jwt_line}' >&2; \"$0\" \"$@\"; echo '{key_line}' >&2; sleep 1; exit 1");
-    let tail = stderr_tail_after_exit(&directory, &script);
-    let _ = fs::remove_dir_all(&directory);
-    // Both lines arrived (so the check below is not vacuous)...
-    assert!(
-        tail.contains(&"j".repeat(470)) && tail.contains(&"k".repeat(470)),
-        "both lines are in the diagnostic; stderrTail: {tail:?}"
+    // The lines live in files, so the provider command saved in the state
+    // carries no secret. Readers by construction: the JWT line is written
+    // before the provider starts, so the runner takes it while it waits for
+    // the initialize reply. The other two are written only after the provider
+    // has answered turn/start and returned, so the turn's polling takes them.
+    for (name, line) in [
+        ("jwt.line", &jwt_line),
+        ("key.line", &key_line),
+        ("opaque.line", &opaque_line),
+    ] {
+        fs::write(directory.join(name), format!("{line}\n")).unwrap();
+    }
+    let file = |name: &str| directory.join(name).display().to_string();
+    let script = format!(
+        "cat '{}' >&2; \"$0\" \"$@\"; cat '{}' >&2; cat '{}' >&2; sleep 1; exit 1",
+        file("jwt.line"),
+        file("key.line"),
+        file("opaque.line")
     );
-    // ...and no part of either secret did: not its start, not any later piece.
-    let leaks = [("jwt", &jwt), ("identity key", &key_body)]
-        .into_iter()
-        .filter_map(|(name, secret)| {
-            (0..secret.len().saturating_sub(12))
-                .step_by(4)
-                .map(|start| &secret[start..start + 12])
-                .find(|piece| tail.contains(piece))
-                .map(|piece| format!("{name}: {piece:?}"))
-        })
-        .collect::<Vec<_>>();
+    let (tail, saved) = exit_diagnostic_and_saved_state(&directory, &script);
+    let _ = fs::remove_dir_all(&directory);
+    let mut leaks = Vec::new();
+    for (name, secret) in [
+        ("jwt", jwt.as_str()),
+        ("identity key", key_body.as_str()),
+        ("opaque value", opaque),
+    ] {
+        for (place, text) in [("run event", &tail), ("saved state", &saved)] {
+            if let Some(piece) = pieces_in(secret, text).first() {
+                leaks.push(format!("{name} in {place}: {piece:?}"));
+            }
+        }
+    }
     assert!(
         leaks.is_empty(),
-        "no piece of a credential is reported; leaked {leaks:?}"
+        "no piece of a secret is reported or saved; leaked {leaks:?}"
+    );
+    // Every line arrived (so the check above is not vacuous): the two known
+    // credentials redacted inside whole lines, the opaque line withheld.
+    assert!(
+        tail.contains(&format!("{} [REDACTED] end", "j".repeat(470)))
+            && tail.contains(&format!("{} key [REDACTED] end", "k".repeat(470)))
+            && tail.contains(&format!(
+                "[stderr line of {} bytes withheld]",
+                opaque_line.len()
+            )),
+        "every line is in the diagnostic; stderrTail: {tail:?}"
+    );
+    assert!(
+        saved.contains("provider_process_exited") && saved.contains("bytes withheld]"),
+        "the diagnostic is in the saved provider state"
     );
 }
