@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, assets, authUsers, companies, companyMemberships, completionContracts, createDb, applyPendingMigrations, subscribeDatabaseWork, type Db, environmentLeases, heartbeatRuns, issueAttachments, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -108,10 +108,6 @@ describe("reconstruction after confirmed native workspace loss", () => {
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
     await settleStopOnlyCleanup(db, lease, { attemptId: String(lease.metadata?.pendingCleanupAttemptId),
       receipt: { providerLeaseId, state: "stopped" } });
-    // The system owns a retained source from the moment it is held, and hands it to the board only when its own
-    // recovery is spent. The board repairs a source it owns.
-    await db.update(issueRecoveryActions).set({ ownerType: "board" })
-      .where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`));
     const repair = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
       .find(action => action.evidence.runId === runId)!;
     const decision = { runId, providerStopped: true as const, actionOutcome: "not_performed" as const,

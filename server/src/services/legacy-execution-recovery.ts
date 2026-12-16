@@ -709,6 +709,11 @@ export async function settleUnstartedCancelledLegacyRun(
 
 /** Capture the required-file obligation before unrelated host writes. Keeps
  * execution ownership while the adapter's host finalization is still running. */
+/** Evidence the adapter reported for a copy-back that failed. */
+export function markAdapterCopyBackFailure(evidence: Record<string, unknown>): Record<string, unknown> {
+  return evidence;
+}
+
 export async function recordLegacyWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource) {
   if (run.runtimeMode !== "legacy" || !hasWorkspaceRestoreFailure(evidence)) return;
   // The adapter's own copy-back failed.
