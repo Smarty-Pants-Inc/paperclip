@@ -170,7 +170,7 @@ export async function bundlePiProvisioner({ write = true, outputRoot = resolve(p
       ["src/drivers/acpx/pi-runtime-extension.ts", "pi-runtime-extension.ts"],
     ]) await cp(resolve(packageRoot, source), resolve(inputs, name));
     const { stagePiTarballs } = await import("./materialize-pi-distribution.mjs");
-    const lockBytes = await readFile(resolve(inputs, "package-lock.json"));
+    const lockBytes = await readFile(resolve(packageRoot, "scripts/pi-distribution/package-lock.json"));
     // Concurrent builds may share this output root. Verify the archives in a
     // private directory, then publish each by an atomic rename, so no build
     // removes or half-writes another's. Incremental builds must not retain a
