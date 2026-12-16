@@ -472,7 +472,11 @@ function RunnerTurnContent({
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
   const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff" || row.kind === "task_created");
   const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
-  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
+  // A yielded run that wrote only progress prose has no answer to carry its work: until its work rows are
+  // read, its compact work is drawn in spans cut at that prose, which stays drawn as live.
+  const proseWork = Boolean(workHistory?.proseBreaks) && !personStopped && !carriesTaskCards;
+  const proseWorkUnread = proseWork && !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0);
+  const compactRows = useTaskChatCompactWork(workHistory, terminal && (completedDisclosure || proseWorkUnread));
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
@@ -486,10 +490,11 @@ function RunnerTurnContent({
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
+  // Its work opened from those spans stays open once read: one click shows it.
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
     row.kind === "activity_phase" ? <TaskChatRunnerActivityGroup item={row}
-      expanded={personStopped ? stoppedWorkExpanded : compactWorkDisclosure ? workHistoryExpanded : undefined}
-      onExpandedChange={personStopped ? setStoppedWorkExpanded : compactWorkDisclosure ? setWorkHistoryExpanded : undefined} />
+      expanded={personStopped ? stoppedWorkExpanded : compactWorkDisclosure || proseWork ? workHistoryExpanded : undefined}
+      onExpandedChange={personStopped ? setStoppedWorkExpanded : compactWorkDisclosure || proseWork ? setWorkHistoryExpanded : undefined} />
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
@@ -597,20 +602,8 @@ function RunnerTurnContent({
     parts.splice(index < 0 ? parts.length : index, 0, {
       key: row.id, authoredAtMs: row.atMs, timeline: true,
       placement: placeWorkAt(row.atMs, row.eventSeq),
-      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} />,
-    });
-  }
-  // A yielded run that wrote only progress prose has no answer to carry its work. Until its full history is
-  // read, each span of that work is one fold at its place around the prose, which stays drawn as live.
-  // Once its work rows are read, the turn draws them as live does.
-  const proseWorkFolds = terminal && !personStopped && !carriesTaskCards &&
-    !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0) ? workHistory?.aroundProse : undefined;
-  if (proseWorkFolds && workHistory) for (const [index, span] of proseWorkFolds.entries()) {
-    const laterIndex = parts.findIndex(part => part.authoredAtMs !== undefined && part.authoredAtMs > span.atMs);
-    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, {
-      key: `prose-work:${index}`, authoredAtMs: span.atMs, timeline: true, placement: placeWorkAt(span.atMs),
-      content: <TaskChatRunnerTimeline turnId={`${turnId}:prose-work:${index}`} rows={[]} completed
-        history={{ ...workHistory, label: span.label }} renderChild={() => null} />,
+      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory}
+        {...(proseWork ? { expanded: workHistoryExpanded, onExpandedChange: setWorkHistoryExpanded } : {})} />,
     });
   }
   // Earlier saved answers remain in this segment when a newer final arrives.

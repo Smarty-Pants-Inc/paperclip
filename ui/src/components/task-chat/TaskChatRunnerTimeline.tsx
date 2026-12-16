@@ -52,16 +52,20 @@ type CompactWorkRow = { kind: "work"; id: string; atMs: number; eventSeq?: numbe
 /** A mounted reply hydrates only its marked run; folded views never subscribe. */
 export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined, completed: boolean) {
   const inline = useFinishedInlineReasoning();
-  const compact = inline && completed ? history?.compact : undefined;
-  const reasoning = useNativeRunReasoning(compact?.source);
+  // Prose the run wrote between its steps cuts the work too, in either reasoning display.
+  const proseBreaks = history?.proseBreaks;
+  const compact = completed && (inline || proseBreaks) ? history?.compact : undefined;
+  const reasoning = useNativeRunReasoning(inline ? compact?.source : undefined);
   return useMemo(() => {
     // Until the read has drawn a line, the ordinary disclosure stays: it still opens the full history.
-    if (!compact || !reasoning?.length) return undefined;
+    if (!compact || (!reasoning?.length && !proseBreaks)) return undefined;
     const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction");
-    const thoughts = reasoning.map(({ text, ...position }) => ({
+    const thoughts = (reasoning ?? []).map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));
-    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts]
+    // A cut sorts before work at its own instant: work stamped with the prose follows it.
+    const cuts = (proseBreaks ?? []).map(atMs => ({ cut: true as const, atMs, eventSeq: Number.MIN_SAFE_INTEGER }));
+    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts, ...cuts]
       .filter(row => row.atMs >= compact.startMs && row.atMs < compact.endMs)
       // Older previews have no cursor; keep their timestamp order and reasoning-first ties.
       .sort((a, b) => a.atMs - b.atMs || (a.eventSeq ?? Infinity) - (b.eventSeq ?? Infinity));
@@ -79,21 +83,26 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
     };
     for (const entry of ordered) {
       if ("mark" in entry) span.push(entry.mark);
+      else if ("cut" in entry) flush();
       else { flush(); rows.push(entry); }
     }
     flush();
     return rows;
-  }, [compact, reasoning]);
+  }, [compact, reasoning, proseBreaks]);
 }
 
-export function TaskChatCompactWorkRow({ row, turnId, history }: {
+export function TaskChatCompactWorkRow({ row, turnId, history, expanded, onExpandedChange }: {
   row: CompactWorkRow;
   turnId: string;
   history: TaskChatWorkHistory;
+  /** The turn's own work state, when its loaded work must open where this span was opened. */
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }) {
   return row.kind === "thinking" ? <TaskChatThinking item={row} inline active={false} />
     : <RunnerWorkFold turnId={`${turnId}:${row.id}`} expansionKey={`${turnId}:span:${row.anchor}`} openedWith={`${turnId}:work`}
-      rows={[]} completed history={{ ...history, label: row.label }} renderChild={() => null} />;
+      rows={[]} completed history={{ ...history, label: row.label }} renderChild={() => null}
+      expanded={expanded} onExpandedChange={onExpandedChange} />;
 }
 
 interface TimelineProps {

@@ -4187,25 +4187,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
         const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
         const proseWorkSegment = proseOnlyYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
-        // Split the segment's work at each sentence the run wrote, so each fold sits where its work was.
-        const proseBounds = proseWorkSegment ? [startMs, ...segment.entries.flatMap(entry =>
-          entry.kind === "assistant" && entry.text.trim() && Number.isFinite(toMs(entry.ts)) ? [toMs(entry.ts)] : [])
-          .sort((a, b) => a - b), endMs] : [];
-        const aroundProse = proseBounds.slice(0, -1).flatMap((start, index) => {
-          const end = proseBounds[index + 1]!;
-          const label = compactWorkLabel(meta?.workPreview, start, end);
-          const first = (meta?.workPreview ?? []).find(mark => mark.kind !== "compaction" &&
-            Date.parse(mark.at) >= start && Date.parse(mark.at) < end);
-          return label && first ? [{ label, atMs: Date.parse(first.at) }] : [];
-        });
-        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment || finalResponse || aroundProse.length > 0
+        // The sentences it wrote cut its compact work, so each span sits where its work was.
+        const proseBreaks = proseWorkSegment ? segment.entries.flatMap(entry =>
+          entry.kind === "assistant" && entry.text.trim() && Number.isFinite(toMs(entry.ts)) ? [toMs(entry.ts)] : []) : [];
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment || finalResponse || proseWorkSegment
           : savedReplySegment || finalResponse || failedWorkSegment) &&
           workHistory ? {
           ...workHistory,
           ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
-          ...(aroundProse.length ? { aroundProse } : {}),
+          ...(proseWorkSegment ? { proseBreaks } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
-          compact: preview && { ...preview, startMs, endMs },
+          // Without a reasoning preview, the run's marks alone still draw its spans (the turn drops them once
+          // its work rows are read).
+          compact: preview ? { ...preview, startMs, endMs }
+            : proseWorkSegment ? { marks: meta?.workPreview ?? [], startMs, endMs } : undefined,
           ...(segmentCompactions.length ? {
             spans: spanBounds.slice(0, -1).map((start, index) => ({
               label: compactWorkLabel(meta?.workPreview, start, spanBounds[index + 1]),
