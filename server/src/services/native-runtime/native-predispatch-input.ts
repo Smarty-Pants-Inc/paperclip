@@ -188,7 +188,13 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!issue || !row || row.config.provider !== "pi_rpc") return;
     if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
     const pauseStopped = row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run);
-    if (row.run.status !== "failed" && !pauseStopped) return;
+    // Ours: steers Pi acknowledged but had not taken in when its turn was lost (recorded when the restart
+    // continuation began). Whatever the run's end, they go back as input below, never as a replay inside the
+    // continuation: a succeeded run's as an ordinary wake the release starts, a failed run's as the receipt.
+    const lostSteers = Array.isArray(parseObject(row.run.resultJson).unheardSteersAtLoss)
+      ? (parseObject(row.run.resultJson).unheardSteersAtLoss as unknown[]).filter((id): id is string => typeof id === "string" && isUuidLike(id)) : [];
+    const handsBackLoss = lostSteers.length > 0 && ["succeeded", "failed"].includes(row.run.status);
+    if (row.run.status !== "failed" && !pauseStopped && !handsBackLoss) return;
     const result = parseObject(row.run.resultJson);
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
@@ -215,7 +221,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const generation = contextSnapshot.conversationSessionGeneration
       ?? (pauseStopped && !row.run.startedAt && !await chatSessionBeganAfter(tx, issue, row.run.createdAt)
         ? issue.conversationSessionGeneration : undefined);
-    if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
+    const lossOnly = !preDispatch && handsBackLoss;
+    if ((!preDispatch && !lossOnly) || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
         generation !== issue.conversationSessionGeneration)) return;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
@@ -234,7 +241,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const inherited = parseObject(result.continuedSessionInput);
     const inheritedIds = inherited.runId === row.run.id && inherited.sessionId === row.run.nativeSessionId && Array.isArray(inherited.commentIds)
       ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [];
-    let ids = [...new Set([
+    let ids = lossOnly ? [...new Set(lostSteers)].filter(id => !answered.has(id)) : [...new Set([
       ...Object.entries(parseObject(result.queuedSteeringAcknowledgements))
         .filter(([, receipt]) => parseObject(receipt).status === "acknowledged")
         .sort((a, b) => String(parseObject(a[1]).acknowledgedAt).localeCompare(String(parseObject(b[1]).acknowledgedAt)))
@@ -244,7 +251,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const [wake] = row.run.wakeupRequestId ? await tx.select({ payload: agentWakeupRequests.payload, requestedAt: agentWakeupRequests.requestedAt })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
         eq(agentWakeupRequests.id, row.run.wakeupRequestId))) : [];
-    ids = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), contextSnapshot.wakeCommentId,
+    ids = lossOnly ? ids : [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), contextSnapshot.wakeCommentId,
       ...queuedCommentIdsFromWakePayload(wake?.payload), wake?.payload?.commentId,
       parseObject(wake?.payload?._paperclipWakeContext).wakeCommentId,
       ...(readFirstTurnQueuedInputReceipt(row.run)?.commentIds ?? []), ...ids])]
@@ -279,6 +286,10 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
+      // Ours: a chat channel's message (GitHub, Slack) is admitted by its inbound path, which re-checks the endpoint,
+      // conversation, current principal and automatic policy. A plain wake would not, so it is not handed back.
+      lossOnly ? sql`not exists (select 1 from chat_message_links inbound_link where inbound_link.company_id = ${scope.companyId}
+        and inbound_link.comment_id = ${issueComments.id} and inbound_link.direction = 'inbound')` : undefined,
     )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
     ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
     if (!ids.length) return;
@@ -298,7 +309,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
         // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's reason.
         ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
           "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
-          : { preDispatchInputOnly: true }),
+          : lossOnly && row.run.status === "succeeded" ? {} : { preDispatchInputOnly: true }),
         preDispatchSourceRunId: scope.id }, ids),
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
       // A Pause's handback stands for the stopped run's own request, so it keeps that request's
