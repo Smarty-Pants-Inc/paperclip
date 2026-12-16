@@ -397,7 +397,7 @@ export async function bootstrapTestDrive(input: {
         await input.api.delete(`/api/companies/${company.id}`);
       } catch (cleanupError) {
         // A company that already has saved run history is kept, not deleted: that is not a cleanup failure.
-        if (cleanupError instanceof ApiRequestError && cleanupError.status === 409 && JSON.stringify(cleanupError.details ?? cleanupError.body ?? "").includes("company_run_history_retained")) {
+        if (cleanupError instanceof ApiRequestError && cleanupError.status === 409 && (cleanupError.body as { code?: unknown } | null)?.code === "company_run_history_retained") {
           throw new Error(`${errorMessage(error)} The newly-created company ${company.id} has saved run history, so it was kept.`, { cause: error });
         }
         throw new Error(
