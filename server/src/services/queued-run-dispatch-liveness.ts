@@ -1,7 +1,8 @@
-import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, notInArray, or, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import { companiesAtRunLimitSql, companyRunLimit, ownerChatRunSql } from "./heartbeat/run-slot-admission.js";
 import type { QueuedRunAgentScope } from "./run-dispatch-notifications.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
@@ -32,6 +33,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       companyId ? eq(heartbeatRuns.companyId, companyId) : undefined,
       agentId ? eq(heartbeatRuns.agentId, agentId) : undefined))
     .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).as("agent_live_runs");
+  const companyLimit = companyRunLimit();
   return db.select({
     runId: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
@@ -53,6 +55,9 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       notInArray(agents.status, NOT_READY_AGENT_STATUSES),
       after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.at}::timestamptz, ${after.runId}::uuid)` : undefined,
       sql`coalesce(${liveRuns.count}, 0) < ${maxConcurrentRunsSql()}`,
+      // Like a full agent: a company at its server share waits for its own runs to end.
+      companyLimit === null ? undefined
+        : or(sql`${companies.id} not in ${companiesAtRunLimitSql(companyLimit)}`, ownerChatRunSql()),
       sql`not exists (select 1 from ${heartbeatRuns} task_live
         where task_live.company_id = ${heartbeatRuns.companyId}
           and task_live.context_snapshot->>'issueId' = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')

@@ -37,7 +37,7 @@ import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDef
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch, notifyRunSlotFreed } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -226,7 +226,8 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, ownerChatRunSql, readOwnerChatRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, CompanyRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, companiesAtRunLimitSql, companyRunAtCapacity, companyRunLimit,
+  ownerChatRunSql, readOwnerChatRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -479,6 +480,10 @@ export async function claimDueTimerHeartbeatForAgent(
 // the pending-wake set: a server replacement loses these, and only these, pending wakes.
 /** Rolls back a claim whose server closed run admission while it was being taken. */
 class RunAdmissionClosedDuringClaim extends Error {}
+
+type RunSlotRefusal = "agent" | "server" | "company";
+const runSlotRefusal = (error: AgentRunSlotsFull | ServerRunSlotsFull): RunSlotRefusal =>
+  error instanceof AgentRunSlotsFull ? "agent" : error instanceof CompanyRunSlotsFull ? "company" : "server";
 
 const unsavedWakeAdmissions = new Set<object>();
 export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size; }
@@ -1185,7 +1190,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-    slots?: { refused: "agent" | "server" | null },
+    slots?: { refused: RunSlotRefusal | null },
   ) {
     if (run.status !== "queued") return run;
     if (pluginWorkerWaits?.has(run.id)) return null;
@@ -2012,7 +2017,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
               if (error instanceof AgentRunSlotsFull || error instanceof ServerRunSlotsFull) {
-                if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : "server";
+                if (slots) slots.refused = runSlotRefusal(error);
                 return { kind: "stale" as const, run: null };
               }
               throw error;
@@ -2104,7 +2109,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull || error instanceof ServerRunSlotsFull) {
-            if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : "server";
+            if (slots) slots.refused = runSlotRefusal(error);
             return null;
           }
           throw error;
@@ -2219,6 +2224,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           : undefined, bootOwned)).for("update");
       if (!candidate) return;
       if (owned) await notifyQueuedRunDispatch(tx, { companyId: owned.companyId, runId });
+      // The release frees a server slot. Under a server limit wake the server-wide pass here, not only
+      // through the chat milestone notices below.
+      else await notifyRunSlotFreed(tx, { companyId: candidate.companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyChatRunMilestones(tx, { companyId: candidate.companyId, runId,
         issueId: readNonEmptyString(parseObject(candidate.contextSnapshot).issueId) ?? undefined });
@@ -2905,6 +2913,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const serverFull = await serverRunAtCapacity(db);
+    // A company at its own limit can start only owner Chat turns, like a full server.
+    const companyLimit = serverFull ? null : companyRunLimit();
     const cutoff = await getWorktreeExecutionCutoff();
     const queuedRuns = await db
       .select({ agentId: heartbeatRuns.agentId })
@@ -2914,6 +2924,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         and(
           eq(heartbeatRuns.status, "queued"),
           serverFull ? ownerChatRunSql() : undefined,
+          companyLimit === null ? undefined
+            : or(sql`${companies.id} not in ${companiesAtRunLimitSql(companyLimit)}`, ownerChatRunSql()),
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
           localDispatch && scope?.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined,
           localDispatch && scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
@@ -3169,7 +3181,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const readPassOwnerChatRunIds = () => readOwnerChatRunIds(db, queuedRuns.map(run => run.id));
       let ownerChatRunIds: Set<string> | null = null;
-      if (await serverRunAtCapacity(db)) {
+      // A company at its own limit can start only owner Chat turns, like a full server. Its ordinary runs
+      // are not tried, so they cannot be refused and wake the server-wide pass that visits this agent again.
+      if (await serverRunAtCapacity(db) || await companyRunAtCapacity(db, agent.companyId)) {
         const ownerChatIds = ownerChatRunIds = await readPassOwnerChatRunIds();
         queuedRuns = queuedRuns.filter(run => ownerChatIds.has(run.id));
         if (queuedRuns.length === 0) return [];
@@ -3252,7 +3266,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (!claimed) {
           await start.release();
           if (slots.refused === "agent") break;
-          if (slots.refused === "server") {
+          if (slots.refused === "server" || slots.refused === "company") {
+            // A company at its limit leaves server room that another company may use. This refusal
+            // comes only from a race, since the pass above tries no ordinary run of a company at its
+            // limit; the next pass sees the company at its limit and tries none, so this cannot loop.
+            if (slots.refused === "company") await db.transaction(tx => notifyQueuedRunDispatch(tx)).catch(err =>
+              logger.warn({ err, agentId }, "could not wake the server-wide queued-run pass after a company limit refusal"));
             // A capacity miss is not a declined claim; keep looking for owner Chat.
             slots.refused = null;
             ownerChatRunIds ??= await readPassOwnerChatRunIds();

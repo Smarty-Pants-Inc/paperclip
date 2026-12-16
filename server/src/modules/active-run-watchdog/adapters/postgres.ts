@@ -2,6 +2,7 @@ import { notifyActiveRunSilence, notifyLiveRunRecovery, notifyLiveResourceRecove
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
+import { notifyRunSlotFreed } from "../../../services/run-dispatch-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
@@ -435,6 +436,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
         ))
         .returning();
       if (!updatedRun) return null;
+      await notifyRunSlotFreed(tx, { companyId });
 
       if (input.run.wakeupRequestId) {
         await tx

@@ -4,7 +4,7 @@ import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
 import { assertRunOwnerSchedulerEnabled, processMayOwnRuns } from "./services/server-process-role.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
-import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
+import { companyRunLimit, serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
@@ -357,6 +357,7 @@ async function startServerWithDatabaseTeardown(
   // sentry.ts.
   await sentryReady;
   serverRunLimit();
+  companyRunLimit();
   assertRunOwnerSchedulerEnabled();
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();
