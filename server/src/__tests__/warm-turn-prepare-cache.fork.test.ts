@@ -12,6 +12,8 @@ import { ConfigurationSupersededFailure } from "../services/heartbeat/execution-
 import { ConfigurationIncompleteFailure } from "../services/heartbeat/run-preparation.js";
 import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { reserveRunBudget } from "../services/budget-reservations.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { secretService } from "../services/secrets.js";
 import type { createAgentIdentityRedactor } from "../services/agent-identity-redaction.js";
 import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
@@ -132,7 +134,7 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
       onManagedAiRuntimeAcquired: vi.fn(),
       onIdentityRedactorPrepared: ((value: Redactor) => { redactor = value; }) as never,
     });
-    return { prepared, redactor };
+    return { prepared, redactor, runId: run!.id };
   }
 
   it("masks a secret-backed environment value on a warm follow-up without a managed AI binding", async () => {
@@ -194,6 +196,18 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     expect(served).not.toBe(value);
     expect(cache.size).toBe(0);
   });
+  // The production dispatch gate: final ownership locks, the prepared fence, then the handoff.
+  async function dispatchThroughGate(f: Awaited<ReturnType<typeof seedFixture>>, warm: Awaited<ReturnType<typeof runPrepare>>) {
+    if (!warm.prepared.prepared) throw new Error("expected a prepared turn");
+    const reservation = await reserveRunBudget(db, f.companyId, warm.runId, null);
+    const handoff = vi.fn(async () => "provider response");
+    const outcome = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({
+      companyId: f.companyId, runId: warm.runId, reservationId: reservation.id, expectedStatus: "running", now: new Date(),
+      // An ordinary follow-up, as heartbeat dispatches it: no continuation ownership claim.
+      enforceContinuationOwnership: false, configurationFence: warm.prepared.assertConfigurationCurrent, dispatch: handoff,
+    }).then(value => ({ value }), (error: unknown) => ({ error }));
+    return { outcome, handoff };
+  }
   const servedEnv = (prepared: Awaited<ReturnType<typeof runPrepare>>["prepared"]) =>
     prepared.prepared ? prepared.resolvedConfig.env as Record<string, unknown> : undefined;
 
@@ -269,10 +283,10 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
   // A change that lands AFTER the re-check and BEFORE the use. What the use reads: only the cached,
   // in-memory values the re-check certified (resolvedConfig, secretKeys, manifest); nothing re-reads
   // the secret tables after the check. So this turn launches with exactly the certified values (never
-  // a mixture) - the same window a cold preparation has between resolving and launching. The run's
-  // dispatch fence (assertConfigurationCurrent, which calls the same predicate under SHARE locks)
-  // sees the change and drops the cached preparation; the next turn resolves afresh.
-  it("serves the certified values when a rotation lands between the check and the use; the locked fence then refuses them", async () => {
+  // a mixture) - the same window a cold preparation has between resolving and launching. The production
+  // dispatch gate runs the prepared fence (the same predicate under SHARE locks) inside its final
+  // ownership lock: it refuses the handoff, drops the cached preparation, and the next turn resolves afresh.
+  it("serves the certified values when a rotation lands between the check and the use; the dispatch gate then refuses them", async () => {
     const f = await seedFixture("deploy-token-before-race-0123456789");
     const cache = new WarmTurnPrepareCache();
     expect((await runPrepare(f, cache)).prepared.prepared).toBe(true);
@@ -291,15 +305,16 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     expect(warm.redactor?.secretSources).toContain("deploy-token-before-race-0123456789");
     expect(cache.size).toBe(1);
 
-    const fence = warm.prepared.assertConfigurationCurrent;
-    await expect(db.transaction(tx => fence(tx, f.issueId, async () => {}))).rejects.toBeInstanceOf(ConfigurationSupersededFailure);
+    const gate = await dispatchThroughGate(f, warm);
+    expect(gate.handoff).not.toHaveBeenCalled();
+    expect("error" in gate.outcome && gate.outcome.error).toBeInstanceOf(ConfigurationSupersededFailure);
     expect(cache.size).toBe(0);
 
     const next = await runPrepare(f, cache);
     expect(servedEnv(next.prepared)?.DEPLOY_TOKEN).toBe("deploy-token-after-race-9876543210");
   });
 
-  it("refuses at the locked fence a version revoked between the check and the use", async () => {
+  it("refuses at the dispatch gate a version revoked between the check and the use", async () => {
     const f = await seedFixture("deploy-token-revoked-race-0123456789");
     const cache = new WarmTurnPrepareCache();
     expect((await runPrepare(f, cache)).prepared.prepared).toBe(true);
@@ -310,8 +325,9 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     const warm = await runPrepare(f, cache);
     expect(warm.prepared.prepared).toBe(true);
     if (!warm.prepared.prepared) return;
-    const fence = warm.prepared.assertConfigurationCurrent;
-    const refusal = await db.transaction(tx => fence(tx, f.issueId, async () => {})).then(() => null, (error: unknown) => error);
+    const gate = await dispatchThroughGate(f, warm);
+    expect(gate.handoff).not.toHaveBeenCalled();
+    const refusal = "error" in gate.outcome ? gate.outcome.error : null;
     expect(refusal).toBeInstanceOf(ConfigurationIncompleteFailure);
     expect(JSON.stringify(refusal)).not.toContain("deploy-token-revoked-race-0123456789");
     expect(cache.size).toBe(0);

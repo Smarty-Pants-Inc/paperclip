@@ -152,6 +152,7 @@ describePostgres("dispatch runs the locked configuration check before handoff (f
     // The same wake, with its instruction, was prepared again rather than lost.
     expect(followUp.launches[0]?.context.wakeCommentId).toBe(followUp.commentId);
     const text = await persistedText(followUp.run.id);
+    expect(text).toContain("configuration_superseded"); // refused at the gate, then prepared again
     expect(text).toContain("using token=");
     expect(text).not.toContain(newValue);
     expect(text).not.toContain(oldValue);
@@ -187,7 +188,9 @@ describePostgres("dispatch runs the locked configuration check before handoff (f
     if (change === "rotation") {
       expect(cold.launches.map(launchedToken)).toEqual([newValue]);
       expect(cold.run.status, cold.run.error ?? undefined).toBe("succeeded");
-      expect(await persistedText(cold.run.id)).not.toContain(newValue);
+      const text = await persistedText(cold.run.id);
+      expect(text).toContain("configuration_superseded");
+      expect(text).not.toContain(newValue);
     } else {
       expect(cold.launches.map(launchedToken)).toEqual([]);
       expect(cold.run.status).toBe("failed");
