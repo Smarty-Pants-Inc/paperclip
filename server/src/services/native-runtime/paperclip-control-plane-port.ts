@@ -8,7 +8,8 @@ import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalizat
 import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEventExemptions, protectedResultExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
-import { HELD_OUTPUT_KEY } from "../../redaction.js";
+import { HELD_OUTPUT_KEY, withoutHeldOutput } from "../../redaction.js";
+import { logger } from "../../middleware/logger.js";
 import type { StoredSecretVersionMaterial } from "../../secrets/types.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -85,11 +86,6 @@ export const STREAMING_EVENT_BATCH_MS = 250;
 /** A batch that reaches this many deltas commits at once. */
 export const STREAMING_EVENT_BATCH_MAX = 100;
 
-function withoutHeldOutput(payload: unknown) {
-  if (!payload || typeof payload !== "object" || !(HELD_OUTPUT_KEY in payload)) return payload as Record<string, unknown> | null;
-  const { [HELD_OUTPUT_KEY]: _held, ...rest } = payload as Record<string, unknown>;
-  return rest;
-}
 type AppendReceipt = { cursor: number; highestContiguousSourceSeq: number; disposition: "committed" | "duplicate" };
 type PendingStreamingEvent = {
   event: PrpEvent;
@@ -556,6 +552,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         }
       }
     }
+    // Every event the run stores carries the streams' held output as it stands after it (none: nothing is held), so a
+    // new port restores exactly the state of the last stored event, a tool call or a status event included.
+    if (!(event.eventType === "item.delta" || terminalItem || terminalTurn)) held = this.#encryptHeldOutput();
     event = redactRunnerApiEvent(event);
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
@@ -887,7 +886,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (!state) return null;
     try {
       return createLocalEncryptedCipher("write").encrypt(state);
-    } catch {
+    } catch (error) {
+      logger.warn({ runId: this.#binding.runId, err: error instanceof Error ? error.message : String(error) },
+        "native held output could not be encrypted; it is kept in memory only and is lost on a restart");
       return null;
     }
   }
@@ -912,7 +913,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       let state: string;
       try {
         state = createLocalEncryptedCipher("read").decrypt(row.held as StoredSecretVersionMaterial);
-      } catch {
+      } catch (error) {
+        logger.warn({ runId: this.#binding.runId, err: error instanceof Error ? error.message : String(error) },
+          "native held output could not be decrypted (another secrets master key?); the held text is lost, not released");
         return;
       }
       this.#identityRedactor.restoreHeldState(state);

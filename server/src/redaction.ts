@@ -1158,16 +1158,21 @@ function maskNativeResultValue<T>(value: T): T {
  */
 export const HELD_OUTPUT_KEY = "paperclipHeldOutput";
 
+/** A value with every held output removed, at any depth (an event row, or a row inside a list or a wrapper). */
+export function withoutHeldOutput<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(withoutHeldOutput) as T;
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== HELD_OUTPUT_KEY)
+    .map(([key, entry]) => [key, withoutHeldOutput(entry)])) as T;
+}
+
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
   options?: RedactionOptions,
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
-  if (HELD_OUTPUT_KEY in payload) {
-    const { [HELD_OUTPUT_KEY]: _held, ...served } = payload;
-    payload = served;
-  }
+  payload = withoutHeldOutput(payload);
   const sanitized = sanitizeRecord(payload, options);
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 

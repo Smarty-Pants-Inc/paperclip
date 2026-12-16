@@ -314,10 +314,13 @@ suite("streamed output split across deltas", () => {
   // (a controller restart) restores it and settles it once: on an interrupted turn, and when the runner delivers its last
   // event again to the new port.
   it.each([
-    ["the turn is then interrupted", false],
-    ["the runner delivers the last event again, then the turn is interrupted", true],
-  ] as const)("keeps a held word across a controller restart when %s", async (_case, redeliverLast) => {
-    const read = await stream(["Checked check_status.", { restart: true, redeliverLast }], [], "interrupted");
+    ["the turn is then interrupted", false, false],
+    ["the runner delivers the last event again, then the turn is interrupted", true, false],
+    // The last stored event before the restart is a tool call: it carries the held output as it stands.
+    ["a tool call started before it, then the turn is interrupted", false, true],
+  ] as const)("keeps a held word across a controller restart when %s", async (_case, redeliverLast, tool) => {
+    const read = await stream(["Checked check_status.", ...(tool ? [{ tool: "exec-1" }] : []), { restart: true, redeliverLast }], [],
+      "interrupted");
     for (const copy of [read.stored, read.replayed, read.served]) expect(copy).toBe("Checked check_status.");
     expect(read.logged.match(/check_status/g)).toHaveLength(1);
     // At rest the held word is only in its encrypted form, and served copies never carry that form.
