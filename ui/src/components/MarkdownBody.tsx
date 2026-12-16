@@ -1,4 +1,5 @@
 import { PatchLines } from "./PatchLines";
+import { MermaidDiagramBlock } from "./MermaidDiagramBlock";
 import {
   parseJsonSchemaBlock,
   parseSchemaFenceMeta,
@@ -6,7 +7,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useContext, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -168,8 +169,6 @@ interface MarkdownBodyProps {
    */
   replayContent?: "customer" | "work";
 }
-
-let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
 
 function MarkdownIssueLink({
   issuePathId,
@@ -344,13 +343,6 @@ function MarkdownExternalLink({
       {children}
     </a>
   );
-}
-
-function loadMermaid() {
-  if (!mermaidLoaderPromise) {
-    mermaidLoaderPromise = import("mermaid").then((module) => module.default);
-  }
-  return mermaidLoaderPromise;
 }
 
 const wrapAnywhereStyle: React.CSSProperties = {
@@ -803,61 +795,6 @@ function CodeBlock({
   );
 }
 
-function MermaidDiagramBlock({ source, darkMode }: { source: string; darkMode: boolean }) {
-  const renderId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const [svg, setSvg] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    setSvg(null);
-    setError(null);
-
-    loadMermaid()
-      .then(async (mermaid) => {
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          theme: darkMode ? "dark" : "default",
-          fontFamily: "inherit",
-          suppressErrorRendering: true,
-        });
-        const rendered = await mermaid.render(`paperclip-mermaid-${renderId}`, source);
-        if (!active) return;
-        setSvg(rendered.svg);
-      })
-      .catch((err) => {
-        if (!active) return;
-        const message =
-          err instanceof Error && err.message
-            ? err.message
-            : "Failed to render Mermaid diagram.";
-        setError(message);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [darkMode, renderId, source]);
-
-  return (
-    <div className="paperclip-mermaid">
-      {svg ? (
-        <div dangerouslySetInnerHTML={{ __html: svg }} />
-      ) : (
-        <>
-          <p className={cn("paperclip-mermaid-status", error && "paperclip-mermaid-status-error")}>
-            {error ? `Unable to render Mermaid diagram: ${error}` : "Rendering Mermaid diagram..."}
-          </p>
-          <pre className="paperclip-mermaid-source">
-            <code className="language-mermaid">{source}</code>
-          </pre>
-        </>
-      )}
-    </div>
-  );
-}
-
 function MarkdownBodyImpl({
   children,
   className,
@@ -984,7 +921,7 @@ function MarkdownBodyImpl({
     pre: ({ node: _node, children: preChildren, ...preProps }) => {
       const mermaidSource = extractMermaidSource(preChildren);
       if (mermaidSource && mediaMode === "render") {
-        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
+        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} replayContent={replayContent} />;
       }
       const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
       if (schemaBlock) {
@@ -1143,7 +1080,7 @@ function MarkdownBodyImpl({
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
+  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
 
   // A person's message that draws nothing visible shows its source text.
   // `blankSource` is the text whose rendering was measured as drawing nothing.

@@ -125,6 +125,8 @@ export interface Config extends StorageConfig {
   /** Queued listings before HTTP listing requests receive 503 `tool_discovery_busy`. */
   toolDiscoveryQueueLimit: number;
   companyDeletionEnabled: boolean;
+  /** Deletion is explicitly turned off. Unlike an unset toggle, this makes the server refuse it. */
+  companyDeletionDisabled: boolean;
   telemetryEnabled: boolean;
   announcementsEnabled: boolean;
   announcementsFeedUrl: string;
@@ -280,6 +282,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     companyDeletionEnvRaw !== undefined
       ? companyDeletionEnvRaw === "true"
       : deploymentMode === "local_trusted";
+  const companyDeletionDisabled = companyDeletionEnvRaw !== undefined && !companyDeletionEnabled;
   const databaseBackupEnabled =
     process.env.PAPERCLIP_DB_BACKUP_ENABLED !== undefined
       ? process.env.PAPERCLIP_DB_BACKUP_ENABLED === "true"
@@ -463,6 +466,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     toolDiscoveryConcurrency,
     toolDiscoveryQueueLimit,
     companyDeletionEnabled,
+    companyDeletionDisabled,
     telemetryEnabled: fileConfig?.telemetry?.enabled ?? true,
     announcementsEnabled: process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED !== "false",
     announcementsFeedUrl: process.env.PAPERCLIP_ANNOUNCEMENTS_FEED_URL?.trim() || "https://pages.paperclip.ing/announcements/v1/current.json",

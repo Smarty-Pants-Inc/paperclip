@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -24,40 +24,51 @@ export async function undeliveredLegacyUserCommentIds(
     sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
-  const previous = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
-    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-    // A queued turn cancelled before dispatch has not consumed input, whatever
-    // cancelled it (pause, stale assignment, or rejected admission). Reserved
-    // native identity/process metadata is not proof that its prompt was sent.
-    // Admission separately verifies process termination before a new turn.
-    sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)`,
-    // A claimed turn parked for a busy workspace stopped before provider
-    // dispatch; the host records that it sent no prompt.
-    sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
-      and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
-      and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)`,
-    sql`not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)`,
-    // A run a manual Pause stopped before provider work sent no prompt: its input waits on the
-    // Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
-    // receipt by its identity, not its wait reason: a later admission may rewrite the reason.
-    sql`not exists (select 1 from ${agentWakeupRequests} pause_handback
-      where pause_handback.company_id = heartbeat_runs.company_id
-        and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
-        and pause_handback.status = 'deferred_issue_execution'
-        and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)`,
-    or(...commentIds.map(id => or(
-      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
-      sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
-    ))),
-  ));
-  for (const { context } of previous) {
-    if (typeof context?.wakeCommentId === "string") valid.delete(context.wakeCommentId);
-    if (Array.isArray(context?.wakeCommentIds)) {
-      for (const id of context.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+  if (valid.size === 0) return [];
+  const validIdsCsv = [...valid].join(",");
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+    with candidate_runs as materialized (
+      select
+        id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+      from ${heartbeatRuns}
+      where company_id = ${companyId}::uuid
+        and (context_snapshot->>'wakeCommentId') = any(string_to_array(${validIdsCsv}, ','))
+      union all
+      select
+        id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
+      from ${heartbeatRuns}
+      where company_id = ${companyId}::uuid
+        and jsonb_typeof(context_snapshot->'wakeCommentIds') = 'array'
+        and (context_snapshot->'wakeCommentIds') ?| string_to_array(${validIdsCsv}, ',')
+    )
+    select
+      ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+    from candidate_runs as heartbeat_runs
+    where ${heartbeatRuns.companyId} = ${companyId}::uuid
+      and ${heartbeatRuns.agentId} = ${agentId}::uuid
+      and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
+      and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
+        and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
+        and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
+      and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+      -- A run a manual Pause stopped before provider work sent no prompt: its input waits on the
+      -- Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
+      -- receipt by its identity, not its wait reason: a later admission may rewrite the reason.
+      and not exists (select 1 from ${agentWakeupRequests} pause_handback
+        where pause_handback.company_id = heartbeat_runs.company_id
+          and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
+          and pause_handback.status = 'deferred_issue_execution'
+          and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
+  `);
+  for (const row of previous) {
+    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
+    if (Array.isArray(row.wakeCommentIds)) {
+      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
     }
   }
-  // An accepted first turn that took a queued message consumed it too.
+  if (valid.size === 0) return [];
   const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });
   const historyRead = await historyReadDeliveredCommentIds(db, { companyId, issueId, agentId,
     commentIds: [...valid].filter(id => !firstTurn.has(id)) });

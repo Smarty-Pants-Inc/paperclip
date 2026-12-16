@@ -31,6 +31,7 @@ const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "timed_out", "canc
 export interface IssueChatComment extends IssueComment {
   /** Canonical time retained when a sender keeps its optimistic drawing position. */
   serverCreatedAt?: Date | string;
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;

@@ -4058,7 +4058,7 @@ export const questionSetSchema = {
       ],
       "properties": {
         "enabled": {
-          "const": true
+          "type": "boolean"
         },
         "label": {
           "type": "string",

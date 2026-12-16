@@ -212,6 +212,7 @@ async function getSandboxProviderConfigSchema(
   return resolvePluginSandboxProviderConfigSchema({
     db,
     driverKey: provider,
+    clone: false,
   });
 }
 
