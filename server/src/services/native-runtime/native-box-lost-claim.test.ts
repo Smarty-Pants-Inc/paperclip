@@ -9,7 +9,8 @@ import * as controllerProcess from "../controller-process-identity.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
 
-// A box lost mid-turn, without a Stop. Runner supervision found the box deleted (the provider's inspection of the
+// A box lost mid-turn, without a Stop. Scope: the claim of a coordinator built from the disposition, not a live
+// recovery or the scheduler. Runner supervision found the box deleted (the provider's inspection of the
 // lease's box answered "destroyed"), and the live turn's notification stream failed closed with that cause. The run's
 // coordinator is written from the classifier's code and its disposition, and the same-run resume is claimed from the
 // database. Before the fix that terminal was permanent: no claim, and the task sat until a person acted.
@@ -37,10 +38,12 @@ describe("a box lost mid-turn without a Stop, in the database", () => {
     await db.insert(agents).values({ id: agentId, companyId, name: "Resume agent", adapterType: "codex_local", status: "running" });
   });
 
-  /** The failed run and its coordinator as the executor records them for this failure. */
+  /** The failed run, and its coordinator as the executor projects it from the disposition (its phase, code and due
+   * time; the executor's ambiguous-state override and the scheduler are not exercised here). */
+  const failedAt = new Date("2026-12-16T03:00:00Z");
   async function failedRun(failure: Error) {
     const code = nativeSessionFailureSourceCode(failure);
-    const disposition = nativeSessionFailureDisposition(1, new Date(), code);
+    const disposition = nativeSessionFailureDisposition(1, failedAt, code);
     const issueId = randomUUID();
     const runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Box lost mid-turn", status: "in_progress",
@@ -58,15 +61,20 @@ describe("a box lost mid-turn without a Stop, in the database", () => {
     });
     const current = await controllerProcess.currentControllerProcess();
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, attempt: 1, controllerHostHash: current.hostHash,
-      phase: disposition.phase, failureCode: code, nextAttemptAt: new Date(0), recoveryState: "resuming_session",
+      phase: disposition.phase, failureCode: disposition.failureCode, nextAttemptAt: disposition.nextAttemptAt,
+      failureDetail: { originalFailureCode: code }, recoveryState: "resuming_session",
     } as typeof nativeRunFinalizations.$inferInsert);
-    return { runId, code, phase: disposition.phase };
+    return { runId, code, phase: disposition.phase, dueAt: disposition.nextAttemptAt };
   }
 
   it("claims the same-run resume of a run whose box the provider reported destroyed", async () => {
-    const { runId, code, phase } = await failedRun(supervisionFailure(BOX_DESTROYED));
+    const { runId, code, phase, dueAt } = await failedRun(supervisionFailure(BOX_DESTROYED));
     expect({ code, phase }).toEqual({ code: "runner_sandbox_lost", phase: "retryable_failure" });
-    const claims = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] });
+    expect(dueAt?.getTime()).toBe(failedAt.getTime() + 30_000);
+    // Not before its retry delay, then once it is due.
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId], now: failedAt })).toEqual([]);
+    const claims = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId],
+      now: new Date(dueAt!.getTime() + 1_000) });
     expect(claims).toEqual([{ runId, leaseOwner: expect.stringContaining("default:resume:"), attempt: 1 }]);
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0])
       .toMatchObject({ phase: "observed" });
@@ -76,6 +84,7 @@ describe("a box lost mid-turn without a Stop, in the database", () => {
     // Boat answers a missing command with the same 404: not proof the box is gone.
     const { runId, code, phase } = await failedRun(supervisionFailure("Boat API call failed (404)"));
     expect({ code, phase }).toEqual({ code: "native_provider_terminal_failed", phase: "terminal_failure" });
-    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toEqual([]);
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId],
+      now: new Date(failedAt.getTime() + 3_600_000) })).toEqual([]);
   });
 });
