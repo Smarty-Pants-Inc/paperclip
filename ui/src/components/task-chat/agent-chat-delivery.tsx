@@ -1,0 +1,85 @@
+import { useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { Agent } from "@paperclipai/shared";
+import { agentsApi } from "@/api/agents";
+import { ApiError } from "@/api/client";
+import { describeError } from "@/api/errors";
+import { queryKeys } from "@/lib/queryKeys";
+import type { ChatSendMode } from "@/lib/composer-draft";
+
+/** What a plain Send does while the agent is working: the agent's default, saved in runtimeConfig.heartbeat. */
+export type AgentChatDelivery = ChatSendMode;
+
+const DELIVERIES: readonly AgentChatDelivery[] = ["steer", "queue", "interrupt"];
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** The agent's saved default for a message sent while it works. Absent or unknown is Steer. */
+export function agentChatDeliveryDefault(agent: Pick<Agent, "runtimeConfig"> | null | undefined): AgentChatDelivery {
+  const value = record(record(agent?.runtimeConfig)?.heartbeat)?.chatDelivery;
+  return DELIVERIES.includes(value as AgentChatDelivery) ? value as AgentChatDelivery : "steer";
+}
+
+/**
+ * The agent's default for a message sent while it works, beside its reasoning settings. It is the agent's own setting,
+ * not the viewer's: it saves to runtimeConfig.heartbeat.chatDelivery with the agent update. The update replaces the
+ * whole runtimeConfig, so the saved configuration is read first and only this key changes; its revision guards a
+ * concurrent edit, and the server restores any value it showed redacted.
+ */
+export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = false }: {
+  agent: Agent;
+  companyId: string;
+  /** The live reply cannot take a steer (its runner does not support it). */
+  steerUnavailable?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const saved = agentChatDeliveryDefault(agent);
+  const [chosen, setChosen] = useState<{ agentId: string; value: AgentChatDelivery } | null>(null);
+  const [refusal, setRefusal] = useState<{ agentId: string; text: string; readOnly: boolean } | null>(null);
+  const value = chosen?.agentId === agent.id ? chosen.value : saved;
+  const problem = refusal?.agentId === agent.id ? refusal : null;
+  const save = useMutation({
+    mutationFn: async (next: AgentChatDelivery) => {
+      const current = await agentsApi.getConfiguration(agent.id, companyId);
+      const runtimeConfig = record(current.runtimeConfig) ?? {};
+      return agentsApi.update(agent.id, {
+        runtimeConfig: { ...runtimeConfig, heartbeat: { ...(record(runtimeConfig.heartbeat) ?? {}), chatDelivery: next } },
+        expectedConfigurationRevision: current.configurationRevision,
+      }, companyId);
+    },
+    onMutate: (next) => {
+      setRefusal(null);
+      setChosen({ agentId: agent.id, value: next });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+    },
+    onError: (error) => {
+      setChosen(null);
+      const forbidden = error instanceof ApiError && error.status === 403;
+      setRefusal({ agentId: agent.id, readOnly: forbidden,
+        text: forbidden ? `Only someone who can edit ${agent.name} can change this.` : describeError(error).body });
+    },
+  });
+  const readOnly = problem?.readOnly === true;
+  return <div className="mt-3 px-1 text-sm" data-testid="agent-chat-delivery-setting">
+    <label className="flex items-center gap-2">
+      <span className="flex-1 text-muted-foreground">While it works, a new message</span>
+      <select aria-label="While it works, a new message" value={value} disabled={readOnly || save.isPending}
+        onChange={event => save.mutate(event.target.value as AgentChatDelivery)}
+        className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in</option>
+        <option value="queue">Queue for after</option>
+        <option value="interrupt">Interrupt and answer now</option>
+      </select>
+    </label>
+    <p className="mt-1 text-xs text-muted-foreground">
+      {problem ? problem.text : steerUnavailable && value === "steer"
+        ? `${agent.name}'s current reply can't take a steer, so a message waits for it to finish.`
+        : `${agent.name}'s default. The Send menu still chooses for one message.`}
+    </p>
+  </div>;
+}
