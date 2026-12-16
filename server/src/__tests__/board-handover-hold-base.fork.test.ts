@@ -178,12 +178,19 @@ describe.skipIf(!support.supported)("a Board hand-over that meets the previous a
       .toEqual([]);
     expect(whileSaving.length, `at most one scheduled continuation: ${await snapshot(f)}`).toBeLessThanOrEqual(1);
 
-    // Once they are saved, the task is continued for its owner, once.
+    // Once they are saved, the owner's one continuation comes due and now passes the gate: it would start.
     await saveFiles(f, hold);
     await rounds(f);
-    const live = await liveRuns(f, queued.id);
-    expect(live, `the task is continued for its owner once: ${await snapshot(f)}`).toHaveLength(1);
-    expect(live[0]!.contextSnapshot?.issueId, "for this task").toBe(f.issueId);
+    expect(await liveRuns(f, queued.id), `one continuation is waiting: ${await snapshot(f)}`).toHaveLength(1);
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 15 * 60_000));
+    const [continued, ...more] = await liveRuns(f, queued.id);
+    expect(more, `exactly one continuation: ${await snapshot(f)}`).toEqual([]);
+    expect(continued, `the continuation is queued for dispatch: ${await snapshot(f)}`).toMatchObject({ status: "queued" });
+    expect(continued!.contextSnapshot?.issueId, "for this task").toBe(f.issueId);
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: continued!.id, companyId: f.companyId,
+      now: new Date(), expectedStatus: "queued" });
+    const [gated] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, continued!.id));
+    expect(gated!.status, `the gate lets the continuation start now that the files are saved: ${await snapshot(f)}`).toBe("queued");
     expect(await taskStatus(f)).not.toBe("cancelled");
   }, 60_000);
 
