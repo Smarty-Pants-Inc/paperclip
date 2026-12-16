@@ -246,35 +246,65 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       }>,
     };
   }
+  const recoveryColumns = {
+    id: issueRecoveryActions.id,
+    sourceIssueId: issueRecoveryActions.sourceIssueId,
+    recoveryIssueId: issueRecoveryActions.recoveryIssueId,
+    kind: issueRecoveryActions.kind,
+    status: issueRecoveryActions.status,
+    ownerType: issueRecoveryActions.ownerType,
+    ownerUserId: issueRecoveryActions.ownerUserId,
+    cause: issueRecoveryActions.cause,
+    fingerprint: issueRecoveryActions.fingerprint,
+    evidence: summaryOnly
+      ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
+      : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
+    nextAction: sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.nextAction} else '' end`,
+    createdAt: issueRecoveryActions.createdAt,
+    updatedAt: issueRecoveryActions.updatedAt,
+  };
   // Load all active/escalated recovery actions in one read: human-owned rows
   // feed the recovery cards, and all active rows (including agent-owned) also
   // feed `filterSuspectReviews` and `listReviewAttention` preloaded facts.
-  const allRows = await timing.time("lane_recovery", () =>
+  const [allRows, spentRows] = await timing.time("lane_recovery", () => Promise.all([
     readDb
-      .select({
-        id: issueRecoveryActions.id,
-        sourceIssueId: issueRecoveryActions.sourceIssueId,
-        recoveryIssueId: issueRecoveryActions.recoveryIssueId,
-        kind: issueRecoveryActions.kind,
-        status: issueRecoveryActions.status,
-        ownerType: issueRecoveryActions.ownerType,
-        ownerUserId: issueRecoveryActions.ownerUserId,
-        cause: issueRecoveryActions.cause,
-        fingerprint: issueRecoveryActions.fingerprint,
-        evidence: summaryOnly
-          ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
-          : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
-        nextAction: sql<string>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.nextAction} else '' end`,
-        createdAt: issueRecoveryActions.createdAt,
-        updatedAt: issueRecoveryActions.updatedAt,
-      })
+      .select(recoveryColumns)
       .from(issueRecoveryActions)
       .where(and(
         eq(issueRecoveryActions.companyId, companyId),
         sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
       ))
       .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
-  );
+    // A spent recovery is stored resolved with outcome blocked (the writer's
+    // preserve_without_replay_v1 hold), so it is not active, yet its task stays
+    // blocked until a person acts. List the newest such human-owned hold while its
+    // task is still blocked, nothing newer exists on the task (an active action,
+    // another recovery outcome) and no run has started since. These rows are human
+    // recovery cards only: they never join `allActiveRecoveryIssueIds` or the
+    // active facts, so no other lane's suppression changes.
+    readDb
+      .select(recoveryColumns)
+      .from(issueRecoveryActions)
+      .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId),
+        eq(issues.id, issueRecoveryActions.sourceIssueId)))
+      .where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.status, "resolved"),
+        eq(issueRecoveryActions.outcome, "blocked"),
+        inArray(issueRecoveryActions.ownerType, [...HUMAN_RECOVERY_OWNER_TYPES]),
+        eq(issues.status, "blocked"),
+        sql`not exists (select 1 from issue_recovery_actions newer
+          where newer.company_id = ${issueRecoveryActions.companyId}
+            and newer.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+            and newer.id <> ${issueRecoveryActions.id}
+            and (newer.status in ('active', 'escalated') or newer.updated_at > ${issueRecoveryActions.updatedAt}))`,
+        sql`not exists (select 1 from heartbeat_runs later
+          where later.company_id = ${issueRecoveryActions.companyId}
+            and (later.issue_id = ${issueRecoveryActions.sourceIssueId} or later.native_issue_id = ${issueRecoveryActions.sourceIssueId})
+            and later.created_at > coalesce(${issueRecoveryActions.resolvedAt}, ${issueRecoveryActions.updatedAt}))`,
+      ))
+      .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
+  ]));
   const allActiveRecoveryIssueIds = new Set<string>();
   const recoveryRows = [];
   const activeRecoveryActionFacts = [];
@@ -288,6 +318,12 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       createdAt: row.createdAt,
     });
     if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
+  }
+  const seenSpentIssueIds = new Set<string>();
+  for (const row of spentRows) {
+    if (seenSpentIssueIds.has(row.sourceIssueId)) continue;
+    seenSpentIssueIds.add(row.sourceIssueId);
+    recoveryRows.push(row);
   }
   return { recoveryRows, allActiveRecoveryIssueIds, activeRecoveryActionFacts };
 }

@@ -1903,7 +1903,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             },
             whyNow: recovery.status === "escalated"
               ? "Recovery action escalated to a human owner."
-              : "Recovery action is assigned to a human owner.",
+              : recovery.status === "resolved"
+                ? "Automatic recovery has stopped; the task stays blocked until someone acts."
+                : "Recovery action is assigned to a human owner.",
             // PAP-749 Rule 7: resolving, reassigning or cancelling a recovery
             // also sets the task's next status, so the card links to the recovery
             // control on the task instead of offering verbs it cannot complete.
@@ -1911,10 +1913,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               { id: "open_recovery", label: "Open recovery", description: "Resolve, reassign or cancel this recovery on its task." },
             ),
             inlineResolvable: false,
-            entryRule: "issue_recovery_actions.status in ('active','escalated') and owner_type in ('user','board')",
-            exitRule: "Recovery action resolves, is cancelled, or moves back to an agent/system owner.",
+            entryRule: recovery.status === "resolved"
+              ? "issue_recovery_actions.status = 'resolved' and outcome = 'blocked' and owner_type in ('user','board'), its task still blocked with no newer recovery action or run"
+              : "issue_recovery_actions.status in ('active','escalated') and owner_type in ('user','board')",
+            exitRule: recovery.status === "resolved"
+              ? "The task leaves blocked, or a newer recovery action or run starts on it."
+              : "Recovery action resolves, is cancelled, or moves back to an agent/system owner.",
             dedupKey,
-            severity: recovery.status === "escalated" ? "high" : "medium",
+            severity: recovery.status === "escalated" || recovery.status === "resolved" ? "high" : "medium",
             activityAt: toIso(recovery.updatedAt),
             createdAt: toIso(recovery.createdAt),
             updatedAt: toIso(recovery.updatedAt),
