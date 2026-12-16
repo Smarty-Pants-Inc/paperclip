@@ -4293,14 +4293,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // not a native-final receipt and must not inherit the run's
               // opening time above earlier comments or the question it answers.
               // A completion reply is saved after its run ends, seconds after
-              // its final was drawn: keep it where the final was authored, not
-              // below a question sent in that gap.
+              // its final was drawn: it never sorts below the message that opened the next run.
               // A Stop ends the turn where it already stands: its reply never moves the turn below later items.
-              // A loaded transcript's authored time is the truth; only without it is the save capped.
+              // The turn sorts by its saved reply whether or not its transcript is loaded, so a reload draws
+              // the same order as the open page.
               savedFinal && !personStopped && !replyPlacementByCommentId.has(finalResponse.id)
-                ? finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown && toMs(finalEntry.firstSeenAt ?? finalEntry.ts)
-                  ? Math.min(toMs(finalResponse.createdAtIso), toMs(finalEntry.firstSeenAt ?? finalEntry.ts))
-                  : beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)) : 0)
+                ? beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)) : 0)
             : segment.startMs,
         });
       }
