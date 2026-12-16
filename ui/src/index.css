@@ -4775,6 +4775,10 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
 .conversation-stream-word {
   animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-in-out) both;
 }
+/* A task chat answer fades only the words it marks as new: a word's span mounted again stays in full ink. */
+[data-stream-words="counted"] .conversation-stream-word:not([data-revealed]) {
+  animation: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
