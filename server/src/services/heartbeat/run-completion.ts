@@ -479,13 +479,18 @@ function controllerLeaseLossResultJson(signal: AbortSignal) {
     : {};
 }
 
-type RunPresentationWrite = { companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision };
+type RunPresentationWrite = {
+  companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision;
+  /** The final a reused reply holds (resolver-proven, ids only); saved only for that same reply. */
+  heldFinal?: { commentId: string; sourceEventId: string };
+};
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresentationWrite) {
   await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision,
+      ...(input.heldFinal && input.heldFinal.commentId === input.decision.commentId ? { presentationHeldFinal: input.heldFinal } : {}) })}::jsonb
       || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
     updatedAt: new Date(),
   }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -1292,7 +1297,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
         if (!presentationDecisionRecorded) {
           await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
-            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
+            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision, heldFinal: resolved.heldFinal });
         }
         await appendRunEvent(livenessRun, {
           eventType: "run.presentation.resolved",
