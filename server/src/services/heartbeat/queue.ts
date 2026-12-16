@@ -3426,7 +3426,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
-    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
+    let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; restartRecovery?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -3443,7 +3443,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (retry.chatActionId ? !chatRetry :
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
-      personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
+      personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy),
+        restartRecovery: retry.initiatedBy === "restart_recovery" };
       enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -5931,7 +5932,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
-          if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
+          // The restart lane's own automatic Retry (a runner lost to a restart or a reattachment loss) follows the same rule: the person's turns before it are
+          // intact in the session. The other automatic initiators stay fresh.
+          if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource
+              && (!personRetryQuestionSource.automatic || personRetryQuestionSource.restartRecovery)
               && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
               && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
