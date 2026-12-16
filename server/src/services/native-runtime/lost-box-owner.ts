@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne, or } from "drizzle-orm";
+import { and, eq, gt, isNull, ne, or } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
 
@@ -6,8 +6,8 @@ import { nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resum
  * (native-session-resume.ts nativeRunLostItsBox / withLostBoxEvidence: the failure's own provider code `notification_transport_failed`, the coordinator's exact_checkpoint_resume
  * verdict, every remote lease of the run carrying the bound stop receipt confirmed before the continuation, no provider-ended event, a Pi session in the checkpoint), plus:
  * the owner is a terminal failure of that same code with no result and no recovery state; the continuation carries the spent keep stamp, retries exactly this owner and
- * names its session; the person is never another person's; the owner has exactly one remote lease, and nothing else claimed that box since: no other run's lease of the
- * same box is neither the owner's nor this continuation's. The three places that demand a committed result of an owner (the retained-sandbox binding, the Runner state read,
+ * names its session; the person is never another person's; the owner has exactly one remote lease, and nothing else claimed that box since the owner's own lease was
+ * taken: no lease of the same box, other than the owner's and this continuation's, that was created AFTER the owner's or is still ACTIVE (a reused box also carries the ended leases of the runs BEFORE the owner: those are not claims; an earlier lease that is still active means the box is in someone's hands). The three places that demand a committed result of an owner (the retained-sandbox binding, the Runner state read,
  * the prior-owner verification) all ask THIS one function, so they cannot disagree. */
 export async function lostBoxOwnerAdmitted(db: Db, input: { companyId: string; issueId: string; priorRunId: string; keptRunId: string }): Promise<boolean> {
   const [owner] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId),
@@ -22,12 +22,12 @@ export async function lostBoxOwnerAdmitted(db: Db, input: { companyId: string; i
   if (kept.responsibleUserId !== null && kept.responsibleUserId !== prior.responsibleUserId) return false;
   const judged = await withLostBoxEvidence(db, prior, kept.createdAt, { keptSession: true });
   if (!judged || !nativeRunLostItsBox(judged)) return false;
-  const leases = await db.select({ provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases).where(and(
+  const leases = await db.select({ provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId, createdAt: environmentLeases.createdAt }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.priorRunId)));
   const box = leases.length === 1 ? leases[0]! : null;
   if (!box || !box.provider || !box.providerLeaseId || box.provider === "local") return false;
   const [claimed] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.provider, box.provider), eq(environmentLeases.providerLeaseId, box.providerLeaseId),
+    eq(environmentLeases.provider, box.provider), eq(environmentLeases.providerLeaseId, box.providerLeaseId), or(gt(environmentLeases.createdAt, box.createdAt), eq(environmentLeases.status, "active")),
     or(isNull(environmentLeases.heartbeatRunId), and(ne(environmentLeases.heartbeatRunId, input.priorRunId), ne(environmentLeases.heartbeatRunId, input.keptRunId))))).limit(1);
   return !claimed;
 }
