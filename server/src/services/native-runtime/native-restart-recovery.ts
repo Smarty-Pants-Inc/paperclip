@@ -2185,9 +2185,11 @@ export async function claimNativeRestartRecoveries(input: {
       // that survived is still reattached below: that supervises the live run to its own end and starts no turn. The Stop settles the run as it settles any
       // other (cancelled, the task released, no hold for a person to restore): a hold is for a run the SYSTEM could not recover, and this one was not
       // the system's to recover.
-      const stoppedByPerson = runStoppedByPerson(row.run)
+      // An exhausted automatic admission stays what it was: that hold records that the executor's stop is UNVERIFIED (a remote runner may still be
+      // running) and keeps the task bound to this run, so no second run starts on its workspace. A Stop does not make an unverified runner stopped.
+      const hold = admission.exhausted;
+      const stoppedByPerson = hold === null && !exhaustedRemoteRetry && runStoppedByPerson(row.run)
         && (classification.claimKind === "resume_dead_runner" || classification.claimKind === "bootstrap_incomplete");
-      const hold = stoppedByPerson ? null : admission.exhausted;
       const preserveExecutionBinding = hold !== null;
       const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || interruptionExpired || stoppedByPerson ? null : classification.claimKind;
       const reason = hold?.reason ?? (ownershipChanged
