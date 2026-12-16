@@ -26,7 +26,7 @@ const INTERVAL_PAGE_LIMIT = 200;
  * a code that says the session can never be loaded, a refused exact resume (`error` then holds a composite text; the refusal is kept apart), a missing retained
  * sandbox binding, and a turn the provider refused at startup for its model (which rotated the Runner's authority, and no resume takes a refused attach back). */
 async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect, asOf: Date): Promise<boolean> {
-  const judged = await withLostBoxEvidence(tx, run, asOf, { keptSession: true }) ?? run;
+  const judged = (await withLostBoxEvidence(tx, run, asOf, { keptSession: true }) ?? run) as typeof run & { providerEnded?: boolean; lostBoxEvidence?: boolean };
   return SHARED_SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
     // The provider ended the session terminally: Paperclip's own selection treats that as an unresumable barrier (native-session-resume.ts), EXCEPT a run the executor
     // lost its BOX (positive evidence: the lease's bound stop receipt, nativeRunLostItsBox, the same predicate the builder uses). Every other veto still applies to it.

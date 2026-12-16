@@ -167,10 +167,10 @@ describe("a lost box (the lease carries Paperclip's bound stop receipt) keeps th
     { shape: "a receipt dated in the future", lease: "stopped_future" as const, failureDetail: TRANSPORT_LOSS },
     { shape: "a transport loss whose checkpoint is not exactly resumable", lease: "stopped" as const, failureDetail: { ...TRANSPORT_LOSS, recoveryMode: "ambiguous_state" } },
     { shape: "a stopped box with no coordinator detail at all", lease: "stopped" as const, failureDetail: undefined },
-  ])("starts a new session after $shape: the rule declines and the builder agrees", async ({ lease, failureDetail, checkpoint, events }) => {
+  ])("starts a new session after $shape: the rule declines and the builder agrees", async ({ lease, failureDetail, events }) => {
     const f = world(); await f.setup();
     const ended = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", ...(failureDetail ? { failureDetail } : {}),
-      ...(lease ? { lease } : {}), ...(checkpoint ? { checkpoint } : {}), ...(events ? { events } : {}) });
+      ...(lease ? { lease } : {}), ...(events ? { events } : {}) });
     await f.pointer(ended);
     expect(await f.keeps(ended)).toBe(false);
     expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
