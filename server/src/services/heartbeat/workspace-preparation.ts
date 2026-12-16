@@ -1624,14 +1624,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       repoRef: preparedRefs.has(source.id) ? preparedRefs.get(source.id)! : readNonEmptyString(source.repoRef),
     }));
   }
-  // Record what preparation actually selected, not what a new provider session
-  // might imply. In particular, a fresh workspace is not a restored task save.
+  // A fresh isolated root can start with files from the task's previous workspace.
   const readiness = input.task.freshWorkspace;
   const source = remoteSourceState.value?.source;
   const workspaceContinuity: NonNullable<IssueCommentMetadata["workspaceContinuity"]> = {
     mode: readiness?.mode ?? (reusedExecutionWorkspace ? "reuse_current_workspace" : "new_workspace"),
     sourceRunId: readiness && "sourceRunId" in readiness ? readiness.sourceRunId : null,
-    contentOrigin: reusedExecutionWorkspace ? "existing_workspace"
+    contentOrigin: reusedExecutionWorkspace || persistedExecutionWorkspace?.metadata?.remoteWorkspaceRetrySeed ? "existing_workspace"
       : source?.kind === "git" ? "configured_source"
       : source?.kind === "empty" ? "empty" : "unknown",
   };

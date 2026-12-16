@@ -1,17 +1,18 @@
 import { measureRunTransaction } from "./execution-transaction-timing.js";
-import { prepareRemoteWorkspaceRepository, saveRemoteWorkspace, readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { beginRunPhase, measureRunPhase } from "./execution-preparation-timing.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { activityLog, agents, heartbeatRuns, projects, projectWorkspaces, executionWorkspaceRepositories, executionWorkspaces, issues, type Db } from "@paperclipai/db";
-import { prepareWorkspaceRepositorySchema, type PrepareWorkspaceRepository, type ProjectRepository } from "@paperclipai/shared";
+import { prepareWorkspaceRepositorySchema, readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema, type PrepareWorkspaceRepository, type ProjectRepository,
+  type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -20,10 +21,11 @@ import { authorizationService, issueReadSqlCondition, type AuthorizationActor } 
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
 import { captureRunIdentity } from "./run-identity.js";
 import { toolAccessService } from "./tool-access.js";
-import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
+import { loadProjectRepositoryVisibility, normalizeProjectRepositoryUrl } from "./project-repositories.js";
+import { isWorkspaceValidationFailure, WorkspaceValidationFailure } from "./heartbeat/workspaces.js";
 import { buildGitAuthInvocation, createGitRemoteAuthProvider } from "./git-credentials.js";
 import { materializeManagedProjectWorkspace, ensureManagedRepositoriesIgnored, RepositoryRefNotFoundError } from "./managed-repository-checkout.js";
-import { requiresAnonymousRepositoryAcquisition, taskRepositoryRunColumns } from "./task-repository-acquisition.js";
+import { assertSelectedWorkspaceTrust, requiresAnonymousRepositoryAcquisition, taskRepositoryRunColumns } from "./task-repository-acquisition.js";
 
 import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
 export { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
@@ -112,6 +114,49 @@ export function assertRepositoryRetryMatches(row: Pick<RepositoryRow, "repositor
   }
 }
 
+type SavedRepository = NonNullable<RemoteWorkspaceSource["repositories"]>[number];
+
+export function savedRepositoryRefusal(inventory = false) {
+  return new WorkspaceValidationFailure(inventory
+    ? "The saved repository list could not be verified. Your files are kept. Ask an administrator to check repository access, then press Retry."
+    : "Access to a saved project or repository is missing. Your files are kept. Ask someone with access to all the repositories to press Retry.",
+    { reason: inventory ? "saved_repository_inventory_invalid" : "saved_repository_access_denied" });
+}
+
+/** A descriptor identifies a checkout, not a grant. Match the owning task
+ * receipt, including its catalog identity, rather than guessing from a URL. */
+function matchesSavedCheckout(row: RepositoryRow, repo: SavedRepository) {
+  return row.relativePath === repo.relativePath && row.relativePath === taskRepositoryRelativePath(row.repositoryIdentity)
+    && row.repositoryIdentity === normalizeProjectRepositoryUrl(repo.repoUrl).url.toLowerCase()
+    && row.repoUrl === repo.repoUrl && row.requestedRef === (repo.ref ?? "HEAD")
+    && row.state === "ready" && !!row.pinnedCommit && row.pinnedCommit === repo.pinnedCommit;
+}
+
+/** A run's task binding can move. Check the actual remote workspace of the
+ * run when published, not a grant that was valid for its predecessor. */
+export async function assertSeededRepositoryOperation(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "agentId" | "id">) {
+  try {
+    const task = canonicalExecutionUuid(sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`);
+    const remoteId = canonicalExecutionUuid(sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'`);
+    const [selected] = await db.select({ workspace: executionWorkspaces, issueId: issues.id }).from(heartbeatRuns)
+      .leftJoin(issues, and(eq(issues.companyId, run.companyId),
+        eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}, ${task})`)))
+      .leftJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, run.companyId),
+        eq(executionWorkspaces.id, sql`coalesce(${remoteId}, ${issues.executionWorkspaceId})`),
+        sql`${executionWorkspaces.metadata} ? 'remoteWorkspaceRetrySeed'`))
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.id, run.id)));
+    if (!selected) throw savedRepositoryRefusal();
+    const { workspace, issueId } = selected;
+    if (!workspace) return;
+    const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+    if (!issueId || !authority) throw savedRepositoryRefusal(true);
+    await executionWorkspaceRepositoryService(db).authorizeSavedRepositories({ companyId: run.companyId, issueId,
+      workspaceId: workspace.id, runId: run.id, source: workspace, authority, capturedOperation: true });
+  } catch {
+    throw forbidden(savedRepositoryRefusal().message);
+  }
+}
+
 export function executionWorkspaceRepositoryService(db: Db) {
   async function catalog(companyId: string, userId: string | null, localTrusted: boolean, requiredRepositoryIds: string[] = []) {
     return measureRunPhase("workspace.repository.catalog", async () =>
@@ -180,7 +225,12 @@ export function executionWorkspaceRepositoryService(db: Db) {
       if (!workspace.cwd) throw conflict("The task workspace has no directory for repository preparation");
       if (anonymousOnly) throw forbidden(controllerAcquisitionMessage);
       const existing = await measureRunPhase("workspace.sources.inventory", async () => tx.select().from(executionWorkspaceRepositories).where(and(eq(executionWorkspaceRepositories.companyId, input.companyId), eq(executionWorkspaceRepositories.executionWorkspaceId, workspace.id), or(eq(executionWorkspaceRepositories.repositoryIdentity, source.repositoryIdentity), sql`${executionWorkspaceRepositories.requestKeys} ? ${parsed.requestKey}`))));
-      for (const row of existing) assertAcquisitionReceipt(row, anonymousOnly);
+      for (const row of existing) {
+        assertAcquisitionReceipt(row, anonymousOnly);
+        if (workspace.metadata?.remoteWorkspaceRetrySeed && row.catalogRepositoryId && row.catalogRepositoryId !== source.catalogRepositoryId) {
+          throw forbidden(savedRepositoryRefusal().message);
+        }
+      }
       if (existing.length === 1 && existing[0].repositoryIdentity === source.repositoryIdentity && existing[0].requestedRef !== requestedRef
         && await refCorrectionAllowed(existing[0], workspace)) {
         const row = existing[0];
@@ -288,6 +338,114 @@ export function executionWorkspaceRepositoryService(db: Db) {
       return { issue, workspace, actor, acquisitionRestricted };
     });
   }
+  /** Check the entire saved inventory as the current receiver. No checkout is sent
+   * or published if even one entry cannot be identified or authorized. */
+  async function authorizeSavedRepositories(input: {
+    companyId: string; issueId: string; workspaceId: string; runId: string;
+    source: Pick<typeof executionWorkspaces.$inferSelect, "id" | "metadata">;
+    authority: RemoteWorkspaceAuthority;
+    /** The operation broker also checks an authorized completion after success. */
+    capturedOperation?: boolean;
+  }) {
+    try {
+      return await verifySavedRepositories(input);
+    } catch (error) {
+      if (isWorkspaceValidationFailure(error)) throw error;
+      throw savedRepositoryRefusal();
+    }
+  }
+
+  async function verifySavedRepositories(input: Parameters<typeof authorizeSavedRepositories>[0]) {
+    const { companyId, issueId, workspaceId, runId, source, authority } = input;
+    const receipt = source.metadata?.remoteWorkspaceSnapshotRepositories as { snapshotId?: unknown; repositories?: unknown } | undefined;
+    const parsed = remoteWorkspaceSourceSchema.safeParse({ kind: "empty", repositories: receipt?.repositories });
+    if (!parsed.success || !parsed.data.repositories || receipt?.snapshotId !== authority.snapshotId) throw savedRepositoryRefusal(true);
+    const repositories = parsed.data.repositories;
+    const [run] = await db.select(taskRepositoryRunColumns).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+      or(eq(heartbeatRuns.status, "running"), input.capturedOperation ? eq(heartbeatRuns.status, "succeeded") : undefined)));
+    if (!run) throw savedRepositoryRefusal();
+    const binding = { companyId, issueId, workspaceId, runId, agentId: run.agentId, responsibleUserId: run.responsibleUserId, cwd: "" };
+    const { actor, acquisitionRestricted } = await publicationBinding(db, binding, false);
+    const rows = await list(companyId, source.id);
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const paths = new Set<string>(), ids = new Set<string>();
+    const checkouts = new Map<string, RepositoryRow>();
+    for (const repo of repositories) {
+      if (ids.has(repo.id) || paths.has(repo.relativePath) || repo.readOnly || !/^\.paperclip-repositories\/[^/]+$/.test(repo.relativePath)) {
+        throw savedRepositoryRefusal(true);
+      }
+      ids.add(repo.id);
+      paths.add(repo.relativePath);
+      if (repo.projectId) {
+        if (byId.has(repo.id) || repo.relativePath.startsWith(".paperclip-repositories/task-repo-")) throw savedRepositoryRefusal(true);
+      } else {
+        const row = byId.get(repo.id);
+        if (!row || !matchesSavedCheckout(row, repo)) throw savedRepositoryRefusal(true);
+        checkouts.set(repo.id, row);
+      }
+    }
+    for (const projectId of new Set(repositories.flatMap(repo => repo.projectId ? [repo.projectId] : []))) {
+      await assertTaskWorkspaceSourceProjectAccess(db, actor, companyId, projectId);
+      await assertSelectedWorkspaceTrust(db, { companyId, actor, issueId, sourceProjectId: projectId });
+    }
+    const catalogIds = [...checkouts.values()].flatMap(row => row.catalogRepositoryId ? [row.catalogRepositoryId] : []);
+    if (catalogIds.length && (acquisitionRestricted || !run.responsibleUserId)) throw savedRepositoryRefusal();
+    const available = catalogIds.length ? await catalog(companyId, run.responsibleUserId,
+      run.responsibleUserId === "local-board", catalogIds) : [];
+    const visibility = checkouts.size > catalogIds.length ? await loadProjectRepositoryVisibility(db, companyId) : null;
+    for (const row of checkouts.values()) {
+      if (row.catalogRepositoryId !== null) {
+        const matches = available.filter(repo => repo.id === row.catalogRepositoryId);
+        if (matches.length !== 1 || resolveAcquisitionSource({ kind: "catalog", id: row.catalogRepositoryId }, matches,
+          acquisitionRestricted).repositoryIdentity !== row.repositoryIdentity) throw savedRepositoryRefusal();
+      } else if (!visibility || await visibility({ repoUrl: row.repoUrl, metadata: null })) {
+        throw savedRepositoryRefusal();
+      }
+    }
+    // Receipt IDs belong to a workspace. Do not reuse the source's IDs or
+    // publish its catalog selections until the whole restore has succeeded.
+    async function publish(tx: DbTransaction) {
+      if (!checkouts.size) return repositories;
+      const destination = await tx.select().from(executionWorkspaceRepositories).where(and(
+        eq(executionWorkspaceRepositories.companyId, companyId), eq(executionWorkspaceRepositories.executionWorkspaceId, workspaceId))).for("update");
+      const published: SavedRepository[] = [];
+      for (const repo of repositories) {
+        const row = checkouts.get(repo.id);
+        if (!row) { published.push(repo); continue; }
+        let receipt = destination.find(item => item.repositoryIdentity === row.repositoryIdentity);
+        if (!receipt) {
+          [receipt] = await tx.insert(executionWorkspaceRepositories).values({ companyId, executionWorkspaceId: workspaceId,
+            requestedByIssueId: issueId, repositoryIdentity: row.repositoryIdentity, catalogRepositoryId: row.catalogRepositoryId,
+            repoUrl: row.repoUrl, relativePath: row.relativePath, requestedRef: row.requestedRef, pinnedCommit: row.pinnedCommit,
+            branchName: row.branchName, requestKey: row.requestKey, requestKeys: row.requestKeys, state: "ready" }).returning();
+        }
+        if (!receipt || receipt.catalogRepositoryId !== row.catalogRepositoryId || !matchesSavedCheckout(receipt, repo)) {
+          throw savedRepositoryRefusal(true);
+        }
+        published.push({ ...repo, id: receipt.id });
+      }
+      return published;
+    }
+    // Neither a successful first check nor a copied receipt grants later use.
+    // The storage download and helper installation can both outlive a grant.
+    const recheck = async (): Promise<void> => {
+      try {
+        const [latest] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+          .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, source.id)));
+        const current = readRemoteWorkspaceAuthority(latest?.metadata);
+        if (!current || current.snapshotId !== authority.snapshotId
+          || !isDeepStrictEqual(latest?.metadata?.remoteWorkspaceSnapshotRepositories, receipt)) throw savedRepositoryRefusal(true);
+        const checked = await authorizeSavedRepositories(input);
+        if (!isDeepStrictEqual(checked.checkouts, checkouts)) throw savedRepositoryRefusal(true);
+      } catch (error) {
+        if (isWorkspaceValidationFailure(error)) throw error;
+        throw savedRepositoryRefusal();
+      }
+    };
+    return { paths, checkouts, publish, recheck };
+  }
+
   async function assertPublicationAllowed(input: PublicationInput) {
     await publicationBinding(db, input);
   }
@@ -403,6 +561,11 @@ export function executionWorkspaceRepositoryService(db: Db) {
     remoteTarget?: AdapterExecutionTarget | null; remoteLease?: EnvironmentLease; assertOwned?: () => Promise<void>;
     inheritRepositorySelections?: boolean }) {
     const { acquisitionRestricted, workspace } = await publicationBinding(db, input, false);
+    if (workspace.metadata?.remoteWorkspaceRetrySeed) {
+      const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+      if (!authority) throw savedRepositoryRefusal(true);
+      await authorizeSavedRepositories({ ...input, source: workspace, authority });
+    }
     if (input.inheritRepositorySelections) await inheritSelections(input);
     const rows = await list(input.companyId, input.workspaceId);
     if (!rows.length) return [];
@@ -411,6 +574,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
       throw forbidden(controllerAcquisitionMessage);
     }
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
+      const { prepareRemoteWorkspaceRepository, saveRemoteWorkspace } = await import("./remote-workspaces.js");
       if (!input.remoteTarget || !input.remoteLease) throw conflict("Remote repository preparation requires its bound sandbox");
       const available = acquisitionRestricted ? [] : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
         rows.flatMap(row => row.catalogRepositoryId ? [row.catalogRepositoryId] : []));
@@ -642,5 +806,5 @@ export function executionWorkspaceRepositoryService(db: Db) {
     }
     return prepared;
   }
-  return { request, list, prepareForAdmission, assertRecoveryBinding, assertPublicationAllowed, prepareConfiguredRepositoryCopy };
+  return { request, list, authorizeSavedRepositories, prepareForAdmission, assertRecoveryBinding, assertPublicationAllowed, prepareConfiguredRepositoryCopy };
 }

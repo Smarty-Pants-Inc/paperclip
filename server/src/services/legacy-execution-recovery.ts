@@ -44,7 +44,8 @@ import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } 
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
-  + "They are kept where they were and are not applied. Press Retry to continue from the last saved version in a new workspace.";
+  + "They are kept where they were and are not applied. Press Retry to continue in a new workspace. "
+  + "It starts from this task's last saved files if there are any, otherwise from the project's starting files.";
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
 
 async function workspaceRecoveryNextAction(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "errorCode">) {

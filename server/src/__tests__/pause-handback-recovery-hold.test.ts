@@ -11,6 +11,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { UNRESTORED_FILES_NEXT_ACTION } from "../services/legacy-execution-recovery.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -100,7 +101,7 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     const [action] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
       kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${f.runId}`,
       status: "resolved", outcome: "blocked", ownerType: "system", resolvedAt: now, createdAt: now, updatedAt: now, attemptCount: 1,
-      nextAction: "Press Retry to continue from the last saved version in a new workspace.", evidence: { runId: f.runId,
+      nextAction: UNRESTORED_FILES_NEXT_ACTION, evidence: { runId: f.runId,
         originalFailureCode: "agent_paused", workspaceRestoreFailure: "restore_failed", continuationDelivery: "invalidated",
         workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [f.leaseId] },
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "blocked", actionOutcome: "unknown",
