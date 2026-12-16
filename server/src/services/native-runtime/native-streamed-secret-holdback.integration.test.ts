@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
-import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { PaperclipControlPlanePort, TOOL_PROGRESS_OUTPUT_WITHHELD } from "./paperclip-control-plane-port.js";
 import { registerRunProtectedText } from "../run-protected-text.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
@@ -126,7 +126,7 @@ suite("streamed output split across deltas", () => {
       const id = String((payload.update as { providerItemId?: unknown } | undefined)?.providerItemId ?? "");
       messages.set(id, (messages.get(id) ?? "") + payload.text);
     }
-    const replay = await port.replayEvents({ runId, sourceInstanceId: runnerId, afterSourceSeq: 0, limit: 100 });
+    const replay = await port.replayEvents({ runId, sourceInstanceId: runnerId, afterSourceSeq: 0, limit: 1_000 });
     return {
       messages,
       rows,
@@ -439,9 +439,34 @@ suite("streamed output split across deltas", () => {
     expect(read.stored).toBe(chunks.join(""));
   }, 60_000);
 
-  // A shell command prints secrets a few characters at a time while it runs. Providers send a running tool call's
-  // output as all of it so far (Pi) or as the newest piece (Codex); either way no progress event holds part of a value:
-  // a registered value, a name's assignment or a bearer token.
+  // A running tool call's output is not stored: providers send it as all of it so far or as the newest piece, and keep
+  // its start or its end when they cut it, and the event does not say which. Its end, with all of its output, is
+  // masked as one text and kept whole.
+  const logged = (event: PrpEvent) => redactCanonicalNativeRunLogChunk(formatNativeRunLogEvent(event),
+    { redactIdentity: <T>(value: T) => value, currentUser: { enabled: false } });
+  const toolEvents = (read: Awaited<ReturnType<typeof stream>>) => read.rows.filter(row => row.eventType.startsWith("tool.execution."))
+    .map(row => (row.payload as { prpEvent: PrpEvent }).prpEvent);
+  /** Every copy a reader gets of the tool call's events: stored, served and logged. */
+  const copies = (events: PrpEvent[]) => [
+    ...events.map(event => JSON.stringify(event.payload)),
+    ...events.map(event => JSON.stringify(redactEventPayload({ prpEvent: event } as unknown as Record<string, unknown>))),
+    ...events.map(logged),
+  ];
+  const expectNoPiece = (texts: string[], secrets: string[]) => {
+    for (const secret of secrets) for (const text of texts) {
+      for (let at = 0; at + 6 <= secret.length; at++) expect(text).not.toContain(secret.slice(at, at + 6));
+    }
+  };
+  /** The tool call's end as stored, replayed and logged: its output each time. */
+  const completedOutput = (read: Awaited<ReturnType<typeof stream>>) => {
+    const end = toolEvents(read).find(event => event.eventType === "tool.execution.completed")!;
+    expect(validatePrpEvent(end).ok).toBe(true);
+    expect(read.replayedEvents).toContain(end.sourceEventId);
+    const output = String(end.payload.output);
+    expect(logged(end)).toContain(JSON.stringify(output).slice(1, -1));
+    return output;
+  };
+
   const TOOL_VALUE = `SYNTH${"Q7w2E9r4T1y6U3i8O5p0A7s2D9f4G1h6J3"}`; // 40 characters, registered
   const TOOL_ASSIGNED = "SYNTHk9QwE2rT7yU4iO1";
   const TOOL_BEARER = `eyJhbGciOiJIUzI1NiJ9.${"eyJzdWIiOiJTWU5USCJ9"}.SYNTHsig4Kq9Wm2Xv7Zb3Nc8`;
@@ -449,72 +474,76 @@ suite("streamed output split across deltas", () => {
   it.each([
     ["all of the output so far, one character more each time", (text: string) => Array.from({ length: text.length }, (_, index) => text.slice(0, index + 1))],
     ["the newest 3 characters each time", (text: string) => Array.from({ length: Math.ceil(text.length / 3) }, (_, index) => text.slice(index * 3, index * 3 + 3))],
-  ] as const)("holds a running tool call's output sent as %s", async (_case, progress) => {
+  ] as const)("stores a running tool call's output sent as %s only at its end, masked", async (_case, progress) => {
     const read = await stream([
       ...progress(toolText).map(toolOutput => ({ toolOutput, execution: "exec-slow" })),
       { toolOutput: toolText, execution: "exec-slow", done: true },
     ], [TOOL_VALUE]);
-    const outputs = read.rows.filter(row => row.eventType.startsWith("tool.execution."))
-      .map(row => (row.payload as { prpEvent: PrpEvent }).prpEvent);
-    expect(outputs).toHaveLength(progress(toolText).length + 1);
-    const copies = [
-      ...outputs.map(event => JSON.stringify(event.payload)),
-      ...outputs.map(event => JSON.stringify(redactEventPayload({ prpEvent: event } as unknown as Record<string, unknown>))),
-      ...outputs.map(event => redactCanonicalNativeRunLogChunk(formatNativeRunLogEvent(event),
-        { redactIdentity: <T>(value: T) => value, currentUser: { enabled: false } })),
-    ];
-    // Read as a reader of the events would: each event on its own, and the pieces joined in order.
-    const joined = outputs.slice(0, -1).map(event => String(event.payload.output ?? "")).join("");
-    for (const secret of [TOOL_VALUE, TOOL_ASSIGNED, TOOL_BEARER]) {
-      for (const copy of [...copies, joined]) {
-        for (let at = 0; at + 6 <= secret.length; at++) expect(copy).not.toContain(secret.slice(at, at + 6));
-      }
+    const events = toolEvents(read);
+    expect(events).toHaveLength(progress(toolText).length + 1);
+    for (const event of events.slice(0, -1)) {
+      expect(event.payload.output).toBeNull();
+      expect(event.payload.progress).toBe(TOOL_PROGRESS_OUTPUT_WITHHELD);
     }
-    // The ordinary text still streams, and the end shows the whole output, masked.
-    const progressed = outputs.slice(0, -1).map(event => String(event.payload.output ?? ""));
-    expect(progressed.some(output => output.includes("done")) || joined.includes("done")).toBe(true);
-    expect(String(outputs.at(-1)!.payload.output)).toContain("export API_TOKEN=");
+    expectNoPiece(copies(events), [TOOL_VALUE, TOOL_ASSIGNED, TOOL_BEARER]);
+    const output = completedOutput(read);
+    expect(output).toContain("export API_TOKEN=");
+    expect(output).toMatch(/\ndone\n$/);
   }, 120_000);
 
-  // A long output is sent cut to its end, so it can start inside a value: it is masked first, then its text up to the
-  // first line break is left out.
-  it("leaves out the first word of a running tool call's output sent cut to its end", async () => {
-    const cut = `${TOOL_VALUE.slice(12)}\nstill running\n`;
-    const read = await stream([{ toolOutput: cut, execution: "exec-long", truncated: true }, { toolOutput: "done\n", execution: "exec-long", done: true }],
-      [TOOL_VALUE]);
-    const progress = read.rows.find(row => row.eventType === "tool.execution.progressed")!;
-    const output = String((progress.payload as { prpEvent: PrpEvent }).prpEvent.payload.output);
-    expect(output).toBe("still running\n");
+  // Output the provider kept whole is stored whole: a result cut to its start (4,096 bytes and a marker), a single-line
+  // JSON result cut to its end, and repeated lines.
+  const startKept = `${"x".repeat(4_096)}…[truncated]`;
+  const endKept = `${'"field":"value",'.repeat(300)}"last":1}`;
+  const repeated = "step ok\n".repeat(40);
+  it.each([
+    ["a 5,000-byte single-line result cut to its start", startKept, true],
+    ["a single-line JSON result cut to its end", endKept, true],
+    ["repeated lines", repeated, false],
+  ] as const)("keeps %s exactly at the tool call's end", async (_case, output, truncated) => {
+    const read = await stream([
+      { toolOutput: output.slice(0, 100), execution: "exec-keep" },
+      { toolOutput: output, execution: "exec-keep", done: true, truncated },
+    ], [TOOL_VALUE]);
+    expect(completedOutput(read)).toBe(output);
   }, 60_000);
 
-  // A registered value with a space, at the start of an output cut to its end after earlier progress: masked whole
-  // before the cut's first line is left out, so no word of it is left.
-  it("masks a registered value with a space at the start of a cut output before leaving out its first line", async () => {
-    const value = "alpha bravocharlie";
+  // A first progress event with no output, then all of the output so far, a restart in the middle of the tool call,
+  // and repeated lines around a registered value: nothing of it before the end, the end masked.
+  it("withholds a running tool call's output across a restart, from an empty first output", async () => {
+    const text = `step ok\nstep ok\n${TOOL_VALUE}\nstep ok\n`;
     const read = await stream([
-      { toolOutput: "ready\n", execution: "exec-roll" },
-      { toolOutput: `${value}\nnext\n`, execution: "exec-roll", truncated: true },
-      { toolOutput: "done\n", execution: "exec-roll", done: true },
-    ], [value]);
-    const outputs = read.rows.filter(row => row.eventType === "tool.execution.progressed")
-      .map(row => String((row.payload as { prpEvent: PrpEvent }).prpEvent.payload.output));
-    expect(outputs).toEqual(["ready\n", "next\n"]);
+      { toolOutput: "", execution: "exec-r" },
+      { toolOutput: text.slice(0, 20), execution: "exec-r" },
+      { restart: true },
+      { toolOutput: text.slice(0, 40), execution: "exec-r" },
+      { toolOutput: text, execution: "exec-r" },
+      { toolOutput: text, execution: "exec-r", done: true },
+    ], [TOOL_VALUE], "none");
+    expectNoPiece(copies(toolEvents(read)), [TOOL_VALUE]);
+    expect(completedOutput(read)).toBe("step ok\nstep ok\n***REDACTED***\nstep ok\n");
+  }, 60_000);
+
+  // An output cut to its end can start inside a registered value: the value's rest is masked at the end's start.
+  it("masks a registered value's rest at the start of a tool call's output cut to its end", async () => {
+    const value = "alpha bravocharlie";
+    const read = await stream([{ toolOutput: `${value.slice(6)}\nnext\n`, execution: "exec-cut", done: true, truncated: true }], [value]);
+    const output = completedOutput(read);
+    expect(output).not.toContain("bravocharlie");
+    expect(output).toMatch(/\nnext\n$/);
   }, 60_000);
 
   // A tool call's whole output at the limit, its assignment masked to the longer marker: the stored event stays within
-  // the event's limit (its end kept, marked cut), so a replay and the run log keep it.
+  // the event's limit (marked cut), so a replay and the run log keep it.
   it("keeps a masked tool call's end within the event's output limit", async () => {
     const head = 'export API_TOKEN="aB3dE6fG"\n';
     const output = head + "line of ordinary output\n".repeat(Math.ceil((65_536 - head.length) / 24)).slice(0, 65_536 - head.length);
     expect(output.length).toBe(65_536);
     const read = await stream([{ toolOutput: output, execution: "exec-big", done: true }], [], "item");
-    const completed = read.rows.find(row => row.eventType === "tool.execution.completed")!;
-    const stored = (completed.payload as { prpEvent: PrpEvent }).prpEvent;
-    expect(validatePrpEvent(stored).ok).toBe(true);
-    expect(String(stored.payload.output).length).toBeLessThanOrEqual(65_536);
-    expect(stored.payload.outputTruncated).toBe(true);
-    expect(JSON.stringify(stored)).not.toContain("aB3dE6fG");
-    expect(read.replayedEvents).toContain(stored.sourceEventId);
+    const stored = completedOutput(read);
+    expect(stored.length).toBeLessThanOrEqual(65_536);
+    expect(stored).not.toContain("aB3dE6fG");
+    expect(toolEvents(read).at(-1)!.payload.outputTruncated).toBe(true);
   }, 60_000);
 
   // After a restart, a re-delivery under the same id and sequence must be shown to be the same event as sent.
@@ -525,20 +554,5 @@ suite("streamed output split across deltas", () => {
       { restart: true, redeliverLast: "changed" }]],
   ] as const)("refuses a changed re-delivery after a restart for %s", async (_case, chunks) => {
     await expect(stream([...chunks] as Chunk[], [], "none")).rejects.toThrow("native_event_source_payload_conflict");
-  }, 60_000);
-
-  // A tool call's output sent as the newest piece keeps being read so, also when a piece starts with the last one, and
-  // across a restart: the assignment's name and value are joined.
-  it.each([
-    ["a piece that starts with the last piece", [{ toolOutput: "export API_TOKEN=", execution: "exec-p" }, { toolOutput: "ab", execution: "exec-p" },
-      { toolOutput: "abCdefghij\nnext\n", execution: "exec-p" }]],
-    ["a restart between pieces", [{ toolOutput: "export API_TOKEN=", execution: "exec-p" }, { toolOutput: "ab", execution: "exec-p" },
-      { restart: true }, { toolOutput: "Cdefghij\nnext\n", execution: "exec-p" }]],
-  ] as const)("keeps reading a tool call's newest pieces across %s", async (_case, chunks) => {
-    const read = await stream([...chunks] as Chunk[], [], "none");
-    const outputs = read.rows.filter(row => row.eventType === "tool.execution.progressed")
-      .map(row => String((row.payload as { prpEvent: PrpEvent }).prpEvent.payload.output)).join("");
-    for (const piece of ["abCdef", "Cdefgh", "defghi"]) expect(outputs).not.toContain(piece);
-    expect(outputs).toContain("next");
   }, 60_000);
 });

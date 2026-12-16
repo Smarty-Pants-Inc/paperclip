@@ -498,12 +498,6 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         tentative: "" });
       return released + redactor.chunk(stream, text.slice(overflowFrom.index), true);
     },
-    /** Forgets a stream: what it held is dropped, and its next text starts it again, as a new stream. */
-    reset(stream: string) {
-      redactor.finish(stream);
-      shapeContext.delete(stream);
-      seenStreams.delete(stream);
-    },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
       const held = pending.get(stream);

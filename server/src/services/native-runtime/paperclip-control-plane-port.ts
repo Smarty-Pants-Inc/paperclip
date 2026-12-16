@@ -158,23 +158,24 @@ class CheckpointOwnerTakenError extends Error {
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
 
-/** How a running tool call's progress text arrives, and its last text as received. */
-type ToolProgressField = { mode: "whole" | "piece" | undefined; length: number; sha: string };
-/** The running tool calls whose progress state a port keeps. */
-const TOOL_PROGRESS_LIMIT = 256;
-/** The event's limits for a tool call's output and its progress text. */
+/** The event's limit for a tool call's output. */
 const TOOL_OUTPUT_MAX = 65_536;
-const TOOL_PROGRESS_MAX = 4_000;
+/**
+ * A running tool call's progress event in place of its output: providers send that output as all of it so far or as
+ * the newest piece, and keep its start or its end when they cut it, and the event does not say which. Only the tool
+ * call's end, with all of its output, is masked and stored.
+ */
+export const TOOL_PROGRESS_OUTPUT_WITHHELD = "Output is shown when the tool call ends.";
 
 /**
- * Masked tool output within the event's limit: past it, its end is kept (as the runner cuts it), from the first line
- * break after the cut, and the event is marked cut.
+ * A running tool call's progress event without its output (`TOOL_PROGRESS_OUTPUT_WITHHELD` in its place). A progress
+ * text that is a copy of the output's start is withheld with it; other progress text (a title) is kept.
  */
-function fitToolOutput(output: string, payload: Record<string, unknown>): string {
-  if (output.length <= TOOL_OUTPUT_MAX) return output;
-  payload.outputTruncated = true;
-  const end = output.slice(-TOOL_OUTPUT_MAX);
-  return end.slice(end.indexOf("\n") + 1 || end.length);
+function toolProgressPayload(payload: Record<string, unknown>, raw: Record<string, unknown>): Record<string, unknown> {
+  const output = typeof raw.output === "string" ? raw.output : "";
+  const progressIsOutput = typeof raw.progress === "string" && raw.progress.length > 0 && output.startsWith(raw.progress);
+  return { ...payload, output: null,
+    progress: progressIsOutput || payload.progress === null || payload.progress === undefined ? TOOL_PROGRESS_OUTPUT_WITHHELD : payload.progress };
 }
 
 /** Production implementation of the runner package's deliberately narrow persistence port. */
@@ -187,11 +188,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #heldRestore: Promise<void> | null = null;
   #heldRestored = false;
   #digestKey: string | undefined;
-  /**
-   * Per running tool call (source instance and execution id) and field, how its progress text arrives (all of it so far,
-   * or the newest piece) and the last text as received (its length and hash). Stored with the held output.
-   */
-  readonly #toolProgress = new Map<string, Map<string, ToolProgressField>>();
   /** Per source instance, the last source event stored before this port: a re-delivered one keeps its stored row. */
   readonly #restoredThrough = new Map<string, number>();
   #redactedDeltaBytes = 0;
@@ -535,7 +531,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     )) throw new Error("native_deferred_observer_terminal_required");
     const terminalItem = /^item\.(completed|failed|cancelled)$/.test(event.eventType);
     const terminalTurn = /^(turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType);
-    // A running tool call's output, streamed as progress events, is held like an item's deltas (`#toolProgressPayload`).
+    // A running tool call's progress event is stored without its output (`toolProgressPayload`); its end is masked whole.
     const toolExecution = event.payload.schema === "paperclip.tool.execution.v1" && typeof event.payload.executionId === "string";
     const toolProgress = event.eventType === "tool.execution.progressed" && toolExecution;
     // Its end carries all of its output: masked as one text, and checked as delivered, as a delta is.
@@ -574,15 +570,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         event = stored.event;
       } else {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
-        // What tool calls' progress held is dropped at their end, and every tool call's at the turn's end.
-        if (terminalTurn) {
-          for (const execution of [...this.#toolProgress.keys()]) {
-            if (execution.startsWith(`${event.sourceInstanceId}:tool:`)) this.#endToolProgress(execution);
-          }
-        }
         event = { ...event, payload: event.eventType === "item.delta"
           ? this.#identityRedactor.delta(stream, validated.event.payload, event.itemId)
-          : toolProgress ? this.#toolProgressPayload(event, validated.event.payload)
+          : toolProgress ? toolProgressPayload(event.payload, validated.event.payload)
           : toolCompleted ? this.#toolCompletedPayload(event, validated.event.payload)
           : this.#identityRedactor.settleDeltas(
             terminalTurn ? (event.eventType.startsWith("session.") ? `${event.sourceInstanceId}:` : `${event.sourceInstanceId}:${event.turnId}:`) : stream,
@@ -608,10 +598,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (!(event.eventType === "item.delta" || terminalItem || terminalTurn || toolProgress || toolCompleted)) {
       held = this.#encryptHeldOutput();
     }
-    // Masking can lengthen text (a value becomes the marker): the event stored must still be a valid event, or a replay
-    // and the run log would drop it.
-    if ((toolProgress || toolCompleted) && !validatePrpEvent(event).ok) throw new Error("native_event_redacted_schema_invalid");
     event = redactRunnerApiEvent(event);
+    // Masking can lengthen text (a value becomes the marker): the event stored must still be a valid event, or a replay
+    // and the run log would drop it. Refused, not stored, when it is not.
+    if ((toolProgress || toolCompleted) && !validatePrpEvent(event).ok) throw new Error("native_event_redacted_schema_invalid");
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,
@@ -939,10 +929,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
 
   /** The streams' held output, encrypted; null when nothing is held. Unencryptable, it is kept in memory only. */
   #encryptHeldOutput(): StoredSecretVersionMaterial | null {
-    const redactor = this.#identityRedactor.heldState();
-    const tools = [...this.#toolProgress].flatMap(([execution, fields]) => [...fields].map(([field, state]) => [execution, field, state]));
-    // The tool calls' progress state goes with the streams' held text, so a new port reads their next text as they did.
-    const state = tools.length ? JSON.stringify({ port: 1, redactor, tools }) : redactor;
+    const state = this.#identityRedactor.heldState();
     if (!state) return null;
     try {
       return createLocalEncryptedCipher("write").encrypt(state);
@@ -978,81 +965,24 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           "native held output could not be decrypted (another secrets master key?); the held text is lost, not released");
         return;
       }
-      const parsed = state.startsWith('{"port":') ? JSON.parse(state) as { redactor: string | null;
-        tools: Array<[string, string, ToolProgressField]> } : { redactor: state, tools: [] };
-      if (parsed.redactor) this.#identityRedactor.restoreHeldState(parsed.redactor);
-      for (const [execution, field, fieldState] of parsed.tools) {
-        let fields = this.#toolProgress.get(execution);
-        if (!fields) this.#toolProgress.set(execution, fields = new Map());
-        fields.set(field, fieldState);
-      }
+      this.#identityRedactor.restoreHeldState(state);
     })().then(() => { this.#heldRestored = true; }, (error: unknown) => { this.#heldRestore = null; throw error; });
     return this.#heldRestore;
   }
 
   /**
-   * A running tool call's progress event with its output held like an item's deltas: the end of the text that could
-   * still grow into a secret (a registered value's start, a name's assignment, a token) is held until more arrives, so
-   * no event stores part of a value. Providers send a running tool's output either as all of it so far (each event
-   * starts with the last) or as the newest piece. The first is masked whole each time, its held end left out; the
-   * second is joined with what the last piece held. Once a tool call's text is read one way, it is read that way to its
-   * end. A progress text that is the start of the output (a cut copy of it) is the masked output's start.
-   */
-  #toolProgressPayload(event: PrpEvent, raw: Record<string, unknown>): Record<string, unknown> {
-    const execution = `${event.sourceInstanceId}:tool:${String(raw.executionId)}`;
-    let fields = this.#toolProgress.get(execution);
-    if (!fields) {
-      this.#toolProgress.set(execution, fields = new Map());
-      // Bounded: the oldest running tool call's state goes first (its held end is dropped, never shown).
-      while (this.#toolProgress.size > TOOL_PROGRESS_LIMIT) this.#endToolProgress(this.#toolProgress.keys().next().value!);
-    }
-    const payload: Record<string, unknown> = { ...event.payload };
-    const hold = (field: string, value: string) => {
-      const key = `${execution}:${field}`;
-      const last = fields.get(field);
-      // A cut output (its start dropped) is all of it so far, and may start inside a value.
-      const truncated = field === "output" && raw.outputTruncated === true;
-      const startsWithLast = last !== undefined && last.length > 0 && value.length >= last.length
-        && nativeSha256(value.slice(0, last.length)) === last.sha;
-      const mode = last?.mode ?? (last === undefined ? undefined : startsWithLast ? "whole" : "piece");
-      fields.set(field, { mode, length: value.length, sha: nativeSha256(value) });
-      if (mode === "piece" && !truncated) return this.#identityRedactor.chunk(key, value, true);
-      this.#identityRedactor.reset(key);
-      const masked = this.#identityRedactor.chunk(key, value, true);
-      // Masked before the cut: the text up to the first line break is left out, as it may be the end of a value.
-      return truncated ? masked.slice(masked.indexOf("\n") + 1 || masked.length) : masked;
-    };
-    if (typeof raw.output === "string") payload.output = fitToolOutput(hold("output", raw.output), payload);
-    if (typeof raw.progress === "string") {
-      payload.progress = (typeof raw.output === "string" && raw.progress.length > 0 && raw.output.startsWith(raw.progress)
-        ? (payload.output as string).slice(0, raw.progress.length) : hold("progress", raw.progress)).slice(0, TOOL_PROGRESS_MAX) || null;
-    }
-    return payload;
-  }
-
-  /**
-   * A tool call's end: what its progress held is dropped, and its output (all of it) is masked as one text as its
-   * progress was (a name's assignment, a token), within the event's output limit.
+   * A tool call's end: its output (all of it, as its provider kept it) masked as one text, as streamed text is (a
+   * registered value, a name's assignment, a token), and kept within the event's output limit.
    */
   #toolCompletedPayload(event: PrpEvent, raw: Record<string, unknown>): Record<string, unknown> {
-    const execution = `${event.sourceInstanceId}:tool:${String(raw.executionId)}`;
-    this.#endToolProgress(execution);
     if (typeof raw.output !== "string") return event.payload;
-    const key = `${execution}:completed`;
-    this.#identityRedactor.reset(key);
-    const truncated = raw.outputTruncated === true;
-    const whole = this.#identityRedactor.chunk(key, raw.output, true) + this.#identityRedactor.finish(key);
-    const masked = truncated ? whole.slice(whole.indexOf("\n") + 1 || whole.length) : whole;
-    const payload: Record<string, unknown> = { ...event.payload };
-    payload.output = fitToolOutput(masked, payload);
-    return payload;
-  }
-
-  #endToolProgress(execution: string) {
-    const fields = this.#toolProgress.get(execution);
-    if (!fields) return;
-    for (const field of fields.keys()) this.#identityRedactor.reset(`${execution}:${field}`);
-    this.#toolProgress.delete(execution);
+    const key = `${event.sourceInstanceId}:tool:${String(raw.executionId)}:completed`;
+    this.#identityRedactor.finish(key);
+    const output = this.#identityRedactor.chunk(key, raw.output, true) + this.#identityRedactor.finish(key);
+    if (output.length <= TOOL_OUTPUT_MAX) return { ...event.payload, output };
+    // Masked text grown past the limit: its end is cut to fit (the text is masked; only length is lost), and the
+    // event is marked cut.
+    return { ...event.payload, output: output.slice(0, TOOL_OUTPUT_MAX), outputTruncated: true };
   }
 
   /** The stored event of a source event that was stored before this port, if this is one, and its source digest. */
