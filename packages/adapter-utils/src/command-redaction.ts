@@ -40,8 +40,9 @@ const COMMAND_CLI_SECRET_OPTION_RE = new RegExp(
     String.raw`]+(\2)`,
   "gi",
 );
+// A quoted value may be in double, single or markdown backtick quotes (KEY=`value`), on one line.
 const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
-  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([^\r\n]*?)\2|(["'])([^"'` +
+  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([^\r\n]*?)\2|(["'` + "`" + String.raw`])([^"'` +
     "`" +
     String.raw`\r\n]*)\4|((?:[^\s"'` +
     "`" +
