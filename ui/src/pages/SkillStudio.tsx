@@ -180,9 +180,8 @@ import {
   type SavedInputDraftState,
 } from "@/lib/skill-studio";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
-import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
-const PANE_STORAGE_KEY = DEVICE_STORAGE_KEYS.skillStudioPaneSizes;
+const PANE_STORAGE_KEY = "skillStudio.paneSizes";
 const RUN_TEMPLATE_STORAGE_KEY_PREFIX = "skillStudio.runTemplate";
 const MOBILE_BREAKPOINT = 900;
 const POLL_MS = 2000;
@@ -216,7 +215,7 @@ function useMutationErrorToast() {
 }
 
 // ---------------------------------------------------------------------------
-// Pane-size persistence (contract: persist per user under DEVICE_STORAGE_KEYS.skillStudioPaneSizes)
+// Pane-size persistence (contract: persist per user `skillStudio.paneSizes`)
 // ---------------------------------------------------------------------------
 
 type PaneLayout = { skill: number; input: number; runs: number };

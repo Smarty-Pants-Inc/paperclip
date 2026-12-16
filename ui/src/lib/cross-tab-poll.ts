@@ -1,4 +1,3 @@
-import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 /**
  * Cross-tab shared polling coordination (PAP-12557 / Phase 2 of PAP-12542).
  *
@@ -463,18 +462,18 @@ const DEFAULT_COORDINATOR_TICK_MS = 1_000;
 const DEFAULT_PUBLISH_DEBOUNCE_MS = 1_000;
 const MAX_COORDINATOR_CACHE_ENTRIES = 32;
 const COORDINATOR_CACHE_TTL_MS = 5 * 60_000;
-const TAB_ID_STORAGE_KEY = `${DEVICE_STORAGE_KEYS.sharedPollPrefix}tab-id`;
+const TAB_ID_STORAGE_KEY = "paperclip:shared-poll:tab-id";
 
 function sanitizeCompanyId(companyId: string): string {
   return encodeURIComponent(companyId);
 }
 
 export function sharedPollingLeaseKey(companyId: string): string {
-  return `${DEVICE_STORAGE_KEYS.sharedPollPrefix}${sanitizeCompanyId(companyId)}:leader`;
+  return `paperclip:shared-poll:${sanitizeCompanyId(companyId)}:leader`;
 }
 
 export function sharedPollingChannelName(companyId: string): string {
-  return `${DEVICE_STORAGE_KEYS.sharedPollPrefix}${sanitizeCompanyId(companyId)}`;
+  return `paperclip:shared-poll:${sanitizeCompanyId(companyId)}`;
 }
 
 export function getSharedPollingTabId(): string {
@@ -507,7 +506,7 @@ function getBrowserVisible(): boolean {
 function createBrowserLeaseStore(companyId: string): LeaseStore | null {
   if (typeof localStorage === "undefined") return null;
   try {
-    const probeKey = `${DEVICE_STORAGE_KEYS.sharedPollPrefix}${sanitizeCompanyId(companyId)}:probe`;
+    const probeKey = `paperclip:shared-poll:${sanitizeCompanyId(companyId)}:probe`;
     localStorage.setItem(probeKey, "1");
     localStorage.removeItem(probeKey);
   } catch {

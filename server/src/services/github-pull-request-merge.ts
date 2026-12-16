@@ -107,13 +107,11 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: GitHubEx
     const statusKey = result.snapshot.statusKey;
     const workProductState = statusKey === "open" || statusKey === "draft" || statusKey === "merged" || statusKey === "closed"
       ? statusKey
-      : statusKey === "queued"
-        ? "open"
-        : undefined;
+      : undefined;
     return {
       state: statusKey === "merged" || data?.merged === true
         ? "merged"
-        : statusKey === "open" || statusKey === "draft" || statusKey === "closed" || statusKey === "queued"
+        : statusKey === "open" || statusKey === "draft" || statusKey === "closed"
           ? "open"
           : "unknown",
       headRef: typeof data?.headRef === "string" ? data.headRef : null,

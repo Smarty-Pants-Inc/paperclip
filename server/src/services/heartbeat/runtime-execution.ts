@@ -1352,22 +1352,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // failed branch or plugin workspace check keeps the failure path.
     if (adapterFinalizeOutcome !== "succeeded" || runOutputWithheld.has(identityRedactor)) { settleAcceptedResult = false; acceptedResult = null; }
     if (nativeRuntimeResolution.kind === "native") {
-      if (settleAcceptedResult && acceptedResult) {
-        await onLog("stderr", "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n")
-          .catch(() => undefined);
-        try {
-          await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
-            db, runId: run.id, workspaceFinalizeStatus: "succeeded",
-          }));
-          await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
-        } catch (finalizeErr) {
-          logger.warn(
-            { err: finalizeErr, runId: run.id },
-            "native result persisted but finalization did not apply; the reconciliation loop will retry",
-          );
-        }
-        return { dispatched: true, adapterResult: acceptedResult };
-      }
       const proposedResult = await db
         .select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations)
@@ -1381,23 +1365,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         input.effects.onNativeWorkspaceFinalizeScheduled();
         throw new NativeWorkspaceFinalizeScheduledError(adapterErr, failure.phase === "terminal_failure", "run_secret_protection_failed");
       }
-      const runnerTaskWorkspaceOwner = persistedExecutionWorkspace?.metadata?.runnerTaskWorkspaceOwner;
-      const usesPluginWorkspaceFinalization =
-        persistedExecutionWorkspace?.providerType === "plugin" ||
-        pluginWorkspacePlacementFailed ||
-        pluginWorkspaceFinalizationPlan !== undefined ||
-        (persistedExecutionWorkspace?.providerType === "adapter_managed" &&
-          Boolean(
-            runnerTaskWorkspaceOwner &&
-              typeof runnerTaskWorkspaceOwner === "object" &&
-              !Array.isArray(runnerTaskWorkspaceOwner),
-          ));
-      if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || usesPluginWorkspaceFinalization)) {
+      if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || pluginWorkspacePlacementFailed ||
+          (pluginWorkspaceFinalizationPlan?.kind === "finalize" && pluginWorkspaceFinalizationPlan.taskLease))) {
         const workspaceFailureMessage =
           adapterErr instanceof Error ? adapterErr.message : "";
-        const pluginRepair =
-          workspaceFailureMessage === "plugin_workspace_branch_mismatch" ||
-          workspaceFailureMessage === "plugin_workspace_owner_mismatch";
         const unrecoverable =
           workspaceFailureMessage ===
             "workspace_sync_out_unrecoverable" ||
@@ -1406,11 +1377,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           db,
           runId: run.id,
           error: new Error(
-            pluginRepair
-              ? `native_${workspaceFailureMessage}`
-              : unrecoverable
-                ? "native_workspace_sync_out_unrecoverable"
-                : "native_workspace_sync_out_failed",
+            unrecoverable
+              ? "native_workspace_sync_out_unrecoverable"
+              : "native_workspace_sync_out_failed",
           ),
           projectRunStatus: true,
           failureScope: "workspace",
@@ -1427,6 +1396,24 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             ? "workspace_sync_out_unrecoverable"
             : "workspace_sync_out_failed",
         );
+      }
+      if (settleAcceptedResult && acceptedResult) {
+        // Finalize exactly as a returned result would, then let the ordinary
+        // completion path settle the run, session, accounting and agent.
+        await onLog("stderr", "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n")
+          .catch(() => undefined);
+        try {
+          await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
+            db, runId: run.id, workspaceFinalizeStatus: "succeeded",
+          }));
+          await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
+        } catch (finalizeErr) {
+          logger.warn(
+            { err: finalizeErr, runId: run.id },
+            "native result persisted but finalization did not apply; the reconciliation loop will retry",
+          );
+        }
+        return { dispatched: true, adapterResult: acceptedResult };
       }
       if (proposedResult) {
         try {

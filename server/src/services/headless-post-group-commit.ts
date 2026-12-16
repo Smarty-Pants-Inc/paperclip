@@ -9,14 +9,13 @@ import {
   primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
-import {
-  extractTagLabelsFromKvLabels,
-  type BoardEventView,
-  type HeadlessIssueView,
-  type IssuePriority,
-  type IssueScope,
-  type IssueStatus,
-  type SchemaBlock,
+import type {
+  BoardEventView,
+  HeadlessIssueView,
+  IssuePriority,
+  IssueScope,
+  IssueStatus,
+  SchemaBlock,
 } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -477,10 +476,7 @@ async function runCoalescedChannelPostsBatch(
 
       for (const pi of preparedIssues) {
         const { item } = pi.entry;
-        const attachedTagNames = extractTagLabelsFromKvLabels(
-          item.mergedKvLabels,
-          attachedTagsByIssueId.get(pi.newIssueId) ?? [],
-        );
+        const attachedTagNames = attachedTagsByIssueId.get(pi.newIssueId) ?? [];
         const isReadyTask =
           item.requestedStatus === "todo" && pi.assigneeAgentId === null;
 
@@ -528,10 +524,7 @@ async function runCoalescedChannelPostsBatch(
 
       return preparedIssues.map((pi, idx) => {
         const { item } = pi.entry;
-        const attachedTagNames = extractTagLabelsFromKvLabels(
-          item.mergedKvLabels,
-          attachedTagsByIssueId.get(pi.newIssueId) ?? [],
-        );
+        const attachedTagNames = attachedTagsByIssueId.get(pi.newIssueId) ?? [];
         const lastCursor = appendedEvents[lastEventIndexByItem[idx]!]!.cursor;
         const view = serializeCreatedHeadlessIssueView({
           id: pi.newIssueId,

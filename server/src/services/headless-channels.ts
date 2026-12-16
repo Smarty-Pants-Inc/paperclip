@@ -21,7 +21,6 @@ import {
 import {
   ISSUE_PRIORITIES,
   isUuidLike,
-  mergeLegacyLabelsIntoKvLabels,
   parseEventCursor,
   parseLabelFilterExpr,
   parseSchemaRef,
@@ -309,14 +308,10 @@ export async function createChannelPost(
     channelPath: normalizedChannel.path,
   });
 
-  const validatedKvLabels = validateWritableKvLabelsOrThrow({
+  const mergedKvLabels = validateWritableKvLabelsOrThrow({
     ...(input.labels ?? {}),
     ...(input.kvLabels ?? {}),
   });
-  const mergedKvLabels = mergeLegacyLabelsIntoKvLabels(
-    validatedKvLabels,
-    (input.tagLabels ?? []).map((name) => ({ name })),
-  );
 
   const combinedBlocks: SchemaBlock[] = [...(input.blocks ?? [])];
   if (input.schema) {
@@ -372,10 +367,6 @@ export async function createChannelPost(
     });
   }
 
-  // The fingerprint covers the request as validated, not its storage form:
-  // tags stay in tagLabels rather than merged into kvLabels. Posts stored
-  // before unified labels were fingerprinted this way, so a client retrying
-  // one with its original idempotency key replays instead of conflicting.
   const requestHash = originId
     ? createHash("sha256")
         .update(
@@ -389,7 +380,7 @@ export async function createChannelPost(
             priority: input.priority ?? "medium",
             for: input.for ?? null,
             assigneeAgentId: input.assigneeAgentId ?? null,
-            kvLabels: validatedKvLabels,
+            kvLabels: mergedKvLabels,
             tagLabels: input.tagLabels ?? [],
             blocks: validatedBlocks,
             resultSchema: resolvedResultSchemaRef,

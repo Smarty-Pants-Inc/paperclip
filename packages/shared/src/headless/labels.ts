@@ -16,13 +16,9 @@ export function isValidKvLabelKey(key: string): boolean {
 }
 
 export function isValidKvLabelValue(value: string): boolean {
-  if (typeof value !== "string") return false;
+  if (typeof value !== "string" || value.length === 0) return false;
   if (CONTROL_CHAR_REGEX.test(value)) return false;
   return utf8Encoder.encode(value).length <= KV_LABEL_VALUE_MAX_BYTES;
-}
-
-export function isValidNonEmptyKvLabelValue(value: string): boolean {
-  return value.length > 0 && isValidKvLabelValue(value);
 }
 
 export const kvLabelKeySchema = z
@@ -42,6 +38,9 @@ export const kvLabelValueSchema = z
   .string()
   .refine((val) => !CONTROL_CHAR_REGEX.test(val), {
     message: "Label value must not contain control characters",
+  })
+  .refine((val) => val.length > 0, {
+    message: "Label value must not be empty",
   })
   .refine((val) => utf8Encoder.encode(val).length <= KV_LABEL_VALUE_MAX_BYTES, {
     message: `Label value must be at most ${KV_LABEL_VALUE_MAX_BYTES} UTF-8 bytes`,
@@ -104,7 +103,7 @@ export function parseLabelFilterExpr(expr: string): LabelFilterExpr {
     }
     const deduped: string[] = [];
     for (const part of rawParts) {
-      if (!isValidNonEmptyKvLabelValue(part)) {
+      if (!isValidKvLabelValue(part)) {
         throw new Error(`Invalid label value "${part}" in filter "${expr}"`);
       }
       if (!deduped.includes(part)) {
@@ -117,7 +116,7 @@ export function parseLabelFilterExpr(expr: string): LabelFilterExpr {
     return { kind: "in", key, values: deduped };
   }
 
-  if (!isValidNonEmptyKvLabelValue(rhs)) {
+  if (!isValidKvLabelValue(rhs)) {
     throw new Error(`Invalid label value "${rhs}" in filter "${expr}"`);
   }
   return { kind: "equals", key, value: rhs };

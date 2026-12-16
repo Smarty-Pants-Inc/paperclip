@@ -1,5 +1,4 @@
-import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
-const PENDING_INVITE_STORAGE_KEY = DEVICE_STORAGE_KEYS.pendingInviteToken;
+const PENDING_INVITE_STORAGE_KEY = "paperclip:pending-invite-token";
 
 function canUseStorage() {
   return typeof window !== "undefined" && typeof window.localStorage !== "undefined";

@@ -1,9 +1,6 @@
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  selectAgentParticipationCandidates,
-} from "./issue-agent-participation-candidates.js";
-import {
   selectParticipationCandidates,
   type ParticipationCandidateArchiveRow,
 } from "./issue-participation-candidates.js";
@@ -96,8 +93,6 @@ export async function selectIssueListCandidatePage(
     companyId: string;
     filters?: IssueListCandidateNarrowFilters;
     participationCandidates: boolean;
-    agentParticipationCandidates?: boolean;
-    participantAgentId?: string;
     touchedByUserId?: string;
     inboxArchivedByUserId?: string;
     hasSearch: boolean;
@@ -113,8 +108,6 @@ export async function selectIssueListCandidatePage(
     companyId,
     filters,
     participationCandidates,
-    agentParticipationCandidates = false,
-    participantAgentId,
     touchedByUserId,
     inboxArchivedByUserId,
     hasSearch,
@@ -131,19 +124,6 @@ export async function selectIssueListCandidatePage(
       companyId,
       touchedByUserId,
       inboxArchivedByUserId,
-      baseConditions,
-      priorityOrder,
-      sortField: filters?.sortField,
-      sortDir: filters?.sortDir,
-      limit,
-      offset,
-    }));
-  }
-
-  if (agentParticipationCandidates && participantAgentId !== undefined) {
-    return measure(() => selectAgentParticipationCandidates(db, {
-      companyId,
-      participantAgentId,
       baseConditions,
       priorityOrder,
       sortField: filters?.sortField,

@@ -10,7 +10,6 @@ import {
 } from "react";
 import { cn } from "@/lib/utils";
 import { usePaneWidthReset } from "@/hooks/usePaneWidthReset";
-import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 const DEFAULT_SIDEBAR_WIDTH = 240;
 const MIN_SIDEBAR_WIDTH = 208;
@@ -58,7 +57,7 @@ export function SidebarShell({
   children,
   open,
   resizable = false,
-  storageKey = DEVICE_STORAGE_KEYS.sidebarWidth,
+  storageKey = "paperclip.sidebar.width",
   className,
 }: SidebarShellProps) {
   const [width, setWidth] = useState(() => readStoredSidebarWidth(storageKey));

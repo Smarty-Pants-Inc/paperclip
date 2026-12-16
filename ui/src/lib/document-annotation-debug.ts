@@ -1,5 +1,4 @@
-import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
-export const SELECTION_DEBUG_STORAGE_KEY = DEVICE_STORAGE_KEYS.selectionDebug;
+export const SELECTION_DEBUG_STORAGE_KEY = "paperclipDebugSelection";
 
 type SelectionDebugEvent = {
   at: number;

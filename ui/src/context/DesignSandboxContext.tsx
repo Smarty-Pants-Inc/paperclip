@@ -2,9 +2,8 @@ import { createContext, useContext, useLayoutEffect, useState, type ReactNode } 
 import { Button } from "@/components/ui/button";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout";
 import { AvatarInitialProvider } from "@/components/ui/avatar-initials";
-import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
-const storageKey = DEVICE_STORAGE_KEYS.designSandbox;
+const storageKey = "paperclip.design-proposals.sandbox";
 const DesignSandboxContext = createContext(false);
 
 export function useDesignSandbox() { return useContext(DesignSandboxContext); }

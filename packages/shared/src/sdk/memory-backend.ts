@@ -1,8 +1,4 @@
 import {
-  extractTagLabelsFromKvLabels,
-  mergeLegacyLabelsIntoKvLabels,
-} from "../unified-labels.js";
-import {
   applyKvLabelMutation,
   BUILT_IN_COMPANY_SCHEMAS,
   canonicalizeJsonSchema,
@@ -226,7 +222,7 @@ export function createInMemoryPaperclipBackend(
     return {
       ...view,
       kvLabels: { ...view.kvLabels },
-      tagLabels: extractTagLabelsFromKvLabels(view.kvLabels, view.tagLabels),
+      tagLabels: [...view.tagLabels],
       blocks: [...view.blocks],
       blockedByIssueIds: [...view.blockedByIssueIds],
     };
@@ -1021,10 +1017,6 @@ export function createInMemoryPaperclipBackend(
       const assigneeAgentId =
         typeof rawAssigneeAgentId === "string" ? rawAssigneeAgentId : null;
 
-      const unifiedPostKvLabels = mergeLegacyLabelsIntoKvLabels(
-        parsed.data.labels ?? {},
-        (parsed.data.tagLabels ?? []).map((name) => ({ name })),
-      );
       const stored: StoredIssue = {
         id,
         companyId,
@@ -1040,8 +1032,8 @@ export function createInMemoryPaperclipBackend(
         assigneeAgentId,
         assigneeUserId: null,
         actorProfile: actor.actorProfile,
-        kvLabels: unifiedPostKvLabels,
-        tagLabels: extractTagLabelsFromKvLabels(unifiedPostKvLabels),
+        kvLabels: { ...(parsed.data.labels ?? {}) },
+        tagLabels: [...(parsed.data.tagLabels ?? [])],
         blocks: combinedBlocks,
         resultSchemaRef: resultSchemaRef ?? null,
         blockedByIssueIds: [],
@@ -1184,10 +1176,6 @@ export function createInMemoryPaperclipBackend(
         const ts = nowIso();
         const scope: IssueScope = task.board ? "board" : ch ? "channel" : "board";
 
-        const unifiedTaskKvLabels = mergeLegacyLabelsIntoKvLabels(
-          task.labels,
-          task.tagLabels.map((name) => ({ name })),
-        );
         const stored: StoredIssue = {
           id,
           companyId,
@@ -1203,8 +1191,8 @@ export function createInMemoryPaperclipBackend(
           assigneeAgentId: task.assigneeAgentId ?? null,
           assigneeUserId: null,
           actorProfile: actor.actorProfile,
-          kvLabels: unifiedTaskKvLabels,
-          tagLabels: extractTagLabelsFromKvLabels(unifiedTaskKvLabels),
+          kvLabels: { ...task.labels },
+          tagLabels: [...task.tagLabels],
           blocks: [...task.blocks],
           resultSchemaRef: task.resultSchema ?? null,
           blockedByIssueIds,
@@ -1535,7 +1523,6 @@ export function createInMemoryPaperclipBackend(
       }
 
       issue.kvLabels = applied.labels;
-      issue.tagLabels = extractTagLabelsFromKvLabels(applied.labels);
       issue.updatedAt = nowIso();
       const evt = emitEvent("labels.changed", actor, {
         channel: issue.channel,

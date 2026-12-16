@@ -1,6 +1,6 @@
 {
-  "id": "6878ef45-ffa5-4516-82d0-853ca310120c",
-  "prevId": "066f184d-3d89-451a-ade1-1ea6302e28a5",
+  "id": "ad1b7804-6399-432f-9c80-5f916210740a",
+  "prevId": "7bd3a8bc-7e05-45f8-b76b-d5692211364b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1637,34 +1637,6 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"action\" in ('project.created', 'company.skill_created')",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_log_company_agent_issue_idx": {
-          "name": "activity_log_company_agent_issue_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "entity_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -4459,28 +4431,6 @@
           "isUnique": true,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'connection-intent:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "agent_wakeup_requests_github_review_return_uq": {
-          "name": "agent_wakeup_requests_github_review_return_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'github-review-return:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -12497,13 +12447,6 @@
           "notNull": true,
           "default": "'{}'::jsonb"
         },
-        "authority_revision": {
-          "name": "authority_revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16227,12 +16170,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "publication_sequence": {
-          "name": "publication_sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
         "publication_receipts": {
           "name": "publication_receipts",
           "type": "jsonb",
@@ -16350,40 +16287,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_github_reviews_publication_sequence_uq": {
-          "name": "chat_github_reviews_publication_sequence_uq",
-          "columns": [
-            {
-              "expression": "endpoint_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "repository_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "pull_number",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "publication_sequence",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_github_reviews\".\"publication_sequence\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -38386,28 +38289,6 @@
           "method": "btree",
           "with": {}
         },
-        "heartbeat_run_events_compaction_run_idx": {
-          "name": "heartbeat_run_events_compaction_run_idx",
-          "columns": [
-            {
-              "expression": "run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "seq",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_run_events\".\"event_type\" = 'context.compacted'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "heartbeat_run_events_compaction_session_idx": {
           "name": "heartbeat_run_events_compaction_session_idx",
           "columns": [
@@ -42552,34 +42433,6 @@
           ],
           "isUnique": false,
           "where": "\"issue_comments\".\"author_user_id\" IS NOT NULL AND \"issue_comments\".\"author_agent_id\" IS NULL AND \"issue_comments\".\"derived_author_agent_id\" IS NULL AND \"issue_comments\".\"created_by_run_id\" IS NULL AND COALESCE(\"issue_comments\".\"author_type\", 'user') = 'user' AND (\"issue_comments\".\"metadata\" IS NULL OR COALESCE(\"issue_comments\".\"metadata\"->>'sourceChannel', '') = '')",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_comments_company_agent_author_idx": {
-          "name": "issue_comments_company_agent_author_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "author_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "issue_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issue_comments\".\"author_agent_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -47230,12 +47083,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "registration_provenance": {
-          "name": "registration_provenance",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -47351,28 +47198,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_work_products_company_pr_url_hash_idx": {
-          "name": "issue_work_products_company_pr_url_hash_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "hashtextextended(\"url\", 0)",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issue_work_products\".\"type\" = 'pull_request' AND \"issue_work_products\".\"url\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -48971,34 +48796,6 @@
           "method": "btree",
           "with": {}
         },
-        "issues_company_agent_creator_idx": {
-          "name": "issues_company_agent_creator_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_by_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issues\".\"created_by_agent_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "issues_company_project_non_conv_idx": {
           "name": "issues_company_project_non_conv_idx",
           "columns": [
@@ -49590,18 +49387,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "label_key": {
-          "name": "label_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "label_value": {
-          "name": "label_value",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "color": {
           "name": "color",

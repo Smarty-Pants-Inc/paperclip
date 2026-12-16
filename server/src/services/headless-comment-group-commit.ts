@@ -7,12 +7,10 @@ import {
   labels,
   primeDatabaseWorkTransactionId,
 } from "@paperclipai/db";
-import {
-  extractTagLabelsFromKvLabels,
-  mergeLegacyLabelsIntoKvLabels,
-  type BoardEventView,
-  type CommentView,
-  type SchemaBlock,
+import type {
+  BoardEventView,
+  CommentView,
+  SchemaBlock,
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -291,15 +289,6 @@ async function runCoalescedCommentsBatch(
       const eventInputs: AppendBoardEventInput[] = plannedComments.map(
         ({ entry: { item }, commentId }) => {
           const identifier = item.targetIssue.identifier ?? item.targetIssue.id;
-          const rawIssueKv =
-            currentKvByIssueId.get(item.targetIssue.id) ??
-            item.targetIssue.kvLabels ??
-            {};
-          const legacyTags = tagsByIssueId.get(item.targetIssue.id) ?? [];
-          const unifiedIssueKv = mergeLegacyLabelsIntoKvLabels(
-            rawIssueKv,
-            legacyTags.map((name) => ({ name })),
-          );
           return {
             companyId,
             type: "comment.posted",
@@ -313,8 +302,11 @@ async function runCoalescedCommentsBatch(
               body: item.bodyText.slice(0, 4000),
               blocks: item.validatedBlocks,
               labels: item.mergedKvLabels,
-              kvLabels: unifiedIssueKv,
-              tagLabels: extractTagLabelsFromKvLabels(unifiedIssueKv),
+              kvLabels:
+                currentKvByIssueId.get(item.targetIssue.id) ??
+                item.targetIssue.kvLabels ??
+                {},
+              tagLabels: tagsByIssueId.get(item.targetIssue.id) ?? [],
               internal: item.internal,
             },
           };
