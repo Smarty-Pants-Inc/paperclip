@@ -133,6 +133,8 @@ export function issueRunPresenceService(
         queuedCommentSourceWakeIds: (ctx.queuedCommentSourceWakeIds as string[] | null | undefined) ?? null,
         contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
         contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+        // When a person pressed Stop on this live run; another screen draws it as stopped from here.
+        personStopRequestedAt: typeof row._result?.personStopRequestedAt === "string" ? row._result.personStopRequestedAt : null,
       };
     });
     const preloadedRuns = rawRows.map(buildPreloadedExecutionProjectionRun);

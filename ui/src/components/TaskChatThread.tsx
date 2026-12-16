@@ -1615,9 +1615,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setStoppingRunId(null);
     }
   }, [stoppingRunId, terminalStatuses, linkedRunMetaById]);
+  // Another screen's press reaches this one on the live run row, before the run history says so at the run's end.
+  const livePersonStopAtMs = useMemo(() => {
+    const pressed = new Map<string, number>();
+    for (const run of [...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]) {
+      const at = "personStopRequestedAt" in run && typeof run.personStopRequestedAt === "string" ? toMs(run.personStopRequestedAt) : NaN;
+      if (at > 0) pressed.set(run.id, at);
+    }
+    return pressed;
+  }, [liveRuns, activeRun]);
   const isUserStop = useCallback((id: string) => {
-    return stoppedRunIds.has(id) || isPersonStoppedRun(linkedRunMetaById.get(id));
-  }, [linkedRunMetaById, stoppedRunIds]);
+    return stoppedRunIds.has(id) || isPersonStoppedRun(linkedRunMetaById.get(id)) || livePersonStopAtMs.has(id);
+  }, [linkedRunMetaById, stoppedRunIds, livePersonStopAtMs]);
+  const stopPressedAtMs = useCallback((id: string) => {
+    const saved = personStopPressedAtMs(linkedRunMetaById.get(id));
+    return Number.isFinite(saved) ? saved : livePersonStopAtMs.get(id) ?? NaN;
+  }, [linkedRunMetaById, livePersonStopAtMs]);
   // Retries of one request join runs; session continuity across new messages does not.
   const observedRunChains = useMemo(() => {
     const predecessors = new Map<string, string | null | undefined>();
@@ -4107,7 +4120,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const markerEnd = personStopped && (nativeStopMarkerId || savedFinalIsStopMarker)
           ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
         // "Stopped after N" is fixed at the press, not at the run's later end.
-        const stoppedAtMs = personStopped ? personStopPressedAtMs(meta) : NaN;
+        const stoppedAtMs = personStopped ? stopPressedAtMs(source.id) : NaN;
         const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const cancelled = failed && source.status === "cancelled";
         const stableRunnerSegment = sourceIsPaperclipRunner;
@@ -4461,6 +4474,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     endingOwnedElsewhereIds,
     failureNoticeIds,
     isUserStop,
+    stopPressedAtMs,
     compactNativeRunIds,
     compactReasoningByRun,
     visibleAgentCommentIdsByRun,
@@ -4912,7 +4926,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailCompletedAnswer = tailEntries.findLast(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
   // A stopped reply's clock ends at the press: the run's own end comes seconds later.
-  const tailStoppedAtMs = isUserStop(tailRunId ?? "") ? personStopPressedAtMs(linkedRunMetaById.get(tailRunId ?? "")) : NaN;
+  const tailStoppedAtMs = isUserStop(tailRunId ?? "") ? stopPressedAtMs(tailRunId ?? "") : NaN;
   const tailFinishedAtMs = Number.isFinite(tailStoppedAtMs) && isTerminalRunStatus(tailStatus) ? tailStoppedAtMs : tailStatus === "succeeded"
     ? !tailHasFinalResponse
       ? !tailFinalResponse && !tailFinalRef.current.item && isTerminalRunStatus(tailRunStatus) ? tailRunFinishedAtMs : null

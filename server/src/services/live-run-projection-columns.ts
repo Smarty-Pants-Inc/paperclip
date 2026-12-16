@@ -102,8 +102,9 @@ export function stripLiveRunProjectionInternals<T extends Record<string, unknown
 }
 
 /**
- * Extracts cost + execution stop/finalization fields from `result_json` in a
- * single `jsonb_to_record` pass so PostgreSQL detoasts the TOASTed JSONB column
+ * Extracts cost + execution stop/finalization fields, and when a person pressed
+ * Stop (so another screen draws the stopped turn before the run ends), from
+ * `result_json` in a single `jsonb_to_record` pass so PostgreSQL detoasts the TOASTed JSONB column
  * once per row instead of 10+ times across separate SQL queries.
  */
 export function singlePassLiveRunResultJsonSql() {
@@ -126,7 +127,8 @@ export function singlePassLiveRunResultJsonSql() {
         'proof', left(r."executionCancellation"->>'proof', 64)
       ),
       'finalizationPhase', r."finalizationPhase",
-      'finalizationReasonCode', r."finalizationReasonCode"
+      'finalizationReasonCode', r."finalizationReasonCode",
+      'personStopRequestedAt', left(r."personStop"->>'requestedAt', 64)
     )
     from jsonb_to_record(
       case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
@@ -138,7 +140,8 @@ export function singlePassLiveRunResultJsonSql() {
       cancellation jsonb,
       "executionCancellation" jsonb,
       "finalizationPhase" jsonb,
-      "finalizationReasonCode" jsonb
+      "finalizationReasonCode" jsonb,
+      "personStop" jsonb
     )
   ) end`;
 }
