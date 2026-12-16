@@ -288,7 +288,25 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     expect(await runStatus(heldRunId!)).toBe("running");
-    expect(stop).toBeInstanceOf(Error);
+    expect(stop).toMatchObject({ status: 500, details: { code: "agent_stop_failed", runId: heldRunId, agentId } });
+  }, 90_000);
+
+  // The live run's Stop commits first, and its next-run start sweeps the terminated agent's runs again.
+  // That nested sweep's failure on the held run reaches the live run's Stop: the failure still names the
+  // held run, which is still working, never the live run that stopped. Rows are read with no ORDER BY;
+  // the live run is inserted first so it is usually stopped first, and the answer holds in either order.
+  it("terminating an agent names the run still working when another run's Stop starts the agent's next run", async () => {
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const companyId = await newCompany();
+    const { agentId, runIds: [liveRunId, heldRunId] } = await agentWithRuns(companyId, ["live", "held"], "terminated");
+
+    const stop = await heartbeatService(db).cancelInvocationsForAgents([agentId], "Agent terminated")
+      .then(() => null, (error: unknown) => error);
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    expect(await runStatus(heldRunId!)).toBe("running");
+    expect(stop).toMatchObject({ status: 500, details: { code: "agent_stop_failed", runId: heldRunId, agentId } });
+    expect((stop as { details?: { runId?: unknown } }).details?.runId).not.toBe(liveRunId);
   }, 90_000);
 
   it("terminating an agent whose native Stop stays pending still answers native_stop_pending for that run", async () => {
