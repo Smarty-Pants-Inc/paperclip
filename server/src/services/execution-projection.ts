@@ -26,7 +26,6 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { readOwnerChatRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
-import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -530,9 +529,10 @@ export function projectExecution(
     }
     const deliveredRunId = text(recoveryAction.evidence.continuationRunId);
     // A person's Stop whose retained files were settled asks for no continuation (the fallback records
-    // not_requested): nothing is queued, and the person's message continues the task. Show that route.
+    // not_requested): nothing is queued, and the person's message continues the task. Show that route. The hold
+    // records it (stopRoute): the run row this projection loads does not carry the Stop.
     if (!deliveredRunId && recoveryAction.evidence.continuationDelivery === "not_requested"
-      && recoveryAction.evidence.retainedSourceFallback && isStoppedOnRequest(run)) {
+      && recoveryAction.evidence.retainedSourceFallback && recoveryAction.evidence.stopRoute === "message") {
       projection.cause = null;
       projection.nextAction = recoveryAction.nextAction;
       return set("recovery_needed", "Stopped");

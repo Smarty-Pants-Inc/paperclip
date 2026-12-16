@@ -2,14 +2,16 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  agents, agentWakeupRequests, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
-import { projectExecution } from "../services/execution-projection.js";
+import { executionProjectionsForRuns } from "../services/execution-projection.js";
+import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
+import { readRemoteWorkspaceAuthority } from "../services/remote-workspaces.js";
 
 // A native run's remote workspace is held by a retained-file hold whose source can never be verified, and its
 // saved-work recovery is exhausted. The fallback continues the task from the last committed save. The run's
@@ -62,14 +64,14 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
     // The source run: native, failed, its remote workspace still `prepared`. Its finalization owner was a
     // controller boot in a container that is gone.
-    // A person's Stop is recorded as the board's Stop route records it: the run is cancelled with no error code, by
-    // a user, with the native stop acknowledged.
+    // A person's Stop button records the run as the board's Stop route does: cancelled with no error code, by a user, with
+    // the native stop acknowledged by a receipt, and no structured `cancellation` object (acknowledged-native-stop.test.ts).
     const sourceStatus = source === "user_stop"
       ? { status: "cancelled" as const, errorCode: null,
         resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user",
-          cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board-user" },
-            reason: "Cancelled by a user", recordedAt: finishedAt.toISOString() },
-          executionCancellation: { state: "acknowledged" }, nativeCancellation: { dispatchState: "acknowledged" } } }
+          nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId, issueId, scope: "run",
+            reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+            intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() } } }
       : { status: "failed" as const, errorCode: "native_provider_overloaded" };
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, ...sourceStatus,
       runtimeMode: "native", contextSnapshot: { issueId },
@@ -102,7 +104,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
         systemRecovery: system,
         workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "blocked", stage: "verifying_source",
           attempt: 6, attemptLimit: 6, retryable: false, requestIds: [] } } });
-    return { companyId, issueId, runId, actionId };
+    return { companyId, issueId, runId, actionId, agentId, workspaceId, snapshotId };
   }
 
   const settle = async (f: Awaited<ReturnType<typeof seed>>) => {
@@ -125,12 +127,18 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(task!.status, "the task continues from the last save").toBe("todo");
   }, 60_000);
 
-  // What the task's run ledger shows for the source run, from its real rows (the board reads this projection).
+  // What the task's run ledger shows for the source run: the production loader (the board reads this projection), which
+  // selects only some run columns, so a Stop's actor and native receipt are not on the row it projects.
   const ledger = async (f: Awaited<ReturnType<typeof seed>>) => {
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
-    const projection = projectExecution(run!, undefined, [], hold);
+    const projection = (await executionProjectionsForRuns(db, f.companyId, [f.runId])).get(f.runId)!;
     return { label: projection.label, phase: projection.phase, nextAction: projection.nextAction };
+  };
+  const readFacts = async (f: Awaited<ReturnType<typeof seed>>) => {
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    return { hold: hold!, task: task!, run: run!, authority: readRemoteWorkspaceAuthority(workspace!.metadata)! };
   };
 
   it("control: a failed run's dead-owner hold still asks for an automatic continuation, and the ledger says so", async () => {
@@ -167,6 +175,36 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
         expect(task!.status).toBe("todo");
       }
     }, 60_000);
+
+  it("a person's Stop keeps the last save: the unverified epoch is abandoned with the committed snapshot, not rebound empty", async () => {
+    const f = await seed("fenced", "user_stop");
+    const before = await readFacts(f);
+    expect(before.authority).toMatchObject({ epoch: 3, writerRunId: f.runId, snapshotId: f.snapshotId });
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    // The next message restores the committed snapshot into a new root: the saved-epoch transition ran, the save is kept.
+    expect(after.authority).toMatchObject({ epoch: 4, writerRunId: null, snapshotId: f.snapshotId, location: null });
+    expect(after.hold.evidence.executionReconciliation).toMatchObject({ providerStopped: true,
+      retainedSourceFallback: { abandonedEpoch: 3, snapshotId: f.snapshotId } });
+  }, 60_000);
+
+  it("'Interrupt to send': a person's Stop with a message waiting is settled with repair, and the waiting message is not refused", async () => {
+    const f = await seed("fenced", "user_stop", "todo");
+    // The person's queued message, deferred behind the run that was stopped (what 'Interrupt to send' saves).
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_comment_mentioned", status: "deferred_issue_execution", requestedByActorType: "user",
+      requestedByActorId: "board-user", payload: { issueId: f.issueId } }).returning();
+    expect(await hasVerifiedWorkspaceRepair(db, (await readFacts(f)).run), "refused before the hold is settled").toBe(false);
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(after.hold.evidence.continuationDelivery, "the waiting message continues through normal admission").toBe("not_requested");
+    expect(after.hold.evidence.stopRoute, "a message is already waiting: no 'send a message' route").toBeUndefined();
+    expect(after.authority, "the saved-epoch transition ran").toMatchObject({ epoch: 4, snapshotId: f.snapshotId });
+    expect(await hasVerifiedWorkspaceRepair(db, after.run), "explicit continuation sees the repair: no workspace_repair_required").toBe(true);
+    const [still] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect(still!.status, "the person's message is left waiting, not consumed or cancelled").toBe("deferred_issue_execution");
+  }, 60_000);
 
   it("guard: an owner boot whose lease is still live keeps the hold waiting", async () => {
     const f = await seed("live");

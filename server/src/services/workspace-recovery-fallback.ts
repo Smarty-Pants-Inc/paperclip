@@ -380,7 +380,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
       executionReconciliation: { ...decision, actorId: "workspace-recovery", recordedAt: now.toISOString() },
       // Saved user input continues the task through normal admission.
-      continuationDelivery: waitingInput || !dispatchable ? "not_requested" : "pending" };
+      continuationDelivery: waitingInput || !dispatchable ? "not_requested" : "pending",
+      // A person's Stop with no message waiting: the hold itself says the person's message is the route, so the run
+      // ledger needs nothing from the run row (its loader drops the actor and the native receipt).
+      stopRoute: stopped && !waitingInput ? "message" : undefined };
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
       ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: action.returnOwnerAgentId ?? run.agentId,
       resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, nextAction: userText, wakePolicy: null, monitorPolicy: null, evidence,
