@@ -384,6 +384,42 @@ function clip(text: string, max: number): string {
   return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
 
+const API_VERBS: Record<string, string> = { GET: "Reading", POST: "Creating", PUT: "Updating", PATCH: "Updating", DELETE: "Deleting" };
+const API_NOUNS: Record<string, [singular: string, plural: string]> = {
+  issues: ["task", "tasks"], comments: ["comment", "comments"], documents: ["document", "documents"],
+  companies: ["company", "companies"], agents: ["agent", "agents"], projects: ["project", "projects"],
+  approvals: ["approval", "approvals"], activity: ["activity", "activity"], runs: ["run", "runs"],
+  "heartbeat-runs": ["run", "runs"], goals: ["goal", "goals"], attachments: ["attachment", "attachments"],
+  "ai-connections": ["AI connection", "AI connections"],
+};
+
+/**
+ * A Paperclip API call reaches the page only as its redacted receipt: the operation, a redaction marker and a
+ * digest (the server's runner-api-log-redaction). Its fields are not words for a person, so the row names the
+ * operation in plain words ("GET /api/issues/{id}/comments" reads "Reading task comments"), and an operation
+ * outside that small vocabulary reads "Calling the Paperclip API". Any other input returns undefined here.
+ */
+function redactedApiCallTarget(record: Record<string, unknown>): string | undefined {
+  if (record.apiPayloadRedacted !== true || typeof record.operationId !== "string" || record.data !== "***REDACTED***") return undefined;
+  const fallback = "Calling the Paperclip API";
+  const match = /^(GET|POST|PUT|PATCH|DELETE) \/api\/([a-z0-9{}\/_-]+)$/i.exec(record.operationId.trim());
+  const verb = match ? API_VERBS[match[1]!.toUpperCase()] : undefined;
+  if (!match || !verb) return fallback;
+  const segments = match[2]!.split("/").filter(Boolean);
+  const words: string[] = [];
+  for (const [index, segment] of segments.entries()) {
+    if (segment.startsWith("{")) continue;
+    const noun = API_NOUNS[segment];
+    if (!noun) return fallback;
+    const last = !segments.slice(index + 1).some(next => !next.startsWith("{"));
+    const item = segments[index + 1]?.startsWith("{") || (last && verb === "Creating");
+    words.push(last ? (item ? noun[0] : noun[1]) : noun[0]);
+  }
+  if (!words.length) return fallback;
+  const lastIsItem = segments.at(-1)!.startsWith("{") || verb === "Creating";
+  return `${verb} ${lastIsItem ? "a " : ""}${words.join(" ")}`;
+}
+
 /**
  * Summarize a tool call's input into the v7 toolrow target: the most
  * identifying parameter when the input is a keyed object, else a clipped
@@ -395,6 +431,8 @@ export function summarizeToolInput(input: unknown): string | undefined {
     return input.trim() && !isOpaqueId(input) ? clip(input, TARGET_MAX) : undefined;
   if (typeof input !== "object") return clip(String(input), TARGET_MAX);
   const record = input as Record<string, unknown>;
+  const apiCall = redactedApiCallTarget(record);
+  if (apiCall) return apiCall;
   for (const key of TARGET_KEYS) {
     const value = record[key];
     if (typeof value === "string" && value.trim() && !isOpaqueId(value))
