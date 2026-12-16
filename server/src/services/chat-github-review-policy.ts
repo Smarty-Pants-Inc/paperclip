@@ -216,9 +216,6 @@ export function validateGitHubReviewAssessment(
   input: unknown,
   headSha: string,
   policy: GitHubReviewPolicy,
-  // The number of the PR's allowed changed files, when known. A complete assessment may name no reviewed
-  // file only when that count is 0 (the diff is empty, or every changed file is excluded).
-  options: { allowedFileCount?: number } = {},
 ): GitHubReviewAssessment {
   const parsed = githubReviewAssessmentSchema.safeParse(input);
   if (!parsed.success) {
@@ -227,8 +224,6 @@ export function validateGitHubReviewAssessment(
     );
   }
   const assessment = parsed.data;
-  if (assessment.complete && assessment.coverage.reviewedPaths.length === 0 && options.allowedFileCount !== 0)
-    throw badRequest("Invalid review assessment: coverage: A complete assessment must identify reviewed files.");
   if (assessment.reviewedCommit !== headSha.toLowerCase())
     throw conflict("The assessment is for a different pull request head.");
   for (const path of [

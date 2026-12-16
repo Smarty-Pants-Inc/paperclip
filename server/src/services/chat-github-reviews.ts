@@ -1103,16 +1103,24 @@ export function githubChatReviewService(
     }
     if (name === "submit_review") {
       const review = await reviewForHead(source, pull);
-      // The file list comes first: an assessment may name no reviewed file only when the PR has no allowed changed file.
+      const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
+        ...review.policySnapshot,
+        ignoredPaths: [
+          ...review.policySnapshot.ignoredPaths,
+          ...source.policy.ignoredPaths,
+        ],
+      });
       const files: File[] = [];
-      let listingTruncated = false;
       for (let page = 1; page <= 30; page++) {
         const batch = await api.request<File[]>(
           `/pulls/${source.number}/files?per_page=100&page=${page}`,
         );
         files.push(...batch);
         if (batch.length < 100) break;
-        if (page === 30) listingTruncated = true;
+        if (page === 30 && assessment.complete)
+          throw conflict(
+            "GitHub's file listing was truncated. Submit an incomplete review.",
+          );
       }
       const permittedFiles = files.filter(
         (f) =>
@@ -1122,17 +1130,6 @@ export function githubChatReviewService(
             source.policy,
           ),
       );
-      const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
-        ...review.policySnapshot,
-        ignoredPaths: [
-          ...review.policySnapshot.ignoredPaths,
-          ...source.policy.ignoredPaths,
-        ],
-      }, { allowedFileCount: permittedFiles.length });
-      if (listingTruncated && assessment.complete)
-        throw conflict(
-          "GitHub's file listing was truncated. Submit an incomplete review.",
-        );
       const paths = new Set(permittedFiles.map((f) => f.filename));
       const byPath = new Map(
         permittedFiles.map((file) => [file.filename, file]),
@@ -1561,9 +1558,6 @@ export function githubChatReviewService(
                   ...source.policy.ignoredPaths,
                 ],
               },
-              // submit_review stored this assessment against the PR's file list, and accepts no reviewed
-              // path only when that list had no allowed file; the stored assessment is not checked against it again.
-              { allowedFileCount: review.assessment.coverage.reviewedPaths.length === 0 ? 0 : undefined },
             );
             const conclusion = githubReviewConclusion(
               assessment,

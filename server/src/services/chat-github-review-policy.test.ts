@@ -354,15 +354,6 @@ describe("GitHub score validation", () => {
       ),
     ).toThrow();
   });
-  it("accepts a complete assessment with no reviewed paths only for a pull request with no allowed changed files", () => {
-    const policy = defaultGitHubReviewPolicy();
-    const empty = { ...assessment(), coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] } };
-    expect(validateGitHubReviewAssessment(empty, context.headSha, policy, { allowedFileCount: 0 }).complete).toBe(true);
-    expect(() => validateGitHubReviewAssessment(empty, context.headSha, policy, { allowedFileCount: 1 }))
-      .toThrow("A complete assessment must identify reviewed files.");
-    expect(() => validateGitHubReviewAssessment(empty, context.headSha, policy))
-      .toThrow("A complete assessment must identify reviewed files.");
-  });
   it("matches simple branch/path globs literally and supports root and nested paths", () => {
     expect(matchesGitHubReviewPattern("a.ts", "**/*.ts")).toBe(true);
     expect(matchesGitHubReviewPattern("src/a.ts", "**/*.ts")).toBe(true);
