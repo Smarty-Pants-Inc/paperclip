@@ -42,6 +42,7 @@ import { isInterruptedNativePreparation, isInterruptedNativePreparationCandidate
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
 import { adoptSystemRecovery } from "./system-recovery.js";
+import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
@@ -57,7 +58,7 @@ function restoreFailureIsClassified(result: Record<string, unknown> | null | und
 /** The files were shown not to be put back: a classified restore failure, a copy-back the adapter settled as
  * failed, or an exhausted copy-back. A run that merely stopped while its files were retained does not qualify. */
 function filesNotPutBack(run: Pick<Run, "resultJson">, recorded: boolean | undefined) {
-  return recorded === true || restoreFailureIsClassified(run.resultJson);
+  return recorded === true || run.resultJson?.filesNotPutBack === true || restoreFailureIsClassified(run.resultJson);
 }
 
 async function workspaceRecoveryNextAction(db: Pick<Db, "select">,
@@ -65,9 +66,11 @@ async function workspaceRecoveryNextAction(db: Pick<Db, "select">,
   if (filesNotPutBack(run, notPutBack)) return UNRESTORED_FILES_NEXT_ACTION;
   // The hold names what stopped. Containing a prepared workspace does not mean its files caused the failure.
   if (run.status === "cancelled") return "The run was stopped before it finished. Press Retry to start it again.";
-  const failure = classifiedRunFailure({ errorCode: run.errorCode,
+  const failure = classifiedRunFailure({ errorCode: run.errorCode, resultJson: run.resultJson,
     ...(run.errorCode === "native_session_interrupted" ? await readRunFailureStage(db, run.companyId, run.id) : undefined) });
-  return `${failure.title}. ${failure.detail} Press Retry to start it again.`;
+  const stopped = `${failure.title}. ${failure.detail}`;
+  // An unchanged retry cannot make the refused input smaller: that failure never offers Retry.
+  return run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? stopped : `${stopped} Press Retry to start it again.`;
 }
 
 const unusedReconciliationContextKeys = [
@@ -709,9 +712,10 @@ export async function settleUnstartedCancelledLegacyRun(
 
 /** Capture the required-file obligation before unrelated host writes. Keeps
  * execution ownership while the adapter's host finalization is still running. */
-/** Evidence the adapter reported for a copy-back that failed. */
+/** Evidence the adapter reported for a copy-back that failed. The mark travels in the run's result, so the files
+ * sentence survives when the receipt write fails and the run fails through the ordinary terminal write. */
 export function markAdapterCopyBackFailure(evidence: Record<string, unknown>): Record<string, unknown> {
-  return evidence;
+  return { ...evidence, filesNotPutBack: true };
 }
 
 export async function recordLegacyWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource) {
