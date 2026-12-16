@@ -32,6 +32,7 @@ import {
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
+import { maskOutboundDisplayText, outboundSecretValues } from "../../run-secret-redaction.js";
 
 import {
   chatActions,
@@ -1262,6 +1263,10 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       return;
     }
     const answerLabel = selectedOptions.map(option => option!.label).join("; ") || "No options selected";
+    // The question and its option labels are the agent's text: the answered card holds none of the values registered for
+    // its run or the task's runs, in its display text only (the selected option ids are kept).
+    const answeredValues = await outboundSecretValues(db as unknown as Db, interaction.companyId,
+      { runId: interaction.sourceRunId ?? null, issueId: interaction.issueId });
 
     await options.questionResolutionPersistBarrier?.();
 
@@ -1385,7 +1390,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                 conversationId: conversation.id,
                 issueId: issue.id,
                 idempotencyKey: `interaction-resolution:${resolved.id}:${record.endpoint.id}`,
-                payload: projectSafeChatPublication({
+                payload: maskOutboundDisplayText(projectSafeChatPublication({
                   classification: "external",
                   source: "issue_interaction",
                   text: `Answered: ${answerLabel}.`,
@@ -1398,7 +1403,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                       actions: [],
                     },
                   },
-                }),
+                }), answeredValues),
                 state: "pending",
               })
               .onConflictDoNothing();

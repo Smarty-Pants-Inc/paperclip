@@ -404,6 +404,8 @@ export function createRunSecretRedactionRegistry(db: Db) {
 
 /** Published in place of a run's outbound text when the values it must not hold could not be read. */
 export const OUTBOUND_TEXT_WITHHELD = "[withheld: this run's secrets could not be read]";
+/** The error code of an outbound send refused, with nothing queued, because its run's secrets could not be read. */
+export const OUTBOUND_SECRETS_UNREADABLE = "outbound_secrets_unreadable";
 
 /**
  * The values text that leaves the company from a task's run must not hold: the run's, in both registries (tool values,
@@ -435,11 +437,12 @@ export async function outboundSecretValues(
 const OUTBOUND_DISPLAY_KEYS = new Set(["text", "title", "body", "label", "submitLabel", "description", "prompt", "helpText", "placeholder"]);
 
 /**
- * A publication payload with those values masked in its display text only (text, titles, labels, descriptions).
- * Ids, urls and protocol fields are kept, so buttons, actions and lookups still match their records.
+ * A publication payload with those values masked in its display text only (text, titles, labels, descriptions), or
+ * that text withheld when they could not be read (null). Ids, urls and protocol fields are kept, so buttons, actions
+ * and lookups still match their records.
  */
-export function maskOutboundDisplayText<T>(value: T, values: string[], key?: string): T {
-  if (typeof value === "string") return (key && OUTBOUND_DISPLAY_KEYS.has(key) ? redactRegisteredSecretValues(value, values) : value) as T;
+export function maskOutboundDisplayText<T>(value: T, values: string[] | null, key?: string): T {
+  if (typeof value === "string") return (key && OUTBOUND_DISPLAY_KEYS.has(key) ? maskOutboundText(value, values) : value) as T;
   if (Array.isArray(value)) return value.map((item) => maskOutboundDisplayText(item, values, key)) as T;
   if (!value || typeof value !== "object" || value instanceof Date) return value;
   return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) =>
