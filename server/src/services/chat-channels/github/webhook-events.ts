@@ -5,7 +5,7 @@ import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
-import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubAutomaticReviewPolicy, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubAutomaticReviewPolicy, githubPendingReview, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
@@ -39,6 +39,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
       fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
       head_already_assessed: "This commit already has an assessment, so this event starts no second review. Mention the bot to request a new one.",
+      review_already_pending: "This commit already has a review in progress, so this event starts no second review.",
       label_not_required: "The added label is not one of this repository's required labels, so it starts no review.",
     };
     await db.transaction(async (tx) => {
@@ -136,6 +137,13 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       if ((event.event === "ready_for_review" || event.addedLabel !== undefined) &&
         await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
+        return new Response("ignored", { status: 200 });
+      }
+      // One review per head: the label and a reopen (or any repeat notice) of a
+      // head whose review is still pending admit nothing a second time. A new head
+      // has no pending review and is admitted as before.
+      if (await githubPendingReview(db, endpoint, event)) {
+        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "review_already_pending", runtimeContext);
         return new Response("ignored", { status: 200 });
       }
       const admission = await githubAutomaticAdmission(db, endpoint, event);

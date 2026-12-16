@@ -1,6 +1,7 @@
 import { z } from "zod";
-import { and, desc, eq, isNotNull, ne } from "drizzle-orm";
+import { and, desc, eq, isNotNull, ne, or, sql } from "drizzle-orm";
 import {
+  chatActions,
   chatEndpoints,
   chatEndpointResources,
   chatExternalPrincipals,
@@ -357,6 +358,43 @@ export async function githubAutomaticAdmission(
       context.repositoryId,
     ),
   };
+}
+
+/**
+ * An admitted review of this exact head that has no outcome yet. Its
+ * `github_review_check` action is enqueued in the webhook, before the task
+ * exists, and stays pending (received, or failed and retryable: the predicate of
+ * chat_actions_github_check_work_idx) until the check reaches a terminal state.
+ * An assessment, a failed or incomplete run, a stale head or a changed
+ * connection all settle it, so a head that ended without an assessment can be
+ * reviewed again. The delivery's own action is not another request.
+ */
+export async function githubPendingReview(
+  db: Db,
+  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId">,
+  event: Pick<GitHubReviewEventContext, "repositoryId" | "pullNumber" | "headSha" | "deliveryId">,
+) {
+  const [pending] = await db
+    .select({ id: chatActions.id })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, endpoint.companyId),
+        eq(chatActions.endpointId, endpoint.id),
+        eq(chatActions.kind, "github_review_check"),
+        or(
+          eq(chatActions.status, "received"),
+          and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`),
+        ),
+        sql`${chatActions.payload}->>'admitted' = 'true'`,
+        sql`${chatActions.payload}->'event'->>'repositoryId' = ${event.repositoryId}`,
+        sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(event.pullNumber)}`,
+        sql`${chatActions.payload}->'event'->>'headSha' = ${event.headSha}`,
+        ne(chatActions.providerActionId, `github-check:${event.deliveryId}`),
+      ),
+    )
+    .limit(1);
+  return pending ?? null;
 }
 
 export async function githubPreviousAssessment(
