@@ -24,6 +24,7 @@ import {
 import "./composer-run-settings.css";
 import { ToolDisplayContext } from "./expansion-state";
 import { useReasoningDisplay, type ReasoningDisplay } from "./reasoning-display";
+import { AgentChatDeliverySetting } from "./agent-chat-delivery";
 
 interface Props {
   companyId: string;
@@ -53,6 +54,8 @@ interface Props {
   initialView?: "settings" | "agents" | "models";
   initialModelSearch?: string;
   initialAssigneeSearch?: string;
+  /** The live reply cannot take a steer: the agent's Steer default is shown as waiting instead. */
+  steerUnavailable?: boolean;
 }
 
 const HARNESS_LABELS: Record<string, string> = {
@@ -103,7 +106,7 @@ export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   triggerLayout = "inline", replyRunning = false,
-  initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "",
+  initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "", steerUnavailable = false,
 }: Props) {
   const [open, setOpen] = useState(initialOpen);
   const [requestedView, setView] = useState<"settings" | "agents" | "models">(initialView);
@@ -408,6 +411,7 @@ export function ComposerRunSettingsPicker({
         <option value="inline">Inline</option><option value="folded">Folded</option>
       </select>
     </label> : null}
+    {agent?.adapterType === "paperclip_runner" ? <AgentChatDeliverySetting agent={agent} companyId={companyId} steerUnavailable={steerUnavailable} /> : null}
     {toolDisplay ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">
       <span className="flex-1 text-muted-foreground">Tool display</span>
       <select aria-label="Tool display" value={toolDisplay.full ? "full" : "condensed"}
