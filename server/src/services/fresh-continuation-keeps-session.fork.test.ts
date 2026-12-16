@@ -145,7 +145,10 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
       .filter(run => run.id !== f.runId && (run.contextSnapshot as { issueId?: string } | null)?.issueId === f.issueId);
     expect(runs).toHaveLength(1);
-    expect((runs[0]!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
+    const asked = runs[0]!.contextSnapshot as Record<string, unknown>;
+    expect(asked.forceFreshSession).toBe(true);
+    // A run that starts fresh because the caller asked does not spend the chain's one resume: it is not stamped as a kept continuation.
+    expect(asked[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 60_000);
 
   // The merge of a coalesced wake into a kept continuation (a Board retry of the original failure while the successor is queued): the stock Retry reset is
@@ -156,6 +159,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(mergeCoalescedContextSnapshot(kept, { issueId: "i", forceFreshSession: true, wakeReason: "retry_failed_run" }).forceFreshSession).toBeUndefined();
     expect(mergeCoalescedContextSnapshot(kept, { issueId: "i", forceFreshSession: true, wakeReason: "manual" }).forceFreshSession).toBe(true);
     expect(mergeCoalescedContextSnapshot({ issueId: "i" }, { issueId: "i", forceFreshSession: true, taskRetryRequestId: "r" }).forceFreshSession).toBe(true);
+    expect(mergeCoalescedContextSnapshot(kept, { issueId: "i", forceFreshSession: true, wakeReason: "manual" })[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   });
 
   // A typed stale-backup refusal is recorded as a replay conflict; board reconciliation can still deliver such a run, but its session must not be kept.
@@ -164,6 +168,16 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(await continuationKeepsSession(db, { companyId, issueId: refused.issueId, agentId, sourceRunId: refused.runId })).toBe(false);
     const transient = await failedPiRun();
     expect(await continuationKeepsSession(db, { companyId, issueId: transient.issueId, agentId, sourceRunId: transient.runId })).toBe(true);
+  }, 60_000);
+
+  // The shared exclusions hold for a person's or the restart lane's direct Retry too, not only for the system's continuation.
+  it("a direct Retry honours the reconstruction and typed-refusal exclusions", async () => {
+    const reconstruction = await failedPiRun({ context: { workspaceReconstructionActionId: randomUUID() } });
+    expect(await retryKeepsSession(db, { companyId, issueId: reconstruction.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: reconstruction.runId })).toBe(false);
+    const refused = await failedPiRun({ errorCode: "native_checkpoint_resume_refused" });
+    expect(await retryKeepsSession(db, { companyId, issueId: refused.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: refused.runId })).toBe(false);
+    const plain = await failedPiRun();
+    expect(await retryKeepsSession(db, { companyId, issueId: plain.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: plain.runId })).toBe(true);
   }, 60_000);
 
   // One resume per failed chain across both paths: a person's plain Retry of a run that is itself a kept-session continuation stays fresh.

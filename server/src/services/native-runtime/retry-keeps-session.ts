@@ -10,7 +10,9 @@ import { findNativeSessionResumeRun, nativeRunHasNoProviderWork } from "./native
 const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
   "native_session_cleanup_quarantined",
   // A typed stale-backup refusal (the executor records it as a replay conflict): the saved session was refused, board reconciliation may still deliver it.
-  "native_event_replay_conflict"]);
+  "native_event_replay_conflict",
+  // A typed refusal of the exact resume (NATIVE_CHECKPOINT_RESUME_REFUSED): the saved session was refused.
+  "native_checkpoint_resume_refused"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -101,7 +103,9 @@ export async function retryKeepsSession(tx: Db, input: {
       || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
       // An exact resume of this session was already refused; `error` then holds a composite text, the refusal is kept apart.
       || record(source.resultJson).nativeExactResumeRefusal !== undefined
-      || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING) return false;
+      || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING
+      // A workspace reconstruction chain stays fresh for every path (its dispatch requires it).
+      || typeof record(source.contextSnapshot).workspaceReconstructionActionId === "string") return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
   // A follow-up killed before it did any provider work (nativeRunHasNoProviderWork) leaves its session intact in the checkpoint of an earlier run: it either
   // carries that checkpoint as it inherited it (identity.runId names the earlier run), or Paperclip rebound the checkpoint to the follow-up while the task's saved
