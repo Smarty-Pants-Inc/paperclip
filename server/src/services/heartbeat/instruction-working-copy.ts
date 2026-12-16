@@ -99,12 +99,17 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
     const storageWarning = readNonEmptyString(receipt.storageWarning);
     const state = saved.errorCode === "AGENT_FILES_CHECKPOINT_UNSTABLE" ? "pending_collection"
       : saved.state === "warm_saved" ? readNonEmptyString(receipt.checkpointState) ?? "saved" : saved.state;
+    // A refused change of a low-trust run: the copy was put back to the saved files and the refused files kept aside.
+    const refusedSave = state === "refused" ? parseObject(receipt.refusedSave) : null;
+    const refusal = refusedSave ? readNonEmptyString(refusedSave.refusal) : null;
     const payload = instructionSave = { state, entryFile: saved.entryFile,
       ...(isAgentDirectoryCopy(saved) ? { contract: "agent_files", appliedCandidateHash: saved.candidateHash, checkpointStats: receipt.checkpointStats }
-        : { revisionId: parseObject(receipt.revision).id ?? null }), storageWarning, errorCode: saved.errorCode, errorMessage: saved.errorMessage };
+        : { revisionId: parseObject(receipt.revision).id ?? null }), storageWarning, errorCode: saved.errorCode,
+      errorMessage: saved.errorMessage ?? refusal, ...(refusedSave ? { setAsideRoot: readNonEmptyString(refusedSave.setAsideRoot) } : {}) };
     await asAttempt(() => appendRunEvent(readRun(), { eventType: "instruction_save", stream: "system",
       level: !saved.errorCode && !storageWarning && ["saved", "unchanged", "resolved"].includes(state) ? "info" : "warn",
-      message: storageWarning ?? (state === "saved" ? "Agent files saved."
+      message: storageWarning ?? (refusal ? `Agent-file changes were not saved and were put back to the saved version: ${refusal}`
+        : state === "saved" ? "Agent files saved."
         : state === "unchanged" ? "Instruction working copy is unchanged."
           : saved.errorMessage ?? "Instruction edits were not saved."), payload }));
   };

@@ -193,6 +193,13 @@ import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytic
 
 const AgentAdvancedTab = lazy(() => import("./AgentAdvancedTab").then(module => ({ default: module.AgentAdvancedTab })));
 
+/** The page's own route for an agent. A terminated agent keeps its ID: shortname
+ * lookups resolve only current agents, so its short URL would read as not found
+ * and its historical runs would become unreachable. */
+function agentPageRef(agent: { id: string; status?: string | null; urlKey?: string | null; name?: string | null }): string {
+  return agent.status === "terminated" ? agent.id : agentRouteRef(agent);
+}
+
 const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string }> = {
   succeeded: { icon: CheckCircle2, color: "text-green-600 dark:text-green-400" },
   failed: { icon: XCircle, color: "text-red-600 dark:text-red-400" },
@@ -414,7 +421,11 @@ export function AgentDetail() {
   const agentView = useQueryView(agentQuery);
   const lifecycle = useAgentLifecycleStatus(agent);
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
-  const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
+  const canonicalAgentRef = agent ? agentPageRef(agent) : routeAgentRef;
+  // The URL's agent part changes only on a confirmed lookup: a cached record can predate a
+  // termination, and a terminated agent's short name resolves to no agent.
+  const agentRefConfirmed = agentQuery.isSuccess && !agentQuery.isFetching
+    && (agentQuery.isFetchedAfterMount || !agentQuery.isStale);
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
@@ -588,18 +599,19 @@ export function AgentDetail() {
   useEffect(() => {
     if (!agent) return;
     if (activeView === "advanced" && (configSaving || configDirty)) return;
+    const targetRef = agentRefConfirmed ? canonicalAgentRef : routeAgentRef;
     if (urlRunId) {
-      if (routeAgentRef !== canonicalAgentRef) {
-        navigate(`/agents/${canonicalAgentRef}/runs/${urlRunId}`, { replace: true });
+      if (routeAgentRef !== targetRef) {
+        navigate(`/agents/${targetRef}/runs/${urlRunId}`, { replace: true });
       }
       return;
     }
     const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
-    if (routeAgentRef !== canonicalAgentRef || urlTab !== agentDetailSegment(canonicalTab)) {
-      navigate(`${agentDetailHref(canonicalAgentRef, canonicalTab)}${location.search}`, { replace: true });
+    if (routeAgentRef !== targetRef || urlTab !== agentDetailSegment(canonicalTab)) {
+      navigate(`${agentDetailHref(targetRef, canonicalTab)}${location.search}`, { replace: true });
       return;
     }
-  }, [agent, routeAgentRef, canonicalAgentRef, urlRunId, urlTab, activeView, configSaving, configDirty, navigate, location.search]);
+  }, [agent, routeAgentRef, canonicalAgentRef, agentRefConfirmed, urlRunId, urlTab, activeView, configSaving, configDirty, navigate, location.search]);
 
   useEffect(() => {
     if (!agent?.companyId || agent.companyId === selectedCompanyId) return;
@@ -1195,11 +1207,14 @@ export function AgentDetail() {
         <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading configuration…</p>}>
           <AgentAdvancedTab key={agent.id} agent={agent} onDirtyChange={setConfigDirty} onSavingChange={setConfigSaving}
             onSaved={updated => {
-              const nextRef = agentRouteRef(updated);
+              const record = { ...agent, ...updated };
+              const nextRef = agentPageRef(record);
               const currentKey = [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null];
               void queryClient.cancelQueries({ queryKey: currentKey, exact: true });
-              queryClient.setQueryData(currentKey, { ...agent, ...updated });
-              queryClient.setQueryData([...queryKeys.agents.detail(nextRef), lookupCompanyId ?? null], { ...agent, ...updated });
+              // A terminated record never stays under a short name: a current agent may hold it now.
+              if (record.status === "terminated" && routeAgentRef !== record.id) queryClient.removeQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+              else queryClient.setQueryData(currentKey, record);
+              queryClient.setQueryData([...queryKeys.agents.detail(nextRef), lookupCompanyId ?? null], record);
               if (nextRef !== routeAgentRef) navigate(`/agents/${nextRef}/advanced`, { replace: true });
             }} />
         </Suspense>
@@ -1430,7 +1445,7 @@ export function AgentOverview({
   skillNames: string[];
   agentRouteId: string;
 }) {
-  const agentRef = agentRouteRef(agent);
+  const agentRef = agentPageRef(agent);
   const { openNewIssue } = useDialogActions();
   const taskSuggestions = [
     "Research a topic and summarize the key findings",

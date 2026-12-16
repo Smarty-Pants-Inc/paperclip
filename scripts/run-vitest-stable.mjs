@@ -126,7 +126,6 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-runner-restart-diskless-direct.integration.test.ts",
   "server/src/services/native-runtime/native-runner-restart-diskless-prepared-task.integration.test.ts",
   "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts",
-  "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/native-usage-delivery.integration.test.ts",
   "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts",
   "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts",
@@ -152,7 +151,10 @@ const prWorkflowName = PR_WORKFLOW_NAME;
 // PAPERCLIP_CI_NATIVE_RUNNER_LANE=1, so its server shards leave these suites
 // to that lane instead of running them without Runner binaries.
 const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName
+  || process.env.GITHUB_WORKFLOW === "Merge queue checks"
   || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
+// Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
+if (process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1") nativeRunnerSuites.push(...JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")));
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 

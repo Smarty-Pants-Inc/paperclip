@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { hashKey, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 /**
@@ -12,26 +12,35 @@ export function useRereadAfterJoinedInvalidation(
   queryKey: QueryKey,
   enabled: boolean,
 ): void {
-  const keyRef = useRef(queryKey);
-  keyRef.current = queryKey;
   const hash = hashKey(queryKey);
   useEffect(() => {
     if (!enabled) return undefined;
-    let joined = false;
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type !== "updated" || event.query.queryHash !== hash) return;
-      const { action } = event;
-      if (action.type === "invalidate" && event.query.state.fetchStatus === "fetching") {
-        joined = true;
-      } else if (joined && (action.type === "success" || action.type === "error")) {
-        joined = false;
-        void queryClient.invalidateQueries({ queryKey: keyRef.current, exact: true });
-      }
+      // One shared read-again per in-flight read, whoever joined it first.
+      if (event.action.type === "invalidate") readAgainAfterInFlightRead(queryClient, event.query);
     });
   }, [queryClient, hash, enabled]);
 }
 
 const rereadAfterInFlight = new WeakSet<Query>();
+
+/** Read a query once more after its in-flight read settles, without restarting that read. */
+export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query): void {
+  if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) return;
+  rereadAfterInFlight.add(query);
+  const cache = queryClient.getQueryCache();
+  const unsubscribe = cache.subscribe((event) => {
+    if (event.query !== query) return;
+    // A manual cache write is not the in-flight read settling.
+    const settled = event.type === "removed" || (event.type === "updated" &&
+      ((event.action.type === "success" && !event.action.manual) || event.action.type === "error"));
+    if (!settled) return;
+    unsubscribe();
+    rereadAfterInFlight.delete(query);
+    if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  });
+}
 
 /**
  * A live change can arrive while a read of the same key is already in flight and
@@ -41,19 +50,6 @@ const rereadAfterInFlight = new WeakSet<Query>();
  * after each such in-flight read settles.
  */
 export function invalidateAfterInFlightRead(queryClient: QueryClient, queryKey: QueryKey): Promise<void> {
-  const cache = queryClient.getQueryCache();
-  for (const query of cache.findAll({ queryKey })) {
-    if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) continue;
-    rereadAfterInFlight.add(query);
-    const unsubscribe = cache.subscribe((event) => {
-      if (event.query !== query) return;
-      const settled = event.type === "removed" ||
-        (event.type === "updated" && (event.action.type === "success" || event.action.type === "error"));
-      if (!settled) return;
-      unsubscribe();
-      rereadAfterInFlight.delete(query);
-      if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
-    });
-  }
+  for (const query of queryClient.getQueryCache().findAll({ queryKey })) readAgainAfterInFlightRead(queryClient, query);
   return queryClient.invalidateQueries({ queryKey });
 }

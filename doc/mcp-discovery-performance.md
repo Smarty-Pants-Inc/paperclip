@@ -10,6 +10,26 @@ listing requests leave the queue or stop scheduling new decisions. Already-start
 reads drain before the admission slot is released. This applies only to read-only
 discovery; a disconnected tool invocation is not automatically cancelled.
 
+Native session bootstraps list their assigned tools in-process. They wait in the
+same first-in, first-out queue instead of receiving `tool_discovery_busy`, so a
+restart that resumes many runs delays their bootstraps rather than failing them.
+Stop and lease loss do not remove a waiting bootstrap. They take the existing
+slow-startup path: Stop waits up to 30 seconds for startup, then stays pending
+and is delivered again once startup ends or publishes its session. A stopped or
+lost run's listing can therefore still take one slot later. A waiting bootstrap
+leaves the queue only when its run's startup ends, or, for a replacement
+bootstrap, when its own deadline passes. A bootstrap whose startup has already
+ended when it reaches discovery does not join the queue; it fails at once, as a
+full queue made it fail before. Waiting bootstraps are never
+refused, so the queue can grow past its limit; they count toward it, so HTTP
+listing requests behind them still receive the 503. The Hindsight Pages listing
+is not a bootstrap and keeps the default admission.
+The server settings `PAPERCLIP_TOOL_DISCOVERY_CONCURRENCY` (default 2, minimum
+1) and `PAPERCLIP_TOOL_DISCOVERY_QUEUE_LIMIT` (default 32, minimum 0) set these
+limits at startup; an unset or empty value keeps the default, and any other
+value that is not a whole number in range stops startup with an error naming the
+setting. Changing them requires a restart.
+
 Discovery audit rows retain the visible tool count and a SHA-256 digest of sorted
 names. They do not retain the full name list. Named gateway tokens expire normally;
 startup and scheduler sweeps delete at most 500 expired tokens per pass using the
