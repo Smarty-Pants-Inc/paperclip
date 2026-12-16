@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { createRunPreparationTiming } from "./execution-preparation-timing.js";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -84,7 +85,8 @@ export async function captureAgentFileCheckpoint(input: {
       await fs.rm(directory, { recursive: true, force: true });
       if (target && remoteDirectory) {
         const paths = [...new Set([remoteDirectory, cacheRuntime?.runtimeRootDir, restore?.runtimeRootDir].filter((p): p is string => Boolean(p)))];
-        const result = await runAdapterExecutionTargetShellCommand(input.runId, target, `rm -rf -- ${paths.map(quote).join(" ")}`, { cwd: target.remoteCwd, env: {}, timeoutSec: 15 });
+        const result = await createRunPreparationTiming(input.runId, "native.controller")("instruction_checkpoint_cleanup", () =>
+          runAdapterExecutionTargetShellCommand(input.runId, target, `rm -rf -- ${paths.map(quote).join(" ")}`, { cwd: target.remoteCwd, env: {}, timeoutSec: 15 }));
         if (result.exitCode !== 0 || result.timedOut) throw new Error("Agent checkpoint cleanup failed");
       }
     }
@@ -97,18 +99,22 @@ export async function captureAgentFileCheckpoint(input: {
       await fs.mkdir(cacheDir, { recursive: true });
       const cache = JSON.stringify(input.previous);
       await fs.writeFile(path.join(cacheDir, "manifest.json"), cache);
-      const prepared = cacheRuntime = await prepareAdapterExecutionTargetRuntime({ target, runId: input.runId, adapterKey: `agent-checkpoint-${path.basename(directory)}`,
-        workspaceLocalDir: directory, workspaceRemoteDir: remoteDirectory!, syncWorkspace: false, assets: [{ key: "cache", localDir: cacheDir, followSymlinks: false }] });
+      const timed = createRunPreparationTiming(input.runId, "native.controller");
+      const prepared = cacheRuntime = await timed("instruction_checkpoint_upload", () => prepareAdapterExecutionTargetRuntime({ target, runId: input.runId, adapterKey: `agent-checkpoint-${path.basename(directory)}`,
+        workspaceLocalDir: directory, workspaceRemoteDir: remoteDirectory!, syncWorkspace: false, assets: [{ key: "cache", localDir: cacheDir, followSymlinks: false }] }));
       const script = await fs.readFile(new URL("./scripts/agent-file-checkpoint.mjs", import.meta.url), "utf8");
       const options = { root: input.executionRoot, output: remoteDirectory, cacheFile: path.posix.join(prepared.assetDirs.cache!, "manifest.json"), cacheHash: createHash("sha256").update(cache).digest("hex") };
-      const result = await runAdapterExecutionTargetShellCommand(input.runId, target, `node --input-type=module -e ${quote(script)} -- --checkpoint ${quote(JSON.stringify(options))}`,
-        { cwd: target.remoteCwd, env: {}, timeoutSec: 120 });
+      const result = await timed("instruction_checkpoint_exec", () => runAdapterExecutionTargetShellCommand(input.runId, target,
+        `node --input-type=module -e ${quote(script)} -- --checkpoint ${quote(JSON.stringify(options))}`,
+        { cwd: target.remoteCwd, env: {}, timeoutSec: 120 }));
       if (result.exitCode !== 0 || result.timedOut) throw new Error(`Agent file checkpoint failed: ${result.stderr.trim()}`);
       stats = JSON.parse(result.stdout.trim()) as AgentFileCheckpointStats;
       await fs.rm(cacheDir, { recursive: true, force: true });
-      restore = await prepareAdapterExecutionTargetRuntime({ target, runId: input.runId, adapterKey: `agent-checkpoint-download-${path.basename(directory)}`, workspaceLocalDir: directory,
+      await timed("instruction_checkpoint_download", async () => {
+        restore = await prepareAdapterExecutionTargetRuntime({ target, runId: input.runId, adapterKey: `agent-checkpoint-download-${path.basename(directory)}`, workspaceLocalDir: directory,
         workspaceRemoteDir: remoteDirectory!, syncWorkspace: true, workspaceInboundMode: "adopt_remote", workspaceBaseline: { exclude: [], entries: new Map() }, workspaceGitSnapshot: null, workspaceRepositories: [], workspaceFileMode: "all" });
-      await restore.restoreWorkspace();
+        await restore.restoreWorkspace();
+      });
     }
     return { directory, manifest: await validateAgentFileCheckpoint(directory, input.previous), stats, cleanup };
   } catch (error) { await cleanup().catch(() => undefined); throw error; }
