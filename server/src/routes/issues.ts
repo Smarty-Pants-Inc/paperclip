@@ -509,6 +509,7 @@ const addIssueCommentRouteSchema = addIssueCommentSchema.extend({
 const updateIssueRouteSchema = updateIssueSchema.extend({
   attachmentIds: commentAttachmentIdsSchema.optional(),
   interrupt: z.boolean().optional(),
+  commentBodyFormat: z.literal("plain").optional(),
 });
 function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comment: { authorAgentId: string | null }) {
   const identifier = issue.identifier ?? null;
@@ -15803,17 +15804,14 @@ export function issueRoutes(
       }
       next();
     },
+    (req, res, next) => (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next),
     (req, res, next) => {
-      // commentBodyFormat "plain": the comment is a person's text from the plain
-      // chat composer. Any other value is refused here, before any change; the
-      // flag leaves the body after validation and is kept for the comment write.
-      const schema = (req.body?.literalComment === true ? updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() }) : updateIssueRouteSchema)
-        .extend({ commentBodyFormat: z.literal("plain").optional() });
-      return validateIssueMutationBody(schema)(req, res, () => {
-        res.locals.plainComment = req.body.commentBodyFormat === "plain";
-        delete req.body.commentBodyFormat;
-        next();
-      });
+      // commentBodyFormat is validated with the rest of the body (updateIssueRouteSchema: only "plain").
+      // It marks the comment as a person's text from the plain chat composer; it leaves the body here and
+      // is kept for the comment write.
+      res.locals.plainComment = req.body.commentBodyFormat === "plain";
+      delete req.body.commentBodyFormat;
+      next();
     },
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
