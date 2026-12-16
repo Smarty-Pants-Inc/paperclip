@@ -510,4 +510,3 @@ describe("githubCompleteCoverageGap", () => {
     expect(message).toContain("40 more");
   });
 });
-

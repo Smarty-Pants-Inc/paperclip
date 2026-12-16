@@ -489,6 +489,5 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: assessment, idempotencyKey })).rejects.toThrow();
       expect(summaryAttempts).toBe(2);
     }, 25_000);
-
   });
 });

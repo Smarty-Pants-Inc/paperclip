@@ -62,6 +62,39 @@ describeEmbeddedPostgres("chat channels: github review status settlement", () =>
     expect([...f.responseComments.values()].map(comment => comment.body).join("\n")).not.toContain(ENDED);
   });
 
+  it("settles an already-final status notice once when a later run of its request ends after a newer request arrived", async () => {
+    const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+    const responses = githubResponseCommentService(db, f.providerFetch);
+    await responses.processPending();
+    // The first request's run stops and its response becomes a final status notice.
+    await db.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date(Date.now() - 60_000) })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    await responses.failRun({ companyId: f.companyId, endpointId: f.endpoint.id, issueId: f.conversation.issueId!,
+      runId: f.run.id, body: "This turn stopped before completing. See the Paperclip task for details." });
+    const [notice] = await responseRows(f.endpoint.id);
+    expect(notice.result).toMatchObject({ final: true });
+    expect(notice.result?.statusNotice).not.toBe(false);
+    // A newer request arrives on the same pull request.
+    const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
+    await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
+      trigger: "mention", message: makeMessage({ id: "41802", text: "Review again", userId: "42", userName: "octocat", mentioned: true }) });
+    await responses.processPending();
+    // A later run of the first request, started after the notice's version, ends without a reply.
+    const startedAt = new Date(Math.max(Date.now(), Date.parse(String(notice.result?.versionAt)) + 1));
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+      createdAt: startedAt, updatedAt: new Date(startedAt.getTime() + 200), status: "failed", runtimeMode: "native",
+      contextSnapshot: await chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId,
+        provider: "github", providerMessageId: "41801" }) });
+    const writes = f.responseWrites.length;
+    const selected: number[] = [];
+    for (let sweep = 0; sweep < 4; sweep++) selected.push(await responses.processTerminalResponses());
+    const after = (await responseRows(f.endpoint.id)).find(row => row.id === notice.id)!;
+    expect({ selected, writes: f.responseWrites.length, result: after.result }).toMatchObject({
+      selected: [expect.any(Number), 0, 0, 0], writes,
+      result: { final: true, code: "status_superseded", statusNotice: false } });
+    expect(selected[0]).toBeLessThanOrEqual(1);
+  });
+
   async function checkOnlyFixture() {
     const f = await publicationRetryFixture();
     // Summary and inline findings are off: the review publishes only its check.
