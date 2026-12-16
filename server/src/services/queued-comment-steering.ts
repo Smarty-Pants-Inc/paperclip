@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 import { NativeSessionSteeringError, steerNativeSession } from "./native-runtime/native-session-executor.js";
@@ -8,15 +8,14 @@ export function steeringDeliveryIsUncertain(error: unknown, attempted: boolean):
   return attempted && (!(error instanceof NativeSessionSteeringError) || error.code === "steering_timeout");
 }
 
-const NOTE_EXCERPT_CHARS = 240;
-const NOTE_MAX_MESSAGES = 5;
-
 /**
  * A chat message steered into a run's first turn joins a turn that was opened by earlier message(s) the run has not
  * replied to yet. The run's one reply is credited to what it received, and the chat then looks only at the newest
  * message, so a reply that answered only the steered one would leave the opening unanswered.
- * This note, appended to the steered text at the last hop, names the opening and asks for both answers. It is
- * null for a task, for a run that already replied (its reply answered the opening), and when nothing opened the turn.
+ * This note, appended to the steered text at the last hop, says that the opening is unanswered and asks for both
+ * answers. It never copies the opening's text: the model already holds it, and a stored comment is not masked the
+ * way the wake's own copy is. It is null for a task, for a run that already replied (its reply answered the
+ * opening), and when nothing opened the turn.
  */
 export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string;
@@ -40,15 +39,12 @@ export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
     or(eq(issueComments.createdByRunId, input.runId), eq(issueComments.derivedCreatedByRunId, input.runId)),
     sql`btrim(${issueComments.body}) <> ''`)).limit(1);
   if (replied) return null;
-  const earlier = await executor.select({ body: issueComments.body }).from(issueComments).where(and(
+  const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
-    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))).orderBy(asc(issueComments.createdAt));
+    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
   if (!earlier.length) return null;
-  const quoted = earlier.slice(0, NOTE_MAX_MESSAGES).map(({ body }) => {
-    const text = body.replace(/\s+/g, " ").trim();
-    return `"${text.length > NOTE_EXCERPT_CHARS ? `${text.slice(0, NOTE_EXCERPT_CHARS)}…` : text}"`;
-  }).join("; ");
-  return `\n\n[Paperclip note, not from the person: this turn was opened by ${earlier.length === 1 ? "an earlier message" : `${earlier.length} earlier messages`} you have not replied to yet: ${quoted}. Answer ${earlier.length === 1 ? "it" : "them"} too, in the same reply, together with the message above.]`;
+  const many = earlier.length > 1;
+  return `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`;
 }
 
 export async function deliverSteeredMessage(db: Db, input: {
