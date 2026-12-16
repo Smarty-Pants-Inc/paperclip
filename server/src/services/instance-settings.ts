@@ -21,6 +21,8 @@ import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { publishDatabaseWorkHint, publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { setResolvedCloudTrialInferenceEnabled } from "./cloud-posthog-cohort.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
@@ -56,7 +58,7 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq } from "drizzle-orm";
+import { eq, is } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
@@ -693,6 +695,14 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         .where(eq(instanceSettings.id, current.id))
         .returning();
       await announceInstanceSettingsChange(runner);
+      // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
+      // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.
+      if (toGeneralView(nextGeneral).feedbackDataSharingPreference === "allowed"
+        && toGeneralView(storedGeneral).feedbackDataSharingPreference !== "allowed") {
+        // As the settings change itself is announced: locally, and to other server processes (the controller).
+        publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.feedback);
+        if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
+      }
       const settings = toInstanceSettings(updated ?? current);
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);

@@ -1,6 +1,25 @@
+import { z } from "zod";
 import { STORAGE_PROVIDERS, type PaperclipConfig, type StorageProvider } from "@paperclipai/shared";
 import { readConfigFile } from "../config-file.js";
 import { resolveDefaultStorageDir, resolveHomeAwarePath } from "../home-paths.js";
+
+export interface RemoteWorkspaceSnapshotRetentionConfig {
+  mode: "on" | "dry-run" | "off";
+  excludedCompanyIds: string[];
+}
+
+export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = process.env): RemoteWorkspaceSnapshotRetentionConfig {
+  const mode = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION?.trim() ?? "on";
+  if (mode !== "on" && mode !== "dry-run" && mode !== "off") {
+    throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION must be on, dry-run, or off");
+  }
+  const list = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES;
+  const excludedCompanyIds = list === undefined ? [] : [...new Set(list.split(",").map(id => id.trim().toLowerCase()))];
+  if (excludedCompanyIds.some(id => !z.guid().safeParse(id).success)) {
+    throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES must be comma-separated company UUIDs");
+  }
+  return { mode, excludedCompanyIds };
+}
 
 export interface StorageConfig {
   storageProvider: StorageProvider;

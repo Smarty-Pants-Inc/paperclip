@@ -6,11 +6,15 @@ export type { RunLivenessState } from "@paperclipai/shared";
 export type RunWorkMark = { at: string } & (
   | { kind: "tool" | "check" | "progress"; name: string | null; eventSeq?: number }
   | { kind: "reasoning"; name: null }
+  /** A context compaction that divides the run's work (body-free: its token sizes only). */
+  | { kind: "compaction"; name: null; eventSeq?: number; preTokens?: number | null; postTokens?: number | null }
 );
 
 export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
+  /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
+  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -113,6 +117,13 @@ export const activityApi = {
     // A Stop can replace an in-flight read of these runs. The new read must see the committed receipt.
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
       api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
+    )).then(pages => pages.flat());
+  },
+  /** The task's runs that these comments started. */
+  runsByRequestCommentsForIssue: (issueId: string, commentIds: string[]) => {
+    const ids = [...new Set(commentIds)];
+    return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
+      api.get<RunForIssue[]>(`/issues/${issueId}/runs?requestCommentIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
     )).then(pages => pages.flat());
   },
   issuesForRun: (runId: string) => api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),

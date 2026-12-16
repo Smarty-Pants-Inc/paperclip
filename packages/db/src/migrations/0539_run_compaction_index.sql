@@ -1,0 +1,2 @@
+-- paperclip:migration-compat online_compatible: one concurrent partial index build on heartbeat_run_events; no table or column change, so the previous release reads and writes as before and no long lock is held.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_run_events_compaction_run_idx" ON "heartbeat_run_events" USING btree ("run_id","seq") WHERE "heartbeat_run_events"."event_type" = 'context.compacted';

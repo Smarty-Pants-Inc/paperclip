@@ -4429,7 +4429,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Pause an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: { 200: r.ok(), 202: { description: "The pause is committed and recorded, but at least one run was not confirmed stopped when this answered. stop.state pending means not confirmed stopped, not that a run will be stopped; stop.runs gives each run and its reason." }, 401: r.unauthorized },
 });
 
 registry.registerPath({
@@ -4462,7 +4462,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Terminate an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: { 200: r.ok(), 202: { description: "A hiring manager's retirement is committed and recorded, but at least one run was not confirmed stopped when this answered. stop.state pending means not confirmed stopped, not that a run will be stopped; stop.runs gives each run and its reason." }, 401: r.unauthorized },
 });
 
 registry.registerPath({
@@ -4480,12 +4480,12 @@ registry.registerPath({
   path: "/api/companies/{companyId}/adapters/{type}/models",
   tags: ["adapters"],
   summary: "List models for an adapter type and runner provider",
-  description: "Answers which models an agent's runtime can select. For a paperclip_runner agent, pass its adapterConfig.provider, its adapterConfig.acpxAgent when the provider is acpx, and its defaultEnvironmentId; the response is that runtime's own list. An OpenCode agent whose model starts with openrouter/ uses an OpenRouter key: list those choices with type opencode_local and provider=openrouter. That list is OpenRouter's public catalog, so whether a model works depends on the key's account and is not a qualification. With those inputs, these calls answer the question: report the options with that caveat and reply, rather than enumerating providers through other routes, the shell or the web.",
+  description: "Answers which models an agent's runtime can select. For a paperclip_runner agent, pass its adapterConfig.provider, its adapterConfig.acpxAgent when the provider is acpx, and its defaultEnvironmentId; the response is that runtime's own list. For pi_rpc, when that environment's pinned pack lists chat models, each model carries `levels`, the reasoning levels it offers. An OpenCode agent whose model starts with openrouter/ uses an OpenRouter key: list those choices with type opencode_local and provider=openrouter. That list is OpenRouter's public catalog, so whether a model works depends on the key's account and is not a qualification. With those inputs, these calls answer the question: report the options with that caveat and reply, rather than enumerating providers through other routes, the shell or the web.",
   request: {
     params: z.object({ companyId: z.string(), type: z.string() }),
     query: z.object({
       provider: z
-        .enum(["codex", "acpx", "opencode", "claude_managed", "aws_agentcore", "openrouter"])
+        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter"])
         .optional(),
       environmentId: z.string().optional(),
       refresh: z.string().optional(),

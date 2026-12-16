@@ -27,7 +27,7 @@ import { logActivity as persistActivityLogRow, type ActivityPublication } from "
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
-import { readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { markAutomaticHolds, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
@@ -270,6 +270,8 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
             wake: { ...firstTurnWake, status: wake.status, payload: wake.payload } })
         : [];
       if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
+      // An edited or discarded row keeps the same hold the read path shows.
+      if (state === "deferred" && activeRun?.status === "running") await markAutomaticHolds(tx, issue, activeRun.id, wake ?? null, queue);
       return queue;
     },
 
