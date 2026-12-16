@@ -343,6 +343,8 @@ Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserv
 
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 
+When a signed-in chat owner sends a draft that includes messages returned by Stop, `resubmittedCommentIds` lists those earlier comment UUIDs (up to 500). The first successful send records the IDs in the saved comment's metadata and its `issue.comment_added` activity. The activity retains the receipt if a later Stop removes the comment. Other screens can retire their unchanged copies of these messages. This field does not delete comments or change delivery.
+
 Agent @-mentions are context only and do not trigger heartbeats. Normal comment feedback can still wake the current assignee. Use explicit assignment or a review request to ask another agent to act.
 
 #### Start a Google Antigravity swarm

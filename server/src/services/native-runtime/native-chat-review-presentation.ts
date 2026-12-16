@@ -1,3 +1,4 @@
+import { redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
@@ -295,6 +296,27 @@ async function reviewPresentationEvidence(
   };
 }
 
+/**
+ * The governed review response a person reads: the accepted result's summary as written, masked as the run's events
+ * are and never cut. The run's stored copy bounds that summary to the protocol's 12,000 characters; it is used only
+ * when the accepted result cannot be read.
+ */
+export async function nativeChatReviewResponseText(
+  db: Pick<Db, "select">,
+  input: { companyId: string; runId: string; resultJson: Record<string, unknown> },
+): Promise<string | null> {
+  const marker = record(input.resultJson.externalChatReviewPresentation);
+  const [accepted] = typeof marker.resultId === "string"
+    ? await db.select({ resultJson: nativeRunResults.resultJson }).from(nativeRunResults).where(and(
+      eq(nativeRunResults.id, marker.resultId), eq(nativeRunResults.companyId, input.companyId),
+      eq(nativeRunResults.runId, input.runId), eq(nativeRunResults.schemaStatus, "accepted"))).limit(1)
+    : [];
+  const summary = record(record(accepted?.resultJson).result).summary;
+  if (typeof summary === "string") return redactNativeReplyText(summary);
+  const stored = record(input.resultJson.nativeResult).summary;
+  return typeof stored === "string" ? stored : null;
+}
+
 /** Called only inside the native status transaction while it owns the issue. */
 export async function prepareNativeChatReviewPresentationInTransaction(
   db: Db,
@@ -382,13 +404,31 @@ export async function authorizeNativeChatReviewPresentation(
   const stored = record(
     record(decision?.decisionJson).externalChatReviewPresentation,
   );
+  // The proof hashes the accepted result as received. The run keeps a masked copy of it (redactNativeResultText), so
+  // that copy is checked against the accepted result, masked the same way; a copy saved before masking matches as is.
+  const [accepted] = await db
+    .select({ resultJson: nativeRunResults.resultJson })
+    .from(nativeRunResults)
+    .where(and(
+      eq(nativeRunResults.id, coordinator.resultId),
+      eq(nativeRunResults.companyId, input.companyId),
+      eq(nativeRunResults.runId, input.runId),
+      eq(nativeRunResults.schemaStatus, "accepted"),
+    ))
+    .limit(1);
+  const acceptedResult = record(accepted?.resultJson).result;
+  const presentedSha256 = nativeSha256(input.resultJson.nativeResult);
+  const presentedResultMatches =
+    nativeSha256(acceptedResult) === marker.semanticSha256 &&
+    nativeSha256(record(acceptedResult).summary) === marker.summarySha256 &&
+    (presentedSha256 === marker.semanticSha256 ||
+      presentedSha256 === nativeSha256(redactNativeResultText(acceptedResult)));
   if (
     !decision ||
     nativeSha256({ ...stored, decisionId: decision.id }) !==
       nativeSha256(marker) ||
-    nativeSha256(input.resultJson.nativeResult) !== marker.semanticSha256 ||
-    nativeSha256(record(input.resultJson.nativeResult).summary) !==
-      marker.summarySha256 ||
+    !accepted ||
+    !presentedResultMatches ||
     input.resultJson.finalizationPhase !== "committed" ||
     input.resultJson.finalizationReasonCode !== "governed_response_waiting"
   )
@@ -576,7 +616,8 @@ export async function restoreNativeChatReviewPresentationInTransaction(
   )
     return false;
   const projection = {
-    nativeResult: result.resultJson.result,
+    // The run's stored copy is read by people: masked as the run's events are (the proof above checks the raw row).
+    nativeResult: redactNativeResultText(result.resultJson.result),
     finalizationPhase: "committed",
     finalizationReasonCode: decision.reasonCode,
     finalizationPolicyVersion: decision.policyVersion,

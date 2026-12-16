@@ -28,8 +28,9 @@ import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
-import { isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt, resolvePiChatModelCorrection,
-  type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
+import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
+  resolvePiChatModelCorrection, type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
+import { normalizePiIssueModelSelection } from "../adapters/pi-model-selection.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
@@ -69,6 +70,7 @@ const taskRetryIntentSchema = z.object({
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
     interactionId: z.string().uuid(),
@@ -267,8 +269,13 @@ type TaskRetryRequest = {
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+  /** Validated input from a lost runner, before its first provider turn. */
+  restartCommentIds?: string[];
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
+  /** Checks a model Retry's effective Pi selection (the chosen model, and the chosen or inherited reasoning level)
+   * against the chat's pinned catalog before the Retry is accepted. It throws the selection's own refusal. */
+  validateModelCorrection?: (tx: Db, agent: typeof agents.$inferSelect, overrides: unknown) => Promise<void>;
 };
 
 /** Activity actor for a Retry: the user, or the Paperclip hook acting for them. */
@@ -380,7 +387,12 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
+    // A click on the scheduled run itself coalesces into it. Once Stop's startupCancellation fence commits,
+    // promotion refuses the run (run-dispatch postgres adapter), so the click is stale. Same predicate as that guard.
+    const startupFence = latest?.resultJson?.startupCancellation;
+    const stoppingScheduled = latest?.status === "scheduled_retry" &&
+      typeof startupFence === "object" && startupFence !== null && !Array.isArray(startupFence);
+    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
@@ -395,12 +407,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
           !(await personRetryOwedQuestionIds(db, { companyId: issue.companyId, issueId: issue.id, agentId: latest.agentId,
             sourceRunId: latest.id, userId: input.actorId, unstopped: true }))?.length)
         throw conflict("The selected model can only retry this chat's unanswered message after a model refusal.");
-      const [agent] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
+      const [agent] = await tx.select().from(agents)
         .where(and(eq(agents.companyId, issue.companyId), eq(agents.id, latest.agentId)));
       if (agent?.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")
         throw conflict("This agent no longer uses the provider that refused the model.");
       const resolvedModel = resolvePiChatModelCorrection(agent, issue.assigneeAdapterOverrides, input.modelCorrection);
       if (resolvedModel === provider.model) throw conflict("Choose a different model before retrying this message.");
+      // The level the run will use: the chosen one, or the agent's own when the choice leaves it unset.
+      await input.validateModelCorrection?.(tx as unknown as Db, agent, normalizePiIssueModelSelection(agent,
+        applyPiChatModelCorrection(issue.assigneeAdapterOverrides, input.modelCorrection.model, input.modelCorrection.effort)));
       modelCorrection = piChatModelRetrySelectionSchema.safeParse({
         ...input.modelCorrection, resolvedModel, sessionGeneration: issue.conversationSessionGeneration,
       }).data;
@@ -531,6 +546,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
       ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
+    if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
+      intent.wakeCommentIds = input.restartCommentIds;
+    }
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
     const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)

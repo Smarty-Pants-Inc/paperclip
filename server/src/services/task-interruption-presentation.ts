@@ -16,6 +16,8 @@ import { unionAll } from "drizzle-orm/pg-core";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
+import { isConversationAdapter } from "./conversation-continuation.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
@@ -1108,6 +1110,11 @@ export async function taskInterruptionPresentations(
   const failureRunMap = new Map(owedFailures.map(run => [run.issueId, run]));
   const claudeVersionBlocks = await claudeCodeRetryBlocks(db, companyId,
     runs.map(run => ({ issueId: run.issueId, run })));
+  const settledChannelRuns = new Set(recoveryRows.flatMap(row =>
+    row.status === "resolved" && row.cause === "native_continuation_requires_reconciliation"
+      && row.preservedWithoutReplay && row.hasReplayBlocked && !row.hasExecutionReconciliation
+      && !row.hasOwnerGoneOrExplicit && !row.hasSystemRecovery && !row.hasFreshContinuation
+      && row.runId === runMap.get(row.sourceIssueId)?.id ? [row.runId] : []));
   const now = Date.now();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
@@ -1138,6 +1145,18 @@ export async function taskInterruptionPresentations(
       cleanupSettling: cleanupSettling.has(issue.id),
     }, now);
     const run = facts.run;
+    // A generic Retry cannot start an on-demand turn if wakes are disabled,
+    // or continue an unreconciled run through a process or webhook adapter.
+    // Cancellation alone does not rule out an authorized channel continuation.
+    if (presentation?.state === "failed" && presentation.canRetry && issue.status === "blocked"
+        && run?.cancelledChannelConfig && run.agentId === issue.assigneeAgentId && settledChannelRuns.has(run.id)
+        && (!presentation.retryWait || presentation.retryWait.reason === "execution_recovery")
+        && (!isHeartbeatWakeOnDemandEnabled({ runtimeConfig: run.cancelledChannelConfig })
+          || (run.agentAdapter !== "paperclip_runner" && !isConversationAdapter(run.agentAdapter ?? "")))) {
+      presentation.canRetry = false;
+      presentation.retryWait = { reason: "channel_recovery_stopped",
+        message: "The run was cancelled. A board member can close this task, or the requester can ask again in the original channel." };
+    }
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
     if (run && runStatus && presentation?.observedRunId === run.id) presentation.observedRunStatus = runStatus;
     if (run && presentation?.observedRunId === run.id && run.resultJson?.personStopped === true) presentation.observedRunPersonStopped = true;
