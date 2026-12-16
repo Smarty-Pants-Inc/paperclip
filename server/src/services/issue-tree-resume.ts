@@ -4,7 +4,7 @@ import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
-import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, issueTreeControlService } from "./issue-tree-control.js";
 
@@ -92,9 +92,19 @@ async function dispatch(db: Db, input: {
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const heldIds = Array.isArray(interrupted?.resultJson?.treeHoldReturned)
     ? (interrupted.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  // A person's saved message that this pause cancelled goes with the restart too.
+  const cancelled = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.requestedByActorType, "user"),
+    eq(agentWakeupRequests.error, "Cancelled because an active subtree pause hold was created"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, sql`${agentWakeupRequests.finishedAt} >=
+      (select ${issueTreeHolds.createdAt} from ${issueTreeHolds} where ${issueTreeHolds.id} = ${input.holdId})`))
+    .orderBy(asc(agentWakeupRequests.requestedAt));
+  for (const { payload } of cancelled) heldIds.push(...queuedCommentIdsFromWakePayload(payload),
+    ...(typeof payload?.commentId === "string" ? [payload.commentId] : []));
   const delivered = heldIds.length ? await deliveredQueuedCommentIds(db, { companyId: input.companyId, issueId: input.issueId,
     agentId: input.agentId, commentIds: heldIds }) : new Set<string>();
-  const carried = heldIds.filter(id => !delivered.has(id));
+  const carried = [...new Set(heldIds)].filter(id => !delivered.has(id));
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
