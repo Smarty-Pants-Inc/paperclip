@@ -376,6 +376,8 @@ export interface ExecuteNativeSessionOptions {
    * interrupted turn, so the continuation delivers them.
    */
   getUnreadSteeredMessages?: () => Promise<Array<{ id: string; text: string }>>;
+  /** Ours: the Pi steers a lost turn never took in, recorded for the server to hand back at the run's end. */
+  recordUnheardSteers?: (ids: string[]) => Promise<void>;
   /** Durable launch intent, after cleanup admission and before provider calls. */
   onSessionAdmission?: () => Promise<void>;
   input: NativeExecutionInput;
@@ -556,6 +558,45 @@ function isGovernedDrainRetainedEvent(event: PrpEvent, turnId: string | undefine
     || event.eventType === "runtime_request.cancelled"
     || event.eventType === "runtime_request.expired"
     || (event.eventType === "run.terminal" && ["failed", "cancelled"].includes(String(event.payload.runTerminalState)));
+}
+
+/**
+ * Ours: the failed outcome runnerd settles for a Pi turn it cannot continue
+ * (provider_backend.rs terminal_events, failure branch), less its transport-only
+ * fallback marker. Returns null if it does not validate, so the caller keeps
+ * its ordinary failure.
+ */
+function piLostContinuationOutcome(
+  input: NativeExecutionInput,
+  turnId: string | null,
+): { result: PrpStructuredRunResult; terminal: PrpTerminalState; turnId: string | null } | null {
+  const contract = input.completionContract.contract;
+  const validated = validatePrpStructuredRunResult({
+    schema: "paperclip.run_result.v1",
+    reportedWorkDisposition: "needs_review",
+    summary: "The Pi run failed before it completed.",
+    completionClaim: {
+      contractRevision: contract.revision,
+      objectiveSatisfied: false,
+      criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "unknown", evidenceRefs: [] })),
+      remainingWork: [{ description: "Review the stopped Pi run and continue the task.", blocksCompletion: true }],
+    },
+    evidence: [],
+    verification: [],
+    attentionRequests: [{ kind: "review", summary: "Review the stopped Pi run before continuing.", ownerClass: "human" }],
+    artifacts: [],
+  });
+  if (!validated.ok) return null;
+  return {
+    result: validated.result,
+    terminal: {
+      schema: "paperclip.prp.terminal.v1",
+      turnTerminalState: "failed",
+      runTerminalState: "failed",
+      reportedWorkDisposition: "needs_review",
+    },
+    turnId,
+  };
 }
 
 function terminalFromEvent(
@@ -3337,7 +3378,13 @@ export async function executeNativeSession(
       continuationSetup = (async () => {
         // The driver reports the borrowed marker with the accepted turn; a
         // later snapshot may already show the marker returned.
-        const steeredMessages = await options.getUnreadSteeredMessages?.() ?? [];
+        // Ours: a Pi driver prompts only the continuation's `events` text, never a
+        // steeredMessages field, so it cannot take them here. The server records which
+        // steers Pi never took in and hands them back as input at the run's end (a
+        // later turn.completed would otherwise count them read).
+        const unreadSteers = await options.getUnreadSteeredMessages?.() ?? [];
+        if (input.provider.kind === "pi_rpc" && unreadSteers.length > 0) await options.recordUnheardSteers?.(unreadSteers.map(message => message.id));
+        const steeredMessages = input.provider.kind === "pi_rpc" ? [] : unreadSteers;
         signal?.throwIfAborted();
         const attachmentPrompt = await options.prepareWakeAttachmentPrompt?.();
         signal?.throwIfAborted();
@@ -3391,7 +3438,7 @@ export async function executeNativeSession(
           // A compaction-only run never continues task work after a restart.
           // Runnerd records a restart-lost turn only for these providers, after
           // proving the old process ended and restoring the same conversation.
-          !["codex", "acpx", "opencode"].includes(input.provider.kind) || options.sessionCompaction || options.sessionGoalControl || options.resumeSessionGoalHeartbeat ||
+          !["codex", "acpx", "opencode", "pi_rpc"].includes(input.provider.kind) || options.sessionCompaction || options.sessionGoalControl || options.resumeSessionGoalHeartbeat ||
           recoveredSnapshot.goal || persistedSession?.semanticResult || persistedSession?.pendingRuntimeRequests?.length ||
           event.eventType !== "turn.failed" || !isNativeRestartInterruption(event.payload.error)) return false;
       const snapshot = await session.snapshot();
@@ -3836,6 +3883,21 @@ export async function executeNativeSession(
                   turnId: terminalEvent.turnId ?? null,
                 };
           signal.throwIfAborted();
+          // Ours: a Pi turn lost to a restore that this run did not continue:
+          // the restart continuation itself, or a turn the controller never
+          // continues (an on-demand compaction). Runnerd withholds the failed
+          // result for every Pi lost turn, so settle the failed outcome it gave
+          // before Pi turns were continuable. The run keeps its same-session
+          // retry instead of ending as a permanent provider failure with a
+          // fresh next session. A first loss this run continues never gets here.
+          if (
+            settledCompletion === null &&
+            terminalEvent.eventType === "turn.failed" &&
+            input.provider.kind === "pi_rpc" &&
+            isNativeRestartInterruption((terminalEvent.payload as Record<string, unknown>).error)
+          ) {
+            settledCompletion = piLostContinuationOutcome(input, terminalEvent.turnId ?? null);
+          }
           if (
             settledCompletion === null &&
             terminalEvent.eventType === "turn.failed"

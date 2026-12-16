@@ -103,7 +103,7 @@ import { AgentDirectoryOperationBusyError } from "../agent-directory-working-cop
 import { agentDirectoryBusyRetryDelayMs } from "../heartbeat/agent-directory-busy.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
-import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
+import { readUnreadSteeredMessages, recordUnheardSteers } from "./unread-steered-messages.js";
 import { coldAdmissionTimeoutMs, nativeRunAttachReservedBytes } from "../../vendor/paperclip-runner/index.js";
 import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from "@paperclipai/adapter-utils/agent-observability";
 import { museRunnerBroker } from "../muse-runner-broker.js";
@@ -15902,6 +15902,10 @@ async function executePaperclipNativeSessionAttempt(
               runId: input.execution.binding.runId,
               issueId: input.execution.binding.issueId,
             }),
+            recordUnheardSteers: ids => recordUnheardSteers(input.db, {
+              companyId: input.execution.binding.companyId,
+              runId: input.execution.binding.runId,
+            }, ids),
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // Invalidate prior stop evidence before a backend can spawn.

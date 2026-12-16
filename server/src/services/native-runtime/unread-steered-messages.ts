@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { heartbeatRunEvents, issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { unreadSteeredMessageIds } from "../../vendor/paperclip-runner/index.js";
 import { queuedInteractionSteeringBody } from "../queued-interaction-response.js";
 import { filterRunMessageInteractionDelivery } from "../agent-interaction-delivery.js";
@@ -67,5 +67,23 @@ export async function readUnreadSteeredMessages(
     if (!allowedIds.has(id)) return [];
     const text = texts.get(id);
     return text === undefined ? [] : [{ id, text }];
+  });
+}
+
+/**
+ * Ours: record the steers a lost Pi turn never took in (the restart continuation does not carry them).
+ * The run's end hands them back as input (requeueNativePreDispatchInput); recording them then would be
+ * too late, since the continuation's turn.completed counts every earlier steer read.
+ */
+export async function recordUnheardSteers(db: Db, scope: { companyId: string; runId: string }, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  await db.transaction(async tx => {
+    const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId))).for("update");
+    if (!run) return;
+    const result = (run.result ?? {}) as Record<string, unknown>;
+    const saved = Array.isArray(result.unheardSteersAtLoss) ? result.unheardSteersAtLoss.filter((id): id is string => typeof id === "string") : [];
+    await tx.update(heartbeatRuns).set({ resultJson: { ...result, unheardSteersAtLoss: [...new Set([...saved, ...ids])] } })
+      .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId)));
   });
 }
