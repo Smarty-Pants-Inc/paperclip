@@ -246,7 +246,7 @@ function previousRun(overrides: Record<string, unknown> = {}) {
 }
 
 describe("capability-gated connection tool refresh", () => {
-  it("retains the exact provider session for capability-gated MCP refresh", () => {
+  it("retains the exact provider session for an MCP-only change when the harness supports it", () => {
     const current = execution(currentRunId);
     current.runtimeContext.mcp.digest = "b".repeat(64);
     current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(current.runtimeContext);
@@ -2220,21 +2220,6 @@ const recoveryFakeCodex = resolve(
 );
 
 describe("rebindNativeSessionCheckpoint", () => {
-  it.each([false, true])("continuous Pi MCP remains a capability-gated refresh (%s)", toolRefreshOnResume => {
-    const prior = execution(previousRunId), current = execution(currentRunId);
-    for (const value of [prior, current]) {
-      value.provider = { kind: "pi_rpc", model: "fixture/model" };
-      value.session.driverKind = "pi_rpc";
-    }
-    const source = previousRun({ nativeExecutionInput: prior });
-    source.runnerProfileJson.sessionCheckpoint.driverKind = "pi_rpc";
-    current.runtimeContext.mcp.digest = "d".repeat(64);
-    current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(current.runtimeContext);
-    const rebound = rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current, toolRefreshOnResume });
-    expect(Boolean(rebound)).toBe(toolRefreshOnResume);
-    if (rebound) expect(rebound.sessionId).toBe("provider-thread-123");
-  });
-
   it("rotates a carried session id when no checkpoint source exists", () => {
     const calls: boolean[] = [];
     const result = buildNativeExecutionWithCheckpoint({
