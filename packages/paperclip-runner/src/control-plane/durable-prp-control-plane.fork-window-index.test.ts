@@ -474,6 +474,57 @@ it("withdraws an order proof when the index is rebuilt on, or dropped from, a wi
   }
 }, 30_000);
 
+it("withdraws the order proof when an unhinted save() adopts a pending file-backed event after an interior edit", async () => {
+  // The file-backed commit of seq 5 is held at its staged write: commitEvent() has set the pending event and built
+  // its candidate (binding the index to the proven window 1..4) before its first await. In that gap, with no wait,
+  // the window's interior is swapped in place (same length and ends) and an unhinted save() adopts the pending
+  // event from the edited window. The save must not carry the old index or proof forward: [1, 3, 2, 4, 5] is not
+  // ascending, so it must not be proven, and the searches must give the scan's answers.
+  const core = controller();
+  await core.start();
+  type PendingStore = IndexedStore & { save(options?: unknown): void; commitEvent(...args: unknown[]): Promise<boolean> };
+  const store = core.store as unknown as PendingStore;
+  const seqs = () => store.state.committedEvents.map(event => event.sourceSeq);
+  const runner = await connectRunner(core, core.issueBootstrapTicket(60_000));
+  for (let seq = 1; seq <= 4; seq += 1) {
+    runner.send(eventFrame(seq));
+    expect(await ackOrClose(runner, seq)).not.toBeNull();
+  }
+  const events = store.state.committedEvents;
+  expect(events.map(event => event.sourceSeq)).toEqual([1, 2, 3, 4]);
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(events)).toBe(true);
+
+  const commitEvent = store.commitEvent.bind(store);
+  let adoptedBySave: number[] | null = null;
+  store.commitEvent = (...args: unknown[]) => {
+    const held = commitEvent(...args); // runs up to the staged write's first await
+    if (adoptedBySave === null) {
+      expect(store.state.committedEvents).toBe(events); // still pending: nothing published yet
+      [events[1], events[2]] = [events[2]!, events[1]!];
+      store.save();
+      adoptedBySave = seqs(); // the save published the pending candidate itself
+    }
+    return held;
+  };
+  runner.send(eventFrame(5));
+  expect(await ackOrClose(runner, 5)).not.toBeNull();
+  expect(adoptedBySave).toEqual([1, 3, 2, 4, 5]);
+
+  const window = store.state.committedEvents;
+  expect(seqs()).toEqual([1, 3, 2, 4, 5]);
+  expect(core.store.state.ackedSourceSeq).toBe(5);
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(window)).toBe(false);
+  for (let cursor = 0; cursor <= 5; cursor += 1) {
+    expect(forkWindowIndexInternals.firstCommittedEventIndexAfter(window, cursor)).toBe(linearFirstAfter(window, cursor));
+    expect(forkWindowIndexInternals.publicationBarrier(window, cursor)).toBe(linearBarrier(window, cursor));
+  }
+  expect(firstCommittedEventAfter(window, 2)?.sourceSeq).toBe(3); // a stale proof answers 4
+  // The index the next read uses is built from a full pass of the edited window, not carried over.
+  expect(store.eventIndexFor(window)).not.toBeNull();
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(window)).toBe(false);
+  runner.close();
+}, 30_000);
+
 it("reads O(log n) events per search on a proven window of 4,000 and every event on an unproven one", () => {
   const reads = { count: 0 };
   const events = countedWindow(4_000, reads, ["sourceSeq", "sourceEventId", "eventType"]);
