@@ -197,7 +197,7 @@ import {
   selectAgentArtifactAttachments,
   workProductHref,
 } from "@/lib/issue-artifacts";
-import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
+import { heartbeatsApi, wasRunStoppedInThisTab, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "@/api/issues";
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
@@ -1876,15 +1876,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [issueId, nativeStopReturnedByRun, nativeTranscriptByRun, stopReturnedByRun, queryClient]);
   // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
   // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
-  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
-  // author's devices restores too.
+  // first stopper. Keyed on state (the returned messages still exist), so a reload restores too. They go
+  // to the screen the Stop was pressed on: another of the author's screens that showed the run live
+  // leaves them, since its box's copy would outlast the person clearing or sending it from the first.
   const restoredStopCommentIds = useRef(new Set<string>());
+  const shownLiveRunIds = useRef(new Set<string>());
+  if (liveRun) shownLiveRunIds.current.add(liveRun.id);
   // The returned messages this screen itself put back in its box (the one line below reads them).
   const [restoredHere, setRestoredHere] = useState<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
     const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
-    for (const orderedIds of stopReturnedByRun.values()) {
+    for (const [runId, orderedIds] of stopReturnedByRun) {
       if (!onRestoreStoppedMessages || !currentUserId) continue;
+      if (shownLiveRunIds.current.has(runId) && !stoppedRunIds.has(runId) && !wasRunStoppedInThisTab(runId)) continue;
       const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
       if (!returned.length) continue;
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
@@ -1897,7 +1901,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       void onRestoreStoppedMessages(returned, orderedIds).then(done => { if (!done) forget(); }, forget);
     }
-  }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
+  }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages, stoppedRunIds]);
   // The one line that says so, for the person they went back to. It is drawn in the same paint as
   // this screen's box refill and the bubbles leaving (the page hides a message only once its box
   // took it), never before; after a reload, for messages this browser's box took (its durable record).
