@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import { sql } from "drizzle-orm";
+import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { nativeWorkspaceExportPendingForResource, nativeWorkspaceExportSources } from "./native-workspace-finalization-state.js";
@@ -90,5 +91,31 @@ describe("native workspace export sources of one sandbox", () => {
     const next = await f.newest();
     const ids = (await nativeWorkspaceExportSources(db, next.row)).map(source => source.lease.id);
     expect(ids).toEqual(included ? [row.row.id] : []);
+  });
+
+  // The workspace of a run is named inside its profile JSON as text. Joining it by casting the table's key to text cannot use the key's index,
+  // so each row scanned a company's whole set of workspaces: ~170 ms per lease row on a busy instance.
+  it("joins each run to its workspace through the workspace key", async () => {
+    const f = await sandboxHistory(0);
+    const { companyId } = f;
+    await db.execute(sql`insert into execution_workspaces (company_id, mode, strategy_type, name, status, provider_type)
+      select ${companyId}::uuid, 'isolated_workspace', 'git_worktree', 'filler ' || g, 'active', 'cloud_sandbox' from generate_series(1, 4000) g`);
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, mode: "isolated_workspace", strategyType: "git_worktree", name: "the one",
+      status: "active", providerType: "cloud_sandbox", cwd: "/work", providerRef: "/work", metadata: {} }).returning();
+    for (let i = 0; i < 6; i++) await f.custom("succeeded", { remoteWorkspace: { state: "prepared", workspaceId: workspace!.id } });
+    const next = await f.newest();
+    await db.execute(sql`analyze execution_workspaces`); await db.execute(sql`analyze heartbeat_runs`); await db.execute(sql`analyze environment_leases`);
+    const query = nativeWorkspaceExportSources(db, next.row).toSQL();
+    let text = query.sql;
+    for (let i = query.params.length - 1; i >= 0; i--) {
+      const value = query.params[i];
+      text = text.replaceAll(`$${i + 1}`, typeof value === "string" ? `'${value.replace(/'/g, "''")}'` : String(value));
+    }
+    const plan = JSON.stringify(await db.execute(sql.raw(`explain (format json) ${text}`)));
+    expect(plan).toContain("execution_workspaces_pkey");
+    expect(plan).not.toContain("::text");
+    const sources = await nativeWorkspaceExportSources(db, next.row);
+    expect(sources).toHaveLength(6);
+    expect(sources.every(source => source.workspace?.id === workspace!.id)).toBe(true);
   });
 });
