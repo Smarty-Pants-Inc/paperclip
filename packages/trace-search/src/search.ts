@@ -172,12 +172,14 @@ export async function searchTraces(request: SearchRequest, deps: SearchDeps): Pr
 
 /**
  * searchTraces, with the number of hits withheld by the output check, and whether this one page is incomplete:
- * something was withheld, or the index has more candidates (a continuation). The served tool reads on past both;
- * one page does not, so a passage it did not find is then not a measured miss.
+ * something was withheld, the index has more candidates (a continuation), or the page filled the request's top K
+ * (a ranked list that reached its cap can go on past it, with no continuation to say so). A passage the page did
+ * not show is then not a measured miss.
  */
 export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult & { incomplete: boolean }> {
-  const { hits, withheld, next } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
-  return { hits, withheld, incomplete: withheld > 0 || next !== null };
+  const { hits, withheld, returned, next } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
+  const topK = Math.min(Math.max(Math.trunc(request.topK ?? 10), 1), LIMITS.maxTopK);
+  return { hits, withheld, incomplete: withheld > 0 || next !== null || returned >= topK };
 }
 
 /**
