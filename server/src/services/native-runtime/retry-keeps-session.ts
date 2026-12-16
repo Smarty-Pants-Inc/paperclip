@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gt, lt, ne, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -140,5 +140,20 @@ export async function retryKeepsSession(tx: Db, input: {
       eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
   const savedRunId = saved?.lastRunId ?? null;
-  return savedRunId !== null && (savedRunId === source.id || savedRunId === inheritedFrom || savedRunId === predecessor) && record(saved.params).sessionId === sessionId;
+  if (savedRunId === null || record(saved?.params).sessionId !== sessionId) return false;
+  if (savedRunId === source.id) return true;
+  if (savedRunId !== inheritedFrom && savedRunId !== predecessor) return false;
+  // The checkpoint's real owner is an EARLIER run: it must itself be a settled, unrefused one (selection can stop at a failed progress barrier, whose
+  // refusal the checks above never saw).
+  const [owner] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson,
+    createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, savedRunId))).limit(1);
+  // Strictly EARLIER than the source (a later run's checkpoint is not what this follow-up inherited), succeeded and unrefused, and no run of the session
+  // between it and the source (a run in between may have made progress the checkpoint does not carry).
+  if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || SESSION_CANNOT_CONTINUE_CODES.has(owner.errorCode ?? "")
+      || record(owner.resultJson).nativeExactResumeRefusal !== undefined) return false;
+  const [between] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
+    ne(heartbeatRuns.id, savedRunId), ne(heartbeatRuns.id, source.id),
+    gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt))).limit(1);
+  return between === undefined;
 }
