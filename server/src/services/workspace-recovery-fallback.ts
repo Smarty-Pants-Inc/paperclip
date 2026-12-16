@@ -31,8 +31,7 @@ import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_S
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
-import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
-import { readRunCancellation } from "./run-cancellation.js";
+import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -297,16 +296,6 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
-/** A Stop a person (or an agent acting on the task) asked for is never undone by an automatic continuation; only a
- * person's next message resumes the task. Read as the fresh-continuation fallback reads it
- * (fresh-continuation-fallback.ts, "stopped_on_request"). */
-function stoppedOnRequest(run: typeof heartbeatRuns.$inferSelect): boolean {
-  if (run.status !== "cancelled") return false;
-  const cancellation = readRunCancellation(run.resultJson);
-  return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
-    || run.resultJson?.operatorInterrupted === true || hasRecordedUserStopRequest(run) || isAcknowledgedNativeStop(run);
-}
-
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
 const STOPPED_RUN_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
@@ -373,7 +362,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // with no continuation, and the task keeps its block; a person's message continues it.
     const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
     // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
-    const stopped = stoppedOnRequest(run);
+    const stopped = isStoppedOnRequest(run);
     const heldForPerson = supersededReview || stopped;
     const dispatchable = !heldForPerson && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.

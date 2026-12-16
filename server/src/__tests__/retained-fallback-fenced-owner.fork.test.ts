@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
+import { projectExecution } from "../services/execution-projection.js";
 
 // A native run's remote workspace is held by a retained-file hold whose source can never be verified, and its
 // saved-work recovery is exhausted. The fallback continues the task from the last committed save. The run's
@@ -124,11 +125,20 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(task!.status, "the task continues from the last save").toBe("todo");
   }, 60_000);
 
-  it("control: a failed run's dead-owner hold still asks for an automatic continuation", async () => {
+  // What the task's run ledger shows for the source run, from its real rows (the board reads this projection).
+  const ledger = async (f: Awaited<ReturnType<typeof seed>>) => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const projection = projectExecution(run!, undefined, [], hold);
+    return { label: projection.label, phase: projection.phase, nextAction: projection.nextAction };
+  };
+
+  it("control: a failed run's dead-owner hold still asks for an automatic continuation, and the ledger says so", async () => {
     const f = await seed("fenced");
     expect(await settle(f)).toBe(true);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect(hold!.evidence.continuationDelivery).toBe("pending");
+    expect(await ledger(f)).toMatchObject({ label: "Continuation queued", phase: "queued" });
   }, 60_000);
 
   it.each(["blocked", "todo"] as const)(
@@ -144,6 +154,12 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
       // ...but nothing asks for a wake: the Stop is the person's, and only the person's next message resumes the task.
       expect(hold!.evidence.continuationDelivery, "no automatic continuation after a Stop").toBe("not_requested");
+      // The run ledger must not promise a continuation that will never be delivered: it shows the person's route.
+      const shown = await ledger(f);
+      console.info("user stop ledger", JSON.stringify(shown));
+      expect(shown.label, "no 'Continuation queued' for a Stop").not.toBe("Continuation queued");
+      expect(shown.phase).not.toBe("queued");
+      expect(shown.nextAction).toContain("message continues it");
       if (issueStatus === "blocked") {
         expect(task!.status, "the block stays; it is not turned into work to start").toBe("blocked");
         expect(task!.unblockDescriptor, "the task names the person's route").toMatchObject({ owner: "board" });
