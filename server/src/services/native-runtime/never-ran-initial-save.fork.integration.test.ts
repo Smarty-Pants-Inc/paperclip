@@ -24,6 +24,8 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWork
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { workspaceOperationService } from "../workspace-operations.js";
+import { recordWorkspaceConfigFreshnessOperation } from "../heartbeat/workspaces.js";
 
 const exec = promisify(execFile);
 const suite = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -110,14 +112,44 @@ suite("a native run cut off before any Runner command hands its initial save on 
     return { kind: "remote", transport: "sandbox", remoteCwd, runner, provider: "daytona", leaseId,
       sandboxId: `allocation-${leaseId}`, timeoutMs: 300_000 } as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
   }
+  /** The receipt run preparation records when a reused workspace's run configuration changed (no file action). */
+  const recordFreshness = (runId: string, workspaceId: string) => recordWorkspaceConfigFreshnessOperation({
+    recorder: workspaceOperationService(db).createRecorder({ companyId: ids.company, heartbeatRunId: runId,
+      executionWorkspaceId: workspaceId, issueId: ids.issue }),
+    runId, hasExistingWorkspace: true, reuseRequested: true, workspaceReused: true, configSnapshotRefreshed: true,
+    previousWorkspaceId: workspaceId, activeWorkspaceId: workspaceId,
+    decision: { action: "refresh", shouldReuseExisting: true, shouldRefreshConfigSnapshot: true,
+      reasons: ["run configuration changed"], changedCategories: [], storedFingerprint: "before", inferredFingerprint: null,
+      nextFingerprint: "after", storedFingerprintPresent: true } });
   const lease = async (id = ids.lease) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]! as EnvironmentLease;
   const workspace = async (id: string) => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id)))[0]!;
 
+  /** The controller's journal of one Runner command for runId, as it writes it before sending the command. */
+  async function journalCommand(runId: string) {
+    const identity = { runId, runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
+      normalizedSessionId: "session-1", turnId: `turn-${runId}`, itemId: `item-${runId}` };
+    const commands = [{ schema: "paperclip.prp.command.v1", commandId: "command_prp_1", controllerSeq: 1, type: "run.prepare",
+      issuedAt: new Date().toISOString(), payload: {}, status: "completed", result: null }];
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {},
+      connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0,
+      lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
+      ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
+    ]);
+    const { decodeDurablePrpCheckpoint } = await import("../../vendor/paperclip-runner/index.js");
+    const { insertMigratedNativeRunnerCheckpoint } = await import("./native-runner-checkpoint.js");
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: ids.company, issueId: ids.issue, runId },
+      decodeDurablePrpCheckpoint(records)));
+  }
+
   /** The first run of a new remote workspace: its preparation committed the initial save, then a controller
-   * restart cut it off. commanded: the controller had already sent the Runner a command. listener: the older
-   * failure where the local runtime API listener was unavailable (files can change with no Runner command). */
+   * restart cut it off. commanded: the controller had already sent the Runner a command. listener: the
+   * unavailable local runtime listener failure. freshness: preparation recorded a configuration freshness receipt. */
   async function firstRunCutOff(options: { commanded?: boolean; listener?: boolean; provisioned?: boolean;
-    cancelledObserved?: boolean; cause?: string } = {}) {
+    cancelledObserved?: boolean; cause?: string; freshness?: boolean } = {}) {
     const cause = options.cause ?? "native_session_interrupted";
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
@@ -126,25 +158,8 @@ suite("a native run cut off before any Runner command hands its initial save on 
     await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: box });
     const authority = readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)!;
     expect(authority).toMatchObject({ epoch: 1, dirty: true, writerRunId: ids.run });
-    if (options.commanded) {
-      const identity = { runId: ids.run, runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
-        normalizedSessionId: "session-1", turnId: `turn-${ids.run}`, itemId: `item-${ids.run}` };
-      const commands = [{ schema: "paperclip.prp.command.v1", commandId: "command_prp_1", controllerSeq: 1, type: "run.prepare",
-        issuedAt: new Date().toISOString(), payload: {}, status: "completed", result: null }];
-      const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {},
-        connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0,
-        lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
-      const records = new Map<string, string>([
-        ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
-          runnerDigest: `sha256:${"a".repeat(64)}`, state })],
-        ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
-        ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
-      ]);
-      const { decodeDurablePrpCheckpoint } = await import("../../vendor/paperclip-runner/index.js");
-      const { insertMigratedNativeRunnerCheckpoint } = await import("./native-runner-checkpoint.js");
-      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: ids.company, issueId: ids.issue, runId: ids.run },
-        decodeDurablePrpCheckpoint(records)));
-    }
+    if (options.commanded) await journalCommand(ids.run);
+    if (options.freshness) await recordFreshness(ids.run, reserved.id);
     if (options.provisioned) await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: ids.run,
       executionWorkspaceId: reserved.id, phase: "remote_workspace_provision", status: "succeeded", startedAt: new Date() } as never);
     const [failed] = await db.update(heartbeatRuns).set({ status: options.cancelledObserved ? "cancelled" : "failed", finishedAt: new Date(),
@@ -177,6 +192,57 @@ suite("a native run cut off before any Runner command hands its initial save on 
       .toMatchObject({ dirty: false, writerRunId: null, snapshotId: f.snapshotId });
     const [released] = await db.select().from(activityLog).where(eq(activityLog.action, "workspace.snapshot_skipped_unchanged"));
     expect(released?.details).toMatchObject({ reason: "never_ran_initial_save", snapshotId: f.snapshotId });
+  }, 60_000);
+
+  it("hands on the initial save of a never-ran run whose preparation also recorded a configuration freshness receipt", async () => {
+    const f = await firstRunCutOff({ freshness: true });
+    const [receipt] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.phase, "workspace_config_freshness"));
+    expect(receipt).toMatchObject({ status: "succeeded", heartbeatRunId: ids.run, executionWorkspaceId: f.workspaceId });
+    await preserveNativeFailedWorkspace(db, f.run);
+    const after = await held();
+    expect(after.result?.workspaceRestoreFailure).toBeUndefined();
+    expect(after.blocker).toBeNull();
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata))
+      .toMatchObject({ dirty: false, writerRunId: null, snapshotId: f.snapshotId });
+  }, 60_000);
+
+  it.each([["hands on a never-ran run on a reused saved workspace (no initial save) with a freshness receipt", false],
+    ["keeps the hold for that reused-workspace run once the controller had sent the Runner a command", true]] as const)(
+    "%s", async (_label, commanded) => {
+    // A first run hands the workspace on at its saved version, then a second run reuses it from that save.
+    const first = await firstRunCutOff();
+    await preserveNativeFailedWorkspace(db, first.run);
+    const next = randomUUID(), nextLease = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: next, companyId: ids.company, agentId: ids.agent, nativeIssueId: ids.issue,
+      runtimeMode: "native", status: "running" });
+    await db.insert(environmentLeases).values({ id: nextLease, companyId: ids.company, environmentId: ids.environment,
+      heartbeatRunId: next, issueId: ids.issue, provider: "daytona", status: "active", providerLeaseId: `allocation-${nextLease}` });
+    const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: next,
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: first.workspaceId, source: { kind: "empty" } });
+    await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: next, lease: await lease(nextLease),
+      target: await target("reused-box", nextLease) });
+    await recordFreshness(next, first.workspaceId);
+    const ops = await db.select({ phase: workspaceOperations.phase }).from(workspaceOperations)
+      .where(eq(workspaceOperations.heartbeatRunId, next));
+    expect(ops.map(op => op.phase).filter(phase => phase === "remote_workspace_snapshot")).toEqual([]);
+    if (commanded) await journalCommand(next);
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
+      errorCode: "native_session_interrupted", error: "native_session_interrupted", nativePhase: "terminal_failure",
+    }).where(eq(heartbeatRuns.id, next)).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId: next, issueId: ids.issue,
+      phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_session_interrupted" } as never);
+    await preserveNativeFailedWorkspace(db, failed!);
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next));
+    const authority = readRemoteWorkspaceAuthority((await workspace(first.workspaceId)).metadata)!;
+    if (commanded) {
+      expect(after!.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+      expect(authority).toMatchObject({ dirty: true, writerRunId: next });
+    } else {
+      expect(after!.resultJson?.workspaceRestoreFailure).toBeUndefined();
+      expect(authority).toMatchObject({ dirty: false, writerRunId: null, snapshotId: first.snapshotId, epoch: 2 });
+      expect(await getExecutionBlocker(db, ids.company, ids.issue)).toBeNull();
+    }
   }, 60_000);
 
   it.each([["the same sandbox allocation reuses the old folder in place", true],
@@ -225,6 +291,8 @@ suite("a native run cut off before any Runner command hands its initial save on 
     ["the controller had sent the Runner a command", { commanded: true }],
     ["the run failed on the unavailable local runtime listener", { listener: true }],
     ["its preparation ran a provision command", { provisioned: true }],
+    ["it recorded a freshness receipt and ran a provision command", { freshness: true, provisioned: true }],
+    ["it recorded a freshness receipt and the controller had sent the Runner a command", { freshness: true, commanded: true }],
     ["it failed for another cause", { cause: "adapter_failed" }],
     ["it was cancelled while its coordinator still reads observed (the cancel path is unchanged)", { cancelledObserved: true }],
   ] as const)("keeps the restore hold when %s", async (_label, options) => {
