@@ -10,6 +10,8 @@ type JsonRecord = Record<string, unknown>;
 
 interface PaperclipRunnerParserState {
   assistantDeltaItemIds: Set<string>;
+  /** The streamed text of each assistant item so far, so a held tail settled later completes it in its place. */
+  assistantDeltaText: Map<string, string>;
   reasoningDeltaItemIds: Set<string>;
   resultSummaries: Set<string>;
   toolOutputItemIds: Set<string>;
@@ -354,10 +356,17 @@ function parseDeltaEvent(
   if (!id) return [];
   const channel = canonicalRunnerChannel(payload, state.itemChannels.get(id));
   state.itemChannels.set(id, channel);
+  const assistant = kind === "agentmessage" || kind === "assistantmessage";
+  // A message whose text so far is all held still has its place: an empty row the settled tail fills.
+  if (!value && assistant && !state.assistantDeltaText.has(id) && channel !== "final") {
+    state.assistantDeltaText.set(id, "");
+    return [{ kind: "assistant", ts, text: "", delta: true, channel: channel === "progress" ? "progress" : "unknown", itemId: id }];
+  }
   if (!value) return [];
-  if (kind === "agentmessage" || kind === "assistantmessage") {
+  if (assistant) {
     state.assistantDeltaItemIds.add(id);
     if (suppressStructuredFinalDelta(value, channel, id, state.structuredFinalItemIds)) return [];
+    state.assistantDeltaText.set(id, (state.assistantDeltaText.get(id) ?? "") + value);
     return [{ kind: "assistant", ts, text: value, delta: true, channel: channel === "final" ? "final" : channel === "progress" ? "progress" : "unknown", itemId: id }];
   }
   if (kind === "reasoning") {
@@ -872,6 +881,7 @@ function parsePrpEvent(
 function createParserState(): PaperclipRunnerParserState {
   return {
     assistantDeltaItemIds: new Set(),
+    assistantDeltaText: new Map(),
     reasoningDeltaItemIds: new Set(),
     resultSummaries: new Set(),
     toolOutputItemIds: new Set(),
@@ -883,6 +893,31 @@ function createParserState(): PaperclipRunnerParserState {
     paperclipExecutions: new Map(),
     firstSeenAtByItem: new Map(),
   };
+}
+
+/**
+ * The output a terminal event (or the next message's delta) settles: text the server held back until it was safe to
+ * show. An assistant tail completes its message where the message stands; any other tail is a delta of its item.
+ */
+function settledTailEntries(event: JsonRecord, ts: string, state: PaperclipRunnerParserState): TranscriptEntry[] {
+  const eventType = text(event.eventType);
+  const payload = record(event.payload);
+  if (!Array.isArray(payload.outputTails)
+    || !(/^(item|turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(eventType) || eventType === "item.delta")) return [];
+  return payload.outputTails.flatMap((value): TranscriptEntry[] => {
+    const tail = record(value);
+    const tailPayload = record(tail.payload);
+    if (typeof tailPayload.text !== "string" || !tailPayload.text) return [];
+    const tailEvent = { ...event, eventType: "item.delta", itemId: text(tail.itemId, text(tailPayload.itemId)) || undefined, payload: tailPayload };
+    const kind = text(tailPayload.kind).replaceAll("_", "").toLowerCase();
+    const id = canonicalRunnerItemId(tailEvent, tailPayload);
+    const streamed = id ? state.assistantDeltaText.get(id) : undefined;
+    if (!id || streamed === undefined || (kind !== "agentmessage" && kind !== "assistantmessage")) return parseDeltaEvent(tailEvent, tailPayload, ts, state);
+    const whole = streamed + tailPayload.text;
+    state.assistantDeltaText.set(id, whole);
+    const channel = canonicalRunnerChannel(tailPayload, state.itemChannels.get(id));
+    return [{ kind: "assistant", ts, text: whole, channel: channel === "final" ? "final" : channel === "progress" ? "progress" : "unknown", itemId: id }];
+  });
 }
 
 function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunnerParserState): TranscriptEntry[] {
@@ -902,11 +937,16 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
   if (Object.keys(event).length > 0) {
     const id = canonicalRunnerItemId(event, record(event.payload));
     const authoredAt = text(event.emittedAt);
+    // A settled tail is its own item's text, with that item's first time.
+    const tails = settledTailEntries(event, ts, state).map(entry => {
+      const firstSeenAt = "itemId" in entry && entry.itemId ? state.firstSeenAtByItem.get(entry.itemId) : undefined;
+      return { ...entry, ...(firstSeenAt ? { firstSeenAt } : {}) };
+    });
     const entries = parsePrpEvent(event, ts, state);
     const contentVersion = canonicalRunnerContentVersion(event);
     // An empty assistant start has no painted row in either projection.
     if (entries.length && authoredAt && id && !state.firstSeenAtByItem.has(id)) state.firstSeenAtByItem.set(id, authoredAt);
-    return entries.map(entry => {
+    return [...tails, ...entries.map(entry => {
       const firstSeenAt = entry.kind === "assistant" || entry.kind === "thinking"
         ? (id ? state.firstSeenAtByItem.get(id) : authoredAt) : authoredAt;
       return { ...entry,
@@ -914,7 +954,7 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
         ...(contentVersion ? { contentVersion } : {}),
         ...(event.eventType === "item.completed" && authoredAt ? { completedAt: authoredAt } : {}),
         ...((entry.kind === "assistant" || entry.kind === "thinking") && !id ? { itemId: undefined } : {}) };
-    });
+    })];
   }
   state.previousPiRuntimeFailure = null;
   return [];

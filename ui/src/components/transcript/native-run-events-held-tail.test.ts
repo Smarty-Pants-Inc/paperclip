@@ -111,4 +111,27 @@ describe("a held word settled after its message", () => {
       delta(4, "msg_c", "Moving on.", [tail("msg_b", held)]),
     ])).toEqual([`${first}\n\n${held}`, "Moving on."]);
   });
+
+  // The item's completion carries its full text, and the held word settles as its tail. The transcript shows the word
+  // in its own message before the tool call, live (before the completion) and on replay (after it), also when the
+  // message was held whole and when the driver names no provider message (item-only deltas).
+  const completed = (seq: number, text: string, tails: unknown[]) =>
+    event(seq, "item.completed", { kind: "agentMessage", channel: "progress", text, outputTails: tails }, ITEM);
+  const itemOnlyDelta = (seq: number, text: string) =>
+    event(seq, "item.delta", { kind: "agentMessage", channel: "progress", text, update: { kind: "agentMessage", channel: "progress", delta: text } }, ITEM);
+  const itemOnlyTail = (text: string) => ({ itemId: ITEM, payload: { itemId: ITEM, kind: "agentMessage", channel: "progress", text } });
+  const rows = (events: HeartbeatRunEvent[]) => nativeRunEventsToTranscript(events)
+    .flatMap((entry) => entry.kind === "assistant" ? [`assistant: ${entry.text}`] : entry.kind.startsWith("tool") ? [entry.kind] : []);
+  it.each([
+    ["a provider message", (seq: number, text: string) => delta(seq, "msg_a", text), (text: string) => tail("msg_a", text), "Checked "],
+    ["a provider message held whole", (seq: number, text: string) => delta(seq, "msg_a", text), (text: string) => tail("msg_a", text), ""],
+    ["an item with no provider message", itemOnlyDelta, itemOnlyTail, "Checked "],
+    ["an item with no provider message, held whole", itemOnlyDelta, itemOnlyTail, ""],
+  ] as const)("keeps a word settled with the completion before the tool call, for %s", (_case, deltaOf, tailOf, shown) => {
+    const held = shown ? "check_status." : "Checked check_status.";
+    const live = [deltaOf(1, shown), toolStarted(2)];
+    const replay = [...live, completed(3, "Checked check_status.", [tailOf(held)])];
+    expect(rows(live)).toEqual([...(shown ? [`assistant: ${shown}`] : []), "tool_call"]);
+    expect(rows(replay)).toEqual([...(shown ? [`assistant: ${shown}`] : []), `assistant: ${held}`, "tool_call"]);
+  });
 });

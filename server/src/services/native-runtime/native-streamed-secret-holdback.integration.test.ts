@@ -36,8 +36,9 @@ suite("streamed output split across deltas", () => {
   /** Streams `chunks` as one item's deltas through the real port, then completes the item; reads back what is stored,
    * what the events route serves and what the run log writes. */
   /** A chunk is a delta's text, a delta of a provider message on the shared item, a tool call starting, or a controller
-   * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again. */
-  type Chunk = string | { text: string; messageId: string } | { tool: string } | { restart: true; redeliverLast?: boolean };
+   * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again, as
+   * it was or ("changed") with other text under the same id and sequence. */
+  type Chunk = string | { text: string; messageId: string } | { tool: string } | { restart: true; redeliverLast?: boolean | "changed" };
   async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
     protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -64,7 +65,9 @@ suite("streamed output split across deltas", () => {
         await port.appendEvent(last = event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
       } else if ("restart" in chunk) {
         port = await openPort();
-        if (chunk.redeliverLast && last) await port.appendEvent(last);
+        if (chunk.redeliverLast === "changed" && last) {
+          await port.appendEvent({ ...last, payload: { ...last.payload, text: "Rewritten text." } });
+        } else if (chunk.redeliverLast && last) await port.appendEvent(last);
       } else if ("tool" in chunk) {
         await port.appendEvent({ ...event(++seq, "tool.execution.started", { schema: "paperclip.tool.execution.v1",
           executionId: chunk.tool, transport: "process", operation: "execute", name: "rg status", status: "running", output: null,
@@ -328,6 +331,16 @@ suite("streamed output split across deltas", () => {
     expect(JSON.stringify(delta.payload)).not.toContain("check_status");
     expect(delta.payload).toHaveProperty("paperclipHeldOutput.scheme", "local_encrypted_v1");
     expect(JSON.stringify(redactEventPayload(delta.payload as Record<string, unknown>))).not.toContain("paperclipHeldOutput");
+    // Its source digest (which tells a repeated delivery from a changed one) is stored, and never served.
+    expect(typeof (delta.payload as Record<string, unknown>).paperclipSourceDigest).toBe("string");
+    expect(JSON.stringify(redactEventPayload(delta.payload as Record<string, unknown>))).not.toContain("paperclipSourceDigest");
+  }, 60_000);
+
+  // After a restart, an event delivered again under the same id and sequence with other text is a conflict, as it is
+  // without a restart; the stored row is not taken for it. The same delivery repeated succeeds (above).
+  it("refuses a changed event delivered again after a controller restart", async () => {
+    await expect(stream(["Checked check_status.", { restart: true, redeliverLast: "changed" }], [], "interrupted"))
+      .rejects.toThrow("native_event_source_payload_conflict");
   }, 60_000);
 
   // The server's held end comes from text it received before the runner's own held end of the same item.

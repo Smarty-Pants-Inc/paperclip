@@ -1157,12 +1157,18 @@ function maskNativeResultValue<T>(value: T): T {
  * plane restores (paperclip-control-plane-port.ts). Never served.
  */
 export const HELD_OUTPUT_KEY = "paperclipHeldOutput";
+/**
+ * The key of a stored native event's source digest: a keyed hash of the event as the runner sent it, so a restarted
+ * control plane can tell a repeated delivery of the event from a changed one. Never served.
+ */
+export const SOURCE_DIGEST_KEY = "paperclipSourceDigest";
+const RECOVERY_KEYS = new Set([HELD_OUTPUT_KEY, SOURCE_DIGEST_KEY]);
 
-/** A value with every held output removed, at any depth (an event row, or a row inside a list or a wrapper). */
+/** A value with every held output and source digest removed, at any depth (an event row, or one inside a wrapper). */
 export function withoutHeldOutput<T>(value: T): T {
   if (Array.isArray(value)) return value.map(withoutHeldOutput) as T;
   if (!isPlainObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== HELD_OUTPUT_KEY)
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !RECOVERY_KEYS.has(key))
     .map(([key, entry]) => [key, withoutHeldOutput(entry)])) as T;
 }
 

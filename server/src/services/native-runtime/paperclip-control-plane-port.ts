@@ -8,7 +8,9 @@ import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalizat
 import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEventExemptions, protectedResultExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
-import { HELD_OUTPUT_KEY, withoutHeldOutput } from "../../redaction.js";
+import { HELD_OUTPUT_KEY, SOURCE_DIGEST_KEY, withoutHeldOutput } from "../../redaction.js";
+import { createHmac } from "node:crypto";
+import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { logger } from "../../middleware/logger.js";
 import type { StoredSecretVersionMaterial } from "../../secrets/types.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
@@ -165,6 +167,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   /** The held output restored from the run's last stored event, once, before this port redacts its first event. */
   #heldRestore: Promise<void> | null = null;
   #heldRestored = false;
+  #digestKey: string | undefined;
   /** Per source instance, the last source event stored before this port: a re-delivered one keeps its stored row. */
   readonly #restoredThrough = new Map<string, number>();
   #redactedDeltaBytes = 0;
@@ -513,12 +516,14 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // The text a stream holds back is stored with each event, encrypted, so a port that replaces this one (a controller
     // restart) restores it and settles it once.
     let held: StoredSecretVersionMaterial | null = null;
+    let sourceDigest: string | null = null;
     if (event.eventType === "item.delta" || terminalItem || terminalTurn) {
       const key = `${event.sourceInstanceId}:${event.sourceEventId}`;
       // Awaited only until restored and only for a re-delivery, so a stream's deltas queue in order with no wait.
       if (!this.#heldRestored) await this.#restoreHeldOutput();
       const cached = this.#redactedDeltas.get(key);
       const originalSha = nativeSha256(validated.event);
+      sourceDigest = this.#sourceDigest(originalSha);
       const through = this.#restoredThrough.get(event.sourceInstanceId);
       const stored = cached || through === undefined || event.sourceSeq > through ? null : await this.#storedBeforeRestore(event);
       if (cached) {
@@ -527,8 +532,12 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         held = cached.held;
       } else if (stored) {
         // A re-delivery of an event stored before this port: its text was redacted then, and the held output restored
-        // here already counts it. It keeps its stored row.
-        event = stored;
+        // here already counts it. It keeps its stored row, once it is shown to be the same event: the same source
+        // sequence, and the same digest of the event as sent (a row without a digest predates it).
+        if (stored.event.sourceSeq !== event.sourceSeq || (stored.digest !== null && stored.digest !== sourceDigest)) {
+          throw new Error("native_event_source_payload_conflict");
+        }
+        event = stored.event;
       } else {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
         event = { ...event, payload: event.eventType === "item.delta"
@@ -564,7 +573,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       eventType: event.eventType,
       stream: "system",
       level: event.eventType.includes("failed") ? "error" : "info",
-      payload: { prpEvent: event as unknown as Record<string, unknown>, ...(held ? { [HELD_OUTPUT_KEY]: held } : {}) },
+      payload: { prpEvent: event as unknown as Record<string, unknown>, ...(held ? { [HELD_OUTPUT_KEY]: held } : {}),
+        ...(sourceDigest ? { [SOURCE_DIGEST_KEY]: sourceDigest } : {}) },
       nativeSource: {
         sourceInstanceId: event.sourceInstanceId,
         sourceEventId: event.sourceEventId,
@@ -923,17 +933,28 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     return this.#heldRestore;
   }
 
-  /** The stored event of a source event that was stored before this port, if this is one. */
-  async #storedBeforeRestore(event: PrpEvent): Promise<PrpEvent | null> {
+  /** The stored event of a source event that was stored before this port, if this is one, and its source digest. */
+  async #storedBeforeRestore(event: PrpEvent): Promise<{ event: PrpEvent; digest: string | null } | null> {
     const through = this.#restoredThrough.get(event.sourceInstanceId);
     if (through === undefined || event.sourceSeq > through) return null;
     const [row] = await this.#db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.runId, this.#binding.runId), eq(heartbeatRunEvents.sourceInstanceId, event.sourceInstanceId),
         eq(heartbeatRunEvents.sourceEventId, event.sourceEventId)))
       .limit(1);
-    const stored = (row?.payload as { prpEvent?: unknown } | null)?.prpEvent;
-    const parsed = stored ? validatePrpEvent(stored) : null;
-    return parsed?.ok ? parsed.event : null;
+    const payload = row?.payload as { prpEvent?: unknown; [SOURCE_DIGEST_KEY]?: unknown } | null;
+    const parsed = payload?.prpEvent ? validatePrpEvent(payload.prpEvent) : null;
+    if (!parsed?.ok) return null;
+    return { event: parsed.event, digest: typeof payload?.[SOURCE_DIGEST_KEY] === "string" ? payload[SOURCE_DIGEST_KEY] : null };
+  }
+
+  /** A keyed hash of an event as the runner sent it (the instance's secret key), or null when no key can be read. */
+  #sourceDigest(originalSha: string): string | null {
+    try {
+      this.#digestKey ??= deriveLocalEncryptedInstanceSecret("native-source-digest");
+    } catch {
+      return null;
+    }
+    return createHmac("sha256", this.#digestKey).update(originalSha).digest("hex");
   }
 
   async replayEvents(input: ReplayControlPlaneEventsInput) {

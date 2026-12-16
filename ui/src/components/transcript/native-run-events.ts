@@ -1138,7 +1138,11 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       // completion supplies the canonical text, each starts its own paragraph.
       const streamedMessage = isAssistantItemKind(itemKind) && event.eventType === "item.delta" && !completion;
       const messageId = streamedMessage ? providerMessageId(payload) : null;
-      const messageKey = messageId !== null && itemId ? `${itemId}\u0000${messageId}` : null;
+      // A held tail's place is its own message: the provider message when it has an id, else the item. It is kept by the
+      // message's deltas whether or not the item's completion is known yet, so the transcript reads the same live and on
+      // replay.
+      const anchoredDelta = isAssistantItemKind(itemKind) && event.eventType === "item.delta" && !!itemId;
+      const messageKey = anchoredDelta ? `${itemId}\u0000${providerMessageId(payload) ?? ""}` : null;
       const settledTail = /:output-tail:\d+$/.test(text(envelope.sourceEventId) ?? "");
       if (!value && messageKey && !settledTail && !lastMessageEntryIndex.has(messageKey) && !heldMessageAnchors.has(messageKey)) {
         heldMessageAnchors.set(messageKey, { index: entries.length, ts, eventSeq: event.seq, contentVersion,
@@ -1183,11 +1187,11 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         ...(!delta && value === raw && completion?.prpItemTurnId ? { prpItemTurnId: completion.prpItemTurnId } : {}),
         ...(itemId ? { itemId } : {}),
       });
+      if (messageKey) {
+        lastMessageEntryIndex.set(messageKey, entries.length - 1);
+        heldMessageAnchors.delete(messageKey);
+      }
       if (streamedMessage) {
-        if (messageKey) {
-          lastMessageEntryIndex.set(messageKey, entries.length - 1);
-          heldMessageAnchors.delete(messageKey);
-        }
         lastAssistantDeltaIndex = entries.length - 1;
         lastAssistantDeltaItemId = itemId ?? null;
         lastAssistantDeltaMessageId = messageId;
