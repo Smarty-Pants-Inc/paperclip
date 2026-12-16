@@ -85,6 +85,12 @@ export interface RunLogBeginInput {
   assertWriterAuthority?: () => Promise<void>;
   previousStore?: RunLogStoreType;
   signal?: AbortSignal;
+  /**
+   * Set by the execution that owns the handle, never by a repair or a reader. The signal then only refuses NEW writes (Stop, a shutdown
+   * that drains runs first): bytes already admitted are still published. Left off, the signal also cancels publication, so a cancelled
+   * repair gives its queued upload back and cannot leave a prefix behind.
+   */
+  publishAdmittedBytesPastAbort?: boolean;
   onSpanBatchesPublished?: (batches: readonly RunLogPublishedSpanBatch[]) => Promise<void>;
 }
 
@@ -655,7 +661,7 @@ export function getRunLogStore() {
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
-    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs", publishAdmittedBytesPastAbort: true,
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();
