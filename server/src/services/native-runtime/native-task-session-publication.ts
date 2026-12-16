@@ -4,12 +4,15 @@ import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { sharedAudienceSessionParams, type SharedAudienceCarry } from "../managed-ai-session-personal-use.js";
 
 /** Prepared once by heartbeat; never copied into recovery metadata or receipts. */
 export interface NativeTaskSessionPublicationContext {
   taskKey: string;
   adapterType: string;
   sessionParamsJson: Record<string, unknown> | null;
+  /** An organization AI grant's conversation: the publication writes this run's audience record with the row. */
+  sharedAudience?: SharedAudienceCarry;
 }
 
 export const NATIVE_TASK_SESSION_PUBLICATION_KEY = "nativeTaskSessionPublication";
@@ -143,7 +146,8 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
   if (!await taskSessionLinkReplaceable(tx, session.lastRunId, { companyId: binding.companyId, agentId: binding.agentId,
     issueId: binding.issueId, runId: binding.runId, startedAt: run.startedAt })) return receipt("suppressed_newer");
   await tx.update(agentTaskSessions).set({
-    sessionParamsJson: { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
+    sessionParamsJson: await sharedAudienceSessionParams(tx, { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
+      context.sharedAudience, { companyId: binding.companyId, runId: binding.runId }),
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,
     lastError: null, updatedAt: new Date(),
   }).where(eq(agentTaskSessions.id, session.id));

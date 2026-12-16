@@ -7,17 +7,20 @@ import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { and, eq, isNull } from "drizzle-orm";
 import {
-  createDb, agents, companies, companyMemberships, connectionGrants, environmentLeases, heartbeatRuns, issueComments, issues,
-  secretAccessEvents, toolApplications, toolConnections, toolInvocations,
+  createDb, agents, agentTaskSessions, companies, companyMemberships, completionContracts, connectionGrants, environmentLeases, heartbeatRuns,
+  issueComments, issues, nativeRunFinalizations, secretAccessEvents, toolApplications, toolConnections, toolInvocations,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
-import {
-  managedAiAccountIdentityAliases, managedAiSessionFingerprintConfig as stockFingerprintConfig,
-} from "@paperclipai/adapter-utils/managed-ai-runtime-env";
+import { managedAiSessionFingerprintConfig as stockFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { managedAiSessionFingerprintConfig, prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
-import { managedAiPersonIdentity, managedAiSessionIdentityCompatible } from "../services/ai-connection-session.js";
+import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../services/ai-connection-session.js";
+import { PaperclipControlPlanePort, type PaperclipControlPlaneBinding } from "../services/native-runtime/paperclip-control-plane-port.js";
+import type { NativeTaskSessionPublicationContext } from "../services/native-runtime/native-task-session-publication.js";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
+import type { PersistedNativeSession } from "../vendor/paperclip-runner/index.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import {
   managedAiTaskSessionCompatible, sharedAudienceForSave, suspendedManagedAiAccountCompatible,
@@ -59,17 +62,71 @@ afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) 
  * The task session as the run's completion saves it: the identity as session-preparation.ts records it, and the
  * audience record (run-completion.ts) through the same attach step (workspaces.ts). A fresh conversation.
  */
-async function savedBy(runId: string, runtime: Runtime, person: string, company = companyId) {
+async function savedBy(runId: string, runtime: Runtime, _person: string, company = companyId) {
   return attachPaperclipSessionMetadataToSessionParams({ sessionId: `thread-${runId}` }, null,
-    { aiCredentialIdentity: managedAiPersonIdentity(runtime.sessionIdentity, person) } as never,
+    { aiCredentialIdentity: runtime.sessionIdentity } as never,
     await sharedAudienceForSave(db, { companyId: company, runId, carry: { continued: false, previous: null } }));
 }
 
 /** The session decision as the product makes it (session-preparation.ts). */
+async function decision(saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, responsibleUserId: string | null,
+  company = companyId, explicitResume: { runId: string | null } | null = null) {
+  return managedAiTaskSessionCompatible(db, { companyId: company, responsibleUserId, sessionParams: saved, lastRunId,
+    managedAiRuntime: runtime, explicitResume } as Parameters<typeof managedAiTaskSessionCompatible>[1]);
+}
 async function continues(saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, responsibleUserId: string | null,
-  company = companyId) {
-  return (await managedAiTaskSessionCompatible(db, { companyId: company, responsibleUserId, sessionParams: saved, lastRunId,
-    managedAiRuntime: runtime })).compatible;
+  company = companyId, explicitResume: { runId: string | null } | null = null) {
+  return (await decision(saved, lastRunId, runtime, responsibleUserId, company, explicitResume)).compatible;
+}
+
+/**
+ * A native run published through the real accepted-result path (PaperclipControlPlanePort.checkpointSession ->
+ * native-task-session-publication.ts), with the publication context heartbeat prepares for an organization grant:
+ * the identity session-preparation.ts records and the continued conversation's carry (a fresh one here).
+ */
+async function publishedBy(input: { company: string; agent: string; person: string; runtime: Runtime; steerBy?: string }) {
+  const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), contractId = randomUUID(), runner = randomUUID(), control = randomUUID();
+  await db.insert(issues).values({ id: issueId, companyId: input.company, title: "Published", status: "in_progress", assigneeAgentId: input.agent });
+  await db.insert(completionContracts).values({ id: contractId, companyId: input.company, issueId, revision: 1,
+    schemaVersion: "paperclip.completion-contract.v1", policyVersion: "standalone-v1", risk: "standard",
+    completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+    contractJson: { revision: "standalone-v1", objective: "Conformance", criteria: [{ id: "objective", requirement: "Complete" }] },
+    canonicalSha256: `published-${contractId}`, createdByActorType: "system", createdByActorId: "test" });
+  await db.insert(heartbeatRuns).values({ id: runId, companyId: input.company, agentId: input.agent, status: "running", runtimeMode: "native",
+    invocationSource: "on_demand", responsibleUserId: input.person, nativeIssueId: issueId, issueId, nativeSessionId: sessionId,
+    runnerInstanceId: runner, completionContractId: contractId, completionContractSha256: `published-${contractId}`,
+    startedAt: new Date(Date.now() - 2_000), contextSnapshot: { issueId }, runnerProfileJson: {} });
+  await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+  await initializeRunIdentity(db, { companyId: input.company, runId, responsibleUserId: input.person, issueId, cause: "wake" });
+  if (input.steerBy) {
+    const [comment] = await db.insert(issueComments).values({ companyId: input.company, issueId, body: "steer", authorUserId: input.steerBy }).returning();
+    await db.transaction(async tx => {
+      const pending = await prepareSteeredIdentity(tx as never, { companyId: input.company, runId, messageId: comment!.id, issueId });
+      await acceptSteeredIdentity(tx as never, pending);
+    });
+  }
+  const owner = { companyId: input.company, issueId, runId, authorityRunId: runId, bootId: "published-boot", generation: 1, leaseOwner: "published-owner" };
+  await db.insert(nativeRunFinalizations).values({ runId, companyId: input.company, issueId, phase: "observed",
+    controllerBootId: owner.bootId, controllerGeneration: owner.generation, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
+  const binding: PaperclipControlPlaneBinding = { companyId: input.company, agentId: input.agent, issueId, runId, sessionId,
+    completionContractId: contractId, completionContractSha256: `published-${contractId}`, sourceInstanceId: runner, controlPlaneSourceInstanceId: control };
+  const context = { taskKey: issueId, adapterType: "claude_local",
+    sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ cwd: "/working" }, null,
+      { aiCredentialIdentity: input.runtime.sessionIdentity } as never),
+    sharedAudience: { continued: false, previous: null } } as NativeTaskSessionPublicationContext;
+  const snapshot: PersistedNativeSession = { backendKind: "mock", sessionId, identity: { companyId: input.company, agentId: input.agent, issueId, runId, sessionId },
+    providerSessionId: "provider-thread", activeTurnId: null, pendingRuntimeRequests: [], goal: null,
+    semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL };
+  const port = new PaperclipControlPlanePort(db, binding, { taskSessionPublication: context, taskSessionPublicationOwner: owner });
+  await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: snapshot.identity, sourceInstanceId: runner });
+  await new PaperclipControlPlanePort(db, binding).completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT,
+    terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "published-turn" });
+  await db.insert(agentTaskSessions).values({ companyId: input.company, agentId: input.agent, adapterType: "claude_local", taskKey: issueId,
+    goalSourceId: `${runner}:${runId}`, goalSourceCursor: 4 });
+  await port.checkpointSession(snapshot);
+  const [row] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.company), eq(agentTaskSessions.taskKey, issueId)));
+  const [published] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  return { row: row!, runId, outcome: (published?.profile?.nativeTaskSessionPublication as { outcome?: string } | undefined)?.outcome };
 }
 
 /** The identity the build before the shared identity computed for this runtime's grant and person. */
@@ -197,8 +254,7 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         metadata: { providerMetadata: { ownershipGeneration: "2" }, portableTaskPredecessor: claim, portableTaskOwnershipReady: true } },
     ]);
     // native-session-executor.ts passes the run's account identity (its session identity) to this check.
-    const outcome = await readyPortableTaskSource(db, companyId, targetId, identity, { accountIdentity: a.sessionIdentity,
-      accountIdentityAliases: managedAiAccountIdentityAliases(a.config.managedAiConnection) })
+    const outcome = await readyPortableTaskSource(db, companyId, targetId, identity, { accountIdentity: a.sessionIdentity })
       .then(source => source ? "handed_off" : "none", (error: Error) => error.message);
     console.log("OBS portable", JSON.stringify({ outcome, saved: saved.split(":")[1], now: a.sessionIdentity.split(":")[1] }));
     expect(outcome).toBe("handed_off");
@@ -207,36 +263,40 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
   it("RED 5, SSH CLI conversation: the same writer's saved conversation scope must still resume", async () => {
     const a = await prepare("alice");
     const remoteRoot = await mkdtemp(path.join(home, "ssh-root-"));
-    // The adapters pass the account's earlier name of this person (claude-local and codex-local execute.ts).
+    // The adapters pass the managed account's session identity (claude-local and codex-local execute.ts).
     const state = (accountIdentity: string, savedScope: unknown, savedConversationId: unknown) => prepareSshConversationState({
       adapterKey: "claude-local", preserve: ["projects"], remoteRoot, companyId, agentId, accountIdentity,
-      accountIdentityAliases: managedAiAccountIdentityAliases({ ...a.config.managedAiConnection as object, sessionIdentity: accountIdentity }),
       executionIdentity: { host: "fixture" }, runId: randomUUID(), savedScope, savedConversationId,
       run: async command => { await run("sh", ["-c", command]); },
     });
     const before = await state(personForm(a.sessionIdentity, "alice"), null, null);
-    const now = await state(a.sessionIdentity, before.scope, before.conversationId);
+    const now = await state(String((a.config.managedAiConnection as Record<string, unknown>).sessionIdentity), before.scope, before.conversationId);
     const observed = { resumes: now.canResume, sameHome: now.home === before.home };
     console.log("OBS ssh", JSON.stringify(observed));
     expect(observed).toEqual({ resumes: true, sameHome: true });
   });
 
-  it("RED 6, rollback: a conversation saved by this build must still resume for its own writer on the build before it", async () => {
+  // Every surface other than the task session row keeps the person-named form the build before used for every person.
+  it("RED 6, rollback: what this build saves on every surface it shares with the build before is what that build reads, for its own writer", async () => {
     const a = await prepare("alice");
     // The build before: identities named the person, and the check is exact (or the epoch-0 token form).
     const previous = { session: personForm(a.sessionIdentity, "alice"), credential: personForm(a.identity, "alice") };
-    // What this build saves: the identity (session-preparation.ts) and the settings fingerprint's account part.
-    const saved = managedAiPersonIdentity(a.sessionIdentity, "alice");
     const managed = a.config.managedAiConnection as Record<string, unknown>;
     const previousConfig = { ...a.config, managedAiConnection: { ...managed, identity: previous.credential, sessionIdentity: previous.session } };
-    const observed = { resumesAfterRollback: managedAiSessionIdentityCompatible(saved, previous.session, previous.credential),
-      sameFingerprintInput: isDeepStrictEqual(managedAiSessionFingerprintConfig(a.config, a.home), stockFingerprintConfig(previousConfig, a.home)) };
+    const observed = {
+      // The task session row: the saved identity (session-preparation.ts) and the settings fingerprint.
+      resumesAfterRollback: managedAiSessionIdentityCompatible(a.sessionIdentity, previous.session, previous.credential),
+      sameFingerprintInput: isDeepStrictEqual(managedAiSessionFingerprintConfig(a.config, a.home), stockFingerprintConfig(previousConfig, a.home)),
+      // The managed SSH ACP and CLI scopes, the plug-in task and environment-task runtime, and a suspended run's saved account all read these.
+      runtimeIdentities: [a.identity, a.sessionIdentity, managed.identity, managed.sessionIdentity].map(value => String(value).split(":")[1]),
+    };
     console.log("OBS rollback", JSON.stringify(observed));
-    expect(observed.resumesAfterRollback).toBe(true);
-    expect(observed.sameFingerprintInput).toBe(true);
+    expect(observed).toEqual({ resumesAfterRollback: true, sameFingerprintInput: true, runtimeIdentities: ["alice", "alice", "alice", "alice"] });
   });
 
-  it("RED 7, mid-turn: a native run suspended under B must not resume as A without the personal-use check", async () => {
+  it("RED 7, mid-turn: a native run suspended under B must not resume as A", async () => {
+    // A holds a personal credential of her own in this case, whatever ran before it.
+    await alicesSecret(`mid-turn-${randomUUID().slice(0, 8)}`);
     const a = await prepare("alice");
     // heartbeat/execution-configuration.ts compares the run's saved account with this runtime, as here.
     const savedUnderBob = personForm(a.sessionIdentity, "bob");
@@ -246,11 +306,12 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
     expect(observed.resumesAsAlice).toBe(false);
   });
 
-  it("POSITIVE: in a company where no one holds a personal credential, another person continues the conversation", async () => {
+  /** A company where no one holds a personal credential, with its shared AI connection. */
+  const cleanCompany = async () => {
     const company = randomUUID(), agent = randomUUID();
-    await db.insert(companies).values({ id: company, name: "No personal credentials", issuePrefix: "NPC" });
+    await db.insert(companies).values({ id: company, name: "No personal credentials", issuePrefix: `N${company.slice(0, 6)}` });
     await db.insert(agents).values({ id: agent, companyId: company, name: "Vega", adapterType: "claude_local" });
-    await db.insert(companyMemberships).values(["carol", "dave"].map(principalId =>
+    await db.insert(companyMemberships).values(["carol", "dave", "erin"].map(principalId =>
       ({ companyId: company, principalId, principalType: "user", status: "active", membershipRole: "admin" })));
     const connection = await aiConnectionService(db).save(company, "carol", { provider: "anthropic", method: "api_key", ownership: "shared",
       name: "Company key", apiKey: "fixture-shared-2", agentIds: [], allAgents: true }, "fixture-shared-2");
@@ -260,6 +321,11 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
       runtimes.push(prepared);
       return prepared;
     };
+    return { company, agent, runtime };
+  };
+
+  it("POSITIVE: in a company where no one holds a personal credential, another person continues the conversation", async () => {
+    const { company, agent, runtime } = await cleanCompany();
     const [carolsRun] = await db.insert(heartbeatRuns).values({ companyId: company, agentId: agent, invocationSource: "on_demand",
       status: "succeeded", responsibleUserId: "carol", contextSnapshot: {} }).returning();
     const c = await runtime("carol"), d = await runtime("dave");
@@ -267,13 +333,84 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
     const observed = {
       daveContinues: await continues(saved, carolsRun!.id, d, "dave", company),
       carolContinues: await continues(saved, carolsRun!.id, c, "carol", company),
-      suspendedResumesForDave: await suspendedManagedAiAccountCompatible(db, { companyId: company,
-        saved: { sessionIdentity: managedAiPersonIdentity(c.sessionIdentity, "carol") }, managedAiRuntime: d,
-        responsibleUserId: "dave", since: new Date(0) }),
       // The same conversation once a stale record names an earlier run: no evidence, so dave starts over.
       daveContinuesOnStaleRecord: await continues(saved, randomUUID(), d, "dave", company),
     };
     console.log("OBS positive", JSON.stringify(observed));
-    expect(observed).toEqual({ daveContinues: true, carolContinues: true, suspendedResumesForDave: true, daveContinuesOnStaleRecord: false });
+    expect(observed).toEqual({ daveContinues: true, carolContinues: true, daveContinuesOnStaleRecord: false });
+  });
+
+  describe("round 2: one RED per reader finding on aca7c9b8", () => {
+    it("A1/B1: the row the native publication writes carries the record, so another person continues a clean conversation", async () => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      const published = await publishedBy({ company, agent, person: "carol", runtime: c });
+      const observed = { outcome: published.outcome, lastRunId: published.row.lastRunId === published.runId,
+        record: (published.row.sessionParamsJson as Record<string, unknown> | null)?.paperclipSharedAudience ?? null,
+        daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company) };
+      console.log("OBS published-clean", JSON.stringify(observed));
+      expect(observed).toEqual({ outcome: "published", lastRunId: true,
+        record: { version: 1, runId: published.runId, persons: ["carol"], personalCredentialReachable: false }, daveContinues: true });
+    });
+
+    it("A1/B1: a published turn another person steered while holding a personal credential starts over even for its launching writer", async () => {
+      await alicesSecret(`steer-${randomUUID().slice(0, 8)}`);
+      const a = await prepare("alice");
+      const published = await publishedBy({ company: companyId, agent: agentId, person: "bob", runtime: await prepare("bob"), steerBy: "alice" });
+      const bob = await prepare("bob");
+      const observed = { outcome: published.outcome,
+        persons: [...(((published.row.sessionParamsJson as Record<string, unknown> | null)?.paperclipSharedAudience as { persons?: string[] } | undefined)?.persons ?? [])].sort(),
+        bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
+        aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
+      console.log("OBS published-steer", JSON.stringify(observed));
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: false });
+    });
+
+    it("B2: a Resume of another person's earlier run is judged on that run, never on the task session row's clean record", async () => {
+      const { company, agent, runtime } = await cleanCompany();
+      const [carolsRun] = await db.insert(heartbeatRuns).values({ companyId: company, agentId: agent, invocationSource: "on_demand",
+        status: "failed", responsibleUserId: "carol", contextSnapshot: {} }).returning();
+      const [erinsRun] = await db.insert(heartbeatRuns).values({ companyId: company, agentId: agent, invocationSource: "on_demand",
+        status: "succeeded", responsibleUserId: "erin", contextSnapshot: {} }).returning();
+      const d = await runtime("dave");
+      // The row is erin's clean conversation; dave resumes carol's older run instead.
+      const row = await savedBy(erinsRun!.id, await runtime("erin"), "erin", company);
+      const observed = {
+        resumeOfCarol: await continues(row, erinsRun!.id, d, "dave", company, { runId: carolsRun!.id }),
+        rowForDave: await continues(row, erinsRun!.id, d, "dave", company),
+        resumeOfOwn: await continues(await savedBy(erinsRun!.id, d, "dave", company), erinsRun!.id, d, "dave", company, { runId: carolsRun!.id }),
+      };
+      console.log("OBS explicit-resume", JSON.stringify(observed));
+      expect(observed).toEqual({ resumeOfCarol: false, rowForDave: true, resumeOfOwn: false });
+    });
+
+    it("A2/B3: a suspended turn never resumes for another person, even in a company with no personal credentials", async () => {
+      const { company, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      const observed = {
+        dave: await suspendedManagedAiAccountCompatible(db, { companyId: company, saved: { sessionIdentity: c.sessionIdentity },
+          managedAiRuntime: d, responsibleUserId: "dave", since: new Date(0) }),
+        carol: await suspendedManagedAiAccountCompatible(db, { companyId: company, saved: { sessionIdentity: c.sessionIdentity },
+          managedAiRuntime: c, responsibleUserId: "carol", since: new Date(0) }),
+      };
+      console.log("OBS suspended", JSON.stringify(observed));
+      expect(observed).toEqual({ dave: false, carol: true });
+    });
+
+    it("A3/B4: the writer's own session keeps its settings-fingerprint alternatives (pool adoption, the legacy token form)", async () => {
+      const { company, runtime } = await cleanCompany();
+      const c = await runtime("carol");
+      const stored = personForm(c.sessionIdentity, "carol");
+      const decided = await decision({ paperclipAiCredentialIdentity: stored }, randomUUID(), c, "carol", company);
+      // As session-preparation.ts passes them, for a router (pool) binding of the same account.
+      const candidates = aiConnectionSessionCompatibilityInputs({
+        effectiveAdapterConfig: c.config, agentRuntimeConfig: {}, agentConfigRevision: null, issueOverrides: null, originalIssueOverrides: null,
+        binding: { provider: "anthropic", method: "api_key", mode: "shared" } as never, router: true, storedIdentity: stored,
+        sessionIdentity: c.sessionIdentity, credentialIdentity: c.identity, revisions: [], sharedGrantMigration: decided.sharedGrantMigration,
+      });
+      const observed = { compatible: decided.compatible, candidates: candidates.length > 0 };
+      console.log("OBS own-candidates", JSON.stringify(observed));
+      expect(observed).toEqual({ compatible: true, candidates: true });
+    });
   });
 });

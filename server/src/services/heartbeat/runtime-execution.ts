@@ -40,7 +40,7 @@ import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recover
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
-import { managedAiAccountIdentityAliases } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
+import { sharedAudienceForSaveOrNone } from "../managed-ai-session-personal-use.js";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { restoreNativeWorkspaceBestEffort } from "../native-runtime/native-workspace-best-effort.js";
@@ -694,6 +694,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               configuredModel,
               sessionConfigMetadata,
             ),
+            // The publication computes this run's audience record when it writes the row (native-task-session-publication.ts).
+            ...(sessionConfigMetadata.sharedAudience ? { sharedAudience: sessionConfigMetadata.sharedAudience } : {}),
           }
         : undefined;
       input.effects.onTaskSessionPublicationReady(taskSessionPublication);
@@ -780,6 +782,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                     },
                     configuredModel,
                     sessionConfigMetadata,
+                    sessionConfigMetadata.sharedAudience ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId,
+                      runId: run.id, carry: sessionConfigMetadata.sharedAudience }) : null,
                   )!;
                 const displayId =
                   snapshot.providerSessionId ?? snapshot.sessionId;
@@ -811,7 +815,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
-              managedAiAccountIdentityAliases: managedAiAccountIdentityAliases(managedAiRuntime?.config.managedAiConnection),
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,

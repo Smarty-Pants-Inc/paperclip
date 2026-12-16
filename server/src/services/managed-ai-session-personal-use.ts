@@ -1,14 +1,10 @@
 import { and, eq, gte, inArray, isNull, or } from "drizzle-orm";
 import { type Db, companySecrets, connectionGrants, heartbeatRuns, runIdentityContexts } from "@paperclipai/db";
-import {
-  managedAiPersonIdentity,
-  managedAiSessionIdentityCompatible,
-  sharedGrantLegacyIdentityUser,
-} from "./ai-connection-session.js";
+import { managedAiSessionIdentityCompatible } from "./ai-connection-session.js";
 
 /**
- * Session-params key. An organization AI grant's identity names no person, so a conversation on it may continue
- * for another person only on this record, written at the session's save: the people its runs were for (Steers
+ * Session-params key. A conversation on an organization AI grant (the company's own account) may continue for another
+ * person only on this record, written when the task session row is saved: the people its runs were for (Steers
  * included) and whether any of them could reach a person-owned credential in the company during those runs.
  */
 export const SHARED_AUDIENCE_KEY = "paperclipSharedAudience";
@@ -66,33 +62,67 @@ export async function personalCredentialReachable(db: Db, companyId: string, per
   return Boolean(secret);
 }
 
-/**
- * The record a save writes for `runId`: everyone the run was for, from its identity contexts (so a Steer counts)
- * and its responsible user, and whether any of them could reach a personal credential during the run. A run that
- * continued a conversation carries that conversation's record forward; one with no valid record counts as reachable.
- */
-export async function sharedAudienceForSave(db: Db, input: { companyId: string; runId: string; carry: SharedAudienceCarry })
-  : Promise<SharedAudienceRecord> {
+/** Everyone a run was for: its responsible user and every identity context (a Steer adds one). */
+async function runPersons(db: Db, companyId: string, runId: string) {
   const [run] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId, startedAt: heartbeatRuns.startedAt,
     createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+  if (!run) return null;
   const contexts = await db.select({ responsibleUserId: runIdentityContexts.responsibleUserId }).from(runIdentityContexts)
-    .where(and(eq(runIdentityContexts.companyId, input.companyId), eq(runIdentityContexts.runId, input.runId)));
-  const runPersons = [...new Set([run?.responsibleUserId, ...contexts.map(context => context.responsibleUserId)]
+    .where(and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.runId, runId)));
+  const persons = [...new Set([run.responsibleUserId, ...contexts.map(context => context.responsibleUserId)]
     .filter((person): person is string => typeof person === "string" && person.length > 0))];
-  const previous = input.carry.continued ? input.carry.previous : null;
-  const reachable = !run || (input.carry.continued && previous === null) || previous?.personalCredentialReachable === true
-    || await personalCredentialReachable(db, input.companyId, runPersons, run.startedAt ?? run.createdAt);
-  return { version: 1, runId: input.runId, persons: [...new Set([...(previous?.persons ?? []), ...runPersons])],
-    personalCredentialReachable: reachable };
+  return { persons, since: run.startedAt ?? run.createdAt };
 }
 
 /**
- * Whether a saved task session continues on this run's managed AI identity.
- * - A person's own grant, and a session saved before any record existed: today's exact check against this person.
+ * The record a save writes for `runId`: everyone the run was for and whether any of them could reach a personal
+ * credential during the run. A run that continued a conversation carries that conversation's record forward; one
+ * with no valid record counts as reachable.
+ */
+export async function sharedAudienceForSave(db: Db, input: { companyId: string; runId: string; carry: SharedAudienceCarry })
+  : Promise<SharedAudienceRecord> {
+  const run = await runPersons(db, input.companyId, input.runId);
+  const previous = input.carry.continued ? input.carry.previous : null;
+  const reachable = !run || (input.carry.continued && previous === null) || previous?.personalCredentialReachable === true
+    || await personalCredentialReachable(db, input.companyId, run.persons, run.since);
+  return { version: 1, runId: input.runId, persons: [...new Set([...(previous?.persons ?? []), ...(run?.persons ?? [])])],
+    personalCredentialReachable: reachable };
+}
+
+/** The record, or none when it cannot be computed: then only the conversation's own writer continues it, as today. */
+export async function sharedAudienceForSaveOrNone(db: Db, input: { companyId: string; runId: string; carry: SharedAudienceCarry })
+  : Promise<SharedAudienceRecord | null> {
+  try { return await sharedAudienceForSave(db, input); } catch { return null; }
+}
+
+/**
+ * The params a native publication writes, inside the caller's transaction: with this run's record when the run
+ * carries one, computed in a savepoint so a failure leaves no record and never stops the publication.
+ */
+export async function sharedAudienceSessionParams(tx: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
+  params: Record<string, unknown>, carry: SharedAudienceCarry | undefined, input: { companyId: string; runId: string })
+  : Promise<Record<string, unknown>> {
+  const { [SHARED_AUDIENCE_KEY]: _carried, ...rest } = params;
+  if (!carry) return rest;
+  try {
+    const record = await tx.transaction(savepoint => sharedAudienceForSave(savepoint as unknown as Db, { ...input, carry }));
+    return { ...rest, [SHARED_AUDIENCE_KEY]: record };
+  } catch {
+    return rest;
+  }
+}
+
+/**
+ * Whether a saved task session continues on this run's managed AI identity. Every identity names its person, as it
+ * always has; this only decides whether an organization grant's conversation saved for one person may continue for
+ * another.
+ * - A person's own grant, a session with no valid record, and any explicitly chosen resume source: today's exact
+ *   check against this person (an explicit source must also have been only this person's run).
  * - An organization grant's session written only for this person: it continues, as today.
- * - Otherwise (another person's session, or one another person steered): it continues only if its record says no
- *   one it was for could reach a personal credential, and this person cannot either. Anything else starts over.
+ * - Otherwise (another person's session on the same account, or one another person steered): it continues only if
+ *   the task session row's own record says no one it was for could reach a personal credential, and this person
+ *   cannot either. Anything else starts over.
  */
 export async function managedAiTaskSessionCompatible(db: Db, input: {
   companyId: string;
@@ -100,42 +130,43 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   sessionParams: Record<string, unknown> | null | undefined;
   lastRunId: string | null | undefined;
   managedAiRuntime: { identity: string; sessionIdentity: string; sharedIdentity?: true };
+  /** Set when the run resumes a session it named itself (a Resume of an earlier run), not the task session row's. */
+  explicitResume?: { runId: string | null } | null;
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
-  const own = managedAiSessionIdentityCompatible(stored,
-    managedAiPersonIdentity(runtime.sessionIdentity, input.responsibleUserId),
-    managedAiPersonIdentity(runtime.identity, input.responsibleUserId));
+  const own = managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity);
   if (!runtime.sharedIdentity) return { compatible: own, sharedGrantMigration: false };
+  if (input.explicitResume) {
+    // The exact source the run resumes: only this person's own run, never another session's record.
+    const source = input.explicitResume.runId ? await runPersons(db, input.companyId, input.explicitResume.runId) : null;
+    return { compatible: own && !!source && source.persons.length > 0 && source.persons.every(person => person === input.responsibleUserId),
+      sharedGrantMigration: false };
+  }
   const record = readSharedAudience(input.sessionParams, input.lastRunId);
   if (!record) return { compatible: own, sharedGrantMigration: false };
-  if (own && record.persons.every(person => person === input.responsibleUserId)) return { compatible: true, sharedGrantMigration: false };
+  if (own && record.persons.length > 0 && record.persons.every(person => person === input.responsibleUserId)) {
+    return { compatible: true, sharedGrantMigration: false };
+  }
   if (!own && !managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity, true)) {
     return { compatible: false, sharedGrantMigration: false };
   }
   const allowed = !record.personalCredentialReachable
     && !await personalCredentialReachable(db, input.companyId, [input.responsibleUserId], new Date());
-  return { compatible: allowed, sharedGrantMigration: allowed };
+  return { compatible: allowed, sharedGrantMigration: allowed && !own };
 }
 
 /**
- * Whether a native run suspended on this managed AI account resumes for the person now responsible for it: the
- * same account, and the same person or two people neither of whom could reach a personal credential since the run began.
+ * A native run suspended on a managed AI account resumes only for the person its account was saved for: the exact
+ * person-named identity, as before shared conversations. Cross-person recovery of a suspended turn is not offered.
  */
-export async function suspendedManagedAiAccountCompatible(db: Db, input: {
+export async function suspendedManagedAiAccountCompatible(_db: Db, input: {
   companyId: string;
   saved: Record<string, unknown>;
-  managedAiRuntime: { identity: string; sessionIdentity: string; sharedIdentity?: true };
+  managedAiRuntime: { identity: string; sessionIdentity: string };
   responsibleUserId: string | null;
   since: Date;
 }): Promise<boolean> {
-  const runtime = input.managedAiRuntime;
-  const stored = input.saved.sessionIdentity ?? input.saved.identity;
-  if (!runtime.sharedIdentity) return managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity);
-  if (!managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity, true)) return false;
-  const savedPerson = sharedGrantLegacyIdentityUser(stored, runtime.sessionIdentity)
-    ?? sharedGrantLegacyIdentityUser(stored, runtime.identity)
-    ?? (typeof input.saved.responsibleUserId === "string" ? input.saved.responsibleUserId : null);
-  if (savedPerson === input.responsibleUserId) return true;
-  return !await personalCredentialReachable(db, input.companyId, [savedPerson, input.responsibleUserId], input.since);
+  return managedAiSessionIdentityCompatible(input.saved.sessionIdentity ?? input.saved.identity,
+    input.managedAiRuntime.sessionIdentity, input.managedAiRuntime.identity);
 }

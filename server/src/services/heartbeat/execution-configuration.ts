@@ -314,10 +314,9 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       });
     }
     const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
-    // The same account, and for an organization grant the same person or two who could reach no personal credential.
+    // The exact person-named account the run was suspended on: a suspended turn never resumes for another person.
     if (persistedNativeExecutionInput && !await suspendedManagedAiAccountCompatible(db, {
-      companyId: agent.companyId, saved: savedAiAccount, managedAiRuntime, responsibleUserId,
-      since: run.startedAt ?? run.createdAt,
+      companyId: agent.companyId, saved: savedAiAccount, managedAiRuntime, responsibleUserId, since: run.startedAt ?? run.createdAt,
     })) {
       throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
     }

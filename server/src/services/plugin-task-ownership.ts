@@ -279,15 +279,11 @@ export async function assertAttachedPortableTask(db: Db, input: {
 }
 
 export async function readyPortableTaskSource(db: Db, companyId: string, targetLeaseId: string, identity: unknown,
-  scope: { attachedRunId?: string; selectedSessionId?: string; accountIdentity?: string;
-    /** This person's earlier name of the same account (managedAiAccountIdentityAliases), never another person's. */
-    accountIdentityAliases?: readonly string[] } = {}) {
+  scope: { attachedRunId?: string; selectedSessionId?: string; accountIdentity?: string } = {}) {
   const claim = await readReadyPortableTaskClaim(db, companyId, targetLeaseId);
   if (!claim) return undefined;
   const { source, target, operation } = claim;
-  const savedAccount = source.metadata?.runnerTaskAccountIdentity;
-  if ("accountIdentity" in scope && (!scope.accountIdentity || typeof savedAccount !== "string"
-    || ![scope.accountIdentity, ...(scope.accountIdentityAliases ?? [])].includes(savedAccount)))
+  if ("accountIdentity" in scope && (!scope.accountIdentity || source.metadata?.runnerTaskAccountIdentity !== scope.accountIdentity))
     return unavailable();
   const candidate = object(identity);
   const { attachedRunId, selectedSessionId } = scope;

@@ -3,7 +3,6 @@ import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
-import { managedAiAccountIdentityAliases } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -747,8 +746,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       sshSessionState = await prepareSshConversationState({
         adapterKey: "claude", preserve: ["projects"],
         remoteRoot: executionTarget.spec.remoteWorkspacePath, companyId: agent.companyId, agentId: agent.id,
-        accountIdentity: identity, accountIdentityAliases: managedAiAccountIdentityAliases(account),
-        executionIdentity: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
+        accountIdentity: identity, executionIdentity: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
         runId, savedScope: saved.sshClaudeAccountScope, savedConversationId: saved.sshClaudeConversationId,
         run: async command => {
           const result = await runAdapterExecutionTargetShellCommand(runId, runtimeExecutionTarget, command, { cwd: effectiveExecutionCwd, env: {}, timeoutSec: 15 });

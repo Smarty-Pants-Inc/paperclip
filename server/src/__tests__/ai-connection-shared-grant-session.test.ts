@@ -8,7 +8,7 @@ import { createDb, companies, agents, companyMemberships, connectionGrants, hear
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime, managedAiSessionFingerprintConfig } from "../services/ai-connection-runtime.js";
-import { aiConnectionSessionCompatibilityInputs, managedAiPersonIdentity } from "../services/ai-connection-session.js";
+import { aiConnectionSessionCompatibilityInputs } from "../services/ai-connection-session.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import {
   managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave,
@@ -26,6 +26,8 @@ const companyId = randomUUID();
 const agentId = randomUUID();
 type Runtime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type Saved = { params: Record<string, unknown> | null; lastRunId: string };
+/** The same account's identity for another person (every identity names its person). */
+const personForm = (identity: string, person: string) => identity.replace(/^([^:]+):[^:]+:/, `$1:${person}:`);
 
 beforeAll(async () => {
   home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-shared-grant-session-")));
@@ -50,12 +52,12 @@ async function continues(saved: Saved, runtime: Runtime, responsibleUserId: stri
  * The task session as `run`'s completion saves it: its identity as session-preparation.ts records it, and the audience
  * record (run-completion.ts) through the same attach step (workspaces.ts), carrying `continued` forward when given.
  */
-async function save(run: { id: string }, runtime: Runtime, person: string | null, continued?: Saved): Promise<Saved> {
+async function save(run: { id: string }, runtime: Runtime, _person: string | null, continued?: Saved): Promise<Saved> {
   const carry = continued
     ? { continued: true, previous: readSharedAudience(continued.params, continued.lastRunId) }
     : { continued: false, previous: null };
   const params = attachPaperclipSessionMetadataToSessionParams({ sessionId: "thread" }, null,
-    { aiCredentialIdentity: managedAiPersonIdentity(runtime.sessionIdentity, person) } as never,
+    { aiCredentialIdentity: runtime.sessionIdentity } as never,
     await sharedAudienceForSave(db, { companyId, runId: run.id, carry }));
   return { params, lastRunId: run.id };
 }
@@ -108,10 +110,10 @@ describe("a shared (organization) AI connection's conversation", () => {
 
   it("another person's continuation matches the settings fingerprint saved for the writer; a session saved with no record starts over", async () => {
     const b = await prepare("bob", sharedBinding());
-    const legacy = managedAiPersonIdentity(b.sessionIdentity, "alice");
-    // The saved session's fingerprint input as the writer's save wrote it (the same as the build before wrote it).
+    const legacy = personForm(b.sessionIdentity, "alice");
+    // The saved session's fingerprint input as alice's save wrote it.
     const savedConfig = { ...b.config, managedAiConnection: { ...(b.config.managedAiConnection as Record<string, unknown>),
-      responsibleUserId: "alice", identity: managedAiPersonIdentity(b.identity, "alice"), sessionIdentity: legacy } };
+      responsibleUserId: "alice", identity: personForm(b.identity, "alice"), sessionIdentity: legacy } };
     const saved = JSON.stringify(adapterSessionFingerprintConfig(savedConfig, b.home));
     const candidates = aiConnectionSessionCompatibilityInputs({
       effectiveAdapterConfig: b.config, agentRuntimeConfig: {}, agentConfigRevision: null, issueOverrides: null, originalIssueOverrides: null,

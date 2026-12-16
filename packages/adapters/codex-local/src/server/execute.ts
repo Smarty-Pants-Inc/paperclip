@@ -1,5 +1,4 @@
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
-import { managedAiAccountIdentityAliases } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
@@ -986,8 +985,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (!identity) throw new Error("Managed SSH Codex execution requires an account identity");
         sshSessionState = await prepareCodexSshSessionState({
           remoteRoot: executionTarget.spec.remoteWorkspacePath, companyId: agent.companyId, agentId: agent.id,
-          accountIdentity: identity, accountIdentityAliases: managedAiAccountIdentityAliases(account),
-          executionIdentity: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
+          accountIdentity: identity, executionIdentity: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
           runId, saved: parseObject(runtime.sessionParams), stagedHome: remoteCodexHome,
           run: async command => {
             const result = await runAdapterExecutionTargetShellCommand(runId, runtimeExecutionTarget, command, { cwd: effectiveExecutionCwd, env: {}, timeoutSec: 15 });

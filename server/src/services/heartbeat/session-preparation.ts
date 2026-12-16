@@ -4,7 +4,7 @@ import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTa
 import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclipai/shared";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
-import { aiConnectionSessionCompatibilityInputs, managedAiPersonIdentity, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, readSharedAudience } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
@@ -110,9 +110,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision } = input.task;
   const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec } = input.session;
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
+  // A run that resumes a session it named (a Resume of an earlier run) is judged on that exact source, never on the row's record.
+  const explicitResume = explicitResumeSessionParams || explicitResumeSessionDisplayId
+    ? { runId: readNonEmptyString(context.resumeFromRunId) } : null;
   const managedAiSession = managedAiRuntime && taskSession ? await managedAiTaskSessionCompatible(db, {
     companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
-    sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime,
+    sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
   }) : null;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
@@ -316,15 +319,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       managedAiRuntime.sessionIdentity,
       managedAiRuntime.identity,
     ));
-  if (managedAiRuntime) {
-    // Saved as the build before saved it: an organization grant's identity in the form naming this run's person.
-    sessionConfigMetadata.aiCredentialIdentity = managedAiPersonIdentity(managedAiRuntime.sessionIdentity, input.config.responsibleUserId);
-  }
   if (managedAiRuntime?.sharedIdentity) {
-    // The save at run completion carries the continued conversation's audience record forward; unknown history counts.
-    const explicitResume = Boolean(explicitResumeSessionParams || explicitResumeSessionDisplayId);
+    // Every save of this run (the native publication, goal checkpoints, completion) carries the continued conversation's
+    // audience record forward; an explicitly chosen source's history is unknown, so it counts as reachable.
     sessionConfigMetadata.sharedAudience = {
-      continued: explicitResume || (taskSessionForRun != null && taskSessionCredentialCompatible),
+      continued: explicitResume !== null || (taskSessionForRun != null && taskSessionCredentialCompatible),
       previous: explicitResume ? null : readSharedAudience(taskSessionForRun?.sessionParamsJson, taskSessionForRun?.lastRunId),
     };
   }
@@ -463,7 +462,7 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
   }
 
   if (managedAiRuntime) {
-    sessionConfigMetadata.aiCredentialIdentity ??= managedAiRuntime.sessionIdentity;
+    sessionConfigMetadata.aiCredentialIdentity = managedAiRuntime.sessionIdentity;
     if (!taskSessionCredentialCompatible) {
       runtimeSessionIdForAdapter = null;
       runtimeSessionParamsForAdapter = null;

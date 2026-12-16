@@ -10,8 +10,6 @@ export async function prepareSshConversationState(input: {
   companyId: string;
   agentId: string;
   accountIdentity: string;
-  /** Earlier names of the same account (managedAiAccountIdentityAliases): a conversation saved under one keeps its scope. */
-  accountIdentityAliases?: readonly string[];
   executionIdentity: unknown;
   runId: string;
   savedScope: unknown;
@@ -24,9 +22,7 @@ export async function prepareSshConversationState(input: {
     throw new Error("Invalid SSH conversation retention policy");
   }
   const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const scopeOf = (accountIdentity: string) => hash([input.companyId, input.agentId, accountIdentity, input.executionIdentity]);
-  const scope = [input.accountIdentity, ...(input.accountIdentityAliases ?? [])].map(scopeOf)
-    .find(candidate => candidate === input.savedScope) ?? scopeOf(input.accountIdentity);
+  const scope = hash([input.companyId, input.agentId, input.accountIdentity, input.executionIdentity]);
   const savedId = input.savedConversationId;
   const canResume = input.savedScope === scope && typeof savedId === "string" && /^[a-f0-9]{64}$/.test(savedId);
   const conversationId = canResume ? savedId : hash(input.runId);
