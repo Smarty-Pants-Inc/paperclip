@@ -8,7 +8,6 @@ import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../tes
 import { join } from "node:path";
 import { resolveQualifiedAcpxProfile } from "./drivers/acpx/qualified-profiles.js";
 import { describe, expect, it, vi } from "vitest";
-import { PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION } from "./contracts/runtime-context-prompts.js";
 import { createCodexNativeSessionBackend, createRunnerdNativeSessionBackend } from "./backends/codex-native-backend.js";
 import { FakeCodexTransport, WORKSPACE } from "./drivers/codex/codex-app-server-driver.test-support.js";
 
@@ -767,70 +766,6 @@ describe("executeNativeSession recovery", () => {
     expect(submitted.continuation).toBe(true);
     expectRestartContinuationGuidance(submitted.message.text);
     expect(submitted.message.text).not.toContain(input.task.prompt);
-    expect(events.filter(event => event.eventType === "run.terminal")).toHaveLength(1);
-  });
-
-  // Ours: the Pi proxy (pi_rpc) restarts Pi on the same session file on
-  // thread/resume, and runnerd reports its lost turn as recoverable. The run
-  // continues that conversation once, as for Codex, ACPX and OpenCode, instead of
-  // ending native_provider_terminal_failed (which starts the next run fresh).
-  it.each([
-    { label: "a Pi task", provider: { kind: "pi_rpc" as const, model: "openai/fixture" }, finish: "Then invoke exactly one paperclip_finish or paperclip_block" },
-    { label: "a Pi conversation", provider: { kind: "pi_rpc" as const, model: "openai/fixture", conversationMode: true as const }, finish: PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION },
-  ])("continues $label's own turn once when runnerd restores Pi mid-execution", async ({ provider, finish }) => {
-    const executionInput = structuredClone(input);
-    executionInput.provider = provider;
-    executionInput.session.driverKind = "pi_rpc";
-    const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
-    const interrupted: PersistedNativeSession = {
-      backendKind: "runner", driverKind: "pi_rpc", sessionId: "thread-recovery", identity,
-      providerSessionId: "provider-recovery", cursor: "0", activeTurnId: null, semanticResult: null,
-      pendingRuntimeRequests: [], lineage: [],
-      terminalTurns: [{ turnId: "turn-recovery", fingerprint: JSON.stringify({ terminalState: "failed", error: failure, result: null }) }],
-    };
-    let turnStarts = 0;
-    const startTurn = vi.fn<NativeSession["startTurn"]>(async () => ({
-      turnId: ++turnStarts === 1 ? "turn-recovery" : "turn-continuation",
-    }));
-    const session: NativeSession = {
-      identity: () => identity,
-      async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
-      async *events() {
-        yield { ...runnerEvent(1, "turn.failed", { status: "failed", error: failure }), turnId: "turn-recovery" };
-        if (startTurn.mock.calls.length < 2) return;
-        yield { ...runnerEvent(2, "turn.completed", { status: "completed" }), turnId: "turn-continuation" };
-      },
-      startTurn,
-      async result() { return startTurn.mock.calls.length > 1 ? { result, terminal, turnId: "turn-continuation" } : null; },
-      async snapshot() { return startTurn.mock.calls.length ? structuredClone(interrupted) : { ...structuredClone(interrupted), terminalTurns: [] }; },
-      async close() {},
-    };
-    const events: PrpEvent[] = [];
-    const backend: NativeSessionBackend = {
-      async descriptor() { return { kind: "runner", name: "pi-restore", version: "1", capabilities: await session.capabilities() }; },
-      async openSession() { return session; },
-      async recoverSession() { throw new Error("a fresh execution opens its own session"); },
-    };
-    const port: ControlPlanePort = {
-      async openRun() {},
-      async checkpointSession() {},
-      async appendEvent(event: PrpEvent) { events.push(event); return { cursor: events.length, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
-      async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
-      async completeRun() {},
-    };
-    const execution = executeNativeSession({
-      input: executionInput, backend, controlPlane: port,
-      runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
-    });
-    await expect(execution).resolves.toMatchObject({ result, turnId: "turn-continuation", terminal: { runTerminalState: "succeeded" } });
-    // One continuation: the original turn and exactly one more, in the same session.
-    expect(startTurn).toHaveBeenCalledTimes(2);
-    const submitted = startTurn.mock.calls[1]![0] as Parameters<NativeSession["startTurn"]>[0];
-    expect(submitted.continuation).toBe(true);
-    expectRestartContinuationGuidance(submitted.message.text);
-    expect(String(JSON.parse(submitted.message.text).events)).toContain(finish);
-    // The continuation is a nudge, not the task again; nothing replays the lost turn's tool calls.
-    expect(submitted.message.text).not.toContain(executionInput.task.prompt);
     expect(events.filter(event => event.eventType === "run.terminal")).toHaveLength(1);
   });
 

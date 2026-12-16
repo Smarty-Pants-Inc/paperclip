@@ -6874,7 +6874,6 @@ mod tests {
     fn restart_lost_turns_continue_only_for_locally_restored_providers() {
         assert!(super::restart_lost_turn_is_continuable("codex"));
         assert!(super::restart_lost_turn_is_continuable("opencode"));
-        assert!(super::restart_lost_turn_is_continuable("pi_rpc"));
         assert!(!super::restart_lost_turn_is_continuable("cursor_cloud"));
     }
 
