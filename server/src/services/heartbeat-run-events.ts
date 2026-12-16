@@ -1,4 +1,5 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
+import { logger } from "../middleware/logger.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -171,7 +172,9 @@ function carriesAnswerEvidence(input: AppendHeartbeatRunEventInput) {
 }
 
 // Commit the run-bound seal's consumption with the authenticated event. A
-// process crash cannot leave an accepted prompt looking safe to retry.
+// process crash cannot leave an accepted prompt looking safe to retry. The settlement runs in its own
+// savepoint: if it fails, the provider's event is still stored (it is the trace) and the answer stays
+// reserved, so the run's end hands it back as held instead of the event being lost.
 async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEventInput[],
   append: (target: Db) => Promise<AppendHeartbeatRunEventResult[]>) {
   if (!inputs.some(carriesAnswerEvidence)) return append(db);
@@ -180,7 +183,14 @@ async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEve
     for (const [index, receipt] of receipts.entries()) {
       // Loaded on use: the custody owner's module graph imports this module back (through the native runtime),
       // and a load-time import here leaves its constants uninitialized for whichever side loads first.
-      if (carriesAnswerEvidence(inputs[index]!)) await (await import("./question-response-delivery.js")).answerCustody.accept(tx, receipt.row);
+      if (!carriesAnswerEvidence(inputs[index]!)) continue;
+      const { answerCustody } = await import("./question-response-delivery.js");
+      try {
+        await tx.transaction(settlement => answerCustody.accept(settlement as unknown as Db, receipt.row));
+      } catch (error) {
+        logger.warn({ err: error, runId: receipt.row.runId, eventType: receipt.row.eventType },
+          "an answer's settlement failed; the provider event is kept and the answer stays reserved");
+      }
     }
     return receipts;
   });

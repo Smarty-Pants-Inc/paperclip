@@ -5075,6 +5075,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   // saved hold: only that answer's custody closes it.
                   .where(and(
                     eq(agentWakeupRequests.id, activeExecutionRun.wakeupRequestId),
+                    eq(agentWakeupRequests.companyId, activeExecutionRun.companyId),
                     sql`not ${wakeHoldsUnsettledAnswer}`,
                   ));
               }

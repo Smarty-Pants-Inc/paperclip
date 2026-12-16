@@ -525,7 +525,7 @@ async function project(tx: Store, row: DeliveryRow, agentId: string | null) {
     queuedSteeringReservations: {}, queuedCommentInterrupt: undefined };
   const values = { requestedByActorId: row.answeringUserId, requestedByActorType: "user", status: "deferred_issue_execution",
     runId: null, finishedAt: null, error: null, payload, updatedAt: new Date() };
-  if (wake) await tx.update(agentWakeupRequests).set({ ...values, agentId: agentId ?? wake.agentId }).where(eq(agentWakeupRequests.id, wake.id));
+  if (wake) await tx.update(agentWakeupRequests).set({ ...values, agentId: agentId ?? wake.agentId }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, row.companyId)));
   else if (agentId) await tx.insert(agentWakeupRequests).values({ ...values, companyId: row.companyId, agentId, source: "automation",
     triggerDetail: "system", reason: "issue_commented", idempotencyKey: `question-response:${row.interactionId}` });
 }
@@ -580,7 +580,7 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
   for (const { row, author } of rows) {
     const [held] = await tx.update(delivery).set({ status: "held", heldAt: at, answeringUserId: author,
       targetRunId: null, targetTurnId: null, authorizingReceiptId: null, acknowledgedAt: null,
-      attemptCount: nextGeneration, updatedAt: new Date() }).where(eq(delivery.id, row.id)).returning();
+      attemptCount: nextGeneration, updatedAt: new Date() }).where(and(eq(delivery.id, row.id), eq(delivery.companyId, row.companyId))).returning();
     await project(tx, held, task.agentId);
   }
 }
@@ -649,22 +649,6 @@ async function resetConversation(tx: Store, scope: Scope) {
 
 /** The optional source run is part of the canonical digest. Verify it before
  * the FK clears, and attest exactly the same revision without that pointer. */
-async function detachAgent(tx: Store, companyId: string, agentId: string) {
-  const cards = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
-    .innerJoin(issueThreadInteractions, cardScope).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, delivery.sourceRunId))
-    .where(and(eq(delivery.companyId, companyId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), owed))
-    .for("update", { of: delivery });
-  for (const { row, card } of cards) {
-    const envelope = buildQuestionResponseDeliveryEnvelope(hydrateQuestionInteraction(card));
-    if (nativeSha256(envelope) !== row.payloadSha256) throw new Error("question_response_revision_changed");
-    await tx.update(delivery).set({ payloadSha256: nativeSha256({ ...envelope, sourceRunId: null }) }).where(eq(delivery.id, row.id));
-  }
-  const tasks = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
-    eq(issues.assigneeAgentId, agentId), sql`exists (select 1 from ${delivery} where ${delivery.issueId} = ${issues.id} and ${owed})`))
-    .orderBy(issues.id).for("update");
-  for (const task of tasks) await reproject(tx, { companyId, issueId: task.id }, null);
-}
-
 async function projectRun(tx: Store, target: Target, rows: DeliveryRow[]) {
   if (!rows.length) return;
   const [current] = await tx.select({ existing: sql<unknown>`${heartbeatRuns.contextSnapshot}->'stopHeldAnswerIds'` })
@@ -1015,7 +999,7 @@ async function accept(tx: Store, event: Evidence) {
         const [settled] = await tx.update(delivery).set({
           status: "delivered", deliveryMode: "coalesced", targetRunId: event.runId, targetTurnId: turnId,
           acknowledgedAt: now, attemptCount: nextGeneration, updatedAt: now,
-        }).where(and(eq(delivery.id, row.id), isNull(delivery.heldAt),
+        }).where(and(eq(delivery.id, row.id), eq(delivery.companyId, event.companyId), isNull(delivery.heldAt),
           inArray(delivery.status, ["pending", "delivering", "fallback_queued"]))).returning();
         if (settled) {
           await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: event.runId, finishedAt: now, updatedAt: now })
@@ -1040,7 +1024,7 @@ async function accept(tx: Store, event: Evidence) {
   } else await settleSteers(tx, event, turnId);
 }
 
-export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, detachAgent, steer, refuseSteer, resetConversation };
+export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, steer, refuseSteer, resetConversation };
 
 export function questionResponseDeliveryService(
   db: Db,
@@ -1165,7 +1149,7 @@ export function questionResponseDeliveryService(
           const [current] = await tx.select({
             status: delivery.status, targetRunId: delivery.targetRunId,
             companyId: delivery.companyId, issueId: delivery.issueId, interactionId: delivery.interactionId,
-          }).from(delivery).where(eq(delivery.id, input.delivery.id)).limit(1);
+          }).from(delivery).where(and(eq(delivery.id, input.delivery.id), eq(delivery.companyId, input.delivery.companyId))).limit(1);
           if (current?.status === "delivered" && current.targetRunId) {
             await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: current.targetRunId, finishedAt: at, updatedAt: at })
               .where(and(projection(current as DeliveryRow), isNull(agentWakeupRequests.runId),

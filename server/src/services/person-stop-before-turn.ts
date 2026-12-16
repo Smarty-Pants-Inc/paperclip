@@ -330,7 +330,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       delete reservations[id];
       await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: new Date(),
         payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: pausedWait } })
-        .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.status, "cancelled")));
+        .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, "cancelled")));
       readmitted[id] = spent.wake.id;
     }
     if (paused) {

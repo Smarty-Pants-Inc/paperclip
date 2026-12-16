@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   agents, agentWakeupRequests as wakes, authUsers, budgetReservations, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
@@ -508,13 +508,14 @@ describe("Stop-held question answers", () => {
     await f.reassign(next);
     expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
     expect((await f.start((await f.send(next)).id, next))?.match(/JUNIPER/g)).toHaveLength(1);
-    await f.removeAgent();
+    // The purge refuses an agent that asked a question (as before this change); nothing is lost or detached.
+    await expect(f.removeAgent()).rejects.toThrow();
     expect((await f.delivery()).status).toBe("reserved");
   });
 
-  it("10: deleting the questioner preserves the card and its saved answer", async () => {
+  it("10: deleting the questioner is refused, and the card and its saved answer stay held", async () => {
     const f = await stopped("PINE");
-    await f.removeAgent();
+    await expect(f.removeAgent()).rejects.toThrow();
     expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
     const next = id();
     await f.worker(next);
@@ -639,6 +640,58 @@ describe("Stop-held question answers", () => {
     await append("item.started", "userMessage", `${turnId}:steered`);
     expect(await f.delivery()).toMatchObject({ status: "delivered", targetRunId: runId, targetTurnId: turnId });
     expect(await f.start((await f.send()).id)).toBeNull();
+  });
+
+  it("a settlement that fails never loses the provider's event: the event is stored and the answer stays reserved for its release", async () => {
+    const word = "YARROW";
+    const f = await stopped(word);
+    const { companyId, issueId, agentId, userId } = f;
+    const runId = id(), turnId = id(), sourceInstanceId = id();
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    let seq = 0;
+    async function append(eventType: string, kind?: string, itemId?: string) {
+      const prpEvent = { turnId, itemId, payload: { kind } };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    await append("turn.accepted");
+    await append("item.started", "userMessage", `${turnId}:input`);
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Send now" }).returning();
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+        _paperclipWakeContext: { issueId, wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+    const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+    const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor,
+      queueState: { wake, state: "deferred", queueRun: null } });
+    const input = { issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id };
+    const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+    await adapter.withLockedTarget(input, async (locked, tx, current) => {
+      const queue = await locked.readPendingQueue();
+      const entry = queue.entries.find(item => item.comment.id === message.id);
+      if (!current || !entry) throw new Error("missing steering target");
+      await locked.assertDeliveryAllowed();
+      return answerCustody.steer(tx, { companyId, issueId, agentId, runId }, current, message.id, turnId, entry.comment.body);
+    });
+    await append("item.completed", "steering_acknowledgement", `${turnId}:steer:${message.id}`);
+    await adapter.withLockedTarget(input, locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }));
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: runId });
+    // A real database fault in the settlement: this table refuses to record a delivery.
+    await db.execute(sql`create or replace function refuse_settlement() returns trigger language plpgsql as $$ begin
+      raise exception 'settlement_fault'; end $$`);
+    await db.execute(sql`create trigger refuse_settlement before update on issue_question_response_deliveries
+      for each row when (new.status = 'delivered') execute function refuse_settlement()`);
+    try {
+      await append("item.started", "userMessage", `${turnId}:steered`);
+    } finally {
+      await db.execute(sql`drop trigger refuse_settlement on issue_question_response_deliveries`);
+    }
+    const stored = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "item.started"),
+      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' = ${`${turnId}:steered`}`));
+    expect(stored, "the provider's event is kept when its settlement fails").toHaveLength(1);
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: runId });
   });
 
   it.each([
