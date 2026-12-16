@@ -200,6 +200,21 @@ export function resolveQueuedMessageSender(params: {
   };
 }
 
+/**
+ * A plain Send the server steers into the live reply: the queue targets the running native reply with no countdown
+ * (joinsLiveReply), steering is not unsupported, nothing holds the queue or this message, and the message asks for no
+ * other delivery. The tray, the message's own footer and the status line say "Sending into this reply" for it.
+ */
+export function queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }: {
+  queue: Pick<IssueQueuedCommentQueue, "protocol" | "steeringDisposition" | "executionWait">;
+  entry: Pick<IssueQueuedCommentEntry, "automaticHold" | "steeringPending"> & { comment: { chatDeliveryIntent?: { mode?: string | null } | null } };
+  joinsLiveReply?: boolean;
+}): boolean {
+  const mode = entry.comment.chatDeliveryIntent?.mode;
+  return Boolean(joinsLiveReply) && queue.protocol === "paperclip_runner_v1" && queue.steeringDisposition !== "unsupported" &&
+    !queue.executionWait && !entry.automaticHold && !entry.steeringPending && (!mode || mode === "steer");
+}
+
 export interface TaskChatQueuedMessagesProps {
   agentStarting?: boolean; stopPending?: boolean;
   /** The queue targets the live running reply and the server steers plain sends into it (no countdown). */
@@ -413,6 +428,12 @@ function SortableQueuedMessage({
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
           {entry.automaticHold === "next_run" ? deliveryAction : null}
+        </span>
+      ) : conversationMode && !agentStarting && queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }) ? (
+        // The server steers a plain Send into the live native reply; the agent reads it at its next step.
+        <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-steers-${entry.comment.id}`}>
+          <span className="px-1 text-xs text-muted-foreground">Sending into this reply</span>
+          {queue.steeringDisposition === "available" ? deliveryAction : null}
         </span>
       ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
