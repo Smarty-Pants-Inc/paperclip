@@ -106,7 +106,9 @@ export async function nativeManualAdmissionHoldsExecution(db: Db, scope: {
 export async function nativePendingResumeHoldsExecution(db: Db, scope: { companyId: string; runId: string }): Promise<boolean> {
   const [pending] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId),
-      eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId))).limit(1);
+      eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId),
+      // A run whose replacement was already decided has no resume coming; it holds nothing.
+      sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`)).limit(1);
   return Boolean(pending);
 }
 

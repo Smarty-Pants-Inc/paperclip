@@ -22,6 +22,7 @@ import { resolveEnvironmentExecutionTarget } from "./environment-execution-targe
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { runStoppedByPerson } from "./person-stop-result.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
@@ -347,7 +348,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
     const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
-    const dispatchable = issue.status !== "blocked" || ownsBlock;
+    // A run a person stopped is never continued on the system's own: its files are settled, its task waits for the person.
+    const stoppedByPerson = runStoppedByPerson(run);
+    const dispatchable = (issue.status !== "blocked" || ownsBlock) && !stoppedByPerson;
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
     const userText = quarantine.state === "captured"

@@ -32,7 +32,8 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
-import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
+import { stoppedWaitSettled } from "../../../services/person-stop-result.js";
+import { adoptFreshIsolation, bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -666,6 +667,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         })
         .returning()
         .then((rows) => rows[0]);
+      await adoptFreshIsolation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id, runId: newRun.id });
 
       // `claimDeferredWakeForPromotion` already moved this row off
       // `deferred_issue_execution` inside this same transaction, so no
@@ -1023,7 +1025,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
-  if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // A run whose wait for its owner a person's Stop ended is that person's move, not an incident: nothing of it is replayed, and the task is theirs.
+  if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run) || stoppedWaitSettled(run)) return false;
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
@@ -1629,7 +1632,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
-          && !settledHoldRelease) {
+          && !settledHoldRelease && !stoppedWaitSettled(run)) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
                 eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),
@@ -1920,6 +1923,8 @@ export function createFreshIssueRunStore(
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, companyId, status: "queued",
       }).returning();
+      const seededIssueId = (seed.contextSnapshot as { issueId?: unknown } | null | undefined)?.issueId;
+      if (typeof seededIssueId === "string") await adoptFreshIsolation(tx, { companyId, issueId: seededIssueId, agentId: seed.agentId, runId: run.id });
       return run;
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {

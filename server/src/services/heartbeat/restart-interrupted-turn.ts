@@ -5,6 +5,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isUserCommentContinuationReason } from "../explicit-native-continuation.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { runStoppedByPerson } from "../person-stop-result.js";
 import { loadLatestAttemptRunIdsForIssues } from "../task-retry-eligibility.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { HttpError } from "../../errors.js";
@@ -242,6 +243,8 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || run.runtimeMode !== "native" || run.status !== "failed" || !isReattachmentLoss(run.error))
     return { requested: false, reason: "not_reattachment_loss" };
+  // This asks for the Retry a person would click. A person who stopped this run did not ask for one: their Stop stands until their next message.
+  if (runStoppedByPerson(run)) return { requested: false, reason: "stopped_by_person" };
   const context = run.contextSnapshot ?? {};
   const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null);
   if (!issueId || !run.wakeupRequestId) return { requested: false, reason: "source_missing" };
