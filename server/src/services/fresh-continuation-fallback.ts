@@ -175,6 +175,8 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const keepsSession = await continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: input.sourceRunId });
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(keepsSession ? { keptSessionContinuation: true } : { forceFreshSession: true }), previousRunId: input.sourceRunId,
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+  // A continuation that does not keep the session does not carry an earlier stamp either.
+  if (!keepsSession) delete (context as Record<string, unknown>).keptSessionContinuation;
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }

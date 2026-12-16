@@ -12,7 +12,9 @@ const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatib
   // A typed stale-backup refusal (the executor records it as a replay conflict): the saved session was refused, board reconciliation may still deliver it.
   "native_event_replay_conflict",
   // A typed refusal of the exact resume (NATIVE_CHECKPOINT_RESUME_REFUSED): the saved session was refused.
-  "native_checkpoint_resume_refused"]);
+  "native_checkpoint_resume_refused",
+  // A typed admission refusal (account binding mismatch, session state unavailable): the saved session was refused by the runner.
+  "runner_task_admission_rejected"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -141,23 +143,28 @@ export async function retryKeepsSession(tx: Db, input: {
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
   const savedRunId = saved?.lastRunId ?? null;
   if (savedRunId === null || record(saved?.params).sessionId !== sessionId) return false;
-  if (savedRunId === source.id) return true;
-  if (savedRunId !== inheritedFrom && savedRunId !== predecessor) return false;
-  // The checkpoint's real owner is an EARLIER run: it must itself be a settled, unrefused one (selection can stop at a failed progress barrier, whose
-  // refusal the checks above never saw).
-  const [owner] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson,
-    createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, savedRunId))).limit(1);
-  // Strictly EARLIER than the source (a later run's checkpoint is not what this follow-up inherited), succeeded and unrefused, and no run of the session
-  // between it and the source (a run in between may have made progress the checkpoint does not carry).
-  if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || SESSION_CANNOT_CONTINUE_CODES.has(owner.errorCode ?? "")
-      || record(owner.resultJson).nativeExactResumeRefusal !== undefined) return false;
-  // A run in between that did no provider work (a cancelled or unstarted attempt that never took a turn) changes nothing; one that made progress does.
-  const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
-    ne(heartbeatRuns.id, savedRunId), ne(heartbeatRuns.id, source.id),
-    gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt),
-    or(isNotNull(heartbeatRuns.sessionIdAfter), sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
-      and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
-      and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
-  return progressed === undefined;
+  // The run whose checkpoint a resume would load, when it is not the source: the run Paperclip's own selection skips an unstarted follow-up back to. Its
+  // refusal, failure and ordering are checked whatever run the saved pointer names.
+  const checkpointOwner = noWork ? (predecessor ?? inheritedFrom) : null;
+  // "Settled": strictly EARLIER than the source, succeeded, unrefused, and no run of the session between it and the source made provider progress (a
+  // cancelled or unstarted attempt that never took a turn changes nothing).
+  const settled = async (runId: string) => {
+    const [owner] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson,
+      createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
+    if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || SESSION_CANNOT_CONTINUE_CODES.has(owner.errorCode ?? "")
+        || record(owner.resultJson).nativeExactResumeRefusal !== undefined) return false;
+    const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
+      ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
+      gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt),
+      or(isNotNull(heartbeatRuns.sessionIdAfter), sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+        and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
+    return progressed === undefined;
+  };
+  if (checkpointOwner !== null && !await settled(checkpointOwner)) return false;
+  if (savedRunId === source.id || savedRunId === checkpointOwner) return true;
+  // The saved pointer LAGS the checkpoint: a retryable failure returns before the failure record is written, so a follow-up that resumed the session and
+  // failed owns the checkpoint while the pointer still names the settled run before it. That run must itself be settled.
+  return await settled(savedRunId);
 }

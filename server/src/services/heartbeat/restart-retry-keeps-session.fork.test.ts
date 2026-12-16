@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
-  agentTaskSessions, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+  agentTaskSessions, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
   startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
@@ -24,7 +24,7 @@ afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
  * A remote runner killed before the follow-up's turn started (the run failed with a reattachment loss) leaves the session of the earlier turns intact in the
  * checkpoint the follow-up inherited. The restart lane's automatic Retry of that follow-up must keep that session, not start a new one.
  */
-async function lostFollowUp(options: { driverKind?: string | null; checkpointRun?: "earlier" | "source"; earlierFailedWith?: string } = {}) {
+async function lostFollowUp(options: { driverKind?: string | null; checkpointRun?: "earlier" | "source"; earlierFailedWith?: string; pointerOn?: "earlier" | "source" } = {}) {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), actor = "local-board";
   const earlier = randomUUID(), source = randomUUID(), wakeId = randomUUID(), comment = randomUUID(), sessionId = randomUUID();
   const at = new Date(Date.now() - 30_000);
@@ -40,6 +40,8 @@ async function lostFollowUp(options: { driverKind?: string | null; checkpointRun
     contextSnapshot: { issueId },
     runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null,
       identity: { companyId, agentId, issueId, runId: earlier, sessionId } } } });
+  // The refused earlier run took a turn (provider progress): the selector must treat it as the checkpoint's owner, not skip it.
+  if (options.earlierFailedWith) await db.insert(heartbeatRunEvents).values({ ...scope, runId: earlier, eventType: "turn.started", seq: 1 });
   await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: earlier });
   await db.insert(agentWakeupRequests).values({ ...scope, id: wakeId, source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: actor,
     status: "failed", runId: source, reason: "issue_commented", payload: withQueuedCommentIdsInWakePayload({ issueId }, [comment]) });
@@ -51,6 +53,7 @@ async function lostFollowUp(options: { driverKind?: string | null; checkpointRun
     // Paperclip rebinds the checkpoint to the follow-up (identity.runId = the follow-up, cursor null) while the saved pointer still names the earlier run;
     // an older shape carries the earlier run's identity as inherited.
     runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null, identity: { companyId, agentId, issueId, runId: options.checkpointRun === "earlier" ? earlier : source, sessionId } } } });
+  if (options.pointerOn === "source") await db.update(agentTaskSessions).set({ lastRunId: source }).where(eq(agentTaskSessions.taskKey, issueId));
   await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: source, phase: "terminal_failure", attempt: 1,
     failureCode: "native_session_interrupted", failureDetail: { message: "runner_remote_process_identity_unavailable", recoverable: false } });
   const lease = { companyId, id: randomUUID(), issueId, heartbeatRunId: source, provider: "boat", providerLeaseId: randomUUID() };
@@ -83,6 +86,14 @@ it("a run that is not a Pi run still retries in a fresh session", async () => {
 
 // The checkpoint's real owner (the run Paperclip's selection skips back to) is checked too: a session an earlier run's refusal or failure made unusable is not kept
 // just because the follow-up after it did no provider work.
+// The pointer can name the follow-up itself (the failure record writes it), while the checkpoint's real owner is the earlier refused run: the owner is checked
+// whatever the pointer names.
+it.each(["native_event_replay_conflict", "native_checkpoint_resume_refused"])("a refused earlier run (%s) is not kept even when the pointer names the follow-up", async earlierFailedWith => {
+  const f = await lostFollowUp({ checkpointRun: "source", earlierFailedWith, pointerOn: "source" });
+  const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.source));
+  expect(await retryKeepsSession(db, { companyId: f.companyId, issueId: f.issueId, agentId: source!.agentId, adapterType: "paperclip_runner", sourceRunId: f.source })).toBe(false);
+}, 60_000);
+
 it.each(["native_event_replay_conflict", "native_checkpoint_resume_refused", "native_provider_state_incompatible"])("an earlier run that ended %s is not kept through its follow-up", async earlierFailedWith => {
   const context = await retriedContext(await lostFollowUp({ checkpointRun: "source", earlierFailedWith }));
   expect(context.forceFreshSession).toBe(true);
