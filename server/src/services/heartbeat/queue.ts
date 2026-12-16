@@ -4797,7 +4797,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot, keepsSession));
             // The keep wins over the stock fresh request a person's move-forward Retry carries (task Retry always asks fresh). A fresh session the CALLER asked
             // for (a Board wake or Retry that sets it itself, as the Retry cleanup below also honours) is not withdrawn.
-            if (keepsSession && !enrichedContextSnapshot.explicitStartFresh && opts.contextSnapshot?.forceFreshSession !== true)
+            if (keepsSession && opts.contextSnapshot?.forceFreshSession !== true)
               delete enrichedContextSnapshot.forceFreshSession;
             // A run that starts fresh because the caller asked is not a kept continuation: it must not spend the chain's one resume.
             if (enrichedContextSnapshot.forceFreshSession === true) delete enrichedContextSnapshot.keptSessionContinuation;
