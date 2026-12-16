@@ -2080,8 +2080,8 @@ function createSandboxEnvironmentDriver(
                 reusableScope: {
                   executionWorkspaceId: input.executionWorkspaceId,
                   issueId: input.issueId,
-                  agentId: input.agentId,
-                  heartbeatRunId: input.heartbeatRunId,
+                  agentId: scope.agentId,
+                  heartbeatRunId: scope.heartbeatRunId,
                 },
               })).filter((lease) =>
                 lease.leasePolicy === "reuse_by_environment" &&
