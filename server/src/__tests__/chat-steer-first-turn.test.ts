@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
@@ -110,12 +110,34 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   // (c) The steered text names the opening the run has not answered.
-  it("names the unanswered opening in the steered input's note", async () => {
+  it("tells the agent an earlier message is unanswered, without quoting it", async () => {
     const f = await seed();
     const note = await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId });
     expect(note).toContain("not from the person");
-    expect(note).toContain("reply with ALPHA");
+    expect(note).toContain("an earlier message");
     expect(note).toContain("Answer it too, in the same reply");
+    // The model already holds the opening in its conversation. The note never copies its text: a stored comment is
+    // not masked the way the wake's own copy is, so quoting it could carry a registered secret to the model.
+    expect(note).not.toContain("reply with ALPHA");
+  }, 60_000);
+
+  it("never carries any text of the opening, whatever it holds (a registered secret in a pasted log)", async () => {
+    const f = await seed();
+    const marker = "SECRET-MARKER-9f3a7c1e";
+    await db.update(issueComments).set({ body: `build log: token=${marker} end` }).where(eq(issueComments.id, f.alphaId));
+    const note = await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId });
+    expect(note).not.toBeNull();
+    expect(note).not.toContain(marker);
+    expect(note).not.toContain("build log");
+    // Two earlier messages are counted, not quoted.
+    const second = randomUUID();
+    await db.insert(issueComments).values({ id: second, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: `second ${marker}`, createdAt: new Date(Date.now() - 250_000) });
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({
+      wakeCommentIds: [f.alphaId, second] })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    const two = await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId });
+    expect(two).toContain("2 earlier messages");
+    expect(two).not.toContain(marker);
   }, 60_000);
 
   it("adds no note when the run already replied, for a task, or when nothing but the message itself opened the turn", async () => {
