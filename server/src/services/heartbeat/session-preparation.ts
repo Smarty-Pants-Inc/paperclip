@@ -5,7 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { createNativeSessionHandoffLoader, startOverReason } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -318,6 +318,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
+    // A native fresh start names the agent's previous session on the task (only the Runner serves read_previous_session).
+    ...(agent.adapterType === "paperclip_runner" ? { runId: run.id, startOverReason: startOverReason({ resetTaskSession,
+      sessionResetReason, context, hasTaskSession: taskSession != null }) } : {}),
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

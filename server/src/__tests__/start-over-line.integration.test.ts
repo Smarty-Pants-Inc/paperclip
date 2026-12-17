@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as schema from "@paperclipai/db";
 import { freshContinuationNote } from "../services/fresh-continuation-fallback.js";
 import { createNativeSessionHandoffLoader, startOverReason } from "../services/native-runtime/native-session-handoff.js";
@@ -25,9 +25,14 @@ describe("the start-over line", () => {
     companyId = company!.id;
     const [agent] = await db.insert(schema.agents).values({ companyId, name: "Builder", adapterType: "paperclip_runner" }).returning();
     agentId = agent!.id;
+    // read_previous_session is offered to this company; the line never names a tool the agent lacks.
+    vi.stubEnv("PAPERCLIP_PREVIOUS_SESSION_URL", "http://127.0.0.1:9");
+    vi.stubEnv("PAPERCLIP_PREVIOUS_SESSION_KEY", "ab".repeat(32));
+    vi.stubEnv("PAPERCLIP_PREVIOUS_SESSION_COMPANY_IDS", companyId);
   });
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await db?.$client.end();
     await database?.cleanup();
   });
@@ -80,6 +85,10 @@ describe("the start-over line", () => {
     const reason = startOverReason({ resetTaskSession: false, sessionResetReason: null, context: {}, hasTaskSession: true });
     expect(LINE.exec(await handoff(issue.id, run.id, reason) ?? "")?.slice(1))
       .toEqual(["its saved conversation could not be resumed", piSession, "LIN-2"]);
+    // Where the tool is not offered, the line is not given.
+    vi.stubEnv("PAPERCLIP_PREVIOUS_SESSION_COMPANY_IDS", randomUUID());
+    try { expect(await handoff(issue.id, run.id, reason)).not.toContain("You started over"); }
+    finally { vi.stubEnv("PAPERCLIP_PREVIOUS_SESSION_COMPANY_IDS", companyId); }
   });
 
   it("3. a reset by rule (Reset session) gets the line, with the reason 'its session was reset'", async () => {
