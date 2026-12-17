@@ -622,6 +622,7 @@ function rotatedRunAttachPayload(
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
   opencodeLaunch?: { command: string; args: readonly string[] },
+  coldRotation = false,
 ): Record<string, unknown> {
   const commands = Array.isArray(state.commands)
     ? state.commands.map(record)
@@ -650,6 +651,7 @@ function rotatedRunAttachPayload(
     runtimeContext,
     currentInstructions,
     opencodeLaunch,
+    coldRotation,
   );
 }
 
@@ -662,6 +664,7 @@ function retargetRunAttachPayload(
   runtimeContext?: NativeRuntimeContextSnapshot | null,
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
   opencodeLaunch?: { command: string; args: readonly string[] },
+  coldRotation = false,
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
   const provider = record(payload.provider);
@@ -685,6 +688,25 @@ function retargetRunAttachPayload(
       }
       provider.runtimeContext = structuredClone(runtimeContext);
     }
+    payload.provider = provider;
+  } else if (coldRotation && provider.kind === "pi_rpc" && runtimeContext !== undefined) {
+    // Fork (pi_rpc): a cold rotation relaunches the Runner, and runnerd takes a run's instructions into a Pi
+    // profile only while no provider runs (provider_backend.rs, the fresh run.attach); it refuses a changed profile for a
+    // live provider, so a warm attachment keeps the running one. Without this the template kept the session's FIRST
+    // run's context and instructions in every later rotation, and a restart re-attach of a later run (which compares the
+    // template's context digest with the run's own) never matched.
+    if (currentInstructions !== undefined) {
+      provider.instructions = currentInstructions.context
+        ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
+        : currentInstructions.text;
+    } else if (typeof provider.instructions === "string" && provider.runtimeContext) {
+      provider.instructions = retargetComposedInstructions(
+        provider.instructions,
+        provider.runtimeContext as NativeRuntimeContextSnapshot,
+        runtimeContext,
+      );
+    }
+    provider.runtimeContext = structuredClone(runtimeContext);
     payload.provider = provider;
   } else if (provider.kind === "cursor_cloud" && currentInstructions !== undefined) {
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
@@ -1041,6 +1063,33 @@ function runnerdPriorTurnTerminals(
     });
   }
   return priorTerminals;
+}
+
+
+const TURN_START_AFTER_END_EVENTS = 64;
+
+export function createRunnerdTurnStartCursor(runId: string | undefined, activeTurnId: string, boundTurnId: string) {
+  let scannedSourceSeq = 0;
+  let boundTurnEndSeq: number | null = null;
+  let current = boundTurnId === "" || boundTurnId === activeTurnId;
+  return {
+    behind(events: readonly Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "eventType" | "envelope">[]): boolean {
+      const newestSourceSeq = events.at(-1)?.sourceSeq ?? 0;
+      for (let index = events.length - 1; !current && index >= 0; index -= 1) {
+        const event = events[index]!;
+        if (event.sourceSeq <= scannedSourceSeq) break;
+        const { eventType } = event;
+        const isStart = eventType === "turn.started";
+        if ((!isStart && !TURN_TERMINAL_EVENT_TYPES.has(eventType)) || event.envelope.runId !== runId) continue;
+        const payload = record(record(event.envelope.payload).payload);
+        const turnId = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+        if (isStart && turnId === activeTurnId) current = true;
+        if (!isStart && turnId === boundTurnId) boundTurnEndSeq = event.sourceSeq;
+      }
+      scannedSourceSeq = Math.max(scannedSourceSeq, newestSourceSeq);
+      return !current && (boundTurnEndSeq === null || newestSourceSeq - boundTurnEndSeq < TURN_START_AFTER_END_EVENTS);
+    },
+  };
 }
 
 const RUNNERD_TURN_TERMINAL_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled"]);
@@ -2038,6 +2087,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Bounded provider turn-admission wait; defaults to 30 seconds. */
   turnStartTimeoutMs?: number;
   turnStartProgressCeilingMs?: number;
+  snapshotTurnStartStallMs?: number;
   /** Controller-owned opt-in operation timing. No exporter lives in Runner. */
   measureOperation?<T>(phase: string, work: () => Promise<T>, attributes?: Record<string, number | boolean>): Promise<T>;
   recordTimingReceipt?(receipt: unknown): void;
@@ -5137,6 +5187,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         snapshot.activeProviderTurnId.length > 0
           ? snapshot.activeProviderTurnId
           : null;
+      if (activeProviderTurnId !== null && this.#recoveryTurnBindingPending) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
       if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
       const recoveredTurns: Array<Record<string, unknown>> =
@@ -5278,6 +5329,26 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     throw new Error(
       `PRP Codex transport does not expose provider method ${method}`,
     );
+  }
+
+  async #awaitSnapshotTurnStart(activeTurnId: string): Promise<void> {
+    const core = this.#core;
+    if (core === null) return;
+    const turnStarts = createRunnerdTurnStartCursor(core.store.state.identity.runId, activeTurnId, this.#turnId);
+    const stallMs = this.options.snapshotTurnStartStallMs ?? RUNNER_ANSWERED_RESULT_STALL_MS;
+    const clock = this.#admissionClock ?? new RunnerStallLedger();
+    const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
+    let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
+    while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
+      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      this.#throwIfFailed();
+      if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
+      const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
+      if (latestProgressAt !== progressAt) [progressAt, stalledSince] = [latestProgressAt, now];
+      const remainingMs = Math.min(stalledSince + stallMs, lastDeadline) - now;
+      if (remainingMs <= 0) return;
+      await this.#waitForStateChange(Math.min(remainingMs, 250));
+    }
   }
 
   notify(_method: string, _params?: Record<string, unknown>): void {}
@@ -5736,7 +5807,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       itemId: input.itemId,
     };
     const registration = this.options.controlPlaneRegistration
-      ? await this.#registerControlPlane(core, desired)
+      ? await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired))
       : null;
     const previousRelease = this.#controlPlaneRelease;
     const previousCheckpoint = this.#controlPlaneCheckpoint;
@@ -5809,7 +5880,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             throw new Error("native_runner_recovery_launch_policy_changed");
           }
         }
-        await this.#prepareOwnedProvider(runAttachTemplate, desired, runtimeContext, instructions, undefined, recordedRequirements);
+        await measureAttachStep("runner.attach.prepare_provider", () =>
+          this.#prepareOwnedProvider(runAttachTemplate, desired, runtimeContext, instructions, undefined, recordedRequirements),
+        );
       }
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
@@ -5827,6 +5900,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       };
       if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
+      // Prefetch the read-only ingress endpoint in parallel with run.attach and
+      // physical_proof so activate() does not pay a serial Launcher connection RPC.
+      registration?.prefetchEndpoint?.();
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
       // as startup/recovery even though its Runner authority remains warm.
@@ -5877,15 +5953,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           }
         });
       }
-      await registration?.activate?.();
-      if (registration?.failure) {
-        void registration.failure.catch((error: unknown) => {
-          this.#failTransport(
-            error instanceof Error ? error : new Error(String(error)),
-          );
-        });
-      }
-      await this.#awaitRegistrationReady(registration?.ready);
+      await measureAttachStep("runner.attach.registration_activate", async () => {
+        await registration?.activate?.();
+        if (registration?.failure) {
+          void registration.failure.catch((error: unknown) => {
+            this.#failTransport(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+          });
+        }
+        await this.#awaitRegistrationReady(registration?.ready);
+      });
       await measureAttachStep("runner.attach.activation_wait", async () => {
         const activationDeadline = Math.min(
           Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
@@ -5902,7 +5980,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ) {
             throw new Error("native_runner_warm_transition_activation_pending");
           }
-          await waitPollDelay(activationPoll.nextDelayMs(activationDeadline - Date.now()));
+          await this.#waitForStateChange(activationPoll.nextDelayMs(activationDeadline - Date.now()));
         }
         this.#assertStartupOpen();
         if (retainingSource) await core.flushCheckpoint();
@@ -7977,6 +8055,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         preparesProviderLaunch && provider === "opencode"
           ? { command: providerNodeCommand, args: [opencodeProxyPath] }
           : undefined,
+        // Only a rotated authority relaunches the Runner cold; a source attachment is delivered to a live one.
+        rotatedAuthority && !sourceAttachmentTarget,
       );
       if (!this.options.prepareLaunch && provider === "codex") {
         // These controller-owned, token-free paths belong to the new run.
@@ -9228,6 +9308,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         committedEvents: this.#core.store.state.committedEvents,
         now: Date.now(),
       }),
+      waitStep: (maxDelayMs) => this.#waitForStateChange(maxDelayMs),
     });
 
     }
@@ -10120,10 +10201,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
+  readonly #stateChangeWaiters = createStateChangeWaiterSet();
+
+  #notifyStateChangeWaiters(): void {
+    this.#stateChangeWaiters.notify();
+  }
+
+  #waitForStateChange(maxDelayMs: number): Promise<void> {
+    return this.#stateChangeWaiters.wait(maxDelayMs);
+  }
+
   #followCommittedEvents(core: DurablePrpControlPlane): void {
     this.#stopFollowingCore?.();
     this.#stopFollowingCore = core.onReadableStateChange(() => {
-      if (this.#core === core) this.#wakePump();
+      if (this.#core === core) {
+        this.#wakePump();
+        this.#notifyStateChangeWaiters();
+      }
     });
     // Verify the committed exit now instead of on a later poll.
     core.onRunnerExitCommitted(() => {
@@ -10575,6 +10669,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#failure = error;
     this.#rejectFailureSignal(error);
     this.#stopPump();
+    this.#notifyStateChangeWaiters();
     try {
       this.#diagnostic(error.message);
     } finally {
@@ -11181,6 +11276,33 @@ export class RunnerStallLedger {
 const RUNNER_ANSWERED_RESULT_STALL_MS = 30_000;
 export const RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS = 300_000;
 
+export function createStateChangeWaiterSet() {
+  const waiters = new Set<() => void>();
+  return {
+    get size() { return waiters.size; },
+    notify(): void {
+      if (waiters.size === 0) return;
+      for (const wake of [...waiters]) wake();
+    },
+    wait(maxDelayMs: number): Promise<void> {
+      const delay = Math.max(0, maxDelayMs);
+      if (delay === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        waiters.add(done);
+      });
+    },
+  };
+}
+
 export async function waitForRunnerCommand(input: {
   type: string;
   deadline: number;
@@ -11196,6 +11318,7 @@ export async function waitForRunnerCommand(input: {
   describeStall?: () => string | null;
   answeredProgressAt?: () => number | null;
   replayProgressAt?: () => number | null;
+  waitStep?: (maxDelayMs: number) => Promise<void>;
 }): Promise<void> {
   const now = () => input.clock ? input.clock.now() : Date.now();
   const answeredAndAdvancing = () => {
@@ -11243,7 +11366,8 @@ export async function waitForRunnerCommand(input: {
     if (await input.runnerHasExited()) {
       throw new Error(`runnerd exited while waiting for ${input.type}`);
     }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+    if (input.waitStep) await input.waitStep(10);
+    else await new Promise((resolveWait) => setTimeout(resolveWait, 10));
   }
   if (observed && settled()) {
     if (extended) completeExtended();
