@@ -280,5 +280,11 @@ async function startOverFor(db: Db, input: { companyId: string; issueId: string;
   if (!input.runId || !input.startOverReason || !previousSessionDefinition(input.companyId)) return undefined;
   const previous = await previousSessionOnTask(db, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
     runId: input.runId, before: input.before });
-  return previous ? { at: input.before, reason: input.startOverReason, sessionId: previous.piSession, task: input.identifier ?? input.issueId } : undefined;
+  if (!previous) return undefined;
+  // A reason the run itself recorded (its fresh-session selection, or a replaced box) names the start-over best.
+  const [run] = await db.select({ reason: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{sessionContinuity,reason}'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const recorded = run?.reason?.trim();
+  return { at: input.before, reason: recorded && recorded.length <= 200 ? recorded : input.startOverReason,
+    sessionId: previous.piSession, task: input.identifier ?? input.issueId };
 }
