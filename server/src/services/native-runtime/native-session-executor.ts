@@ -12820,6 +12820,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** Guarded admission (the dispatch fence under the final ownership locks) required before a reattach
    * claim launches a replacement Runner with the newly resolved environment. Absent outside heartbeat. */
   admitReplacementRunnerLaunch?: () => Promise<void>;
+  /** Guarded admission (the dispatch fence under the final ownership locks) required just before a fresh
+   * Runner is spawned with the environment the dispatch consumed. Absent outside heartbeat. */
+  admitFreshRunnerLaunch?: () => Promise<void>;
   /** Release recovery preparation's renewal after execution owns its reference. */
   onExecutionLeaseAcquired?: () => Promise<void>;
   onSpawn?: (meta: {
@@ -16145,6 +16148,8 @@ async function executePaperclipNativeSessionAttempt(
             }),
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
+              // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
+              else await input.admitFreshRunnerLaunch?.();
               // Invalidate prior stop evidence before a backend can spawn.
               await appendHeartbeatRunEvent(input.db, {
                 companyId: input.execution.binding.companyId,
@@ -16982,6 +16987,25 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await controlPlane.flushEventPersistenceObservers().catch(() => {});
+        await trace.finish("ok");
+        throw error;
+      }
+      if (error instanceof Error && (error as { beforeRunnerLaunch?: unknown }).beforeRunnerLaunch === true) {
+        // The launch admission refused a changed configuration before any Runner was spawned: no provider
+        // work started. Give the claim back unsettled (no failure disposition), so the heartbeat parks the
+        // same wake and prepares it again with the current configuration.
+        await stoppedLeaseRenewal;
+        await input.db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
+          updatedAt: new Date() }).where(and(
+          eq(nativeRunFinalizations.runId, input.execution.binding.runId),
+          eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+          eq(nativeRunFinalizations.leaseOwner, leaseOwner),
+          eq(nativeRunFinalizations.attempt, attempt),
+          eq(nativeRunFinalizations.phase, "observed"),
+          isNull(nativeRunFinalizations.resultId),
+        ));
+        if (taskSettleScope) await trace.end(taskSettleScope, { outcome: "ok" });
         await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
         throw error;

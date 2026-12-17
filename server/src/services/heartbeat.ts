@@ -3564,6 +3564,19 @@ export function heartbeatService(
         });
         if (!admission.admitted) throw conflict(admission.reason);
       };
+      // A fresh Runner gets the environment only after the gate, once its box is up (seconds on a stopped box).
+      // Run the same fence again just before it is spawned: a change committed since the gate supersedes
+      // the launch, so no Runner ever starts with a value that has already been replaced. Only the first
+      // launch proves no provider work: a later same-run attempt that is refused fails instead.
+      let freshRunnerLaunches = 0;
+      const admitFreshRunnerLaunch = runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery ? undefined : async () => {
+        const first = freshRunnerLaunches++ === 0;
+        try {
+          await admitReplacementRunnerLaunch();
+        } catch (error) {
+          throw error instanceof ConfigurationSupersededFailure && first ? new ConfigurationSupersededFailure({ beforeRunnerLaunch: true }) : error;
+        }
+      };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
       ) => {
@@ -4227,6 +4240,7 @@ export function heartbeatService(
             executionPhaseContext,
             dispatchResolvedInteractionContinuationWithAtomicGate,
             admitReplacementRunnerLaunch,
+            admitFreshRunnerLaunch,
           },
           output: {
             identityRedactor,
@@ -4577,8 +4591,10 @@ export function heartbeatService(
       }
     } catch (outerErr) {
       if (outerErr instanceof ConfigurationSupersededFailure) {
-        configurationSuperseded = !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld &&
-          !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && await parkConfigurationSupersession(db, run);
+        // Refused at the gate, or after it just before a fresh Runner was spawned: no provider work started.
+        const beforeRunnerLaunch = outerErr.beforeRunnerLaunch;
+        configurationSuperseded = !legacyAdapterEntered && (!nativeDispatchStarted || beforeRunnerLaunch) && !nativeOwnershipHeld &&
+          !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && await parkConfigurationSupersession(db, run, { beforeRunnerLaunch });
         if (!configurationSuperseded) outerErr = new ConfigurationIncompleteFailure(
           "Configuration changed before launch, but execution ownership no longer permits an automatic restart. Review the task before retrying.", {
             configurationIncomplete: { reason: "configuration_supersession_refused" },

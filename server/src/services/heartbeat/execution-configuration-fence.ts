@@ -15,7 +15,12 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 
 /** A fresh preparation lost to a configuration write; no provider work is owed. */
 export class ConfigurationSupersededFailure extends Error {
-  constructor() { super("Configuration changed before launch; preparing the same wake again."); }
+  /** Refused after the dispatch handoff, before any Runner was spawned with the consumed environment. */
+  readonly beforeRunnerLaunch: boolean;
+  constructor(options: { beforeRunnerLaunch?: boolean } = {}) {
+    super("Configuration changed before launch; preparing the same wake again.");
+    this.beforeRunnerLaunch = options.beforeRunnerLaunch === true;
+  }
 }
 
 export function configurationChangedBeforeLaunch(supersessions: number): Error {

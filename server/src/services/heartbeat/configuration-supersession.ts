@@ -15,7 +15,8 @@ type Run = typeof heartbeatRuns.$inferSelect;
 /** Park only a proven fresh, pre-handoff attempt. Keep the SAME run, issue
  * ownership, wake request and queued input. The durable receipt owns the budget
  * hold while normal executor teardown releases this preparation's resources. */
-export async function parkConfigurationSupersession(db: Db, original: Run): Promise<boolean> {
+export async function parkConfigurationSupersession(db: Db, original: Run,
+  options: { beforeRunnerLaunch?: boolean } = {}): Promise<boolean> {
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const issueId = typeof original.contextSnapshot?.issueId === "string" ? original.contextSnapshot.issueId : null;
@@ -25,7 +26,7 @@ export async function parkConfigurationSupersession(db: Db, original: Run): Prom
     if (issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, original.companyId), eq(issues.id, issueId))).for("update");
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, original.id), eq(heartbeatRuns.companyId, original.companyId))).for("update");
     const dispatch = parseObject(current?.usageJson?.budgetDispatch);
-    if (!current || current.status !== "running" || current.costAccountedAt || dispatch.handedOffAt ||
+    if (!current || current.status !== "running" || current.costAccountedAt || (dispatch.handedOffAt && !options.beforeRunnerLaunch) ||
       current.resultJson?.firstTurnDispatchCommitted || current.contextSnapshot?.firstTurnQueuedInput || current.resultJson?.personStop ||
       current.resultJson?.cancellation || current.resultJson?.startupCancellation || current.resultJson?.nativeCancellation) return false;
     const attempt = Number(parseObject(current.resultJson?.configurationSupersession).attempt ?? 0) + 1;

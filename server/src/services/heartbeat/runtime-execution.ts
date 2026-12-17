@@ -223,6 +223,8 @@ export interface HeartbeatRuntimeExecutionInput {
     >;
     /** Guarded admission for a replacement Runner that a reattach claim launches after the gate. */
     admitReplacementRunnerLaunch?: () => Promise<void>;
+    /** The dispatch fence again, just before a fresh Runner is spawned with the consumed environment. */
+    admitFreshRunnerLaunch?: () => Promise<void>;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
@@ -818,6 +820,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               admitReplacementRunnerLaunch: input.control.admitReplacementRunnerLaunch,
+              admitFreshRunnerLaunch: input.control.admitFreshRunnerLaunch,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
