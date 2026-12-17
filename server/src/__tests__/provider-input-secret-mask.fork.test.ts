@@ -292,4 +292,29 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     // Nothing resends it after a repair: the notice says what to do.
     expect(told[0]?.body).toContain("Send your answer again");
   }, 60_000);
+
+  it("(1) an id that holds a registered value is never sent: the answer's delivery fails closed", async () => {
+    const f = await task();
+    const q = await answeredQuestion(f, "the plain answer", `q-${OUTPUT_ONLY}`);
+    let outcome: string;
+    try {
+      outcome = await deliverNativeQuestionResponse(ctx.db, q.interaction as never).then(String, (error: Error) => `error:${error.message}`);
+    } finally { q.unregister(); }
+    expect({ outcome, sent: q.sent.length, leaked: JSON.stringify(q.sent).includes(OUTPUT_ONLY) })
+      .toEqual({ outcome: "error:provider_input_unmaskable", sent: 0, leaked: false });
+  }, 60_000);
+
+  it("(2) a value cut by a clipped Pi preview leaves none of its characters, and the preview stays a prefix of the full copy", async () => {
+    const f = await task();
+    // The 4,000-character preview ends four characters into the value.
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: `${"x".repeat(4_000 - 4)}${OUTPUT_ONLY} and the end of the message` }).returning();
+    const context = await taskContext(f, comment!.id);
+    const wake = context.paperclipWake as { comments?: Array<{ id?: string; body?: string; bodyTruncated?: boolean }> } | undefined;
+    const preview = wake?.comments?.find(item => item.id === comment!.id);
+    const full = String((context.paperclipWakeComment as { body?: unknown } | undefined)?.body ?? "");
+    expect({ truncated: preview?.bodyTruncated, dangling: (preview?.body ?? "").endsWith(OUTPUT_ONLY.slice(0, 4)),
+      prefix: full.startsWith(preview?.body ?? "\u0000"), fullMasked: !full.includes(OUTPUT_ONLY), keepsTheEnd: full.includes("the end of the message") })
+      .toEqual({ truncated: true, dangling: false, prefix: true, fullMasked: true, keepsTheEnd: true });
+  }, 60_000);
 });
