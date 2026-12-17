@@ -368,8 +368,11 @@ export interface DurablePrpControlPlaneOptions {
       readonly itemId: string;
     };
   }) => Promise<{ readonly result: unknown; readonly isError?: boolean }>;
-  /** Persist the canonical event before the runner receives its cumulative ACK. */
-  onCommittedEvent?: (event: PrpEvent) => Promise<void>;
+  /** Persist the canonical event before the runner receives its cumulative ACK. With committedEventFrame, `wire.envelope`
+   * is a copy of the whole authenticated frame the event arrived in (its protocol, kind and six identity fields). */
+  onCommittedEvent?: (event: PrpEvent, wire?: { readonly envelope: Record<string, unknown> }) => Promise<void>;
+  /** Pass onCommittedEvent the whole wire frame too (a lost-box settle keeps it); every other caller gets the event only. */
+  committedEventFrame?: boolean;
   /**
    * Resolve a saved input that has no durable result. Return null to keep it
    * pending. `admission` says whether this controller instance dispatched the
@@ -2860,6 +2863,7 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
+  readonly #committedEventFrame: boolean;
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
@@ -2931,6 +2935,7 @@ export class DurablePrpControlPlane {
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
+    this.#committedEventFrame = options.committedEventFrame === true;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
     this.#onCommandJournalFull = options.onCommandJournalFull;
@@ -3797,15 +3802,17 @@ export class DurablePrpControlPlane {
     return this.#eventCommittedAt;
   }
 
-  withdrawUndeliveredTerminalCommands(): string[] {
+  /** Withdraws the never-delivered suspension or shutdown (and any `alsoTypes`) an earlier controller queued. */
+  withdrawUndeliveredTerminalCommands(alsoTypes: readonly string[] = []): string[] {
     if (this.#store.state.warmTransition) return [];
     const commands = this.#store.state.commands;
     const firstPending = commands.findIndex((command) => command.status === "pending");
     if (firstPending < 0) return [];
     const suffix = commands.slice(firstPending);
-    const kept = suffix.filter((command) => !this.#isTerminalLifecycleCommand(command));
+    const withdraws = (command: DurableRecoveryCoreCommand) => this.#isTerminalLifecycleCommand(command) || alsoTypes.includes(command.type);
+    const kept = suffix.filter((command) => !withdraws(command));
     if (kept.length === suffix.length) return [];
-    const withdrawn = suffix.filter((command) => this.#isTerminalLifecycleCommand(command));
+    const withdrawn = suffix.filter(withdraws);
     for (const command of withdrawn) delete this.#store.state.commandDeliveryCounts[command.commandId];
     const baseSeq = Math.max(
       this.#store.state.compactedThroughControllerSeq ?? 0,
@@ -5769,7 +5776,8 @@ export class DurablePrpControlPlane {
     // then do we advance the cumulative cursor. Reversing this order can make
     // an uncommitted event disappear from the runner outbox permanently.
     try {
-      await this.#onCommittedEvent?.(event);
+      if (this.#committedEventFrame) await this.#onCommittedEvent?.(event, { envelope: structuredClone(envelope) });
+      else await this.#onCommittedEvent?.(event);
     } catch (error) {
       if (this.#eventOwner !== connection || this.#identity !== identity) return;
       if (error instanceof NativeSessionProtocolIntegrityError) {

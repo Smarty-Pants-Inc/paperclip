@@ -18,6 +18,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { assessSessionRetention } from "./native-session-retention-blockers.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
+import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
 import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -125,6 +126,30 @@ function missingPath(error: NodeJS.ErrnoException) {
 async function isRealDirectory(target: string): Promise<boolean> {
   const stat = await fs.lstat(target).catch(missingPath);
   return Boolean(stat?.isDirectory() && !stat.isSymbolicLink());
+}
+
+const CUSTODY_SCAN_MAX_DIRECTORIES = 10_000;
+const CUSTODY_SCAN_MAX_DEPTH = 12;
+
+/** Whether a directory entry named like the lost-box custody entry exists below `root` (directories only, symlinks never followed), within a bound; past the bound the answer is yes. */
+export async function holdsLostBoxCustody(root: string): Promise<boolean> {
+  let visited = 0;
+  let level = [root];
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > CUSTODY_SCAN_MAX_DEPTH) return true;
+    const next: string[] = [];
+    for (const directory of level) {
+      if (++visited > CUSTODY_SCAN_MAX_DIRECTORIES) return true;
+      const entries = await fs.readdir(directory, { withFileTypes: true }).catch(missingPath);
+      for (const entry of entries ?? []) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name === LOST_BOX_CUSTODY_ENTRY) return true;
+        next.push(path.join(directory, entry.name));
+      }
+    }
+    level = next;
+  }
+  return false;
 }
 
 async function removeBackupTree(target: string): Promise<void> {
@@ -584,6 +609,9 @@ export function nativeHarnessBackupExpirationService(
     if (path.dirname(target) !== parent || !stat?.isDirectory()) {
       return skip("unsafe_path");
     }
+    // A continuity archive that holds a lost-box custody entry ANYWHERE below it (a quarantined root can be moved into an archive, so the entry may sit under other directories) is the only
+    // record of a stopped box's original: it is never retired, whatever its age. A tree too large or deep to look through is treated as holding one.
+    if (await holdsLostBoxCustody(target)) return skip("lost_box_custody");
     const createdAt = stampedAt > 0 && stampedAt <= context.now ? stampedAt : stat.mtimeMs;
     if (createdAt >= context.retainedBefore) {
       context.dueAt(createdAt + context.retentionMs + 1);
