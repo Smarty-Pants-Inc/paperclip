@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import {
@@ -27,6 +27,17 @@ import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { verifyLostBoxCustody } from "./lost-box-custody.js";
 import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable } from "../../__tests__/helpers/local-sandbox-pi-box.js";
+
+// The options every runnerd transport is built with (a pass-through spy: the real transport is still built), so the executor's call sites can be read: the settle's transport and
+// the transport of H's answering backend after the settle.
+const transportOptions = vi.hoisted(() => ({ built: [] as Array<Record<string, unknown>> }));
+vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
+  const original = await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>();
+  return { ...original, createRunnerdCodexTransport: (options: Record<string, unknown>) => {
+    transportOptions.built.push(options);
+    return (original.createRunnerdCodexTransport as (options: Record<string, unknown>) => unknown)(options);
+  } };
+});
 
 /**
  * The INTEGRATED lost-box settle, PG and executor side: real embedded Postgres rows for B (cut mid-turn, failed with no result, its box stopped by the product, its
@@ -367,6 +378,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
         const events: string[] = [];
         // The fake lingers after a turn starts (the flag the cut needs), so H's own turn never finishes on this box: the call is not awaited to its end. What is measured is everything up
         // to H's turn start: the settle, the restore, the rotation, H's resume and H's turn/start, per provider process.
+        transportOptions.built.length = 0;
         let ended: { error?: Error } | undefined;
         const running = executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true, leaseOwner,
           runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
@@ -387,6 +399,16 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
         expect(perProcess.resume).toEqual([0, 1, 1]);
         expect(perProcess.turn).toEqual([1, 0, 1]);
         expect(hAccounting, "none of the owner's closure is H's").toEqual([]);
+        // The guard's wiring at the executor's call site: the settle's own transport carries no predecessor (it IS the owner's relaunch), the answering backend's transport after the
+        // settle receives the owner and its vanished provider turn, and the legitimate path is not refused (H's resume and turn start above).
+        const settleTransport = transportOptions.built.find(options => options.recoveryPurpose === "settle_only");
+        const answeringTransport = transportOptions.built.find(options => options.recoveryPurpose !== "settle_only" && options.lostBoxPredecessor !== undefined);
+        process.stdout.write(`CASE4 transports built=${transportOptions.built.length} settle_only=${String(!!settleTransport)} settle.lostBoxPredecessor=${JSON.stringify(settleTransport?.lostBoxPredecessor)} answering.lostBoxPredecessor=${JSON.stringify(answeringTransport?.lostBoxPredecessor)}\n`);
+        expect(settleTransport, "the settle runs on a settle_only transport").toBeDefined();
+        expect(settleTransport!.lostBoxPredecessor, "the settle's own transport carries no predecessor").toBeUndefined();
+        expect(answeringTransport, "H's answering transport receives the predecessor").toBeDefined();
+        expect(answeringTransport!.lostBoxPredecessor).toEqual({ runId: ownerId, providerTurnId: snapshot.activeTurnId });
+        expect(snapshot.activeTurnId, "B's vanished provider turn is named").toBeTruthy();
         return;
       }
       // As the executor does before the inspection: B's controller checkpoint, from the database rows, is restored into the scoped root.
