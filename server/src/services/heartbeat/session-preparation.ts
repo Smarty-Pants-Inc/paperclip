@@ -261,10 +261,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Sessions saved while the run's availability notice was part of the standing connection
   // instructions match the same instructions composed that way; their next publication saves the new composition.
   // Only omissions verified to mean the same connections the saved notice named (by connection id; the notice holds names).
-  const omissions = storedFingerprintDiffers && input.config.connectionInstructionOmissions?.length
+  // Verified whatever the fingerprint comparison says: a run that was live across an install and finished under a new controller
+  // leaves the row republished in the new composition (equal fingerprints) while its checkpoint still holds the old one, and the
+  // native gate needs this authorization to accept that checkpoint.
+  const omissions = taskSession && input.config.connectionInstructionOmissions?.length
     ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
-      savedRunId: taskSession?.lastRunId }) : [];
-  if (omissions.length) {
+      savedRunId: taskSession.lastRunId }) : [];
+  if (storedFingerprintDiffers && omissions.length) {
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .flatMap(candidate => { const prior = priorConnectionInstructionComposition(candidate, omissions); return prior ? [prior] : []; }));
   }
@@ -273,10 +276,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // of the same selected skills therefore reaches the saved session; replaying the saved
   // versions keeps it. A warm process holding the old lease is never reattached: its
   // native config digest differs, so the native layer retires it and resumes cold.
-  const skillVersionChanges = piSession && taskSession && storedFingerprintDiffers && storedConfig?.version === sessionConfigMetadata.version
+  // Read whatever the fingerprint comparison says, for the same reason as the notice above: a row republished in the new composition
+  // by the controller that finished the run can hold the new versions while the saved native context holds the old ones.
+  const skillVersionChanges = piSession && taskSession && storedConfig?.version === sessionConfigMetadata.version
     ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries)
     : null;
-  if (skillVersionChanges) {
+  if (storedFingerprintDiffers && skillVersionChanges) {
     const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
   }
@@ -308,16 +313,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
-  const keptBySkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
+  const keptBySkillVersionReplay = Boolean(skillVersionChanges && storedConfig && (!storedFingerprintDiffers || compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
-      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
+      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint)));
   // The saved session matched only under the previous connection-instruction composition (its digest differs from this run's).
   const instructionsDigest = (candidate: SessionMetadataInput) =>
     (candidate.effectiveAdapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined)?.digest ?? null;
-  const keptByPriorConnectionComposition = Boolean(omissions.length && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
+  const keptByPriorConnectionComposition = Boolean(omissions.length && storedConfig && (!storedFingerprintDiffers || compatibleCandidateInputs.some((candidate, index) =>
     instructionsDigest(candidate) !== instructionsDigest(sessionConfigMetadataInput)
       && compatibleConfigMetadata[index]!.version === storedConfig.version
-      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
+      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint)));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   if (willForceFreshForToolRefresh) {
