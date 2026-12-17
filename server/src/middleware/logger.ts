@@ -138,6 +138,21 @@ function abortedRequestMessage(req: IncomingMessage, res: ServerResponse) {
   return `${req.method} ${requestLogUrl(req)} — request aborted${res.headersSent ? " during response" : " before response"}`;
 }
 
+/**
+ * An error's root cause without its message: its type, its code and its stack frames (the stack's first line, which
+ * repeats the message, is dropped). For failures whose message may quote what a person wrote.
+ */
+function contentFreeErrorCause(error: unknown): { name: string; code?: string | number; stack?: string } {
+  if (!error || typeof error !== "object") return { name: "Error" };
+  const record = error as { name?: unknown; code?: unknown; stack?: unknown };
+  const name = typeof record.name === "string" && record.name ? record.name : "Error";
+  const code = typeof record.code === "string" || typeof record.code === "number" ? record.code : undefined;
+  const frames = typeof record.stack === "string"
+    ? record.stack.split("\n").filter((line) => /^\s+at /.test(line)).slice(0, 25).join("\n")
+    : "";
+  return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
+}
+
 export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
@@ -242,7 +257,12 @@ export function createHttpLogger(baseLogger: Logger) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
       }
       if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
-        return { ...value, err: { type: "Error", message: "Request failed" } };
+        // An Error, so the logger's error serializer keeps its stack and code; its message and stack header are generic.
+        const cause = contentFreeErrorCause(_err ?? (_res as any).err);
+        const err = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
+        err.name = cause.name;
+        err.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
+        return { ...value, err };
       }
       // pino-http serializes res.err independently of customProps/errorContext.
       // Do not rely on a particular error handler having sanitized an SDK Error.
@@ -266,7 +286,13 @@ export function createHttpLogger(baseLogger: Logger) {
           return {
             reqBody: "[REDACTED]",
             ...(ctx || (res as any).err
-              ? { errorContext: { name: "Error" } }
+              ? {
+                  // A server fault on a person-text route keeps its root cause (type, code, stack frames), never
+                  // its message, which may quote what the person wrote.
+                  errorContext: res.statusCode >= 500 && isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                    ? contentFreeErrorCause((res as any).err ?? ctx?.error)
+                    : { name: "Error" },
+                }
               : {}),
           };
         }

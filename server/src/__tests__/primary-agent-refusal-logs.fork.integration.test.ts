@@ -91,4 +91,30 @@ describePg("failure logs of refused writes for another person's primary agent", 
     expect(failures[0].reqBody).toBe("[REDACTED]");
     expect(failures[0].reqParams).toBeUndefined();
   });
+
+  it("keeps the root cause of a server fault on such a route, without its text", async () => {
+    // The real HTTP logger and error handler; the route fails as a write might when its storage fails, with an error
+    // whose message quotes what was written.
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.post("/api/issues/:id/comments", () => {
+      throw Object.assign(new Error(`could not store comment "${MARKER}"`), { code: "STORE_FAILED" });
+    });
+    app.use(errorHandler);
+
+    const response = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: MARKER });
+
+    expect(response.status).toBe(500);
+    const output = chunks.join("");
+    expect(output, "the written text").not.toContain(MARKER);
+    const [line] = output.trim().split("\n").filter(Boolean).map((entry) => JSON.parse(entry));
+    expect(line.reqBody).toBe("[REDACTED]");
+    expect(line.errorContext).toMatchObject({ name: "Error", code: "STORE_FAILED" });
+    expect(line.errorContext.stack, "the stack frames").toMatch(/^\s+at /);
+    expect(line.err).toMatchObject({ message: "Request failed", code: "STORE_FAILED" });
+    expect(line.err.stack).toMatch(/^Error: Request failed\n\s+at /);
+  });
 });
