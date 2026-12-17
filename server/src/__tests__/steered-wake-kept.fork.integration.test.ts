@@ -273,6 +273,25 @@ const support = await getEmbeddedPostgresTestSupport();
     ]);
   }, 60_000);
 
+  it("the presentation grace is decided under the run's lock: a run re-finished after the work's read is not released early", async () => {
+    const f = await ended({ status: "succeeded", reply: "none" });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - PRESENTATION_GRACE_MS - 60_000) }).where(eq(heartbeatRuns.id, f.runId));
+    const entry = await entryFor(f.runId);
+    expect(entry).toMatchObject({ immediate: true });
+    // Another writer commits between the work's read and the release's lock: the run's end is recorded again, now (its reply may still be presented).
+    const racing = new Proxy(db, { get(target, property, receiver) {
+      if (property !== "transaction") return Reflect.get(target, property, receiver);
+      return async (...args: Parameters<typeof db.transaction>) => {
+        await target.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+        return target.transaction(...args);
+      };
+    } });
+    const next = await steeredWakeReleaseWork(racing as typeof db).check(entry!);
+    expect(owners(await f.deliveries()), "nothing released inside the grace").toBe(0);
+    expect(next, "the work keeps its entry, due when the new grace ends").toMatchObject({ id: f.runId, immediate: false });
+    expect(await entryFor(f.runId), "the run is still undecided, so the work keeps it").toBeDefined();
+  }, 60_000);
+
   it("a covered message is decided once and the run leaves the work's load", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack" });
     const entry = await entryFor(f.runId);
