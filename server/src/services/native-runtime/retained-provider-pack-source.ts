@@ -262,6 +262,33 @@ async function importSource(cache: string, pointer: string, manifest: ProviderPa
   }
 }
 
+/**
+ * Fork: the server's digest-keyed pack store. The server holds one pack at its environment-mapped root, so a kept session
+ * admitted on an earlier pack had no source once the map moved: the public registry never published our fork's packs
+ * (HTTP 404), and the session started over. PAPERCLIP_RUNNER_PROVIDER_PACK_STORE names a directory whose entries
+ * `<digest hex>` or `pinned-<digest hex>` are pack roots (or symlinks to them, e.g. the server's installed
+ * /srv/provider-pack/pinned-* directories). An entry for the admitted digest is used as that pack's source, as the mapped
+ * root is when it matches; the caller then verifies the archive or directory and the installed bytes as for that root.
+ * An entry whose own manifest is another pack is refused, never used and never skipped. Unset: no lookup.
+ */
+async function storedProviderPack(manifest: ProviderPackIdentity): Promise<string | null> {
+  const store = process.env.PAPERCLIP_RUNNER_PROVIDER_PACK_STORE?.trim();
+  if (!store) return null;
+  const hex = manifest.digest.slice(7);
+  for (const name of [hex, `pinned-${hex}`]) {
+    let root: string;
+    try { root = await realpath(join(store, name)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    const stored = JSON.parse((await readStable(join(root, "provider-pack.json"))).toString()) as ProviderPackIdentity;
+    if (stored?.schema !== manifest.schema || stored.digest !== manifest.digest
+      || stored.digest !== `sha256:${digest(canonicalProviderPackJson(stored.payload))}`) fail();
+    return root;
+  }
+  return null;
+}
+
 export async function resolveProviderPackUploadSource(input: {
   root: string;
   sourceDigest?: string;
@@ -275,6 +302,8 @@ export async function resolveProviderPackUploadSource(input: {
   if (configured?.schema !== manifest.schema || configured.digest !== `sha256:${digest(canonicalProviderPackJson(configured.payload))}`
     || input.sourceDigest !== undefined && input.sourceDigest !== configured.digest) fail();
   if (configured.digest === manifest.digest) return { root: input.root, archiveOnly: false };
+  const stored = await storedProviderPack(manifest);
+  if (stored) return { root: stored, archiveOnly: false };
   const cache = join(await realpath(tmpdir()), `paperclip-provider-pack-sources-${process.getuid?.()}`);
   await mkdir(cache, { recursive: true, mode: 0o700 });
   await privateDirectory(cache);

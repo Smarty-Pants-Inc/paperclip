@@ -58,6 +58,13 @@ preinstalled providers; setting the environment variable alone cannot repair an
 image that omits the pack. Rebuild and redeploy from a standard image containing
 the pack if runs fail with `runner_remote_provider_artifact_incompatible`.
 
+A kept session resumes on the pack it was admitted with. When that is not the
+controller's current pack, and the public registry has no image of it, set
+`PAPERCLIP_RUNNER_PROVIDER_PACK_STORE` (fork) to a directory whose entries,
+named `<digest hex>` or `pinned-<digest hex>`, are installed pack roots or links
+to them. The controller sources the admitted pack from there and verifies it as
+it verifies its own pack. Keep an entry while any kept session admits it.
+
 Local Docker builds must supply a full `PAPERCLIP_BUILD_COMMIT` to include a
 qualified pack. For example, build the production target at the checked-out commit:
 
