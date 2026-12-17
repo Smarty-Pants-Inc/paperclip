@@ -14,8 +14,8 @@ import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspa
 const SAVE_CHECK_TIMEOUT_MS = 15_000;
 export const WORKSPACE_SAVE_CHECK_EVENT_TYPE = "workspace.save_check";
 
-/** `unchecked`: the repositories an undecided check left unchecked, each a bounded hash of its path (never the path). */
-type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out"; reason: string | null; unchecked?: string[] };
+/** `unchecked`: the repositories an undecided check left unchecked, by ordinal in the check's order ("2 of 5 unchecked: #3, #5"). */
+type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out"; reason: string | null; unchecked?: string };
 
 /**
  * The finish's workspace save check. The workspace is saved after the turn; a
@@ -45,7 +45,7 @@ export async function finishWorkspaceSaveCheck(input: {
     eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
     message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
     payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
-      ...(unchecked?.length ? { uncheckedRepositories: unchecked } : {}) },
+      ...(unchecked ? { uncheckedRepositories: unchecked } : {}) },
   }).catch(() => undefined); // The record cannot change the finish.
   if (refusal) throw new Error(refusal);
 }
@@ -104,7 +104,7 @@ export async function nativeWorkspaceSaveCheck(input: {
     const unchecked = remoteWorkspaceSaveCheckUnchecked(stdout);
     return readRemoteWorkspaceSaveCheck(stdout)
       ?? { ...(remoteWorkspaceSaveCheckTimedOut(stdout) ? { outcome: "timed_out" as const, reason: "check_budget" } : { outcome: "skipped" as const, reason: "check_unreadable" }),
-        ...(unchecked.length ? { unchecked } : {}) };
+        ...(unchecked ? { unchecked } : {}) };
   } catch {
     return { outcome: "skipped", reason: "check_failed" };
   } finally {
