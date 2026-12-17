@@ -239,7 +239,19 @@ function statusLabel(status: IssueThreadInteraction["status"]) {
 function compactDecisionNote(interaction: IssueThreadInteraction, prompts: ReadonlyArray<string | null | undefined>): string | null {
   const note = interaction.summary?.trim();
   if (!note) return null;
-  return prompts.some(text => text?.trim() === note) ? null : note;
+  return prompts.some(text => sameAsk(text, note)) ? null : note;
+}
+
+/**
+ * Whether two lines of a decision card ask the same thing, so the card draws it once: compared trimmed, without a
+ * leading "Decision:", "Question:" or "Q:" label, case-folded, with whitespace collapsed and trailing ?.! dropped.
+ */
+function sameAsk(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a == null || b == null) return false;
+  const key = (text: string) => text.trim().replace(/^(?:decision|question|q)\s*:\s*/i, "")
+    .replace(/\s+/g, " ").replace(/[?.!]+$/, "").trim().toLowerCase();
+  const left = key(a);
+  return left.length > 0 && left === key(b);
 }
 
 function CompactDecisionNote({ note }: { note: string | null }) {
@@ -1334,10 +1346,12 @@ function AskUserQuestionsCard({
   // questions in its panel, numbered when there are several (PAP-775).
   const questionSet = interaction.payload.questionSet;
   const onlyPrompt = (questionSet ? questionSet.questions : questions).length === 1
-    ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt) ?? null
+    ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt)?.trim() || null
     : null;
-  const compactAsk = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? onlyPrompt ?? "Answer these questions";
-  const promptStated = compactAsk === onlyPrompt;
+  // With one question, its prompt is the heading and the panel does not repeat it: a title only restates or
+  // paraphrases that question. The title heads a card with several questions, or one without a prompt.
+  const compactAsk = onlyPrompt ?? questionSet?.title ?? interaction.payload.title ?? interaction.title ?? "Answer these questions";
+  const promptStated = onlyPrompt != null;
 
   return (
     <div className="space-y-4">
