@@ -18,7 +18,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, chatConversations, chatEndpointResources, chatEndpoints, chatGitHubConfigurations, companies, companySecrets, connectionGrants,
   createDb, emailEndpoints, heartbeatRuns, issues, projects, routines, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
-  toolProfileBindings, toolProfileEntries, toolProfiles,
+  toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { buildPaperclipRuntimeMcpServers, connectionsLeftOutForTrust } from "../services/heartbeat/run-preparation.js";
@@ -206,7 +206,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   /** A task and a running run of agent A. A low-trust task carries the policy the outside-text intake writes. */
-  async function startRun(seed: Seed, input: { lowTrustClasses?: string[]; issueId?: string; rawPolicy?: Record<string, unknown>; routineId?: string; retain?: false } = {}) {
+  async function startRun(seed: Seed, input: { lowTrustClasses?: string[]; issueId?: string; rawPolicy?: Record<string, unknown>; routineId?: string; originOnly?: true; retain?: false } = {}) {
     const issueId = input.issueId ?? randomUUID();
     const executionPolicy = input.rawPolicy ?? (input.lowTrustClasses ? {
       mode: "normal", commentRequired: true, stages: [],
@@ -225,7 +225,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const [run] = await db.insert(heartbeatRuns).values({
       companyId: seed.company.id, agentId: seed.agent.id, invocationSource: "assignment", status: "running",
-      contextSnapshot: { issueId, projectId: seed.project.id, ...(input.routineId ? { routineId: input.routineId } : {}) },
+      contextSnapshot: { issueId, projectId: seed.project.id, ...(input.routineId && !input.originOnly ? { routineId: input.routineId } : {}) },
     }).returning();
     // Dispatch retains the resolved boundary on the run before any capability is exposed.
     if (input.retain !== false) await resolveAndRetainRunTrustPreset(db, {
@@ -446,6 +446,21 @@ const support = await getEmbeddedPostgresTestSupport();
         .rejects.toMatchObject({ status: 403, reasonCode: "deny_low_trust_boundary" });
     }
     expect(remote.requests.filter((method) => method === "tools/call")).toHaveLength(calls);
+  });
+
+  it("RED 10: a block policy on a routine reaches the gateway calls of a task the routine made, when the run's context carries no routine", async () => {
+    const seed = await seedCompany();
+    const remote = await startUpstream();
+    const tool = await addMcpConnection(seed, { applicationKey: "kv-demo", name: "KV", tool: "kv_get", url: remote.url });
+    const routine = await addRoutine(seed);
+    await db.insert(toolPolicies).values({ companyId: seed.company.id, name: "Block the routine", policyType: "block", enabled: true, selectors: { routineIds: [routine.id] } });
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "low-trust-mcp-signing" });
+    const made = await startRun(seed, { routineId: routine.id, originOnly: true });
+    const madeToken = (await gateway.createSession({ companyId: seed.company.id, agentId: seed.agent.id, runId: made.run.id, issueId: made.issueId })).token;
+    await expect(gateway.executeTool({ sessionToken: madeToken, tool: tool.toolName, parameters: {} })).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    const other = await startRun(seed);
+    const otherToken = (await gateway.createSession({ companyId: seed.company.id, agentId: seed.agent.id, runId: other.run.id, issueId: other.issueId })).token;
+    await expect(gateway.executeTool({ sessionToken: otherToken, tool: tool.toolName, parameters: {} })).resolves.toBeDefined();
   });
 
   it("RED 7: AgentMail reaches a low-trust run only through the read class; send, delivery and Slack-like tools do not", async () => {

@@ -50,7 +50,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   /** A task of agent A in a project, with a native run bound to it. A low-trust task carries the policy outside-text intake writes. */
-  async function startTask(input: { projectId: string; lowTrustClasses?: string[]; routineId?: string }) {
+  async function startTask(input: { projectId: string; lowTrustClasses?: string[]; routineId?: string; originRoutineId?: string }) {
     const issueId = randomUUID();
     const executionPolicy = input.lowTrustClasses ? {
       mode: "normal", commentRequired: true, stages: [],
@@ -65,6 +65,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(issues).values({
       id: issueId, companyId, projectId: input.projectId, title: "Task", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId, ...(executionPolicy ? { executionPolicy } : {}),
+      ...(input.originRoutineId ? { originKind: "routine_execution", originId: input.originRoutineId } : {}),
     });
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
@@ -85,8 +86,8 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   const cardsOn = (issueId: string) => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
 
-  async function block(name: string, selectors: Record<string, unknown>) {
-    const [policy] = await db.insert(toolPolicies).values({ companyId, name, policyType: "block", selectors, enabled: true }).returning();
+  async function block(name: string, selectors: Record<string, unknown>, conditions?: Record<string, unknown>) {
+    const [policy] = await db.insert(toolPolicies).values({ companyId, name, policyType: "block", selectors, enabled: true, ...(conditions ? { conditions } : {}) }).returning();
     return policy!;
   }
   const removePolicy = (id: string) => db.delete(toolPolicies).where(eq(toolPolicies.id, id));
@@ -114,6 +115,92 @@ const support = await getEmbeddedPostgresTestSupport();
       const { issueId, authority } = await startTask({ projectId: otherProjectId, routineId: routine!.id });
       await expect(authority.execute(card("routine"))).rejects.toMatchObject({ status: 403 });
       expect(await cardsOn(issueId)).toEqual([]);
+    } finally {
+      await removePolicy(policy.id);
+    }
+  });
+
+  const questionCard = (key: string) => ({
+    tool: "request_human_input", callId: `call-${key}`,
+    arguments: {
+      idempotencyKey: key, interactionKind: "questions", title: "Pick", prompt: "Choose one color", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "color", prompt: "Choose one color", selectionMode: "single", required: true,
+        options: [{ id: "amber", label: "Amber" }, { id: "cobalt", label: "Cobalt" }] }] },
+    },
+  });
+
+  it("RED 7: a block policy with an argument condition sees the call's real arguments", async () => {
+    // Blocks every card except a question.
+    const notQuestions = await block("Block all but questions", { projectIds: [mailProjectId] },
+      { arguments: { fieldNotEquals: { interactionKind: "questions" } } });
+    try {
+      const allowed = await startTask({ projectId: mailProjectId });
+      expect(await allowed.authority.execute(questionCard("question-allowed"))).toMatchObject({ disposition: "applied" });
+      const refused = await startTask({ projectId: mailProjectId });
+      await expect(refused.authority.execute(card("checkbox-refused"))).rejects.toMatchObject({ status: 403 });
+      expect(await cardsOn(refused.issueId)).toEqual([]);
+    } finally {
+      await removePolicy(notQuestions.id);
+    }
+    // Blocks only checkbox cards.
+    const onlyCheckbox = await block("Block checkbox cards", { projectIds: [mailProjectId] },
+      { arguments: { fieldEquals: { interactionKind: "checkbox" } } });
+    try {
+      const refused = await startTask({ projectId: mailProjectId });
+      await expect(refused.authority.execute(card("checkbox-equals"))).rejects.toMatchObject({ status: 403 });
+      expect(await cardsOn(refused.issueId)).toEqual([]);
+      const allowed = await startTask({ projectId: mailProjectId });
+      expect(await allowed.authority.execute(questionCard("question-equals"))).toMatchObject({ disposition: "applied" });
+    } finally {
+      await removePolicy(onlyCheckbox.id);
+    }
+  });
+
+  it("RED 7b: a block policy with a risk condition sees the action's real risk", async () => {
+    const writes = await block("Block writes", { projectIds: [mailProjectId], toolNames: ["request_human_input"] }, { risk: { isWrite: true } });
+    try {
+      const refused = await startTask({ projectId: mailProjectId });
+      await expect(refused.authority.execute(card("risk-write"))).rejects.toMatchObject({ status: 403 });
+      expect(await cardsOn(refused.issueId)).toEqual([]);
+    } finally {
+      await removePolicy(writes.id);
+    }
+    const reads = await block("Block reads", { projectIds: [mailProjectId], toolNames: ["request_human_input"] }, { risk: { levels: ["read"] } });
+    try {
+      const allowed = await startTask({ projectId: mailProjectId });
+      expect(await allowed.authority.execute(card("risk-read"))).toMatchObject({ disposition: "applied" });
+    } finally {
+      await removePolicy(reads.id);
+    }
+  });
+
+  it("RED 7c: a condition that cannot be evaluated refuses with a reason, never on a placeholder", async () => {
+    const { issueId, runId } = await startTask({ projectId: mailProjectId });
+    const decide = () => toolAccessPolicyService(db).decideRunnerAction({
+      companyId, actor: { actorType: "agent", actorId: agentId, agentId },
+      runContext: { heartbeatRunId: runId, issueId, projectId: mailProjectId },
+      request: { toolName: "request_human_input", providerType: "paperclip_runner_action" },
+    });
+    expect(await decide()).toMatchObject({ allowed: true });
+    const conditional = await block("Block all but questions", { projectIds: [mailProjectId] },
+      { arguments: { fieldNotEquals: { interactionKind: "questions" } } });
+    try {
+      expect(await decide()).toMatchObject({ allowed: false, reasonCode: "deny_policy_block", explanation: expect.stringMatching(/cannot be evaluated/) });
+    } finally {
+      await removePolicy(conditional.id);
+    }
+  });
+
+  it("RED 8: a block policy on a routine reaches a task the routine made, when the run's context carries no routine", async () => {
+    const [routine] = await db.insert(routines).values({ companyId, projectId: otherProjectId, title: "Mail intake", assigneeAgentId: agentId }).returning();
+    const policy = await block("Block the routine", { routineIds: [routine!.id], toolNames: ["request_human_input"] });
+    try {
+      // The routine's id is on the task's origin; the run was woken by assignment, so its snapshot has no routine.
+      const { issueId, authority } = await startTask({ projectId: otherProjectId, originRoutineId: routine!.id });
+      await expect(authority.execute(card("origin-routine"))).rejects.toMatchObject({ status: 403 });
+      expect(await cardsOn(issueId)).toEqual([]);
+      const elsewhere = await startTask({ projectId: otherProjectId });
+      expect(await elsewhere.authority.execute(card("origin-elsewhere"))).toMatchObject({ disposition: "applied" });
     } finally {
       await removePolicy(policy.id);
     }
