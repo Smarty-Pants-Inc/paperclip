@@ -12,7 +12,6 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { heartbeatService } from "./heartbeat.js";
 import { shouldResetTaskSessionForWake } from "./heartbeat/run-state.js";
-import { findNativeSessionResumeRun } from "./native-runtime/native-session-resume.js";
 
 // A person's Interrupt (a comment sent in Interrupt mode) cancels the running native Pi turn and wakes the assignee with the person's message. The next run must stay in the SAME
 // conversation: the interrupted run's own session is the task's saved one, so no fresh-session reset may be requested for it, and the barrier lookup must hand back the interrupted
@@ -56,16 +55,15 @@ const support = await getEmbeddedPostgresTestSupport();
     return { successor, companyId, agentId, issueId, sourceRunId, sessionId, queueId };
   }
 
-  it("keeps the conversation: no fresh-session reset is requested, and the barrier hands back the interrupted run's checkpoint", async () => {
+  // The keep is withdrawn until a session's delivered provenance is recorded (every input it took proven the owner's): an Interrupt starts
+  // fresh, as on the base, even in the owner's own chat with only the owner's messages. Every case below stays fresh with it.
+  it("starts fresh, as on the base: the Interrupt's own reset stays, even in the owner's own chat with only the owner's messages", async () => {
     const f = await interrupt();
     expect(f.successor).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.sourceRunId,
       explicitUserContinuation: { previousRunId: f.sourceRunId, queuedCommentInterruptId: f.queueId } } });
     const context = f.successor!.contextSnapshot as Record<string, unknown>;
-    expect(context.forceFreshSession).not.toBe(true);
-    expect(shouldResetTaskSessionForWake(context)).toBe(false);
-    const barrier = await findNativeSessionResumeRun(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, normalizedSessionId: f.sessionId,
-      currentRunId: f.successor!.id, beforeCreatedAt: new Date(f.successor!.createdAt) });
-    expect(barrier?.id).toBe(f.sourceRunId);
+    expect(context.forceFreshSession).toBe(true);
+    expect(shouldResetTaskSessionForWake(context)).toBe(true);
   }, 120_000);
 
   it("another person's own Interrupt of the owner's chat starts fresh (the owner's session is not theirs)", async () => {
