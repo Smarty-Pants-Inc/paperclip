@@ -425,7 +425,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
-import { assertMayWriteConversation, gatedIssueByReference } from "./primary-agent-gates.js";
+import { assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -4049,6 +4049,8 @@ export function issueRoutes(
   router.use("/issues/:id", async (req, _res, next) => {
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
     if (/^\/(read|inbox-archive)\/?$/i.test(req.path)) return next();
+    // Decided from the actor alone first: the rule lets them through whatever the issue is.
+    if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
     await assertMayWriteConversation(db, req, await gatedIssueByReference(db, req.params.id as string));
     next();
   });

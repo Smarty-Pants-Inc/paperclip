@@ -819,6 +819,20 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
 }
 
+/**
+ * The actors the primary-agent rule always lets through, known from the actor alone: no actor (the route answers),
+ * an agent under its own grants with no person behind it, the local board, and a signed-in instance admin. The
+ * rule's decisions below return null for each of them; routes ask this first so they look nothing up for them.
+ * (An instance admin without the flag on the actor is found by the decisions' own lookup.)
+ */
+export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean {
+  if (actor.type === "none") return true;
+  if (actor.type === "agent") return !actor.onBehalfOfUserId?.trim();
+  if (actor.type !== "board") return false;
+  if (actor.source === "local_implicit") return true;
+  return !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && actor.isInstanceAdmin === true;
+}
+
 /** "Maya Chen's" for one owner with a display name (never an email address), else "another person's". */
 function primaryAgentOwnerPossessive(owners: Array<{ name: string | null }>) {
   const name = owners.length === 1 ? owners[0]!.name?.trim() : null;

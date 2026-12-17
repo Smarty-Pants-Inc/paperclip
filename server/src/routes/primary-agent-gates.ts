@@ -3,7 +3,9 @@ import { eq, type SQL } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
-import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+
+export { primaryAgentRuleAlwaysAllows };
 import { hasCompanyAccess } from "./authz.js";
 
 /** The issue fields the conversation write gate decides on. */
