@@ -126,7 +126,9 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
     const posted = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issue!.id), eq(issueComments.createdByRunId, run!.id)))).map(comment => comment.body);
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
     const [after] = await db.select().from(issues).where(eq(issues.id, issue!.id));
-    return { posted, decision: (saved!.resultJson as Record<string, unknown> | null)?.presentationDecision as Record<string, unknown> | undefined, state: after!.conversationState };
+    // The card-wait line (a fixed system notice, not one of the run's comments): whether the chat holds it.
+    const notices = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issue!.id), eq(issueComments.authorType, "system")))).map(comment => comment.body);
+    return { notices, posted, decision: (saved!.resultJson as Record<string, unknown> | null)?.presentationDecision as Record<string, unknown> | undefined, state: after!.conversationState };
   }
 
   it("a chat's own pending card does not take the final prose: it is the reply, once, and the chat waits", async () => {
@@ -143,6 +145,15 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
     expect(settled.posted).toEqual([answer]);
     expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
     expect(settled.state).toBe("waiting");
+    // The prose is the run's reply, so the fixed card-wait line stays silent beside it.
+    expect(settled.notices).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("a parked turn whose model wrote no prose still gets the fixed card-wait line", async () => {
+    const settled = await liveRun({ setting: true, ownCard: true, withProse: false, commentary: "" });
+    expect(settled.posted).toEqual([]);
+    expect(settled.notices).toHaveLength(1);
+    expect(settled.notices[0]).toContain("Waiting for you:");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("with the setting off a parked turn's commentary is not posted", async () => {

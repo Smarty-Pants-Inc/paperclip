@@ -25,8 +25,9 @@ export function chatProseBesideCardEnabled(env: NodeJS.ProcessEnv = process.env)
  * follow the person's last message in the turn are the reply, and they are read as one message, in order.
  *
  * Prose the model would have written AFTER the card does not exist in this turn: the turn is parked at the card. The answer to the card wakes the chat, and that next turn carries on.
- * The card-only notice ("Waiting for you: ...", a separate change) is posted only when the run's agent wrote no reply; this prose is such a reply, so with prose posted that notice stays
- * silent on its own rule and a card-only turn still gets it. Nothing here posts or suppresses it.
+ * The fixed card-wait line ("Waiting for you: ...", chat-card-wait-notice.ts) stays as it is: it posts only when the run's agent wrote no reply after the person's message, and
+ * rechecks that under the issue lock. This prose is such a reply, so with prose posted the line stays silent (the person already has the words and the card), and a turn that wrote
+ * none still gets the line. Nothing here posts or suppresses it.
  * A turn that did reach a final message is not read here; its final is the reply, as before. The text is masked where every reply is (the resolver); this only chooses it.
  */
 export async function findCommentaryBeforeOwnCard(
