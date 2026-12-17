@@ -276,7 +276,7 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const notices = await ctx.db.select({ body: issueComments.body }).from(issueComments)
       .where(eq(issueComments.issueId, f.issueId));
     const told = notices.filter(row => row.body.includes("not sent to the agent"));
-    expect({ sent: q.sent.length, status: delivery?.status, told: told.length,
-      leaks: told.some(row => row.body.includes(OUTPUT_ONLY)) }).toEqual({ sent: 0, status: "failed", told: 1, leaks: false });
+    expect({ sent: q.sent.length, status: delivery?.status, errorCount: delivery?.errorCount, told: told.length,
+      leaks: told.some(row => row.body.includes(OUTPUT_ONLY)) }).toEqual({ sent: 0, status: "failed", errorCount: 5, told: 1, leaks: false });
   }, 60_000);
 });
