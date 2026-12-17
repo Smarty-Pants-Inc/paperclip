@@ -229,6 +229,15 @@ type EffectiveProfileState = {
   hasTimeWindowConditions: boolean;
 };
 
+/** The run's saved context as the policy reads it, shared by the decision cache and the context load. */
+type RunContextRow = {
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  projectId: string | null;
+  admittedNoProject: boolean;
+  routineId: string | null;
+};
 type IssueContextRows = Array<{ companyId: string; projectId: string | null; originKind: string; originId: string | null }>;
 
 type DecisionCacheState = {
@@ -252,14 +261,7 @@ type DecisionCacheState = {
   lastAgentLookupId: string | null;
   lastAgentRows: Array<{ id: string }> | undefined;
   lastRunId: string | null;
-  lastRunRows: Array<{
-    companyId: string;
-    agentId: string;
-    issueId: string | null;
-    projectId: string | null;
-    admittedNoProject: boolean;
-    routineId: string | null;
-  }> | undefined;
+  lastRunRows: RunContextRow[] | undefined;
   lastIssueId: string | null;
   lastIssueRows: IssueContextRows | undefined;
   lastProjectId: string | null;
@@ -1850,14 +1852,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let admittedNoProject = false;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
-      let runRows: Array<{
-        companyId: string;
-        agentId: string;
-        issueId: string | null;
-        projectId: string | null;
-        admittedNoProject: boolean;
-        routineId: string | null;
-      }>;
+      let runRows: RunContextRow[];
       if (cacheState && cacheState.lastRunId === runId && cacheState.lastRunRows !== undefined) {
         runRows = cacheState.lastRunRows;
       } else {
