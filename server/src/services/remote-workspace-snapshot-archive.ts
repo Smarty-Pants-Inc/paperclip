@@ -620,7 +620,12 @@ export async function workspaceArchive(input: {
     if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
     const root = captureRoot = await fs.realpath(input.cwd!);
     const entries = await walk(root, true);
+    // An fsck that is not git's own report of a missing object leaves its repository unjudged, never the workspace: the
+    // later repositories are still checked while the budget lasts, and a definite refusal from any of them is the answer.
+    // With none, the check ends as inconclusive (the first such fsck failure), as it did for that repository alone.
+    let inconclusive: { error: unknown } | undefined;
     for (const relative of new Set(directories)) {
+      if (inconclusive && deadline !== undefined && Date.now() >= deadline) break;
       const repo = path.join(root, relative);
       repositoryNames.set(repo, relative || ".");
       try {
@@ -636,10 +641,14 @@ export async function workspaceArchive(input: {
         // git's builtin/fsck.c) and an output line naming the object, or a ref or index entry pointing at one. Git dying (128), a killed, timed-out
         // or wrapped child, or any other fsck error is not a refusal: the save after the turn decides.
         const fsck = { stdout: "", stderr: "" };
+        // The lines matched are git's whole lines for a missing object (`missing <type> <oid>`) and for a ref naming one
+        // (`error: <ref>: invalid sha1 pointer <oid>`), with a full SHA-1 or SHA-256 object name.
         await git(repo, ["fsck", "--connectivity-only", "--no-dangling", ...(offline ? [] : ["--no-reflogs"])], undefined, fsck).catch((error: { code?: unknown }) => {
+          if (input.signal?.aborted) throw error;
           if (typeof error?.code === "number" && error.code < 128 && (error.code & 2) !== 0
-            && (/^missing (?:commit|tree|blob|tag) [0-9a-f]{40,64}$/mu.test(fsck.stdout) || /^error: .+: invalid sha1 pointer [0-9a-f]{40,64}/mu.test(fsck.stderr))) fail("git_object_missing");
-          throw error;
+            && (/^missing (?:commit|tree|blob|tag) (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stdout)
+              || /^error: [^\s:]+: invalid sha1 pointer (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stderr))) fail("git_object_missing");
+          inconclusive ??= { error };
         });
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
@@ -658,6 +667,7 @@ export async function workspaceArchive(input: {
         throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
       }
     }
+    if (inconclusive) throw inconclusive.error;
     return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
   }
   if (input.kind === "capture") {
