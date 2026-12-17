@@ -424,6 +424,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
+  NEW_TASK_CREATED_BY_ACTOR,
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { assertMayWriteConversation } from "./primary-agent-gates.js";
@@ -5414,6 +5415,8 @@ export function issueRoutes(
     parentIssueId?: string | null;
     assigneeAgentId?: string | null;
     assigneeUserId?: string | null;
+    /** Set only by the routes that create a new task: the actor itself creates this task. */
+    [NEW_TASK_CREATED_BY_ACTOR]?: boolean;
   };
 
   async function resolveAssignmentProjectId(input: {
@@ -14292,6 +14295,7 @@ export function issueRoutes(
         parentIssueId: parentPlacement.effectiveParentId ?? null,
         assigneeAgentId: createBody.assigneeAgentId ?? null,
         assigneeUserId: rawCreateBody.assigneeUserId ?? null,
+        [NEW_TASK_CREATED_BY_ACTOR]: true,
       };
       await assertTaskBridgeCreateAllowed(
         req,
@@ -14748,6 +14752,7 @@ export function issueRoutes(
         parentIssueId: childPlacement.effectiveParentId,
         assigneeAgentId: createBody.assigneeAgentId ?? null,
         assigneeUserId: createBody.assigneeUserId ?? null,
+        [NEW_TASK_CREATED_BY_ACTOR]: true,
       };
       await assertTaskBridgeCreateAllowed(
         req,

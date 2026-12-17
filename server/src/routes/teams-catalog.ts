@@ -15,6 +15,7 @@ import {
 } from "../services/teams-catalog.js";
 import { forbidden } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { primaryAgentManagerRefusal } from "./primary-agent-gates.js";
 
 export function teamsCatalogRoutes(db: Db) {
   const router = Router();
@@ -116,6 +117,7 @@ export function teamsCatalogRoutes(db: Db) {
       const result = await svc.installCatalogTeam(companyId, catalogRef, {
         ...req.body,
         actor: getActorInfo(req),
+        managerRefusal: primaryAgentManagerRefusal(db, req),
       });
       res.status(201).json(result);
     },
