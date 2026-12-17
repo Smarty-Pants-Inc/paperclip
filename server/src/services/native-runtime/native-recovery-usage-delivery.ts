@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { parseNativeExecutionInput, type DurableRecoveryIdentity, type NativeExecutionInput, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { createNativeUsageContinuationDelivery } from "./native-usage-delivery.js";
+import { lostBoxOwnerAdmitted } from "./lost-box-owner.js";
 
 const identityKeys = ["runId", "runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "turnId", "itemId"] as const;
 
@@ -12,6 +13,9 @@ export function createNativeRecoveryUsageDelivery(input: {
   execution: NativeExecutionInput;
   sourceIdentity: Record<string, unknown>;
   matchesExecution(previous: NativeExecutionInput): boolean;
+  /** The source is a result-less owner whose box the product stopped (the settle of its box): its maintenance tail is accounted to IT, by the same receipts and late-reconciliation
+   * rules, never to the run that settles it. The one owner predicate replaces "succeeded, committed, with a result"; every other check stays. */
+  lostBoxOwner?: boolean;
 }) {
   let delivery: ReturnType<typeof createNativeUsageContinuationDelivery> | undefined;
   const deny = (): never => { throw new Error("native_recovery_usage_source_unproven"); };
@@ -21,10 +25,13 @@ export function createNativeRecoveryUsageDelivery(input: {
       .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
       .where(and(eq(heartbeatRuns.id, source.runId), eq(heartbeatRuns.companyId, binding.companyId),
         eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId)));
-    if (!prior || prior.run.status !== "succeeded" || prior.run.finishedAt === null ||
+    const lostBox = input.lostBoxOwner === true && await lostBoxOwnerAdmitted(input.db, { companyId: binding.companyId, issueId: binding.issueId,
+      priorRunId: source.runId, keptRunId: binding.runId });
+    if (input.lostBoxOwner === true && !lostBox) return deny();
+    if (!prior || prior.run.status !== (lostBox ? "failed" : "succeeded") || prior.run.finishedAt === null ||
         prior.run.runtimeMode !== "native" || prior.run.runnerInstanceId !== source.runnerInstanceId ||
-        prior.run.nativeSessionId !== source.normalizedSessionId || prior.owner.phase !== "committed" ||
-        !prior.owner.resultId || prior.owner.leaseOwner || prior.owner.companyId !== binding.companyId ||
+        prior.run.nativeSessionId !== source.normalizedSessionId || prior.owner.phase !== (lostBox ? "terminal_failure" : "committed") ||
+        (lostBox ? prior.owner.resultId !== null : !prior.owner.resultId) || prior.owner.leaseOwner || prior.owner.companyId !== binding.companyId ||
         prior.owner.issueId !== binding.issueId) return deny();
     const previous = parseNativeExecutionInput(prior.run.runnerProfileJson?.nativeExecutionInput);
     if (previous.binding.companyId !== binding.companyId || previous.binding.agentId !== binding.agentId ||

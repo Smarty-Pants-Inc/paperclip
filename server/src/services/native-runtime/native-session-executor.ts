@@ -318,9 +318,16 @@ import {
   issues,
   nativeHarnessBackups,
   nativeRunFinalizations,
+  nativeRunnerCheckpoints,
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxOwnerAdmitted, readLostBoxClaim } from "./lost-box-owner.js";
+import { advanceLostBoxAttempt, captureLostBoxCustody, createLostBoxEventSink, lostBoxPiSessionStillHasPrefix, recordLostBoxEmptyDisposition, type LostBoxCustodyCapture } from "./lost-box-custody-capture.js";
+import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
+import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "./lost-box-custody-object.js";
+import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
+import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -6149,6 +6156,10 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
     ) {
       return "retained_warm_runner";
     }
+    // A result-less owner whose box the product stopped (lost-box-owner.ts) has no suspended state to prove: its own sealed evidence stands for it, for its one stamped
+    // continuation only.
+    if (await lostBoxOwnerAdmitted(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
+      priorRunId: input.identity.runId, keptRunId: input.execution.binding.runId })) return "verified";
     return "terminal_state_indeterminate";
   } catch {
     return "authority_indeterminate";
@@ -9041,6 +9052,87 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
   } catch { return false; }
 }
 
+/** Runs whose restore admitted a result-less owner whose box the product stopped (lost_box_stopped), by the continuation's run id, to the owner's run id: carried from the restore
+ * to launch preparation, which must accept that owner's not-suspended Runner state and nothing else. Set once, read once, never persisted. */
+const lostBoxAdmissions = new Map<string, string>();
+/** Whether warm session recovery steps aside for this continuation: only when its restore admitted a lost-box owner AND the durable identity the recovery would inspect is that very owner's.
+ * Any other identity (another run's, none) and any continuation without an admission keep the recovery, which refuses a run that did not succeed. */
+export function lostBoxAdmissionSkipsWarmRecovery(continuationRunId: string, identityRunId: string | undefined): boolean {
+  return identityRunId !== undefined && lostBoxAdmissions.get(continuationRunId) === identityRunId;
+}
+export function recordLostBoxAdmission(continuationRunId: string, ownerRunId: string): void { lostBoxAdmissions.set(continuationRunId, ownerRunId); }
+
+/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure' and has no
+ * warm transition, and every undelivered thing in it belongs to the finalized failed owner itself or is a completed command's terminal result: an outbox item of the owner
+ * (anything else, or an item with no readable run, keeps runner_not_settled), a pending terminal delivery that is a well-formed command result (command id, a positive
+ * controller sequence, a command type, and the lifecycle the state itself holds: the result of a command that completed and was never acknowledged, never a turn in flight),
+ * and a pending provider cleanup only when it names the owner's run. None of it is replayed or adopted. */
+export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string, terminalRunIds: ReadonlySet<string> = new Set()): boolean {
+  if (!["ready", "recoverable_failure"].includes(String(state.lifecycle))) return false;
+  if (state.warmTransition != null) return false;
+  if (state.pendingTerminalDelivery != null) {
+    const pending = record(state.pendingTerminalDelivery);
+    if (typeof pending.commandId !== "string" || !pending.commandId || typeof pending.commandType !== "string" || !pending.commandType
+      || !Number.isSafeInteger(pending.controllerSeq) || Number(pending.controllerSeq) <= 0 || pending.lifecycle !== state.lifecycle) return false;
+  }
+  if (state.pendingProviderCleanup != null && record(state.pendingProviderCleanup).runId !== ownerRunId) return false;
+  if (!Array.isArray(state.outbox)) return false;
+  return state.outbox.every(item => {
+    // Only the event the Runner writes when it reconciles a provider after a restart is a leftover to ignore; any other undelivered event (a provider-exit diagnostic, a result) is not.
+    if (!LOST_BOX_OUTBOX_EVENT_TYPES.has(String(record(item).eventType))) return false;
+    const envelope = record(record(item).envelope);
+    const runId = envelope.runId ?? record(envelope.payload).runId;
+    return typeof runId === "string" && (runId === ownerRunId || terminalRunIds.has(runId));
+  });
+}
+const LOST_BOX_OUTBOX_EVENT_TYPES: ReadonlySet<string> = new Set(["runner.reconciled"]);
+
+/**
+ * The work a cut run still owes, judged BEFORE anything is copied, reaped or relaunched (suppressing dispatch does not settle outstanding work): a reason, or null when the cut leaves
+ * no debt. Runner side: its own schema, a ready or recoverable_failure Runner, an outbox that is exactly the unacknowledged range (next - acked - 1 events), every processed command
+ * finished, nothing parked (warm transition, terminal delivery, provider cleanup). Provider side: a codex-schema state with a cut turn id, no ambiguous turn start, no pending or
+ * queued event or request of any kind, no Paperclip tool call pending, no active goal, and NO HELD RESULT (a Pi turn that filed its result while turn_active restores as a completed
+ * turn: that is not a cut, it is a finished run, and it is refused). The pending Paperclip tool call and the held result are refused, never settled around.
+ */
+export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Record<string, unknown>): string | null {
+  if (runner.schema !== RUNNERD_STATE_SCHEMA) return "runner_schema";
+  if (!["ready", "recoverable_failure"].includes(String(runner.lifecycle))) return "runner_lifecycle";
+  if (!Number.isSafeInteger(runner.nextSourceSeq) || !Number.isSafeInteger(runner.ackedSourceSeq)
+    || !Array.isArray(runner.outbox) || runner.outbox.length !== (runner.nextSourceSeq as number) - (runner.ackedSourceSeq as number) - 1) return "outbox_not_the_unacknowledged_range";
+  if (runner.warmTransition != null || runner.pendingTerminalDelivery != null || runner.pendingProviderCleanup != null) return "runner_parked_work";
+  const processed = record(runner.processedCommands);
+  if (runner.processedCommands === null || typeof runner.processedCommands !== "object" || Array.isArray(runner.processedCommands)
+    || !Object.values(processed).every(command => ["completed", "failed"].includes(String(record(command).status)))) return "processed_command_unfinished";
+  if (provider.schema !== CODEX_PROVIDER_STATE_SCHEMA) return "provider_schema";
+  if (typeof provider.activeProviderTurnId !== "string" || !provider.activeProviderTurnId) return "no_cut_turn";
+  if (provider.ambiguousTurnStartPending === true) return "ambiguous_turn_start";
+  for (const [key, value] of Object.entries(provider)) {
+    if (key === "toolBridge" || !/^(pending|queued)/i.test(key)) continue;
+    if (Array.isArray(value) ? value.length > 0 : value !== null && typeof value === "object" ? Object.keys(value).length > 0 : value === true) return "provider_pending_work";
+  }
+  const toolBridge = record(provider.toolBridge).pending;
+  if (Array.isArray(toolBridge) ? toolBridge.length > 0 : Object.keys(record(toolBridge)).length > 0) return "tool_call_pending";
+  if (record(provider.goal).status === "active") return "active_goal";
+  if (provider.activeProviderResultFingerprint != null || provider.completedTurnAuthoritative === true) return "result_held";
+  return null;
+}
+
+/** The runs named by the Runner state's undelivered outbox that are TERMINAL runs of this very session (same company, agent and session): an unacknowledged event of the run
+ * before the failed one belongs to a run that ended, and nothing of it is replayed. A run that is not terminal, or not this session's, is never in the set. */
+export async function lostBoxOutboxTerminalRunIds(input: { db: Db; execution: NativeExecutionInput }, state: Record<string, unknown>): Promise<Set<string>> {
+  const ids = new Set<string>();
+  if (Array.isArray(state.outbox)) for (const item of state.outbox) {
+    const envelope = record(record(item).envelope);
+    const runId = envelope.runId ?? record(envelope.payload).runId;
+    if (typeof runId === "string" && runId) ids.add(runId);
+  }
+  if (ids.size === 0 || ids.size > 16) return new Set();
+  const { binding } = input.execution;
+  const rows = await input.db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)), inArray(heartbeatRuns.id, [...ids])));
+  return new Set(rows.filter(row => TERMINAL_HEARTBEAT_RUN_STATUSES.has(row.status)).map(row => row.id));
+}
+
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
  * Exported for the provider-boundary regression only. */
@@ -9069,7 +9161,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
-  let movedAllocation = false, stoppedFollowerOwner = false;
+  let movedAllocation = false, stoppedFollowerOwner = false, lostBoxOwner = false;
   if (target.runnerTask) {
     // The admitted task owner binds this read to the surviving physical task;
     // its suspended identity still belongs to the previous business turn.
@@ -9082,7 +9174,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // from this target when the workspace moved within the same sandbox.
     let retained: Awaited<ReturnType<typeof assertNativeRetainedSandboxBinding>>;
     try {
-      retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
+      retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target, keptContinuationRunId: input.execution.binding.runId });
     } catch (error) {
       // With a left receipt a refused binding keeps its earlier answer: the
       // fence holds the conversation.
@@ -9093,10 +9185,21 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower";
+    lostBoxOwner = retained.admittedBy === "lost_box_stopped";
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
+  // The owner is a result-less run whose box the PRODUCT stopped under it (lost_box_stopped: its stop receipt is confirmed, so no old Runner is alive). Its Runner state was never
+  // suspended (only a controller's runner.suspend writes that). It is accepted only as settled evidence of a dead run and is NEVER adopted live or saved as a checkpoint: the
+  // new run attaches the durable provider session to a fresh run authority. The undelivered outbox of the finalized failed run is not replayed.
+  if (lostBoxOwner && state.lifecycle !== "suspended") {
+    if (!lostBoxRunnerStateSettled(state, prior.runId, await lostBoxOutboxTerminalRunIds(input, state))) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
+    logger.warn({ priorRunId: prior.runId, lifecycle: String(state.lifecycle), outbox: (state.outbox as unknown[]).length },
+      "a product-stopped box's Runner state was not adopted; its outbox is not replayed (lost_box_stopped)");
+    recordLostBoxAdmission(input.execution.binding.runId, prior.runId);
+    return;
+  }
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
@@ -9619,6 +9722,25 @@ export function remoteResumeProviderSessionIdentity(input: {
   return providerSessionIdentityFromDurableProviderState({
     execution: input.execution,
     providerState: { ...state, ambiguousTurnStartPending: false },
+  });
+}
+
+/**
+ * The provider session of a product-stopped box's owner (lost_box_stopped). Its provider state is 'turn_active': the turn the box was cut under. The turn is not part of the session's
+ * identity, and the relaunched Runner ends it itself (a Pi turn that disappeared while runnerd was offline is a failed turn, never continued), so only for this admission the identity
+ * is read as the same state without that turn. The schema, the provider and driver config and a non-empty thread id are still required, and every other lifecycle is read as before.
+ */
+export function lostBoxProviderSessionIdentity(input: {
+  execution: NativeExecutionInput;
+  providerState: unknown;
+}): Record<string, unknown> {
+  const state = record(input.providerState);
+  const identity = remoteResumeProviderSessionIdentity(input);
+  if (providerSessionIdentityIsPresent(identity) || state.lifecycle !== "turn_active"
+    || !["codex", "pi_rpc", "opencode"].includes(input.execution.provider.kind)) return identity;
+  return providerSessionIdentityFromDurableProviderState({
+    execution: input.execution,
+    providerState: { ...state, lifecycle: "session_open", activeProviderTurnId: null, ambiguousTurnStartPending: false },
   });
 }
 
@@ -10180,7 +10302,7 @@ function nativeSessionCheckpointDirectory(): string {
   return directory;
 }
 
-function nativeSessionCheckpointPath(execution: NativeExecutionInput): string {
+export function nativeSessionCheckpointPath(execution: NativeExecutionInput): string {
   return resolve(
     nativeSessionCheckpointDirectory(),
     `${createHash("sha256")
@@ -10228,6 +10350,17 @@ function releasedWarmSource(input: Parameters<typeof executePaperclipNativeSessi
     throw new Error("native_session_released_owner_scope_mismatch");
   }
   return source;
+}
+
+/** The two local files the warm restore replaces, as they are right now (an absent file is simply absent; one larger than its bound is refused by the bounded read). */
+export function readLostBoxPreimages(execution: NativeExecutionInput): Array<{ name: string; bytes: Uint8Array; source: string }> {
+  const root = scopedRunnerdStateRoot(execution);
+  const files: Array<{ name: string; path: string; max: number }> = [
+    { name: "preimage-control-plane-state.json", path: resolve(root, "control-plane", "control-plane-state.json"), max: NATIVE_CONTROL_PLANE_STATE_MAX_BYTES },
+    { name: "preimage-supervisor-checkpoint.json", path: nativeSessionCheckpointPath(execution), max: NATIVE_WARM_CHECKPOINT_MAX_BYTES },
+  ];
+  return files.filter(file => existsSync(file.path)).map(file => ({ name: file.name, source: `${file.name} (before the warm restore)`,
+    bytes: readBoundedNativeFile(file.path, file.max, "lost_box_custody_preimage_unreadable") }));
 }
 
 function writeWarmNativeEnvelope(execution: NativeExecutionInput, envelope: Record<string, unknown>): void {
@@ -13121,6 +13254,11 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
+  // The warm restore below replaces the local journal and the supervisor file with the database's copy. A keep-stamped continuation of a run whose box the product stopped may be
+  // admitted later as that run's settler, and what the server held locally BEFORE the replacement is part of the original: read it now, ahead of the first replacement.
+  const lostBoxPreimages = input.useRunnerd && input.runnerExecutionTarget?.kind === "remote" && input.execution.provider.kind === "pi_rpc"
+    && await isKeptContinuationCandidate(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, runId: input.execution.binding.runId }).catch(() => false)
+    ? readLostBoxPreimages(input.execution) : undefined;
   if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
     replayPortablePreparation
       ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
@@ -13295,6 +13433,8 @@ async function executePaperclipNativeSessionAttempt(
   }
   let pluginCheckpointUnavailableConfirmed = false;
   let priorOwnerRetired = false;
+  /** Set when the durable identity is a result-less owner whose box the product stopped and this run is its admitted continuation (database evidence, never process state). */
+  let lostBoxKeptRunId: string | undefined;
   if (input.useRunnerd && canRecoverWarmOwner && !input.backend &&
       input.runnerExecutionTarget?.kind === "remote" &&
       input.execution.session.lifecyclePolicy.mode === "warm" &&
@@ -13321,7 +13461,16 @@ async function executePaperclipNativeSessionAttempt(
           .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, input.execution.binding.runId));
         throw new Error(describeOwnFailedAttachment(finalization?.recoveryHistory));
       }
-      await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
+      // A result-less owner whose box the product stopped has no live warm session to wait for (its confirmed stop receipt is part of its admission).
+      // An admission that cannot be read is no admission: the ordinary recovery runs and refuses a run that did not succeed (the session starts new).
+      const admission = await lostBoxOwnerAdmission(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
+        priorRunId: identity.runId, keptRunId: input.execution.binding.runId }).catch(() => ({ admitted: false as const, refusedBy: "admission_unreadable" }));
+      lostBoxKeptRunId = admission.admitted ? input.execution.binding.runId : undefined;
+      // A keep-stamped continuation of a failed run that is not admitted says which gate refused (the ordinary recovery then runs): the next take can read it.
+      if (!admission.admitted && admission.refusedBy !== "owner_not_a_resultless_provider_terminal_failure" && admission.refusedBy !== "continuation_has_no_keep_stamp") {
+        logger.info({ ownerRunId: identity.runId, keptRunId: input.execution.binding.runId, refusedBy: admission.refusedBy }, "a continuation of a failed run was not admitted as the settler of a stopped box's owner");
+      }
+      if (!lostBoxKeptRunId) await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
         checkpointedAt: async () => {
           const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
           return backup && runnerdAuthorityLifecycle(backup.root, identity) === "suspended" ? new Date(backup.manifest.completedAt) : null;
@@ -13346,6 +13495,7 @@ async function executePaperclipNativeSessionAttempt(
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
+        ...(lostBoxKeptRunId ? { lostBoxKeptRunId } : {}),
         readControlState: () => record(JSON.parse(readBoundedNativeFile(
           resolve(root, "control-plane", "control-plane-state.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
           "runner_durable_identity_too_large").toString("utf8"))),
@@ -14765,6 +14915,7 @@ async function executePaperclipNativeSessionAttempt(
     const expectedCurrentWakeComments = await (executionContext ? executionContext.wait(resolveWake) : resolveWake());
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
     let exitedIdlePredecessorRelaunched = false;
+    let lostBoxCustody: LostBoxCustodyCapture | undefined;
     let retainedPiTurn: SavedPiTurn | undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
@@ -14776,6 +14927,9 @@ async function executePaperclipNativeSessionAttempt(
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
+      ...(remoteWarmRecovery?.lostBoxOwner && lostBoxPreimages ? { lostBoxPreimages } : {}),
+      ...(remoteWarmRecovery?.lostBoxOwner ? { lostBoxSettle: { ownerRunId: remoteWarmRecovery.identity.runId,
+        eventsFile: resolve(scopedRunnerdStateRoot(input.execution), LOST_BOX_CUSTODY_ENTRY, `events-${remoteWarmRecovery.identity.runId}.jsonl`) } } : {}),
       executionContext,
       onAccountingEvent: producerUsage?.capture,
       controllerPersistence: input.runnerExecutionTarget?.kind === "remote" ? {
@@ -14812,6 +14966,7 @@ async function executePaperclipNativeSessionAttempt(
           recovery.reuseProcess = false;
           exitedIdlePredecessorRelaunched = true;
         },
+        onLostBoxCustody: capture => { lostBoxCustody = capture; },
       }))(remoteWarmRecovery) : undefined,
       trace,
       toolTrace,
@@ -14892,6 +15047,14 @@ async function executePaperclipNativeSessionAttempt(
         await recovered.session.close({ reason: exitedIdlePredecessorRelaunched
           ? "relaunched idle warm Runner saves its last turn before the conversation resumes"
           : "recovered warm session requires current process configuration" });
+        // Pi only appends to a version-3 session file on resume: the bytes kept before the relaunch must still be a byte prefix of the live file, or this session is not resumed.
+        if (remoteWarmRecovery.lostBoxOwner) {
+          const settleTarget = input.runnerExecutionTarget;
+          if (!lostBoxCustody || settleTarget?.kind !== "remote" || settleTarget.transport !== "sandbox" || !settleTarget.runner
+            || !await lostBoxPiSessionStillHasPrefix(settleTarget.runner as never, lostBoxCustody.piSession)) {
+            throw new Error("runner_state_identity_mismatch: lost_box_pi_session_prefix_changed");
+          }
+        }
         if (executionContext) await finishStartupContextForFallback();
         // Closing an externally persisted controller leaves an identity marker,
         // not its attachment template. The next backend must rotate the saved
@@ -14907,6 +15070,9 @@ async function executePaperclipNativeSessionAttempt(
           ...input,
           unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
           retainedPiTurn,
+          // After a lost-box settle the answering backend refuses the owner's vanished turn if any ordering ever brought it here.
+          ...(remoteWarmRecovery.lostBoxOwner ? { lostBoxPredecessor: { runId: remoteWarmRecovery.identity.runId,
+            providerTurnId: remoteWarmRecovery.checkpoint.activeTurnId ?? null } } : {}),
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -18465,7 +18631,7 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'set -eu; if test -L "$2" || { test -e "$2" && test ! -d "$2"; }; then exit 1; fi; ' +
   'if test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then umask 077; install -d -m 0700 "$2"; mv -- "$1" "$3"; ' +
   'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then :; ' +
-  'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
+  'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then d="$(dirname "$(dirname "$2")")/superseded-runner-states"; install -d -m 0700 "$d"; mv -- "$1" "$d/runner-state.$(date +%s)-$$.json"; ' +
   'else exit 1; fi; base64 < "$3"';
 
 /**
@@ -18713,6 +18879,9 @@ export async function verifyRemoteRunnerReattachment(input: {
   runId: string;
   normalizedSessionId: string;
   requireIdle?: boolean;
+  /** The reattached run is a result-less owner whose box the product stopped (lost_box_stopped): its Runner is `ready` with its own unsent event and is judged by
+   * `lostBoxRunnerStateSettled`, not by the idle requirement (an empty outbox and no pending terminal delivery). The process check still answers first for a dead box. */
+  lostBoxOwner?: boolean;
   recoveryDeadline?: number;
   stall?: RemoteRunnerPluginStall;
 }) {
@@ -18734,8 +18903,10 @@ export async function verifyRemoteRunnerReattachment(input: {
   const stall = input.stall ?? remoteRunnerPluginStall(input.recoveryDeadline);
   const stateDirectory = remoteRunnerStateDirectory(target.remoteCwd, input.normalizedSessionId);
   const runnerState = await readRemoteRunnerState({ runner, stateDirectory, recoveryDeadline: probeDeadline, stall });
-  if (input.requireIdle && (runnerState.lifecycle !== "ready" ||
-      !Array.isArray(runnerState.outbox) || runnerState.outbox.length !== 0 || runnerState.pendingTerminalDelivery !== null)) {
+  if (input.requireIdle && (input.lostBoxOwner === true
+    ? !lostBoxRunnerStateSettled(runnerState, input.runId)
+    : (runnerState.lifecycle !== "ready" ||
+      !Array.isArray(runnerState.outbox) || runnerState.outbox.length !== 0 || runnerState.pendingTerminalDelivery !== null))) {
     if (runnerState.lifecycle === "suspended" && Array.isArray(runnerState.outbox) && runnerState.outbox.length === 0
       && runnerState.pendingTerminalDelivery === null && REMOTE_RUNNER_IDENTITY_FIELDS.every(field =>
         typeof identity[field] === "string" && !!identity[field] && runnerState[field] === identity[field])) {
@@ -19551,7 +19722,18 @@ export async function createRunnerdBackend(input: {
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
     launchOwner?: { leaseOwner: string; bootId: string; generation: number };
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
-    onExitedIdlePredecessor?: (saved?: SavedPiTurn) => void };
+    onExitedIdlePredecessor?: (saved?: SavedPiTurn) => void;
+    /** The custody copy of a lost-box owner was taken (and published) before the relaunch that settles it. */
+    onLostBoxCustody?: (capture: LostBoxCustodyCapture) => void };
+  /** This backend only settles a product-stopped box's owner: a suspend-only relaunch under the owner's identity whose events never reach accounting (the transport diverts them). */
+  lostBoxSettle?: { ownerRunId: string; eventsFile: string;
+    /** The provider turn the owner's cut left open, read from the box before the relaunch: the settle sets aside the owner's closure only for it. */
+    vanishedTurnId?: string };
+  /** What the server held locally (journal, supervisor file) before the warm restore replaced it: kept with the original of a stopped box's owner. */
+  lostBoxPreimages?: ReadonlyArray<{ name: string; bytes: Uint8Array; source: string }>;
+  /** The answering backend after a lost-box settle: the owner's run and the provider turn its cut left open. Its transport fails closed on any
+   * event of that run, naming that turn, or ending a turn or the run before this run's own first turn (never charged or filed as this run's). */
+  lostBoxPredecessor?: { runId: string; providerTurnId: string | null };
   retainedPiTurn?: SavedPiTurn;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
@@ -20030,6 +20212,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const recoveryUsage = input.onAccountingEvent && recoveryUsageIdentity
     ? createNativeRecoveryUsageDelivery({
         db: input.db, execution: input.execution, sourceIdentity: { ...recoveryUsageIdentity },
+        ...(input.remoteWarmRecovery?.lostBoxOwner ? { lostBoxOwner: true } : {}),
         matchesExecution: previous => input.remoteWarmRecovery
           ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume)
           : matchesNativeSessionContinuation(previous, input.execution, target.kind),
@@ -20064,6 +20247,28 @@ async function createRunnerdBackendWithinSessionClaim(
       });
     } : undefined,
   };
+  // The suspend-only relaunch of a product-stopped box's owner: the ONE place that decides what its events may do. The owner's known maintenance tail only; its usage-carrying
+  // events (turn.failed, session.resumed) take the owner's own accounting disposition (the recovery usage delivery, keyed by the owner's receipts and producer identity, idempotent
+  // per source id, never charged to this run); then each event is recorded whole in the custody events log. Anything else throws, so the control plane does not commit it.
+  // The provider turn the cut left open, known once the box's state has been read and judged (the debt check requires one); the sink asks for it when an event arrives.
+  let lostBoxVanishedTurnId: string | undefined;
+  const lostBoxEventHandler = input.lostBoxSettle && input.remoteWarmRecovery ? createLostBoxEventSink({ ownerRunId: input.lostBoxSettle.ownerRunId, file: input.lostBoxSettle.eventsFile,
+    vanishedTurnId: () => lostBoxVanishedTurnId,
+    onRecorded: (event, count) => logger.warn({ ownerRunId: event.runId, eventType: event.eventType, count }, "an event of a product-stopped box's owner was kept in its custody log, not delivered"),
+    beforeRecord: async event => {
+      if (!isNativeUsageAccountingEvent(event) && !isNativeUsageDeliveryEvent(event)) return;
+      const source = input.remoteWarmRecovery!.identity;
+      const current = sessionToolAuthorityEpochs.get(sessionScopeId);
+      if (!current || !recoveryUsage) throw new Error("native_recovery_usage_source_unproven");
+      try {
+        await current.acceptRecoveryAccountingEvent(event, () => recoveryUsage(event, { runnerInstanceId: source.runnerInstanceId, environmentLeaseId: source.environmentLeaseId,
+          runId: source.runId, normalizedSessionId: source.normalizedSessionId, turnId: source.turnId, itemId: source.itemId }));
+      } catch (error) {
+        // An owner cut before its first usage report has no receipts to reconcile: its disposition is EMPTY (zero usage), once per source id; every other failure refuses.
+        if (!(error instanceof Error) || error.message !== "native_usage_continuation_receipts_missing") throw error;
+        recordLostBoxEmptyDisposition({ file: input.lostBoxSettle!.eventsFile.replace(/\.jsonl$/, ".dispositions.jsonl"), event, reason: error.message });
+      }
+    } }) : undefined;
   // A lost controller can leave the Runner's ACK ahead of this run's transcript.
   // Reattaching, the transport resumes at the Runner event the transcript last applied, or, when it
   // cannot, after the ACK, asking which of the reattached turn's agent messages the transcript holds.
@@ -20269,6 +20474,9 @@ async function createRunnerdBackendWithinSessionClaim(
         ...accountingTransportOptions,
         ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
+        ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
+          lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
+        ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
@@ -20545,6 +20753,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // exited. The transport then relaunches it from durable state, which needs
   // the admitted provider pack's launch inputs that adoption does not.
   let relaunchesSettledRemoteRunner = false;
+  /** The exact cut of a product-stopped box's owner as the custody copy read it (Runner and provider state): the dispatch compares the box against it. */
+  let lostBoxCutDigest: string | undefined;
   // #24487 part (1): set when the warm Runner this run came to adopt is proven gone but left idle and settled
   // (a server that died before its idle save, a box stopped and kept for that owed save). This backend then
   // relaunches it only to suspend and save it; its save belongs to that predecessor's own lease row.
@@ -20952,7 +21162,9 @@ async function createRunnerdBackendWithinSessionClaim(
   let transientResumeProviderStateReadFailure: Error | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
-    accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
+    accept: "suspended" | "idle_ready" | "idle_suspended" | "lost_box" = "suspended",
+    /** For accept "lost_box": the owner run the recovery admitted (the database decided; never read from process state). */
+    lostBoxOwner?: string,
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -21060,7 +21272,12 @@ async function createRunnerdBackendWithinSessionClaim(
     ) {
       throw new Error("runner_harness_state_mismatch: runner_identity");
     }
-    if (runnerState.lifecycle !== (accept === "idle_ready" ? "ready" : "suspended")) {
+    // lost_box: the Runner state of the owner a product-stopped box was admitted for (its restore recorded it): that owner's own run, 'ready' or 'recoverable_failure', nothing in
+    // flight but its own unsent events. Any other state is read as not suspended, as before.
+    const lostBoxOwnerRunId = accept === "lost_box" ? lostBoxOwner ?? lostBoxAdmissions.get(input.execution.binding.runId) : undefined;
+    const lostBoxStateAccepted = accept === "lost_box" && lostBoxOwnerRunId !== undefined && runnerState.runId === lostBoxOwnerRunId
+      && lostBoxRunnerStateSettled(runnerState, lostBoxOwnerRunId, await lostBoxOutboxTerminalRunIds(input, runnerState));
+    if (accept === "lost_box" ? !lostBoxStateAccepted : runnerState.lifecycle !== (accept === "idle_ready" ? "ready" : "suspended")) {
       const notSuspendedRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
       if (source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId) {
         await inspectOwnUnpreparedBootstrap();
@@ -21103,13 +21320,13 @@ async function createRunnerdBackendWithinSessionClaim(
       if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
-    if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
+    if (accept !== "suspended" && accept !== "lost_box" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
         accept === "idle_ready" ? "ready" : "suspended")) {
       return { complete: false, runnerState: null, providerSessionIdentity: null, incompleteReason: "not_suspended" };
     }
     // Only the in-place resume hands an ambiguous turn start to the restored
     // Runner. A live checkpoint still requires settled provider state.
-    const providerSessionIdentity = (source === "host_preparation"
+    const providerSessionIdentity = (accept === "lost_box" ? lostBoxProviderSessionIdentity : source === "host_preparation"
       ? remoteResumeProviderSessionIdentity : providerSessionIdentityFromDurableProviderState)({
       execution: input.execution,
       providerState,
@@ -21787,9 +22004,16 @@ async function createRunnerdBackendWithinSessionClaim(
                     const predecessor = exitedIdlePredecessor;
                     await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
                       await input.remoteWarmRecovery?.revalidate();
-                      const state = await inspectRemoteHarnessState("live", "idle_ready");
+                      const state = input.remoteWarmRecovery?.lostBoxOwner
+                        ? await inspectRemoteHarnessState("live", "lost_box", predecessor.runId)
+                        : await inspectRemoteHarnessState("live", "idle_ready");
                       if (!state.complete || state.runnerState?.runId !== predecessor.runId) {
                         throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
+                      }
+                      if (input.remoteWarmRecovery?.lostBoxOwner) {
+                        // The exact cut kept in the original is still the cut on the box, and this dispatch is the attempt's one: consumed here, before the Runner is started.
+                        const cutNow = createHash("sha256").update(state.runnerBytes ?? "").update("\n").update(state.providerBytes ?? "").digest("hex");
+                        if (!lostBoxCutDigest || cutNow !== lostBoxCutDigest) throw new Error("runner_harness_state_mismatch: lost_box_cut_changed");
                       }
                     });
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed" && replacesUnansweredLiveRunner) {
@@ -21801,7 +22025,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new runner from the saved state of the runner whose connection lease ended.\n");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
                     const reuseStartedAtMs = Date.now();
-                    const state = await measureNativeRunnerSpan(
+                    let state = await measureNativeRunnerSpan(
                       input.trace,
                       "sandbox.lease.resume",
                       () => inspectRemoteHarnessState("host_preparation"),
@@ -21815,6 +22039,13 @@ async function createRunnerdBackendWithinSessionClaim(
                         },
                       },
                     );
+                    // The restore admitted a result-less owner whose box the product stopped: its Runner state is not suspended, and it is read once more as that owner's own
+                    // leftovers (lostBoxRunnerStateSettled), never adopted: runnerd is relaunched in place on this box and attaches the durable provider session to a fresh run
+                    // authority. Any other not-suspended state still refuses below.
+                    if (!state.complete && state.incompleteReason === "not_suspended" && lostBoxAdmissions.has(input.execution.binding.runId)) {
+                      state = await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", () => inspectRemoteHarnessState("host_preparation", "lost_box"));
+                    }
+                    lostBoxAdmissions.delete(input.execution.binding.runId);
                     if (
                       !state.complete ||
                       !state.runnerState ||
@@ -22577,6 +22808,91 @@ async function createRunnerdBackendWithinSessionClaim(
         eq(environmentLeases.heartbeatRunId, identity.runId), eq(environmentLeases.providerLeaseId, recovery.remote.providerLeaseId),
         inArray(environmentLeases.status, ["released", "expired"]))).limit(2);
       if (leases.length !== 1) return await refuse("predecessor_lease_unavailable");
+      if (recovery.lostBoxOwner) {
+        // A result-less owner whose box the product stopped was never idle: its Runner is ready with its own unsent event and its provider has the cut turn open. What is proven instead:
+        // the Runner and provider states are that owner's own and settled enough to be ignored (the lost-box acceptance), no turn start is ambiguous, and the provider session is the
+        // codex-schema thread of that owner. The untouched original of every raw file (and the process lineage and marker the reap removes, and the server's warm checkpoint a later step replaces) is kept FIRST, before the reap: a local copy, the same bytes in the object store.
+        const state = await inspectRemoteHarnessState("live", "lost_box", identity.runId);
+        let provider: Record<string, unknown> = {};
+        try { provider = record(JSON.parse(state.providerBytes ?? "null")); } catch { /* refused below */ }
+        if (!state.complete || provider.lifecycle !== "turn_active") return await refuse("lost_box_state_unsettled");
+        // The debt check comes BEFORE the copy, the reap and the relaunch: a cut that still owes work is not settled around.
+        const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider);
+        if (debt !== null) return await refuse(`lost_box_work_debt_${debt}`);
+        // One id for both sides: the sink judges the owner's closure against it and the settle transport sets the closure aside only for it.
+        lostBoxVanishedTurnId = String(provider.activeProviderTurnId);
+        if (input.lostBoxSettle) input.lostBoxSettle.vanishedTurnId = lostBoxVanishedTurnId;
+        // The cut owner's controller queued maintenance commands after the transport died: the box must never have received one (the settle withdraws them, so none is delivered to the relaunched Runner).
+        const processedOnBox = record(record(JSON.parse(state.runnerBytes ?? "null")).processedCommands);
+        if ((recovery.lostBoxTrailingCommandIds ?? []).some(id => Object.hasOwn(processedOnBox, id))) return await refuse("lost_box_trailing_command_delivered");
+        // A Paperclip tool call pending at the cut has an unknown effect and no answer: settling around it needs a decision nobody has made, so the session is not settled.
+        const pendingTools = record(provider.toolBridge).pending;
+        if (Array.isArray(pendingTools) ? pendingTools.length > 0 : Object.keys(record(pendingTools)).length > 0) return await refuse("lost_box_tool_call_pending");
+        // The server's checkpoint is the box's own: its open turn is the provider's open turn (or it names none), and its provider session is the provider state's thread.
+        const checkpointTurn = (recovery.checkpoint as { activeTurnId?: unknown }).activeTurnId ?? null;
+        if ((checkpointTurn !== null && checkpointTurn !== provider.activeProviderTurnId)
+          || (recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId !== provider.threadId) return await refuse("lost_box_checkpoint_not_the_boxes");
+        // The shared claim comes first, before anything is read from or written to the box: one settler per owner across servers. A claim of this very run that never got further is its own
+        // (a restart before the copy); a dispatched settle that never saved leaves the box possibly half settled and is held, never retried around.
+        const claimInput = { companyId: input.execution.binding.companyId, leaseId: leases[0]!.id, settlerRunId: input.execution.binding.runId };
+        if (!await claimLostBoxCustody(input.db, claimInput)) {
+          const existing = await readLostBoxClaim(input.db, claimInput);
+          if (existing.state === "dispatch_consumed") throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched and never saved");
+          if (!(existing.claimedBy === input.execution.binding.runId && existing.state === "claimed")) return await refuse("lost_box_custody_claimed_elsewhere");
+        }
+        const capture = await captureLostBoxCustody({ runner: remoteCommandRunner, remoteStateDirectory, root: scopedRunnerdStateRoot(input.execution), ownerRunId: identity.runId,
+          normalizedSessionId: nativeSessionKey(input.execution),
+          expectedProviderSessionId: String((recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId ?? ""), providerStateFilename: runnerProviderStateFilename(input.execution),
+          localFiles: [{ name: "warm-checkpoint.json", path: nativeSessionCheckpointPath(input.execution) }],
+          // The owner's controller checkpoint as the database holds it (every part, as stored): the warm restore projected it into the local root before this claim, so the
+          // projected files are not the original.
+          inlineFiles: [...(input.lostBoxPreimages ?? []), { name: "controller-checkpoint-rows.json", source: "native_runner_checkpoints",
+            bytes: Buffer.from(JSON.stringify(await input.db.select().from(nativeRunnerCheckpoints).where(and(
+              eq(nativeRunnerCheckpoints.companyId, input.execution.binding.companyId), eq(nativeRunnerCheckpoints.runId, identity.runId))))) }] });
+        const objectStore = configuredLostBoxCustodyProvider();
+        if (objectStore) {
+          const published = await publishLostBoxCustodyObjects({ provider: objectStore.provider, ...(objectStore.keyPrefix ? { keyPrefix: objectStore.keyPrefix } : {}),
+            companyId: input.execution.binding.companyId, ownerRunId: identity.runId, directory: capture.directory,
+            crypto: lostBoxCustodyCryptoFromConfig(input.execution.binding.companyId) });
+          if (published.status !== "published") return await refuse("lost_box_custody_object_store_unsupported");
+        }
+        // Added metadata only on the owner's ended lease row: where the original is kept. No existing field is overwritten.
+        if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "claimed", to: "copied",
+          extra: { directory: basename(capture.directory), objectStore: objectStore !== null, capturedAt: new Date().toISOString() } })) return await refuse("lost_box_custody_claim_lost");
+        lostBoxCutDigest = capture.cutDigest;
+        // The exited-idle machinery's own proof, for a result-less owner: the dispatch fence holds this run's claim through the Runner spawn and re-reads the exact cut; the child
+        // checks the four cut digests on the box before it starts the Runner (idleTurnFence); verifySuspension proves the suspended box and that the kept Pi bytes are still its prefix;
+        // and the saved history is handed to the answering backend, which validates the whole prior history before it attaches.
+        const dispatchOwner = { ...input.execution.binding, ...recovery.launchOwner!, issueId: input.execution.binding.issueId, authorityRunId: input.execution.binding.runId };
+        const settleSignal = input.executionContext?.signal ?? new AbortController().signal;
+        const sameCut = async () => {
+          const reread = await inspectRemoteHarnessState("live", "lost_box", identity.runId);
+          return reread.complete && createHash("sha256").update(reread.runnerBytes ?? "").update("\n").update(reread.providerBytes ?? "").digest("hex") === capture.cutDigest;
+        };
+        savedIdleProof = {
+          leaseId: leases[0]!.id,
+          history: { normalizedSessionId: identity.normalizedSessionId, providerSessionId: capture.piHeaderId, prefix: { bytes: capture.piSession.size, sha256: capture.piSession.sha256 } },
+          dispatch: async start => {
+            await recovery.revalidate();
+            return dispatchLostBoxSettle({ db: input.db, owner: dispatchOwner, ownerRunId: identity.runId, ownerLeaseId: leases[0]!.id, leaseId: remoteTarget!.leaseId!,
+              environmentId: remoteTarget!.environmentId!, remoteCwd: recovery.remote.remoteCwd, providerLeaseId: recovery.remote.providerLeaseId, recheck: sameCut, signal: settleSignal,
+              consumeDispatch: async tx => {
+                if (!await advanceLostBoxClaim(tx, { ...claimInput, from: "copied", to: "dispatch_consumed" })) throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
+                advanceLostBoxAttempt(scopedRunnerdStateRoot(input.execution), identity.runId, "dispatch_consumed");
+              } }, () => start(capture.cut));
+          },
+          verifySuspension: async () => {
+            await recovery.revalidate();
+            const stopped = await inspectRemoteHarnessState("live", "idle_suspended");
+            if (!stopped.complete || !stopped.runnerState || REMOTE_RUNNER_IDENTITY_FIELDS.some(key => stopped.runnerState?.[key] !== identity[key])
+              || !await lostBoxPiSessionStillHasPrefix(remoteCommandRunner as never, capture.piSession)) throw new Error("runner_harness_state_mismatch: lost_box_suspension_unproven");
+            advanceLostBoxAttempt(scopedRunnerdStateRoot(input.execution), identity.runId, "saved");
+            if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "dispatch_consumed", to: "saved" })) throw new Error("runner_harness_state_mismatch: lost_box_suspension_unproven");
+          },
+        };
+        recovery.onLostBoxCustody?.(capture);
+        await input.onLog?.("stdout", "[paperclip-runner] Kept the untouched original of the stopped box's session before settling it.\n");
+      }
       const marker = await remoteCommandRunner.execute({ command: "sh", args: ["-c", REMOTE_RECOVERY_MARKER_READ_SCRIPT,
         "paperclip-runner-recovery-identity", posix.join(remoteStateDirectory, "runner-process.identity")],
       bypassSession: true, timeoutMs: 10_000 });
@@ -22593,6 +22909,8 @@ async function createRunnerdBackendWithinSessionClaim(
       if (reaped.exitCode !== 0 || reaped.timedOut || report.verified !== true) {
         return await refuse(`lineage_${typeof report.reason === "string" && /^[a-z_]{1,64}$/.test(report.reason) ? report.reason : "unproven"}`);
       }
+      // A result-less owner whose box the product stopped has no idle cut to capture: its original was kept before the reap (above), and nothing else is saved here.
+      if (recovery.lostBoxOwner) return leases[0]!.id;
       // The warm capture reads both journals, accepts only idle_ready state that is settled at the acknowledged
       // cut (idleReadyHarnessStateIsSettled) for this exact run, and keeps a private copy of the owed checkpoint.
       if (!await persistRemoteRunnerCheckpoint("settled", { runId: identity.runId, isIdle: () => true, custody: false })) {
@@ -22616,13 +22934,19 @@ async function createRunnerdBackendWithinSessionClaim(
           const recovery = input.remoteWarmRecovery!;
           await recovery.revalidate();
           try {
-            return await verifyRemoteRunnerReattachment({
+            const reattached = await verifyRemoteRunnerReattachment({
               claim: { runId: recovery.identity.runId, remote: recovery.remote },
               target, identity: recovery.identity,
               runId: recovery.identity.runId,
               normalizedSessionId: nativeSessionKey(input.execution), requireIdle: true,
+              ...(recovery.lostBoxOwner ? { lostBoxOwner: true } : {}),
             });
+            // A live Runner is never adopted for a product-stopped box's owner: the box was stopped, so a process that answers is not what the receipts say. Only a process the check
+            // proves GONE (process_not_running / process_generation_changed, below) is relaunched to settle; a return here is a refusal.
+            if (recovery.lostBoxOwner) throw new Error("runner_state_identity_mismatch: lost_box_runner_process_alive");
+            return reattached;
           } catch (error) {
+            if (recovery.lostBoxOwner && error instanceof Error && error.message === "runner_state_identity_mismatch: lost_box_runner_process_alive") throw error;
             const predecessorLeaseId = recovery.onExitedIdlePredecessor ? await measureNativeRunnerSpan(input.trace,
               "runner.exited_idle_predecessor.prove", () => proveExitedIdleWarmPredecessor(error, recovery)) : null;
             if (!predecessorLeaseId || !recovery.onExitedIdlePredecessor ||
@@ -22766,6 +23090,9 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
+        ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
+          authorityRunId: input.execution.binding.runId, lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
+        ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         // Remote launchers record their own stage and launch spans.

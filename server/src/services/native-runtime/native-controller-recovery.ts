@@ -9,7 +9,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, findNativeSessionResumeRunForKeep, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { lostBoxOwnerAdmitted } from "./lost-box-owner.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
@@ -244,7 +245,10 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" }> {
+  /** The run asking to resume the owner's session. Only a run that carries the keep rule's stamp (a continuation the system or a person's wake kept the session for) can be
+   * admitted onto a result-less owner whose box was lost (`lost_box_stopped`); every other run keeps the committed-result rule. */
+  keptContinuationRunId?: string;
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "lost_box_stopped" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -283,7 +287,11 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     && owner.phase === "terminal_failure" && owner.failureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
     && (!owner.recoveryState || owner.recoveryState === "blocked")
     && await refusedTurnFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower;
+  // The box the PRODUCT stopped under a run that was mid-turn (its notification transport failed closed): the owner ends as a terminal failure with no result, by definition.
+  // The owner's own sealed evidence admits it, for the one stamped continuation of that run (lost-box-owner.ts), on exactly this box (the lease query above).
+  const lostBoxStopped = !startFailureStopped && !stoppedFollower && !refusedTurnFollower && input.keptContinuationRunId !== undefined && owner !== undefined
+    && leases.length === 1 && await lostBoxOwnerAdmitted(db, { companyId: input.companyId, issueId: input.issueId, priorRunId: input.runId, keptRunId: input.keptContinuationRunId });
+  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || lostBoxStopped;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -303,7 +311,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   }
   return { remoteCwd: recordedCwd,
     admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
-      : refusedTurnFollower ? "refused_turn_follower" : "committed_result" };
+      : refusedTurnFollower ? "refused_turn_follower" : lostBoxStopped ? "lost_box_stopped" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards
@@ -315,12 +323,14 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   if (!isNativeSessionId(input.normalizedSessionId)) return { kind: "missing_evidence", reason: "session_binding" };
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
-    runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+    runnerProfileJson: heartbeatRuns.runnerProfileJson, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, input.currentRunId), eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
   if (!current) return { kind: "missing_evidence", reason: "current_binding" };
-  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
+  // Only a run that carries the keep rule's own stamp gets the extended selection (the same one runtime selection used for it); every other run keeps the release base's.
+  const keptSession = current.contextSnapshot?.keptSessionContinuation === true && current.contextSnapshot.forceFreshSession !== true;
+  const source = await (keptSession ? findNativeSessionResumeRunForKeep : findNativeSessionResumeRun)(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
     // proof. Read only IDs, and retain the selector's existing 32-row boundary.
