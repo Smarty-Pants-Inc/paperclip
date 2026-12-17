@@ -176,6 +176,40 @@ describe("the lost-box event sink: the one place that decides what the settle ma
     const path = file();
     await expect(run(framed({ file: path, ownerRunId: owner }))).rejects.toThrow("lost_box_settle_unexpected_event");
   });
+  // A HELD RESULT: the Runner's own recovered tail has no turn failure and no fallback proposal; its terminal says the turn completed and succeeded (the filed result is in the journal).
+  describe("a held result's recovered terminal", () => {
+    const heldOpts = (over: Record<string, unknown> = {}) => ({ heldResult: () => ({ proposalDisposition: "done" }), ...over });
+    const reconciled = (id: string, previous = "turn-1", active: string | null = null) => ({ ...(event("session.reconciled", id) as object), payload: { previousProviderTurnId: previous, activeProviderTurnId: active, provider: "pi_rpc" } }) as never;
+    const terminal = (id: string, over: Record<string, unknown> = {}) => ({ ...(event("run.terminal", id) as object), payload: { provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", turnTerminalState: "completed",
+      schema: "paperclip.prp.terminal.v1", ...over } }) as never;
+    const tail = async (sink: ReturnType<typeof framed>) => {
+      await sink(event("runner.reconciled", "h:1")); await sink(event("harness.diagnostic", "h:2")); await sink(event("harness.diagnostic", "h:3")); await sink(event("session.resumed", "h:4")); await sink(reconciled("h:5"));
+    };
+    it("is kept whole, after the Runner reconciled the vanished turn, and only once", async () => {
+      const path = file();
+      const sink = framed({ file: path, ownerRunId: owner, ...heldOpts() });
+      await tail(sink);
+      await sink(terminal("h:6"));
+      expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(6);
+      await sink(terminal("h:6"));
+      expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(6);
+      await expect(sink(terminal("h:7"))).rejects.toThrow("lost_box_settle_unexpected_event");
+    });
+    it.each([
+      ["no held-result mode", {}, async (sink: ReturnType<typeof framed>) => { await tail(sink); await sink(terminal("h:6")); }],
+      ["a terminal whose previous event is not the reconciliation", heldOpts(), async (sink: ReturnType<typeof framed>) => { await tail(sink); await sink(event("harness.diagnostic", "h:8")); await sink(terminal("h:6")); }],
+      ["a terminal with no reconciliation before it", heldOpts(), async (sink: ReturnType<typeof framed>) => { await sink(event("runner.reconciled", "h:1")); await sink(terminal("h:6")); }],
+      ["a reconciliation of another turn", heldOpts(), async (sink: ReturnType<typeof framed>) => { await sink(reconciled("h:5", "turn-2")); await sink(terminal("h:6")); }],
+      ["a reconciliation that left a turn active", heldOpts(), async (sink: ReturnType<typeof framed>) => { await sink(reconciled("h:5", "turn-1", "turn-3")); await sink(terminal("h:6")); }],
+      ["another disposition than the filed proposal's", heldOpts(), async (sink: ReturnType<typeof framed>) => { await tail(sink); await sink(terminal("h:6", { reportedWorkDisposition: "needs_review" })); }],
+      ["a terminal that is not succeeded", heldOpts(), async (sink: ReturnType<typeof framed>) => { await tail(sink); await sink(terminal("h:6", { runTerminalState: "failed" })); }],
+      ["a turn that did not complete", heldOpts(), async (sink: ReturnType<typeof framed>) => { await tail(sink); await sink(terminal("h:6", { turnTerminalState: "failed" })); }],
+      ["a turn failure in held-result mode", heldOpts(), async (sink: ReturnType<typeof framed>) => { await sink(failed("h:9")); }],
+      ["a fallback proposal in held-result mode", heldOpts(), async (sink: ReturnType<typeof framed>) => { await sink(proposed("h:8")); }],
+    ] as Array<[string, Record<string, unknown>, (sink: ReturnType<typeof framed>) => Promise<void>]>)("refuses %s", async (_name, opts, run) => {
+      await expect(run(framed({ file: file(), ownerRunId: owner, ...opts }))).rejects.toThrow("lost_box_settle_unexpected_event");
+    });
+  });
   it("refuses the whole closure when no turn was left open", async () => {
     await expect(framed({ file: file(), ownerRunId: owner, vanishedTurnId: () => undefined })(failed("a:9"))).rejects.toThrow("lost_box_settle_unexpected_event");
   });
