@@ -30,7 +30,7 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
-  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "late_save_early_write" | "progress_note" | "none"; waiting?: boolean; second?: boolean; noEntryEvent?: boolean }) {
+  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "late_save_early_write" | "progress_note" | "failure_notice" | "none"; waiting?: boolean; second?: boolean; noEntryEvent?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
     const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
@@ -55,8 +55,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
       status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(30), finishedAt: ackAt,
       idempotencyKey: `conversation-comment:${kiwiId}`,
-      payload: { issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id, source: "issue.comment",
-        wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: input.second ? [kiwiId, plumId] : [kiwiId] } } }).returning();
+      payload: { issueId: issue!.id, commentId: input.second ? plumId : kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id, source: "issue.comment",
+        wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: input.second ? plumId : kiwiId, wakeCommentIds: input.second ? [plumId] : [kiwiId] } } }).returning();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [kiwiId]: { status: "acknowledged", queueId: wake!.id, turnId: "turn-1",
       acknowledgedAt: ackAt.toISOString(), afterEventSeq: 91 },
       ...(input.second ? { [plumId]: { status: "acknowledged", queueId: wake!.id, turnId: "turn-1", acknowledgedAt: ackAt.toISOString(), afterEventSeq: 92 } } : {}) } } }).where(eq(heartbeatRuns.id, runId));
@@ -68,14 +68,14 @@ const support = await getEmbeddedPostgresTestSupport();
     await event(1, "turn.started", {}, "turn-1", 1);
     const entered = (seq: number) => event(seq, "item.started", { kind: "userMessage" }, `turn-1:input:${kiwiId}`, 61);
     const finalMessage = (seq: number) => event(seq, "item.completed", { kind: "agentMessage", channel: "final" }, "turn-1:final", 62);
-    if (input.reply === "after_ack") { await entered(2); await finalMessage(3); }
+    if (input.noEntryEvent) { if (input.reply === "after_ack") await finalMessage(2); }
+    else if (input.reply === "after_ack") { await entered(2); await finalMessage(3); }
     else if (input.reply === "before_ack" || input.reply === "late_save_early_write") { await finalMessage(2); await entered(3); }
-    else if (input.noEntryEvent) undefined;
     else await entered(2);
     if (input.second) await event(9, "item.started", { kind: "userMessage" }, `turn-1:input:${plumId}`, 61);
     if (input.reply && input.reply !== "none") {
       const [saved] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
-        body: input.reply === "progress_note" ? "Still working on it." : "an answer", createdAt: input.reply === "before_ack" ? at(45) : at(90) }).returning();
+        body: input.reply === "progress_note" ? "Still working on it." : input.reply === "failure_notice" ? "The Pi run failed before it completed." : "an answer", createdAt: input.reply === "before_ack" ? at(45) : at(90) }).returning();
       // A progress note is written through the report_progress receipt: a status line, not the answer.
       if (input.reply === "progress_note") await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ semanticToolReceipts: {
         r1: { operationId: "report_progress", result: { commentId: saved!.id } } } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
@@ -183,6 +183,19 @@ const support = await getEmbeddedPostgresTestSupport();
     await f.end();
     expect(await steeredInputDeliveryRecords(db, scope)).toEqual([]);
     expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(f.kiwiId);
+  }, 60_000);
+
+  it("the server's own failure notice, saved after the acknowledgement, is not an answer: the message keeps one delivery", async () => {
+    const f = await ended({ status: "failed", reply: "failure_notice" });
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ failureCause: "provider_process_killed" })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(1);
+  }, 60_000);
+
+  it("a message that never entered the turn is not covered by any reply of the run", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack", noEntryEvent: true });
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
   it("a progress note saved after the acknowledgement is not an answer: the message keeps one delivery, with or without an entry event", async () => {

@@ -8,6 +8,8 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { randomUUID } from "node:crypto";
+import { logger } from "../../middleware/logger.js";
+import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
 import { and, eq, exists, inArray, isNotNull, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
@@ -45,6 +47,16 @@ function claimedNativeWakeNeedsSettlement() {
 /** Settle only the exact persisted source claim inside terminal projection. */
 export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "wakeupRequestId" | "runtimeMode" | "status" | "finishedAt" | "error">) {
+  // A native run that ends here (failed or cancelled: a provider killed under it) never goes through the wake queue's release, which gives a steered message its cancelled wake back.
+  // A succeeded run is released after its reply is presented, by the run's own end. Every site that projects a terminal status settles through this function.
+  if (run.runtimeMode === "native" && (run.status === "failed" || run.status === "cancelled")) {
+    try { await releaseUncoveredSteeredWakes(tx, { companyId: run.companyId, runId: run.id }); }
+    catch (error) {
+      logger.error({ error, runId: run.id }, "could not release uncovered steered wakes at a native run's end");
+      await recordSteeredWakeReleaseFailure(tx, { companyId: run.companyId, runId: run.id, error })
+        .catch(markError => logger.error({ error: markError, runId: run.id }, "could not record a steered wake release failure"));
+    }
+  }
   if (run.runtimeMode !== "native" || !run.wakeupRequestId || !run.finishedAt
     || !["succeeded", "failed", "cancelled"].includes(run.status)) return;
   const claim = and(eq(agentWakeupRequests.id, run.wakeupRequestId),
