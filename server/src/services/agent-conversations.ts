@@ -699,15 +699,17 @@ export async function heldConversationComments(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
+  // Upstream's shortcut: with no daily limit set, no limit holds the message. An agent with no manager has no
+  // reporting chain that could hold it either, so nothing can, and the queue is not read.
+  const policy = parseHeartbeatPolicy(agent);
+  const limited = policy.maxDailyRuns !== null || policy.maxDailyCostCents !== null;
+  if (!limited && !agent.reportsTo) return null;
   const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
   if (comments.length === 0) return null;
   // The chain first: a daily limit that resets still leaves it unable to run.
   // When both hold the message, the person is told both conditions.
   const chain = await conversationChainHold(db, agent);
-  // Upstream's shortcut: with no daily limit set, no limit holds the message.
-  const policy = parseHeartbeatPolicy(agent);
-  const limit = policy.maxDailyRuns === null && policy.maxDailyCostCents === null
-    ? null : await conversationDeliveryHold(db, agent);
+  const limit = limited ? await conversationDeliveryHold(db, agent) : null;
   const hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
     + ` automatically once ${agent.name} reports through active managers again and the limit resets at 00:00 UTC.` } : chain ?? limit;
   if (!hold) return null;
