@@ -5,6 +5,7 @@ import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
+import { authorizationService } from "../services/authorization.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
@@ -83,6 +84,9 @@ export function primaryAgentRoutes(db: Db) {
     const decision = await access.decide({ actor: req.actor, action: "agent:read",
       resource: { type: "agent", companyId, agentId } });
     if (!decision.allowed) throw forbidden("Agent is outside this actor's authorization boundary");
+    // Choosing another person's primary agent as your own would make you one of its owners.
+    const takeover = await authorizationService(db).decidePrimaryAgentControl({ actor: req.actor, action: "agent_config:update", companyId, agentId });
+    if (takeover) throw forbidden(`${takeover.explanation} Choose an agent of your own as your primary.`);
     res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor));
   });
   return router;

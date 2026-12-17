@@ -421,6 +421,7 @@ import {
 } from "../services/issue-hierarchy.js";
 import {
   authorizationDeniedDetails,
+  authorizationService,
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
@@ -4036,6 +4037,35 @@ export function issueRoutes(
       issueDetailEtag(req, res, next);
       return;
     }
+    next();
+  });
+
+  // A person's conversation with their own primary agent is readable by the company (subject to the
+  // ordinary read and privacy checks) and writable only by that person and instance admins. A chat with
+  // another person's primary agent is not writable either: a message there would wake that agent. One gate
+  // for every write under /issues/:id; the reader's own read and inbox state stays theirs to change.
+  router.use(async (req, _res, next) => {
+    if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
+    const match = /^\/issues\/([^/]+)(\/.*)?$/.exec(req.path);
+    if (!match || /^\/(read|inbox-archive)\/?$/.test(match[2] ?? "")) return next();
+    let ref: string;
+    try { ref = decodeURIComponent(match[1]!).trim(); } catch { return next(); }
+    const identifier = isUuidLike(ref) ? null : normalizeIssueReferenceIdentifier(ref);
+    if (!identifier && !isUuidLike(ref)) return next();
+    const conversation = await db.select({
+      companyId: issueRows.companyId,
+      conversationAgentId: issueRows.conversationAgentId,
+      conversationUserId: issueRows.conversationUserId,
+    }).from(issueRows)
+      .where(identifier ? eq(issueRows.identifier, identifier) : eq(issueRows.id, ref.toLowerCase()))
+      .then((rows) => rows[0] ?? null);
+    // The route itself answers for an unknown issue or another company's.
+    if (!conversation?.conversationAgentId || !hasCompanyAccess(req, conversation.companyId)) return next();
+    const authorization = authorizationService(db);
+    const denial = await authorization.decidePrimaryConversationWrite(req.actor, conversation)
+      ?? await authorization.decidePrimaryAgentControl({ actor: req.actor, action: "issue:comment",
+        companyId: conversation.companyId, agentId: conversation.conversationAgentId });
+    if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
     next();
   });
 
@@ -21247,6 +21277,9 @@ export function issueRoutes(
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
       }
+      // A new chat would let its messages wake the agent: not for another person's primary agent.
+      const denial = await authorizationService(db).decidePrimaryAgentControl({ actor: req.actor, action: "agent:wake", companyId, agentId: agent.id });
+      if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
       const issue = await svc.create(companyId, {
         title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
