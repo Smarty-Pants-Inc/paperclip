@@ -6,11 +6,13 @@ import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
   liveWarmSessionOwnerRetryAt,
+  predecessorWarmOwner,
   persistedWarmLifecyclePolicy,
   recordLegacyHostFallbackProof,
   WARM_OWNER_RECHECK_MS,
 } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
 
@@ -44,6 +46,34 @@ export async function waitForLiveWarmSessionOwner(input: {
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
   throw new NativeControllerRecoveryWaitingError(retryAt, { runId: input.priorRunId, controllerBootId: owner.controllerBootId });
+}
+
+/**
+ * A same-run retry of a warm bootstrap that carries its predecessor's session (a checkpoint with the provider's
+ * session, no provider session of its own yet) waits, as every run of that session does, while the predecessor's
+ * controller still holds the session warm. So does a retry that already waited on that owner. The wait then follows
+ * the retained-owner path: the owner is asked to hand the session over, and the wait ends at its bound with the
+ * session kept. Restart recovery has its own owner checks, so its attempts are left alone.
+ */
+export async function waitForWarmPredecessorOfSameRunRetry(input: {
+  db: Db; execution: NativeExecutionInput; leaseOwner?: string; restartRecovery?: unknown; now?: Date;
+}): Promise<void> {
+  if (!input.leaseOwner || input.restartRecovery) return;
+  const { binding } = input.execution;
+  const [coordinator] = await input.db.select({ recoveryHistory: nativeRunFinalizations.recoveryHistory })
+    .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
+      eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
+  const claim = Array.isArray(coordinator?.recoveryHistory) ? coordinator.recoveryHistory.at(-1) as Record<string, unknown> | undefined : undefined;
+  const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
+  if (claim?.disposition !== SAME_RUN_RESUME_DISPOSITION) return;
+  if (!evidence.waitingForOwner && !(evidence.recoveryMode === "bootstrap_retry" && evidence.providerSessionEstablished === false)) return;
+  const [run] = await input.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+    eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
+  if (!run) return;
+  const checkpoint = run.runnerProfileJson?.sessionCheckpoint as Record<string, unknown> | undefined;
+  const owner = await predecessorWarmOwner(input.db, run, checkpoint?.providerSessionId, input.now ?? new Date());
+  if (!owner?.controllerBootId) return;
+  throw new NativeControllerRecoveryWaitingError(owner.retryAt, { runId: owner.runId, controllerBootId: owner.controllerBootId });
 }
 
 export type RemoteWarmSessionRecovery = {
