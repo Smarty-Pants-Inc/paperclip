@@ -11,6 +11,7 @@ import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import { managedAiTaskSessionCompatible, sharedAudienceForSave } from "../services/managed-ai-session-personal-use.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { PaperclipRunnerSemanticAuthority } from "../services/native-runtime/runner-semantic-authority.js";
 
 // Another person's private task must not reach the next writer through a continued conversation on the company's own AI
 // account. Real Postgres, the real Runner tool authority (search_tasks, answered as the run's responsible person), the
@@ -67,7 +68,8 @@ async function company() {
     return run!;
   };
   const tools = (runId: string) => new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: shared, runId });
-  return { companyId, agentId, shared, carol, dave, runtime, runOfS, tools };
+  const coordinator = (runId: string) => new PaperclipRunnerSemanticAuthority(db, { companyId, agentId, issueId: shared, runId });
+  return { companyId, agentId, shared, carol, dave, runtime, runOfS, tools, coordinator };
 }
 
 /** The task session as the run's completion saves it (workspaces.ts attach step, with the run's audience record). */
@@ -132,6 +134,20 @@ describe("shared AI connection: another person's private task never reaches the 
     };
     console.log("OBS carried", JSON.stringify(observed));
     expect(observed).toEqual({ daveContinuesAfterFirst: false, daveContinuesAfterSecond: false, carolContinues: true });
+  }, 60_000);
+
+  it("RED: a read through the hidden coordinator (task history, answered as carol) marks the run the same way", async () => {
+    const f = await company();
+    const carolsRun = await f.runOfS(f.carol);
+    const read = await f.coordinator(carolsRun.id).dispatch({ callId: randomUUID(), operationId: "get_task_history", input: { limit: 5 },
+      correlation: { runId: carolsRun.id, normalizedSessionId: randomUUID(), turnId: "history", itemId: "history" } });
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const saved = await savedBy(f.companyId, carolsRun.id, c);
+    const observed = { read: (read as { ok?: boolean }).ok === true,
+      daveContinues: await continues(f.companyId, saved, carolsRun.id, d, f.dave),
+      carolContinues: await continues(f.companyId, saved, carolsRun.id, c, f.carol) };
+    console.log("OBS coordinator", JSON.stringify(observed));
+    expect(observed).toEqual({ read: true, daveContinues: false, carolContinues: true });
   }, 60_000);
 
   it("RED: a record written before reads were counted (version 2) is not evidence: the conversation stays carol's", async () => {
