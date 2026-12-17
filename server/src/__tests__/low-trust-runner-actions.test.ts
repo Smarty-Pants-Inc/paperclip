@@ -423,6 +423,55 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { await removePolicy(exists.id); }
   });
 
+  it("RED 17: a policy sees the card's governed values: the default resolver, the company cap and a git-authorization card's own rules", async () => {
+    const confirmation = (key: string, extra: Record<string, unknown> = {}) => ({
+      tool: "request_human_input", callId: `call-${key}`,
+      arguments: { idempotencyKey: key, interactionKind: "confirmation", title: "Confirm", prompt: "Proceed?", continuationPolicy: "none", payload: {}, ...extra },
+    });
+    const refusedWhen = async (key: string, fields: Record<string, unknown>, call: ReturnType<typeof confirmation>) => {
+      const policy = await block(`Block ${key}`, { projectIds: [mailProjectId] }, { arguments: { fieldEquals: fields } });
+      try {
+        const { issueId, authority } = await startTask({ projectId: mailProjectId });
+        const refused = await refusedBy(authority, call);
+        return { refused, cards: (await cardsOn(issueId)).length };
+      } finally { await removePolicy(policy.id); }
+    };
+    // The agent names no resolver; the interaction service gives a confirmation "anyone".
+    expect(await refusedWhen("default-resolver", { resolverPolicy: "anyone", effectiveResolverPolicy: "anyone" }, confirmation("default-resolver")))
+      .toEqual({ refused: true, cards: 0 });
+    // A company cap raises the effective resolver for every confirmation.
+    await db.update(companies).set({ interactionResolverGovernance: { request_confirmation: { cap: "human_only" } } }).where(eq(companies.id, companyId));
+    try {
+      expect(await refusedWhen("capped", { resolverPolicy: "anyone", effectiveResolverPolicy: "human_only" }, confirmation("capped")))
+        .toEqual({ refused: true, cards: 0 });
+    } finally { await db.update(companies).set({ interactionResolverGovernance: {} }).where(eq(companies.id, companyId)); }
+    // A project git-authorization card overrides what the agent supplied.
+    const gitAuthorization = confirmation("git-auth", { interactionKind: "project_git_authorization", payload: { projectId: otherProjectId }, continuationPolicy: "none", resolverPolicy: "anyone" });
+    expect(await refusedWhen("git-auth", { resolverPolicy: "human_only", continuationPolicy: "wake_assignee_on_accept", "payload.supersedeOnUserComment": false }, gitAuthorization))
+      .toEqual({ refused: true, cards: 0 });
+  });
+
+  it("RED 18: only a block policy can refuse a call as one that cannot be evaluated", async () => {
+    const calls = [
+      { tool: "set_task_title", callId: "other-title", arguments: { title: "Renamed", idempotencyKey: "other-title" } },
+      { tool: "set_dependencies", callId: "other-deps", arguments: { blockedByTaskIds: [], idempotencyKey: "other-deps" } },
+      { tool: "submit_complaint", callId: "other-complaint", arguments: { body: "Broken", idempotencyKey: "other-complaint" } },
+      card("other-card"),
+    ];
+    for (const policyType of ["allow", "require_approval", "rate_limit"] as const) {
+      const [policy] = await db.insert(toolPolicies).values({
+        companyId, name: `A ${policyType} policy on a path nothing has`, policyType, enabled: true,
+        selectors: { projectIds: [mailProjectId] }, conditions: { arguments: { fieldEquals: { noSuchField: "x" } } },
+      }).returning();
+      try {
+        for (const call of calls) {
+          const { authority } = await startTask({ projectId: mailProjectId });
+          expect(await authority.execute(call).then(() => "applied", (e: { status?: number }) => e.status), `${policyType} ${call.tool}`).not.toBe(403);
+        }
+      } finally { await removePolicy(policy!.id); }
+    }
+  });
+
   it("RED 16: a deliverable's file reference is the trimmed one the action reads", async () => {
     const policy = await block("Block this file", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { contentRef: "out/note.txt", filename: "note.txt" } } });
     try {
