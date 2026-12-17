@@ -1,3 +1,5 @@
+import { admitOnlyLiveRunCalls } from "./http/live-run-call-admission.js";
+
 type HotRestartShutdownPreparation = {
   skipDrain: boolean;
 };
@@ -197,6 +199,12 @@ export async function closeHttpListenerForShutdown(input: {
   timeoutMs?: number;
   drainRequests?: (signal: AbortSignal) => Promise<void>;
   closeRunAdmission?: () => void;
+  /**
+   * At the signal: the runs this process still owns call it through this listener (the local runtime API) until
+   * the run drain ends, so the listener stays open and serves only their calls; every other request is refused as
+   * new work. The caller closes the listener after the run drain.
+   */
+  servesLiveRunsUntilRunDrain?: boolean;
   log: ShutdownLogger;
 }): Promise<"closed" | "timed_out" | "not_listening"> {
   input.closeRunAdmission?.();
@@ -206,6 +214,12 @@ export async function closeHttpListenerForShutdown(input: {
   const controller = new AbortController();
   try {
     const closed = new Promise<"closed">((resolve) => {
+      if (input.servesLiveRunsUntilRunDrain) {
+        admitOnlyLiveRunCalls(input.server);
+        input.server.closeIdleConnections?.();
+        resolve("closed");
+        return;
+      }
       input.server.close((err) => {
         if (err && (err as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") {
           input.log.error({ err, signal: input.signal }, "HTTP listener close failed");
@@ -221,11 +235,14 @@ export async function closeHttpListenerForShutdown(input: {
       }) : closed,
       new Promise<"timed_out">((resolve) => {
         timer = setTimeout(() => {
+          // The live runs' own connections stay open until the run drain ends; the caller closes the listener then.
           input.log.info(
             { signal: input.signal, timeoutMs },
-            "HTTP listener drain timed out; closing the remaining connections",
+            input.servesLiveRunsUntilRunDrain ? "HTTP request drain timed out; the live runs' calls stay open until the run drain ends"
+              : "HTTP listener drain timed out; closing the remaining connections",
           );
-          input.server.closeAllConnections?.();
+          if (input.servesLiveRunsUntilRunDrain) input.server.closeIdleConnections?.();
+          else input.server.closeAllConnections?.();
           resolve("timed_out");
         }, timeoutMs);
         timer.unref?.();
