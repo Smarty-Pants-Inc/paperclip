@@ -18403,7 +18403,7 @@ describeEmbeddedPostgres("tool access service", () => {
         expect.objectContaining({
           toolName: "create_zap",
           status: "quarantined",
-          quarantineReason: "pending_review",
+          quarantineReason: "new_write_tool",
         }),
       ]),
     );
