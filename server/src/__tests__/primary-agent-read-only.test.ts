@@ -329,6 +329,28 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     }
   });
 
+  it("(2h) refuses headless task creates and updates that assign to it; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const assignedTo = () => server.db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))).then(rows => rows.length);
+    const before = await assignedTo();
+    expect.soft(await status(member, "POST", `/companies/${companyId}/channels/posts`,
+      { channel: "general", status: "todo", title: "Do this", assigneeAgentId: agentId }), "channel post assigned to it").toBe(403);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/channels/posts`,
+      { channel: "general", status: "todo", title: "Do this too", for: agentId }), "channel post for it").toBe(403);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/issues/batch`,
+      { channel: "general", tasks: [{ key: "a", title: "Batch task", assigneeAgentId: agentId }] }), "batch task assigned to it").toBe(403);
+    const own = await call(member, "POST", `/companies/${companyId}/channels/posts`, { channel: "general", title: "The member's own post" });
+    expect(own.status, "control: an unassigned post").toBe(201);
+    const ownId = ((await own.json()) as { id: string }).id;
+    expect.soft(await status(member, "PATCH", `/issues/${ownId}`, { for: agentId }), "headless update for it").toBe(403);
+    expect(await assignedTo(), "nothing assigned to the owner's agent").toBe(before);
+    expect(await status(owner, "POST", `/companies/${companyId}/issues/batch`,
+      { channel: "general", tasks: [{ key: "a", title: "Owner batch task", assigneeAgentId: agentId }] }), "control: the owner").toBe(201);
+    expect(await status(owner, "POST", `/companies/${companyId}/channels/posts`,
+      { channel: "general", status: "todo", title: "Owner post", assigneeAgentId: agentId }), "control: the owner's post").toBe(201);
+  });
+
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);
