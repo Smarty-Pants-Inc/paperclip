@@ -378,9 +378,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     return await selectHeartbeatRuntimeOnce(db, input);
   } catch (error) {
     const code = error instanceof Error ? error.message : "";
-    const issueId = input.task.issueRef?.id;
-    if (issueId && (code === PROVIDER_INPUT_ID_HOLDS_VALUE || PROVIDER_INPUT_NOT_SENT_CODES.includes(code))) {
-      await failRefusedWakeAnswers(db, { companyId: input.agent.companyId, issueId, runId: input.run.id, errorCode: code });
+    if (code === PROVIDER_INPUT_ID_HOLDS_VALUE || PROVIDER_INPUT_NOT_SENT_CODES.includes(code)) {
+      await failRefusedWakeAnswers(db, { companyId: input.agent.companyId, runId: input.run.id, errorCode: code });
     }
     throw error;
   }
