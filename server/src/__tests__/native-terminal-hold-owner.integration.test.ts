@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -9,17 +9,20 @@ import {
   agentWakeupRequests,
   authUsers,
   companies,
+  completionContracts,
   companyMemberships,
   createDb,
   heartbeatRuns,
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
+  nativeRunResults,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { executionControlSchedule } from "../services/execution-control-work.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/continuation-ledger.js";
@@ -212,5 +215,75 @@ suite("a native run's terminal hold while the system can still recover it", () =
     expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "system" });
     expect(await inboxItemsAbout(companyId, cut.issueId), "its bare block shows as today")
       .toContainEqual(expect.objectContaining({ view: "mine", kind: "blocker_attention" }));
+  }, 60_000);
+
+  /** The run's result as the coordinator store accepts it, with the finalization moved to `phase`. */
+  async function commitResult(companyId: string, issueId: string, runId: string, phase: string) {
+    const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(), createdByActorType: "system",
+      createdByActorId: "test" }).returning({ id: completionContracts.id });
+    await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, runId));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: contract!.id,
+      serverFingerprint: "native-hold-test", schemaStatus: "accepted", resultJson: { summary: "Done for now" },
+      canonicalSha256: randomUUID().replace(/-/g, "") }).returning({ id: nativeRunResults.id });
+    await db.update(nativeRunFinalizations).set({ phase, resultId: result!.id })
+      .where(eq(nativeRunFinalizations.runId, runId));
+  }
+
+  /** A running native run on the person's task, not yet stopped. */
+  async function runningRun(companyId: string, workerId: string) {
+    const issueId = randomUUID(), runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Write the quarterly summary", status: "in_progress",
+      assigneeAgentId: workerId, createdByUserId: PERSON, originKind: "manual" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, invocationSource: "assignment",
+      triggerDetail: "system", status: "running", runtimeMode: "native", nativeIssueId: issueId, driverKind: "codex",
+      startedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId, taskId: issueId } });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+    await db.update(issues).set({ checkoutRunId: runId, executionRunId: runId, executionLockedAt: new Date() })
+      .where(eq(issues.id, issueId));
+    return { issueId, runId };
+  }
+
+  const stop = (runId: string) => heartbeatService(db).cancelRun(runId, "The controller stopped",
+    { errorCode: "cancelled", suppressImmediateRecovery: true });
+
+  async function openHolds(issueId: string) {
+    return db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+  }
+
+  it("holds nothing when the stopped run's result and status decision were already committed", async () => {
+    const { companyId, workerId } = await company();
+    const run = await runningRun(companyId, workerId);
+    await commitResult(companyId, run.issueId, run.runId, "committed");
+
+    await stop(run.runId);
+    await settleUnrecoverableExecutions(db, new Date());
+
+    expect(await openHolds(run.issueId)).toEqual([]);
+    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
+    expect(task?.status, "the committed decision keeps the task where it was").toBe("in_progress");
+    expect(await inboxItemsAbout(companyId, run.issueId)).toEqual([]);
+  }, 60_000);
+
+  it("settles the hold and releases the task once the stopped run's result is committed after it", async () => {
+    const { companyId, workerId } = await company();
+    const run = await runningRun(companyId, workerId);
+    await commitResult(companyId, run.issueId, run.runId, "workspace_finalizing");
+    await stop(run.runId);
+    expect(await openHolds(run.issueId), "the result was not final yet").toHaveLength(1);
+
+    // The finalizer then commits the result and its status decision.
+    await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.runId));
+    await settleUnrecoverableExecutions(db, new Date());
+
+    expect(await openHolds(run.issueId)).toEqual([]);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, run.issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "false_positive" });
+    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
+    expect(task?.status).toBe("todo");
+    expect(await inboxItemsAbout(companyId, run.issueId)).toEqual([]);
   }, 60_000);
 });
