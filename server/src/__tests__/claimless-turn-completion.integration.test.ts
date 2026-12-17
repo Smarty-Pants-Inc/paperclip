@@ -100,8 +100,11 @@ suite("a task turn that ends without a finish or a block", () => {
       expect.objectContaining({ ownerType: "agent", ownerAgentId: agentId, cause: "completion_evidence_incomplete" })]);
   }, 60_000);
 
-  it("control: the agent's own claim closes it under the same policy", async () => {
-    const { turn } = await lowRiskTask();
-    expect(await turn(agentFinish)).toBe("done");
+  it("control: the agent's own claim closes it under the same policy, also when it cites its message too", async () => {
+    expect(await (await lowRiskTask()).turn(agentFinish)).toBe("done");
+    const claim = agentFinish.completionClaim as { criteria: Array<{ evidenceRefs: string[] }> };
+    const alsoMessage = { ...agentFinish, completionClaim: { ...claim, criteria: claim.criteria.map((criterion) =>
+      ({ ...criterion, evidenceRefs: [...criterion.evidenceRefs, "provider:pi_rpc:agent-message"] })) } };
+    expect(await (await lowRiskTask()).turn(alsoMessage)).toBe("done");
   }, 60_000);
 });
