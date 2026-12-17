@@ -12,7 +12,7 @@ import {
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import {
-  captureLegacyDurablePrpCheckpoint, defaultCapabilityRunnerdBinary, DurablePrpControlPlane,
+  captureLegacyDurablePrpCheckpoint, DurablePrpControlPlane,
   PROVIDER_PACK_COMPATIBILITY, readRunnerdArtifactBinding, type PersistedNativeSession,
 } from "../../vendor/paperclip-runner/index.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
@@ -26,7 +26,7 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { verifyLostBoxCustody } from "./lost-box-custody.js";
-import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable } from "../../__tests__/helpers/local-sandbox-pi-box.js";
+import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable, LOCAL_BOX_RUNNERD } from "../../__tests__/helpers/local-sandbox-pi-box.js";
 
 // The options every runnerd transport is built with (a pass-through spy: the real transport is still built), so the executor's call sites can be read: the settle's transport and
 // the transport of H's answering backend after the settle.
@@ -62,7 +62,8 @@ afterEach(() => { for (const pid of children.splice(0)) { try { process.kill(pid
 // The runnerd under test must be built from the Rust sources of THIS head. The binary's build metadata carries no commit, so the builder states the git tree id of
 // packages/paperclip-runner/runner it built from (PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE). Evidence runs set PAPERCLIP_REQUIRE_RUNNERD=1: a missing binary, or a stated tree that
 // is not this head's, then FAILS instead of skipping or passing on another build. Without the flag a missing binary skips, as the exited-idle suite does.
-const runnerdBinary = defaultCapabilityRunnerdBinary();
+// Every case runs the build the local box runs (runner/target/debug, or PAPERCLIP_LOCAL_BOX_RUNNERD): never the packaged dist/bin copy that defaultCapabilityRunnerdBinary() prefers.
+const runnerdBinary = LOCAL_BOX_RUNNERD;
 const requireRunnerd = process.env.PAPERCLIP_REQUIRE_RUNNERD === "1";
 const headRunnerTree = (() => {
   try { return spawnSync("git", ["rev-parse", "HEAD:packages/paperclip-runner/runner"], { cwd: dirname(runnerdBinary), encoding: "utf8" }).stdout.trim(); } catch { return ""; }
@@ -140,7 +141,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       controllerBootId: controller.bootId, controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: hostHash });
 
     // B's controller journal: its commands answered, no committed event (the cut was mid-turn); the saved checkpoint rows.
-    const binary = defaultCapabilityRunnerdBinary(), artifact = readRunnerdArtifactBinding(binary);
+    const binary = LOCAL_BOX_RUNNERD, artifact = readRunnerdArtifactBinding(binary);
     const plane = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity,
       expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
     plane.queueCommand("turn.start", {});
