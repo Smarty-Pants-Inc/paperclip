@@ -2,7 +2,6 @@ import { Router } from "express";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { issueComments, type Db } from "@paperclipai/db";
-import { HEARTBEAT_RUN_STATUSES } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { accessService, activityService, issueService } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
@@ -11,25 +10,9 @@ const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_BEACONS_PER_WINDOW = 20;
 const MAX_TRACKED_ACTORS = 2_000;
 
-/**
- * What a chat page held while a person's message stayed pinned at the bottom although a run linked to it had
- * drawn work. Ids, flags and one small number only: never message text, headers or tokens.
- */
-export const chatPinnedMessageBeaconSchema = z.object({
-  commentId: z.uuid(),
-  runId: z.uuid(),
-  linkedByWindow: z.boolean(),
-  linkedBySnapshot: z.boolean(),
-  openingReadSeen: z.boolean(),
-  outputSeen: z.boolean(),
-  windowRowStatus: z.enum([...HEARTBEAT_RUN_STATUSES, "none", "other"]),
-  windowRowStartedAt: z.boolean(),
-  socketConnected: z.boolean(),
-  visibilityState: z.enum(["visible", "hidden", "prerender", "other"]),
-  secondsPinned: z.number().int().min(0).max(86_400),
-}).strict();
+import { chatPinnedMessageBeaconSchema, type ChatPinnedMessageBeacon } from "./chat-pinned-message-beacon-schema.js";
 
-export type ChatPinnedMessageBeacon = z.infer<typeof chatPinnedMessageBeaconSchema>;
+export { chatPinnedMessageBeaconSchema, type ChatPinnedMessageBeacon };
 
 export interface ChatPinnedMessageBeaconRouteOptions {
   windowMs?: number;
