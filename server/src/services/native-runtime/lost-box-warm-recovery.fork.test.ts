@@ -1,7 +1,7 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres cases kept out of the upstream warm-recovery suite so upstream syncs merge cleanly
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -254,6 +254,19 @@ describe("a settle that failed with nothing left running does not wedge the conv
     await restop(w, new Date(Date.now() - 60_000));
     await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: w.keptId, code: "x" });
     expect(await holds(w)).toBe(true);
+  }, 60_000);
+  it("pages every time it holds: one error line naming the owner and the state, none when there is nothing to hold", async () => {
+    const { logger } = await import("../../middleware/logger.js");
+    const spy = vi.spyOn(logger, "error").mockImplementation((() => undefined) as never);
+    try {
+      const w = await dispatched("dispatch_intent");
+      expect(await holds(w)).toBe(true);
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining({ ownerRunId: w.ownerId, state: "dispatch_intent", claimedBy: w.keptId }), expect.stringContaining("settle is held"));
+      spy.mockClear();
+      const free = await world();
+      expect(await holds(free)).toBe(false);
+      expect(spy).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
   }, 60_000);
   it("keeps holding a failure with no stop receipt, and a stop receipt with no recorded failure", async () => {
     const failedOnly = await dispatched();
