@@ -8,10 +8,10 @@ export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summa
  *
  * A reply covers the message when it is a reply the run SAVED AFTER the acknowledgement, is not blank or the no-summary placeholder, is not a progress note (a comment written through the
  * report_progress receipt is a status line, never the answer), and is bound to the run's own events:
- *  - the run's presentation decision reused it as the answer (`existing_issue_comment`), or
- *  - the message entered the turn (an `item.started` user message named `<turn>:input:<message>`), and a FINAL assistant message completed AFTER that entry, and that final is the source of the
- *    reply (the decision names this comment and that source event; where no decision is written yet, a final after the entry stands as the source). A final written before the message
- *    entered the turn, or a final that was suppressed and left no reply, covers nothing.
+ *  - the message entered the turn (an `item.started` user message named `<turn>:input:<message>`), and the reply is attributed to that entry: the run's presentation decision names this
+ *    comment and the exact source event of a FINAL assistant message of the SAME turn written after the entry, or the decision reused an agent-saved comment (`existing_issue_comment`)
+ *    saved after the entry. A final written before the entry, a final of another turn, a suppressed final that left no reply, and a pure Stop marker ('Stopped.') cover nothing.
+ *    A reply with no recorded attribution (no decision yet) covers nothing.
  *  - where the run's events show no entry of the message at all, nothing covers it: a lost message is never acceptable, a second answer is a stated limit.
  *  - the server's own summary of a run (a failure or stop notice) is never an answer.
  */
@@ -27,13 +27,24 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
       and not exists (select 1 from jsonb_each(case when jsonb_typeof(rr.result_json->'semanticToolReceipts') = 'object'
           then rr.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
         where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = rc.id::text)
-      and (
-        (rr.result_json#>>'{presentationDecision,chosenSource}' = 'existing_issue_comment' and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text)
-        or exists (select 1 from heartbeat_run_events fe where fe.company_id = ${companyId} and fe.run_id = rr.id and fe.event_type = 'item.completed'
-          and fe.payload->'prpEvent'->'payload'->>'kind' = 'agentMessage' and fe.payload->'prpEvent'->'payload'->>'channel' = 'final'
-          and fe.seq > (select min(en.seq) from heartbeat_run_events en where en.company_id = ${companyId} and en.run_id = rr.id and en.event_type = 'item.started'
-            and en.payload->'prpEvent'->'payload'->>'kind' = 'userMessage' and en.payload->'prpEvent'->>'itemId' like '%:input:' || ${commentId})
-          and (rr.result_json#>>'{presentationDecision,commentId}' is null
-            or (rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text and rr.result_json#>>'{presentationDecision,sourceEventId}' = fe.source_event_id)))
+      -- a person's Stop writes a pure 'Stopped.' final as its marker: never an answer
+      and btrim(rc.body) <> 'Stopped.'
+      and exists (
+        select 1 from heartbeat_run_events en
+        where en.company_id = ${companyId} and en.run_id = rr.id and en.event_type = 'item.started'
+          and en.payload->'prpEvent'->'payload'->>'kind' = 'userMessage' and en.payload->'prpEvent'->>'itemId' like '%:input:' || ${commentId}
+          and (
+            -- an agent-saved comment the run's decision reused as its answer: saved after the message entered the turn
+            (rr.result_json#>>'{presentationDecision,chosenSource}' = 'existing_issue_comment' and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text
+              and rc.created_at > en.created_at)
+            -- or a final of the SAME turn that the message entered, written after it entered, which is the exact source of this reply
+            or exists (select 1 from heartbeat_run_events fe
+              where fe.company_id = ${companyId} and fe.run_id = rr.id and fe.event_type = 'item.completed' and fe.seq > en.seq
+                and fe.payload->'prpEvent'->>'turnId' = en.payload->'prpEvent'->>'turnId'
+                and fe.payload->'prpEvent'->'payload'->>'kind' = 'agentMessage' and fe.payload->'prpEvent'->'payload'->>'channel' = 'final'
+                and coalesce(fe.payload->'prpEvent'->>'itemId', '') not like '%:stopped'
+                and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text
+                and rr.result_json#>>'{presentationDecision,sourceEventId}' = fe.source_event_id)
+          )
       ))`;
 }
