@@ -17,6 +17,8 @@ export async function providerInputRedactor(db: Db, input: {
   runId?: string | null;
   /** The run's issue, when known; otherwise read from the run. */
   issueId?: string | null;
+  /** Values a caller already read for the same scope (the task context's issue prefetch): masked in the same one pass. */
+  extraValues?: readonly string[];
 }): Promise<(<T>(value: T) => T) & { values: string[] }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
   // on the locks it holds.
@@ -43,7 +45,8 @@ export async function providerInputRedactor(db: Db, input: {
   )) : [];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
-  const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
+  const values = [...new Set([...[...byRun.values()].flat(), ...(input.extraValues ?? []).filter(value => typeof value === "string" && value)])]
+    .sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
@@ -140,7 +143,8 @@ export const PROVIDER_CONTEXT_TEXT_KEYS = [
   "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact", "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact",
 ] as const;
 
-export async function maskProviderContext(db: Db, scope: { companyId: string; runId?: string | null; issueId?: string | null },
+export async function maskProviderContext(db: Db,
+  scope: { companyId: string; runId?: string | null; issueId?: string | null; extraValues?: readonly string[] },
   context: Record<string, unknown>) {
   const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
     .map(key => [key, context[key]]));
