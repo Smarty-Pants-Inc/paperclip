@@ -181,4 +181,18 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([]);
     expect(await after()).toEqual({ ids: [f.second], status: "deferred_issue_execution" });
   }, 60_000);
+
+  // A waiting wake that still names a message the person has since deleted: the release puts the steered message back and leaves the deleted one out.
+  it("a steered message comes back into a waiting wake without the older message the person deleted", async () => {
+    const f = await seedMessages({ reserveFirst: true });
+    await providerTook(f, f.second, 2);
+    expect((await drain(f.scope))[0]).toBe("refused");
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.scope.companyId));
+    expect(queuedCommentIdsFromWakePayload(wake!.payload)).toEqual([f.first]);
+    await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.first));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
+    const [row] = await db.select({ payload: agentWakeupRequests.payload, status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect({ ids: queuedCommentIdsFromWakePayload(row!.payload), status: row!.status }).toEqual({ ids: [f.second], status: "deferred_issue_execution" });
+  }, 60_000);
 });
