@@ -121,7 +121,7 @@ import {
   NATIVE_SESSION_ROOT_RETIRED_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
-import { createRunPreparationTiming, drainRunControllerPhases } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
@@ -1118,6 +1118,19 @@ function isDifferentSandboxTarget(entry: WarmNativeSession, target?: AdapterExec
 }
 
 async function retireWarmPredecessor(
+  entry: WarmNativeSession,
+  reason: string,
+  options?: Parameters<typeof closeWarmNativeSession>[3] & {
+    otherSandboxTarget?: AdapterExecutionTarget | null;
+  },
+): Promise<WarmRetirementOutcome> {
+  // A retirement the controller times is named by its caller. The others, such as the one taken while the next run
+  // prepares its agent files, run inside the run's preparation and are named here, with the reason.
+  if (options?.time) return retireWarmPredecessorSteps(entry, reason, options);
+  return measureRunPhase("execution.warm_predecessor_retire", () => retireWarmPredecessorSteps(entry, reason, options), { reason });
+}
+
+async function retireWarmPredecessorSteps(
   entry: WarmNativeSession,
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {

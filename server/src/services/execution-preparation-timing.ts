@@ -124,6 +124,7 @@ export type ExecutionPhase =
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
+  | "execution.warm_predecessor_retire"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
   | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
@@ -195,15 +196,18 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-/** What a step may say about itself beyond its timing: sizes, and for a plugin dispatch the plugin, the RPC and the phase that made it. */
-export type PhaseDetails = { fileCount?: number; bytes?: number; plugin?: string; method?: string; enclosingPhase?: string };
+/** What a step may say about itself beyond its timing: sizes; for a plugin dispatch the plugin, the RPC and the phase that made it; for a retirement the reason. */
+export type PhaseDetails = { fileCount?: number; bytes?: number; plugin?: string; method?: string; enclosingPhase?: string; reason?: string };
 export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
-  attributes?: { plugin: string; method: string; enclosingPhase: string } };
+  attributes?: Record<string, string> };
 const NAME_LABEL = /^[A-Za-z0-9_.:@/-]{1,120}$/;
-function dispatchAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
-  const { plugin, method, enclosingPhase } = details ?? {};
-  return plugin && method && enclosingPhase && [plugin, method, enclosingPhase].every(label => NAME_LABEL.test(label))
-    ? { plugin, method, enclosingPhase } : undefined;
+const REASON_TEXT = /^[\x20-\x7e]{1,120}$/;
+function phaseAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
+  const { plugin, method, enclosingPhase, reason } = details ?? {};
+  const attributes: Record<string, string> = {};
+  if (plugin && method && enclosingPhase && [plugin, method, enclosingPhase].every(label => NAME_LABEL.test(label))) Object.assign(attributes, { plugin, method, enclosingPhase });
+  if (typeof reason === "string" && REASON_TEXT.test(reason)) attributes.reason = reason;
+  return Object.keys(attributes).length ? attributes : undefined;
 }
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
@@ -319,8 +323,8 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
-        ...Object.fromEntries(Object.entries(dispatchAttributes(counts) ?? {}).map(([key, value]) =>
-          [EXECUTION_PREPARATION_SPAN_ATTRS[({ plugin: "pluginKey", method: "pluginMethod", enclosingPhase: "enclosingPhase" } as const)[key as "plugin"]], value])),
+        ...Object.fromEntries(Object.entries(phaseAttributes(counts) ?? {}).map(([key, value]) =>
+          [EXECUTION_PREPARATION_SPAN_ATTRS[({ plugin: "pluginKey", method: "pluginMethod", enclosingPhase: "enclosingPhase", reason: "reason" } as const)[key as "plugin"]], value])),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
     }, parent ?? ROOT_CONTEXT, span => {
@@ -372,7 +376,7 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       return value;
     } finally {
       if (recordedRunId) {
-        const attributes = dispatchAttributes(details);
+        const attributes = phaseAttributes(details);
         recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
       }
     }
