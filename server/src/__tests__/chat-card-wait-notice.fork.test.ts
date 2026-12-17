@@ -28,7 +28,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     const prefix = `C${companyId.slice(0, 5).toUpperCase()}`;
     await db.insert(companies).values({ id: companyId, name: "Cards", issuePrefix: prefix });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Smarty", status: "idle", adapterType: "process" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Assistant", status: "idle", adapterType: "process" });
     const [chat] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
       conversationAgentId: agentId, conversationUserId: "local-board", conversationState: "active" }).returning();
     const [message] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, authorUserId: "local-board",
