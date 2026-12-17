@@ -403,4 +403,29 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     expect(deferred.nextAttemptAt!.getTime()).toBe(bound);
     expect(dueAt?.getTime()).toBe(bound);
   }, 60_000);
+
+  // A timed same-run resume dispatch that ends without claiming its run says why, once per run and reason: cleared by
+  // a drain before it fired, or fired for a run that is not a resumption candidate (nothing claimed, nothing deferred).
+  it("names each silent exit of a timed same-run resume dispatch once", async () => {
+    const { runId } = await waitingRetry();
+    const heartbeat = heartbeatService(db);
+    const warned = vi.spyOn(logger, "warn");
+    const reasons = () => warned.mock.calls.filter(([fields]) => (fields as { runId?: unknown })?.runId === runId
+      && typeof (fields as { reason?: unknown }).reason === "string").map(([fields]) => (fields as { reason: string }).reason);
+    try {
+      heartbeat.scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + 60_000));
+      await heartbeat.drainActiveRunExecutions();
+      heartbeat.scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + 60_000));
+      await heartbeat.drainActiveRunExecutions();
+      expect(reasons()).toEqual(["cleared_by_drain"]);
+      // Another attempt holds the run's lease, so it is no resumption candidate when its dispatch fires.
+      await db.update(nativeRunFinalizations).set({ phase: "observed", leaseOwner: `other:resume:${randomUUID()}`,
+        leaseExpiresAt: new Date(Date.now() + 20 * 60_000), nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+      heartbeat.scheduleNativeSessionResumeDispatch(runId, new Date());
+      await vi.waitFor(() => expect(reasons()).toEqual(["cleared_by_drain", "not_a_candidate"]), { timeout: 10_000, interval: 50 });
+    } finally {
+      warned.mockRestore();
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 60_000);
 });
