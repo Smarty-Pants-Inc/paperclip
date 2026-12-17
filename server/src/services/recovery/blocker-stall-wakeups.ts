@@ -372,23 +372,30 @@ const OWNER_CHAIN_REFUSED_ACTION = "issue.blocker_stalled_owner_chain_wake_refus
  * the agent alone, which is the actor the read check uses.
  */
 /**
- * Whether the stalled task and every ancestor are open to the whole company. Issue writes mark a
- * private task, a task in a private subtree, project or channel as visibility "private"
- * (services/issues.ts create and update). A recovery task is an open row that points at its source,
- * so it is opened only for a source that is not private along its whole ancestry.
+ * Whether the stalled task and every task above it are open to the whole company. The walk follows both
+ * links up (the structural parent and the privacy parent) and reads each task's own flag AND the actual
+ * visibility of its project and channel, since a channel made private later and the channel moves of a
+ * hand-off or claim release leave a task's flag open. A recovery task is an open row that points at its
+ * source, so it is opened only for a source that nothing above it makes private.
  */
 async function stallIsOpenToCompany(db: Db, stall: StallRow) {
-  const seen = new Set<string>();
-  let issueId: string | null = stall.issueId;
-  while (issueId) {
-    if (seen.has(issueId) || seen.size > BLOCKER_STALL_MAX_ANCESTORS) return false;
-    seen.add(issueId);
-    const [row] = await db.select({ parentId: issues.parentId, visibility: issues.visibility }).from(issues)
-      .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, issueId)));
-    if (!row || row.visibility === "private") return false;
-    issueId = row.parentId;
-  }
-  return true;
+  const rows = await db.execute(sql`with recursive above(id, depth) as (
+      select ${stall.issueId}::uuid, 0
+      union
+      select link.id, above.depth + 1 from above
+      join issues i on i.id = above.id and i.company_id = ${stall.companyId}
+      cross join lateral (values (i.parent_id), (i.privacy_parent_issue_id)) link(id)
+      where link.id is not null and above.depth < ${BLOCKER_STALL_MAX_ANCESTORS}
+    )
+    select count(distinct above.id)::int as reached,
+      count(distinct above.id) filter (where i.id is null or i.visibility = 'private' or p.visibility = 'private'
+        or ch.visibility = 'private' or above.depth >= ${BLOCKER_STALL_MAX_ANCESTORS})::int as closed
+    from above
+    left join issues i on i.id = above.id and i.company_id = ${stall.companyId}
+    left join projects p on p.id = i.project_id and p.company_id = i.company_id
+    left join channels ch on ch.id = i.channel_id and ch.company_id = i.company_id`);
+  const [row] = rows as unknown as Array<{ reached: number; closed: number }>;
+  return Boolean(row) && row!.reached > 0 && row!.closed === 0;
 }
 
 async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, stall: StallRow,
