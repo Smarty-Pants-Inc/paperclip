@@ -81,6 +81,30 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
   }, 60_000);
 
+  // B and C: the Pi driver drains EVERY steered id it holds into its next final, whatever that final's prose answers, so a
+  // final that answers only C would carry answers [B, C] and retire B unanswered. While a message steered into this run is
+  // unresolved (no reply receipt names it), the next message is not steered: it waits for its own turn (the release drain).
+  it("does not steer a second message while an earlier steered one in the run is unanswered, and steers it once that one is", async () => {
+    const f = await seed();
+    const cId = randomUUID();
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+      [f.kiwiId]: { status: "acknowledged", turnId: "turn-1", queueId: randomUUID(), acknowledgedAt: new Date().toISOString(), afterEventSeq: 2 } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await db.delete(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'commentId' = ${f.kiwiId}`);
+    await db.insert(issueComments).values({ id: cId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "reply with CHERRY", createdAt: new Date(Date.now() - 100_000) });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: f.userId,
+      requestedAt: new Date(Date.now() - 100_000), idempotencyKey: `conversation-comment:${cId}`,
+      payload: { issueId: f.issueId, commentId: cId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
+        source: "issue.comment", wakeReason: "issue_commented", commentId: cId, wakeCommentId: cId, wakeCommentIds: [cId] } } });
+    expect(await attempt(f.scope), "CHERRY waits while KIWI is unanswered").toBe("not_sent");
+    // A reply receipt names KIWI (its answer was posted): CHERRY may now be steered.
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
+      "turn-1:final-1": { commentId: randomUUID(), questionCommentIds: [f.kiwiId] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
+  }, 60_000);
+
   // (b) No active turn at the save: nothing is sent. Its turn starts; the next tool boundary retries and sends it.
   it("sends a steer that had no active turn at the save once a tool boundary retries it", async () => {
     const f = await seed({ activeTurn: false });
