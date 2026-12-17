@@ -1773,12 +1773,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
           [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
       }
-      // Every block that matches the moved-to project counts, including one that also matches the admitted project:
-      // the task is in the moved-to project now, and its blocks alone would refuse. Only the audit ids are deduplicated.
-      const movedBlocks = movedMatch.matching.filter(({ policy }) => policy.policyType === "block");
-      // A move can only tighten. A matching block of the project the task moved to refuses before ANY grant is read:
-      // priority orders the rules of one project among themselves, so an admitted-project allow of an older age or
-      // a lower priority number must not be read first and win over it (the loop below returns the first match).
+      // The union of both projects' blocks counts: those the moved-to project selects, those the admitted project selects
+      // and those that select both. The task is in the moved-to project now and was admitted under the other, and the
+      // blocks of either would refuse the call on their own. Only the audit ids are deduplicated.
+      const movedBlocks = [...matchingPolicies, ...movedMatch.matching].filter(({ policy }) => policy.policyType === "block");
+      // A move can only tighten. A matching block of either project refuses before ANY grant is read: priority orders
+      // the rules of one project among themselves, so an allow of an older age or a lower priority number must not be
+      // read first and win over it (the loop below returns the first match).
       if (movedBlocks.length > 0) {
         const [first] = movedBlocks;
         // A fixed text: a policy's own description is a hidden note that must not reach the model.
