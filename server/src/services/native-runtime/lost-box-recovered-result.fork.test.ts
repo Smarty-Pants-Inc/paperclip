@@ -43,7 +43,7 @@ async function world(options: { contractAfterOwner?: boolean } = {}) {
   const contractInput = buildNativeCompletionContract(issue, { revision: contract!.revision });
   const proposal = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.", attentionRequests: [], artifacts: [], evidence: [], verification: [],
     completionClaim: { contractRevision: contractInput.revision, objectiveSatisfied: true,
-      criteria: contractInput.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] } };
+      criteria: contractInput.criteria.map((criterion: { id: string }) => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] } };
   const binding = (await continuationStoreBinding(db as never, { companyId, issueId, runId: keptId, agentId, normalizedSessionId: native.normalizedSessionId, runnerSourceInstanceId: native.runnerInstanceId }))!;
   return { issueId, ownerId, keptId, proposal, binding, native };
 }
