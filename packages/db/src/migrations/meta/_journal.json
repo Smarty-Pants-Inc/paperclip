@@ -3977,6 +3977,13 @@
       "when": 1797482534446,
       "tag": "0570_task_content_withdrawals",
       "breakpoints": true
+    },
+    {
+      "idx": 539,
+      "version": "7",
+      "when": 1797321522229,
+      "tag": "0539_agent_runtime_key_share_locks",
+      "breakpoints": true
     }
   ]
 }
