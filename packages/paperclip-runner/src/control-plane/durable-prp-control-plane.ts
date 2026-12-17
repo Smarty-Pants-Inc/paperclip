@@ -5984,7 +5984,9 @@ export class DurablePrpControlPlane {
       }
       const added: DurableRecoveryCommittedEvent = {
         sourceSeq, sourceEventId, eventType, priority,
-        envelope: structuredClone(envelope),
+        // The journal keeps the decrypted frame as it arrived: it is this connection's own parse, nothing else writes to it, and
+        // the consumers of the event only read it (the checkpoint reuses committed events by reference in the same way).
+        envelope,
         deliveryCount: 1, logicalEffectCount: 1,
       };
       committedEvents.push(added);
