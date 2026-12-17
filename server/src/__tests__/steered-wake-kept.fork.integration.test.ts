@@ -16,6 +16,7 @@ import { settleProviderReturnedStopInput } from "../services/person-stop-before-
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { withOnlyKeptRunKeys } from "../services/tool-access/connections/content-cleaning.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A person's message steered into a running chat turn is ACKNOWLEDGED by the provider, and the message's own wake is cancelled at the ACK. If the run then ends with no reply that
@@ -208,6 +209,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(due).toMatchObject({ immediate: true });
     await work().check(due!);
     expect(owners(await f.deliveries())).toBe(1);
+  }, 60_000);
+
+  it("a connection's Delete data keeps the run's decision about its steered messages: a decided run is not reopened", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack" });
+    await work().check((await entryFor(f.runId))!);
+    expect(await entryFor(f.runId)).toBeUndefined();
+    // Delete data for a connection the run used keeps only the run's kept result keys (content-cleaning.ts withOnlyKeptRunKeys), as content-deletion.ts writes them.
+    const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const cleaned = withOnlyKeptRunKeys(row!.resultJson as Record<string, unknown>).value;
+    await db.update(heartbeatRuns).set({ resultJson: cleaned }).where(eq(heartbeatRuns.id, f.runId));
+    expect(cleaned).toHaveProperty("queuedSteeringAcknowledgements");
+    expect(await entryFor(f.runId), "the decided run stays out of the release work's load").toBeUndefined();
+    expect(owners(await f.deliveries()), "the answered message is not delivered again").toBe(0);
   }, 60_000);
 
   it("a covered message is decided once and the run leaves the work's load", async () => {
