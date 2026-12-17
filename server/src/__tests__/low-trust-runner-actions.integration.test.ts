@@ -213,6 +213,19 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally {
       await removePolicy(conditional.id);
     }
+    // A rule that names another project is not one the call is held to, with or without its arguments.
+    const elsewhere = await startTask({ projectId: otherProjectId });
+    const ruleOnIntake = await block("Block cards in the intake project", { toolNames: ["request_human_input"] },
+      { context: { projectIds: [mailProjectId] }, arguments: { fieldEquals: { interactionKind: "questions" } } });
+    try {
+      expect(await toolAccessPolicyService(db).decideRunnerAction({
+        companyId, actor: { actorType: "agent", actorId: agentId, agentId },
+        runContext: { heartbeatRunId: elsewhere.runId, issueId: elsewhere.issueId },
+        request: { toolName: "request_human_input", providerType: "paperclip_runner_action" },
+      })).toMatchObject({ allowed: true });
+    } finally {
+      await removePolicy(ruleOnIntake.id);
+    }
   });
 
   it("RED 8: a block policy on a routine reaches a task the routine made, when the run's context carries no routine", async () => {

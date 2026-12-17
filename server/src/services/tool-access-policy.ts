@@ -488,9 +488,12 @@ export type RunnerActionDecisionOptions = {
  * Whether a policy's conditions apply to this call apart from the ones on its arguments (project, actor, risk, time).
  * An argument condition that cannot be evaluated only matters for a rule that applies at all.
  */
-function conditionsApplyBesidesArguments(conditions: unknown, ctx: ToolAccessContext): boolean {
+function conditionsApplyBesidesArguments(conditions: unknown, ctx: ToolAccessContext, riskMissing = false): boolean {
   if (!isRecord(conditions)) return true;
-  const { arguments: _arguments, args: _args, ...rest } = conditions;
+  const { arguments: _arguments, args: _args, ...withRisk } = conditions;
+  // A risk condition that cannot be read is one more that cannot be evaluated, so it is not a reason to say the rule does not apply.
+  const { risk: _risk, ...withoutRisk } = withRisk;
+  const rest = riskMissing ? withoutRisk : withRisk;
   if (Object.keys(rest).length === 0) return true;
   return evaluatePolicyConditions(rest as ToolPolicyConditions, ctx).matched;
 }
@@ -2781,7 +2784,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const riskMissing = !input.request.riskLevel;
       const unevaluable = enabledPolicies.candidates(ctx).find((entry) =>
         entry.policy.policyType === "block" && entry.selector.matches(ctx) && entry.conditions
-        && (riskMissing || conditionsApplyBesidesArguments(entry.conditions, ctx)));
+        && conditionsApplyBesidesArguments(entry.conditions, ctx, riskMissing));
       if (unevaluable) {
         return decision("deny", "deny_policy_block",
           "This action is denied because a matching policy has conditions that cannot be evaluated without the call's arguments and risk level.",
