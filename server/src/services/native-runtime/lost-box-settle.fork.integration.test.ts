@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import {
-  completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations,
+  completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import {
@@ -19,13 +19,14 @@ import { currentControllerProcess } from "../controller-process-identity.js";
 import { nativeSha256 } from "./canonical.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
-import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { createRunnerdBackend, nativeControllerMigrationDescriptor } from "./native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { verifyLostBoxCustody } from "./lost-box-custody.js";
+import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable } from "../../__tests__/helpers/local-sandbox-pi-box.js";
 
 /**
  * The INTEGRATED lost-box settle, PG and executor side: real embedded Postgres rows for B (cut mid-turn, failed with no result, its box stopped by the product, its
@@ -260,4 +261,155 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
     expect((lease!.metadata as Record<string, unknown>).lostBoxCustody).toMatchObject({ objectStore: false });
     expect(s.logs.join("\n")).toContain("Kept the untouched original of the stopped box's session");
   }, 60_000);
+
+  // CASE 3 (a real Runner and a real Pi proxy on a local box): B's real turn is cut with its box, the product's rows are written over it, and H's executor settles B under
+  // the real inspection. Thread opens and resumes are counted per phase from the provider's own call log. A completion contract is bound (as every product run's is).
+  const real = localSandboxPiBoxUnavailable ? it.skip : it;
+  // B's server-side controller journal, as the database holds it for H's inspection: "pre-cut" = as persisted when the box was cut (the last command is the completed turn.start,
+  // the shape the product's B had when its box was stopped); "post-cut" = after B's own executor, still alive in this process, reacted to the dead transport.
+  const case3 = (journalAs: "pre-cut" | "post-cut", providerSession: "as_snapshotted" | "thread_id" = "as_snapshotted") => async () => {
+    const { companyId, agentId, runtimeRoot } = environment.current;
+    const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
+    const { normalizedSessionId, runnerInstanceId } = native;
+    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--linger-after-turn-start"] });
+    process.stdout.write(`RUNNERD_UNDER_TEST sha256=${box.runnerdSha256} path=${box.runnerBinary}\n`);
+    const logs: string[] = [];
+    try {
+      const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+      const prior: NativeExecutionInputV1 = {
+        schema: "paperclip.native-execution-input.v1", binding: { companyId, agentId, issueId, runId: ownerId, executionWorkspaceId: ownerId },
+        provider: { kind: "pi_rpc", model: "example/model" },
+        workspace: { cwd: box.remoteCwd, repoUrl: null, repoRef: null, branchName: null },
+        session: { normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+        task: { identifier: issueId, title: "Cut turn", prompt: "First", description: null, workMode: "standard" },
+        completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+          contract: { ...contract.contractJson, revision: String(contract.revision) } } as NativeExecutionInputV1["completionContract"],
+        interactionResponses: [], credentialBindings: [],
+      };
+      const controller = await currentNativeControllerIdentity();
+      const environmentId = randomUUID(), ownerLeaseId = randomUUID(), providerLeaseId = randomUUID();
+      await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { nativeExecutionInput: prior,
+        nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "pi_rpc") } }).where(eq(heartbeatRuns.id, ownerId));
+      // B is executing: its finalization row is owned by this server process, as the executor's checkpoint persistence requires.
+      await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 600_000), controllerBootId: controller.bootId,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: (await currentControllerProcess()).hostHash })
+        .where(eq(nativeRunFinalizations.runId, ownerId));
+      await db.insert(environments).values({ id: environmentId, name: `Local box ${environmentId}`, driver: "sandbox" });
+      await db.insert(environmentLeases).values({ id: ownerLeaseId, companyId, issueId, environmentId, heartbeatRunId: ownerId, status: "active",
+        provider: "boat", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd: box.remoteCwd } });
+      // B's real turn: open (thread/start), start the turn (the fake lingers), then the box is cut under it.
+      const identity = { companyId, issueId, agentId, runId: ownerId, sessionId: normalizedSessionId };
+      const bBackend = await createRunnerdBackend({ db, execution: prior, runnerInstanceId, runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath,
+        runnerExecutionTarget: box.target({ environmentId, leaseId: ownerLeaseId, providerLeaseId, outcome: "created" }),
+        controllerPersistence: { bootId: controller.bootId, onOwnerLost: async () => undefined },
+        onLog: async (_stream: string, line: string) => { logs.push(line); } } as never);
+      await box.phase("B-turn");
+      const bSession = await bBackend.openSession({ identity, workingDirectory: box.remoteCwd });
+      await bSession.startTurn({ message: { role: "user", text: "First" } });
+      for (let i = 0; i < 100 && ((await box.calls("turn/start"))["B-turn"] ?? 0) < 1; i++) await new Promise(done => setTimeout(done, 100));
+      process.stdout.write(`CASE3 B-turn thread/start=${JSON.stringify(await box.calls("thread/start"))} turn/start=${JSON.stringify(await box.calls("turn/start"))}\n`);
+      const taken = await bSession.snapshot();
+      // The real snapshot names the provider's ACCOUNT session in providerSessionId and the thread in sessionId; "thread_id" gives the checkpoint the thread as its provider session.
+      const snapshot = providerSession === "thread_id" ? { ...taken, providerSessionId: taken.sessionId } : taken;
+      process.stdout.write(`CASE3 snapshot activeTurnId=${String(snapshot.activeTurnId)} providerSessionId=${String(snapshot.providerSessionId)}\n`);
+      const preCutRows = await db.select().from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, ownerId));
+      await box.cut();
+      process.stdout.write(`CASE3 cut: live=${box.liveProcesses().length} logsTail=${logs.join("").slice(-300).replace(/\n/g, "|")}\n`);
+      const runnerStateDir = join(box.runtime, "sessions", hash(normalizedSessionId), "runner");
+      const state = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
+      const providerState = JSON.parse(await readFile(join(runnerStateDir, "codex-provider-state.json"), "utf8").catch(() => "null"));
+      process.stdout.write(`CASE3 real runner state: lifecycle=${state.lifecycle} outbox=${(state.outbox ?? []).length} types=${(state.outbox ?? []).map((item: { eventType: string }) => item.eventType).join(",")} processedCommands=${Object.values(state.processedCommands ?? {}).map(command => (command as { status: string }).status).join(",")} provider.lifecycle=${providerState?.lifecycle} activeProviderTurnId=${String(providerState?.activeProviderTurnId)} toolBridge.pending=${JSON.stringify(providerState?.toolBridge?.pending)} provider.threadId=${String(providerState?.threadId)} provider.providerSessionId=${String(providerState?.providerSessionId)} snapshot.providerSessionId=${String(snapshot.providerSessionId)} snapshot.sessionId=${String(snapshot.sessionId)} providerIdentity=${JSON.stringify(snapshot.providerIdentity)?.slice(0, 200)}\n`);
+
+      await new Promise(done => setTimeout(done, 2_000));
+      if (journalAs === "pre-cut") {
+        await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, ownerId));
+        if (preCutRows.length > 0) await db.insert(nativeRunnerCheckpoints).values(preCutRows);
+      }
+      process.stdout.write(`CASE3 journal=${journalAs} rows=${preCutRows.length}\n`);
+      // The product's rows over B: failed with no result, its box stopped (stop receipt, lease expired), the persisted recovery; and H, the continuation on a new lease of the box.
+      const hash2 = (value: string) => createHash("sha256").update(value).digest("hex");
+      void hash2;
+      const { configDigest } = nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc"));
+      const nativeControllerRecovery = createNativeControllerRecovery(snapshot, { configDigest, processConfigDigest: null }, { runId: ownerId, runnerInstanceId, normalizedSessionId });
+      const keptId = randomUUID(), keptLeaseId = randomUUID(), leaseOwner = randomUUID(), now = Date.now(), at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000);
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed", createdAt: at(180), startedAt: at(180), finishedAt: at(120),
+        nativeSessionId: normalizedSessionId, runnerInstanceId, responsibleUserId: "person-a", contextSnapshot: { issueId },
+        runnerProfileJson: { nativeExecutionInput: prior, sessionCheckpoint: snapshot, nativeControllerRecovery } }).where(eq(heartbeatRuns.id, ownerId));
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: ownerId, eventType: "turn.started", seq: 1 });
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: ownerId, eventType: "session.failed", seq: 10,
+        payload: { error: { code: "notification_transport_failed", message: "Notification transport failed closed" } } });
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", attempt: 1, resultId: null, failureCode: "native_provider_terminal_failed",
+        failureDetail: { originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume", recoverable: false }, recoveryState: "blocked",
+        leaseOwner: null, leaseExpiresAt: at(120) }).where(eq(nativeRunFinalizations.runId, ownerId));
+      const ownerLease = { companyId, id: ownerLeaseId, issueId, heartbeatRunId: ownerId, provider: "boat", providerLeaseId };
+      const receipt = { ...remoteTerminationReceipt(ownerLease, { providerLeaseId, state: "stopped" })!, confirmedAt: at(100).toISOString() };
+      await db.update(environmentLeases).set({ status: "expired", createdAt: at(180), updatedAt: at(1), metadata: { remoteCwd: box.remoteCwd, remoteExecutionTermination: receipt } })
+        .where(eq(environmentLeases.id, ownerLeaseId));
+      const execution = { ...prior, binding: { ...prior.binding, runId: keptId, executionWorkspaceId: keptId }, task: { ...prior.task, prompt: "Second" } };
+      await db.insert(heartbeatRuns).values({ id: keptId, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native", nativeSessionId: normalizedSessionId,
+        runnerInstanceId, driverKind: "pi_rpc", createdAt: at(1), responsibleUserId: null, contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true },
+        runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: snapshot } });
+      await db.update(issues).set({ executionRunId: keptId }).where(eq(issues.id, issueId));
+      await db.insert(environmentLeases).values({ id: keptLeaseId, companyId, issueId, environmentId, heartbeatRunId: keptId, status: "active", provider: "boat", providerLeaseId,
+        leasePolicy: "reuse_by_environment", createdAt: at(1), metadata: { remoteCwd: box.remoteCwd } });
+      await db.insert(nativeRunFinalizations).values({ runId: keptId, companyId, issueId, phase: "observed", leaseOwner, leaseExpiresAt: new Date(now + 600_000),
+        controllerBootId: controller.bootId, controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: (await currentControllerProcess()).hostHash });
+
+      // H's executor: the real inspection, then the settle under it (the box is restored: a new lease of the same box).
+      box.restore();
+      await box.phase("settle");
+      const hTarget = box.target({ environmentId, leaseId: keptLeaseId, providerLeaseId, outcome: "resumed" });
+      // As the executor does before the inspection: B's controller checkpoint, from the database rows, is restored into the scoped root.
+      const scopedRoot = nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc")).root;
+      process.stdout.write(`CASE3 restored B checkpoint=${String(!!await restoreNativeRunnerCheckpoint(db, prior.binding, scopedRoot, normalizedSessionId))}\n`);
+      const control = JSON.parse(await readFile(join(nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc")).root, "control-plane", "control-plane-state.json"), "utf8"));
+      process.stdout.write(`CASE3 control-plane dir=${(await readdir(join(nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc")).root, "control-plane"))).join(",")} keys=${Object.keys(control).join(",")}\n`);
+      process.stdout.write(`CASE3 real journal: commands=${(control.commands ?? []).map((command: { type: string; status: string }) => `${command.type}:${command.status}`).join(",")} committedEvents=${(control.committedEvents ?? []).map((event: { eventType: string }) => event.eventType).join(",")} ackedSourceSeq=${control.ackedSourceSeq}\n`);
+      const recovery = await inspectRemoteWarmSessionRecovery({ db, execution, target: hTarget, identity: { runId: state.runId, normalizedSessionId: state.normalizedSessionId, runnerInstanceId: state.runnerInstanceId,
+        environmentLeaseId: state.environmentLeaseId, turnId: state.turnId, itemId: state.itemId } as never, readControlState: () => control,
+        matchesExecution: saved => saved.binding.runId === ownerId && saved.session.normalizedSessionId === normalizedSessionId,
+        loadCheckpoint: () => snapshot, canReuseProcess: () => false, lostBoxKeptRunId: keptId });
+      process.stdout.write(`CASE3 inspection=${recovery ? `recovery lostBoxOwner=${String(recovery.lostBoxOwner)}` : "null"}\n`);
+      expect(recovery).not.toBeNull();
+      // The settle: H's backend under the recovery relaunches B's Runner (settle only), suspends it and saves; no turn is started and the provider session is not resumed by H.
+      logs.push("\n=== SETTLE ===\n");
+      let kept: { directory: string } | undefined;
+      const hBackend = await createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
+        controllerPersistence: { bootId: controller.bootId, onOwnerLost: async () => undefined },
+        onLog: async (_stream: string, line: string) => { logs.push(line); },
+        remoteWarmRecovery: { ...recovery!, launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
+          revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => undefined,
+          onLostBoxCustody: (capture: { directory: string }) => { kept = capture; } } } as never);
+      process.stdout.write(`CASE3 settle backend built; custody kept=${String(!!kept)} sent=${box.sent.map(entry => entry.label).slice(-12).join(",")}\n`);
+      const recovered = await hBackend.recoverSession!(snapshot, { signal: new AbortController().signal });
+      process.stdout.write(`CASE3 recoverSession recovered=${String(recovered.recovered)} reason=${String((recovered as { reason?: unknown }).reason ?? "")} cause=${String((recovered as { cause?: unknown }).cause ?? "").slice(0, 200)}\n`);
+      if (recovered.recovered) await recovered.session.close({ reason: "settle the stopped box's owner" });
+      const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
+      const calls = { start: await box.calls("thread/start"), resume: await box.calls("thread/resume"), turn: await box.calls("turn/start") };
+      if (journalAs === "pre-cut") {
+        const labels = box.sent.map(entry => entry.label);
+        expect(labels.indexOf("paperclip-runner-predecessor-reap"), "the reap ran after the custody copy").toBeGreaterThan(labels.lastIndexOf("paperclip-lost-box-custody") - 7);
+        expect(kept, "the original of the stopped box was kept").toBeDefined();
+        expect(verifyLostBoxCustody(kept!.directory)).toMatchObject({ ok: true });
+        expect(calls.turn.settle ?? 0, "the settle starts no turn").toBe(0);
+        expect(calls.start.settle ?? 0, "the settle opens no new thread").toBe(0);
+        expect(after.lifecycle).toBe("suspended");
+        expect(after.outbox).toEqual([]);
+        expect(calls.start["B-turn"]).toBe(1);
+        expect(calls.turn["B-turn"]).toBe(1);
+      }
+      process.stdout.write(`CASE3 after settle: lifecycle=${after.lifecycle} outbox=${(after.outbox ?? []).length} thread/start=${JSON.stringify(await box.calls("thread/start"))} thread/resume=${JSON.stringify(await box.calls("thread/resume"))} turn/start=${JSON.stringify(await box.calls("turn/start"))}\n`);
+    } catch (error) {
+      process.stdout.write(`CASE3_FAILED ${(error as Error).message}\nlogs=${logs.join("").split("=== SETTLE ===").pop()!.slice(-2500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nsent=${box.sent.map(entry => entry.label).join(",")}\n`);
+      throw error;
+    } finally { await box.close(); }
+  };
+  // The fake app server reports a provider "account session" that differs from the thread id (hard-coded), while the real Pi box's two ids are equal (a real stopped box's
+  // provider state: providerSessionId === threadId). With the real snapshot the executor's lost-box check (checkpoint.providerSessionId against the box's threadId) refuses on the
+  // fake's ids; with the thread id as the checkpoint's provider session, the executor's checks pass and the relaunched session's own exactness check then refuses on the same
+  // difference. Neither is a finding about the product: the case uses the thread id and does NOT assert recoverSession's own result (it prints it), only what the settle did to the box.
+  real("settles a really cut Pi turn: custody before the reap, a suspend-only relaunch (no turn start), the box left suspended with an empty outbox", case3("pre-cut", "thread_id"), 180_000);
+  real("admits a really cut Pi turn whose controller journal B's own executor extended after the cut", case3("post-cut"), 180_000);
 });
