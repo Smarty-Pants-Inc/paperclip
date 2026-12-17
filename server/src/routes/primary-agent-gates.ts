@@ -1,5 +1,7 @@
 import type { Request } from "express";
-import type { Db } from "@paperclipai/db";
+import { eq, type SQL } from "drizzle-orm";
+import { issues, type Db } from "@paperclipai/db";
+import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { hasCompanyAccess } from "./authz.js";
@@ -16,6 +18,34 @@ export type GatedConversationIssue = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
 };
+
+const gatedConversationColumns = {
+  id: issues.id,
+  companyId: issues.companyId,
+  projectId: issues.projectId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  status: issues.status,
+  conversationAgentId: issues.conversationAgentId,
+  conversationUserId: issues.conversationUserId,
+};
+
+async function loadGatedIssue(db: Db, where: SQL): Promise<GatedConversationIssue | null> {
+  return db.select(gatedConversationColumns).from(issues).where(where).then((rows) => rows[0] ?? null);
+}
+
+/** The issue an `/issues/:id` reference names (a UUID or an identifier such as PAP-12), or null. */
+export async function gatedIssueByReference(db: Db, raw: string): Promise<GatedConversationIssue | null> {
+  const ref = raw.trim();
+  if (isUuidLike(ref)) return loadGatedIssue(db, eq(issues.id, ref.toLowerCase()));
+  const identifier = normalizeIssueIdentifier(ref);
+  return identifier ? loadGatedIssue(db, eq(issues.identifier, identifier)) : null;
+}
+
+export async function gatedIssueById(db: Db, issueId: string): Promise<GatedConversationIssue | null> {
+  return isUuidLike(issueId) ? loadGatedIssue(db, eq(issues.id, issueId)) : null;
+}
 
 /**
  * Another person's primary agent: only its owner and instance admins change, pause, wake or assign work to
