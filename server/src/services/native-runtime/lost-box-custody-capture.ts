@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import { posix, resolve } from "node:path";
 import { LOST_BOX_CUSTODY_ENTRY, lostBoxCustodyDirectories, writeLostBoxCustody, type LostBoxCustodyFile } from "./lost-box-custody.js";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
@@ -89,7 +89,9 @@ export async function captureLostBoxCustody(input: {
   }
   const marker = await input.runner.execute({ command: "sh", args: ["-c", READ_SCRIPT, "paperclip-lost-box-custody", posix.join(input.remoteStateDirectory, "runner-process.identity"), String(1024 * 1024)],
     bypassSession: true, timeoutMs: 120_000 });
-  if (marker.exitCode === 0 && !marker.timedOut) lineageFiles.push({ name: "runner-process.identity", bytes: fromBase64(marker.stdout), source: "runner/runner-process.identity" });
+  // The marker is part of the original and the reap that follows removes it: a read that failed or timed out is a refusal, never a silent omission.
+  if (marker.exitCode !== 0 || marker.timedOut) throw new Error("lost_box_custody_process_marker_unreadable");
+  lineageFiles.push({ name: "runner-process.identity", bytes: fromBase64(marker.stdout), source: "runner/runner-process.identity" });
   const copyDirectory = posix.join(posix.dirname(input.remoteStateDirectory), LOST_BOX_CUSTODY_ENTRY, input.ownerRunId);
   const copied = (await run(input.runner, COPY_SCRIPT, [sessionFile, copyDirectory], "pi_session_copy_failed")).trim().split(" ");
   const sha256 = copied[0] ?? "", size = Number(copied[1]);
@@ -129,6 +131,30 @@ export async function captureLostBoxCustody(input: {
   if (!piHeaderId) throw new Error("lost_box_custody_pi_session_header_unsupported");
   return { directory, cut: { sessionHash: createHash("sha256").update(input.normalizedSessionId).digest("hex"), history: sha256, runner: hex(runnerState), provider: hex(providerState) },
     piHeaderId, cutDigest: createHash("sha256").update(runnerState).update("\n").update(providerState).digest("hex"), piSession: { path: sessionFile, copyPath: posix.join(copyDirectory, "session.jsonl"), size, sha256 } };
+}
+
+/**
+ * One complete line, durable before this returns: written in full (a short write continues until every byte is out, and a zero-byte write is an error), then synced. A file whose
+ * last line is torn (no trailing newline) keeps its torn bytes as they are: the new line starts on its own line after them, so earlier evidence is never overwritten or glued to.
+ */
+export function appendLostBoxLineDurably(file: string, text: string): void {
+  const descriptor = openSync(file, "a+", 0o600);
+  try {
+    const size = fstatSync(descriptor).size;
+    let prefix = "";
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      if (readSync(descriptor, last, 0, 1, size - 1) !== 1) throw new Error("lost_box_custody_log_unreadable");
+      if (last[0] !== 10) prefix = "\n";
+    }
+    const data = Buffer.from(`${prefix}${text}\n`);
+    for (let written = 0; written < data.length;) {
+      const count = writeSync(descriptor, data, written, data.length - written);
+      if (!(count > 0)) throw new Error("lost_box_custody_log_short_write");
+      written += count;
+    }
+    fsyncSync(descriptor);
+  } finally { closeSync(descriptor); }
 }
 
 /** After the settle: the recorded bytes of the Pi session file are still a byte prefix of the live file (Pi only appends to a version-3 file). */
@@ -192,8 +218,7 @@ export function createLostBoxEventSink(input: { file: string; ownerRunId: string
     }
     await input.beforeRecord?.(event);
     // Durable before this resolves: the control plane awaits this handler before it commits and acknowledges the event.
-    const descriptor = openSync(input.file, "a", 0o600);
-    try { writeSync(descriptor, `${JSON.stringify({ sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq, frameDigest, envelope })}\n`); fsyncSync(descriptor); } finally { closeSync(descriptor); }
+    appendLostBoxLineDurably(input.file, JSON.stringify({ sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq, frameDigest, envelope }));
     known.set(event.sourceEventId, frameDigest);
     input.onRecorded?.(event, known.size);
   };
@@ -218,7 +243,7 @@ export function lostBoxAttemptStates(root: string, ownerRunId: string): LostBoxA
 export function advanceLostBoxAttempt(root: string, ownerRunId: string, to: Exclude<LostBoxAttemptState, "copied">, now: Date = new Date()): void {
   const states = lostBoxAttemptStates(root, ownerRunId);
   if (states[states.length - 1] !== ATTEMPT_ORDER[ATTEMPT_ORDER.indexOf(to) - 1] || states.includes(to)) throw new Error("lost_box_attempt_state_refused");
-  appendFileSync(resolve(root, LOST_BOX_CUSTODY_ENTRY, `${ownerRunId}.attempt`), `${JSON.stringify({ state: to, at: now.toISOString() })}\n`);
+  appendLostBoxLineDurably(resolve(root, LOST_BOX_CUSTODY_ENTRY, `${ownerRunId}.attempt`), JSON.stringify({ state: to, at: now.toISOString() }));
 }
 
 /**
@@ -232,7 +257,7 @@ export function recordLostBoxEmptyDisposition(input: { file: string; event: PrpE
     try { const id = (JSON.parse(line) as { sourceEventId?: unknown }).sourceEventId; if (typeof id === "string") seen.add(id); } catch { /* a torn line is no id */ }
   }
   if (seen.has(input.event.sourceEventId)) return false;
-  appendFileSync(input.file, `${JSON.stringify({ kind: "empty_usage", reason: input.reason, sourceEventId: input.event.sourceEventId, sourceSeq: input.event.sourceSeq,
-    eventType: input.event.eventType, runId: input.event.runId, usage: { inputTokens: 0, outputTokens: 0 }, at: (input.now ?? new Date()).toISOString() })}\n`, { mode: 0o600 });
+  appendLostBoxLineDurably(input.file, JSON.stringify({ kind: "empty_usage", reason: input.reason, sourceEventId: input.event.sourceEventId, sourceSeq: input.event.sourceSeq,
+    eventType: input.event.eventType, runId: input.event.runId, usage: { inputTokens: 0, outputTokens: 0 }, at: (input.now ?? new Date()).toISOString() }));
   return true;
 }

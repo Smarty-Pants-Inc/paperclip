@@ -69,6 +69,14 @@ describe("the lost-box custody capture from the box", () => {
     expect(readFileSync(join(directory, "pi-session.jsonl")).equals(live)).toBe(true);
   });
 
+  it("refuses when the process marker cannot be read: nothing is kept and no attempt is recorded", async () => {
+    const b = box();
+    rmSync(join(b.state, "runner-process.identity"));
+    const owner = randomUUID();
+    await expect(b.capture(owner)).rejects.toThrow("lost_box_custody_process_marker_unreadable");
+    expect(lostBoxAttemptStates(b.root, owner)).toEqual([]);
+  });
+
   it("proves after a settle that the recorded bytes are still a prefix of the live file (append-only), and notices a rewrite", async () => {
     const b = box();
     const { piSession } = await b.capture();
@@ -169,6 +177,20 @@ describe("the lost-box event sink: the one place that decides what the settle ma
     const path = file();
     await expect(framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:11") as never, envelope)).rejects.toThrow("lost_box_settle_event_envelope_invalid");
     expect(existsSync(path)).toBe(false);
+  });
+  it("keeps a torn last line as evidence and starts the next frame on its own line, which a restart reads", async () => {
+    const path = file();
+    writeFileSync(path, '{"sourceEventId":"a:20","frameDigest":"torn');
+    const before = readFileSync(path, "utf8");
+    await framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:21") as never);
+    const text = readFileSync(path, "utf8");
+    expect(text.startsWith(before + "\n")).toBe(true);
+    const lines = text.trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[1]!)).toMatchObject({ sourceEventId: "a:21" });
+    // a restart: the intact frame is found (a replay is a no-op), the torn one is no id
+    await framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:21") as never);
+    expect(readFileSync(path, "utf8")).toBe(text);
   });
   it("refuses the same event under a different frame as a conflict", async () => {
     const path = file(), sink = framed({ file: path, ownerRunId: owner });
