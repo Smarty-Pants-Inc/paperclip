@@ -124,7 +124,7 @@ import {
 import {
   describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
-import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase, setRunStepSink } from "../execution-preparation-timing.js";
 import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
@@ -13748,6 +13748,13 @@ async function executePaperclipNativeSessionAttempt(
   // The spans are recorded now; their run-log rows are written in the
   // background so the provider start does not wait for one insert per span.
   activeControllerTrace = trace;
+  // Steps the run makes from here on (plugin dispatches for the Runner's start, syncs, describes) reach the run log too.
+  setRunStepSink(input.execution.binding.runId, step => {
+    void trace.record({ name: step.name, startedAtMs: step.startedAtMs, endedAtMs: step.endedAtMs,
+      parentName: preBackendStartedAtMs === undefined ? "task.prepare" : "task.provider_session",
+      ...(step.outcome === "failed" ? { outcome: "failed" as const } : {}),
+      ...(step.attributes ? { attributes: step.attributes } : {}) }, { deferRunLog: true }).catch(() => undefined);
+  });
   await timeController("span_persistence", async () => {
     for (const span of preparationSpans) {
       const rootMilestone = isNativeRunRootHistoricalSpan(span.name);
