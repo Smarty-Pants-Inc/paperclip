@@ -202,7 +202,7 @@ import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuat
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
-import { NATIVE_PREPARATION_FENCING_VERSION, setNativeExecutionActive } from "./native-active-runs.js";
+import { NATIVE_PREPARATION_FENCING_VERSION, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import {
   boundedExecutionCleanup,
@@ -18299,6 +18299,8 @@ async function executePaperclipNativeSessionAttempt(
           .returning({ runId: nativeRunFinalizations.runId })
           .then((rows) => rows[0] ?? null);
       }));
+      // From here the run is not this process's to serve: a draining listener stops admitting its calls.
+      markNativeExecutionLeaseReleased(input.execution.binding.runId);
       if (!released) {
         if (input.runnerExecutionTarget?.kind !== "remote") throw new Error("native_session_lease_lost");
         loseRunToSuccessor();
