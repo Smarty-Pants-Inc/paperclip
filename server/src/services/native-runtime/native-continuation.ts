@@ -45,7 +45,10 @@ export function buildNativeContinuationPrompt(input: {
       comment && typeof comment === "object" &&
       (comment as Record<string, unknown>).attachments != null &&
       (!Array.isArray((comment as Record<string, unknown>).attachments) ||
-        ((comment as Record<string, unknown>).attachments as unknown[]).length > 0)));
+        ((comment as Record<string, unknown>).attachments as unknown[]).length > 0))) ||
+    Number(parseObject(rawWake.commentWindow).cutAttachmentCount ?? 0) > 0;
+  // The compact turn carries no file and no omitted-file notice.
+  if (hasAttachmentContext) return null;
   const externalChat = input.allowExternalChat === true &&
     (wake.externalChatProvider === "slack" || wake.externalChatProvider === "github") &&
     isPaperclipExternalChatContractTurn(input.wakePayload) &&
