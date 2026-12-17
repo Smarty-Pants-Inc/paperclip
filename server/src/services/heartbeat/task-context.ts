@@ -11,7 +11,7 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
-import { withholdUnsendableAnswers } from "../withheld-answers.js";
+import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -169,6 +169,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       continuationSummaryValue && !exposeLowTrustRaw
         ? redactQuarantinedBodyForHigherTrust(continuationSummaryValue)
         : continuationSummaryValue;
+    // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before any
+    // copy of the context is built or masked.
+    if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {

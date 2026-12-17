@@ -42,8 +42,34 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
   await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId,
     errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE, interactionIds: [...withheld] });
   await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [...withheld] });
+  // The marker counts every answer the run's continuation left out: one left out before its environment resolved keeps its count.
   return { ...continuation, ...(humanResponses ? { humanResponses } : {}), interactionOutcomes,
-    withheldAnswers: { count: withheld.size, note: WITHHELD_ANSWER_NOTE } };
+    withheldAnswers: { count: (continuation.withheldAnswers?.count ?? 0) + withheld.size, note: WITHHELD_ANSWER_NOTE } };
+}
+
+/**
+ * A checkbox confirmation's wake carries the selected options beside its card (checkboxSelection, issues.ts), outside the
+ * continuation. A selection whose option ids hold a registered value is left out of the run's context and wake, as its card
+ * is (withholdUnsendableAnswers), so the run starts and is never sent the refused option id. Masked with the same per-run
+ * masking as the rest of the run's provider input. Returns the wake payload, with no selection when it was left out.
+ */
+export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
+  context: Record<string, unknown>, wakePayload?: Payload): Promise<Payload | undefined> {
+  const selection = context.checkboxSelection ?? (wakePayload as { checkboxSelection?: unknown } | undefined)?.checkboxSelection;
+  if (!selection || typeof selection !== "object") return wakePayload;
+  const mask = await providerInputRedactor(db, scope);
+  if (mask.values.length === 0) return wakePayload;
+  try {
+    mask({ checkboxSelection: selection });
+    return wakePayload;
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+  }
+  delete context.checkboxSelection;
+  const withoutSelection = <T>(holder: T): T => holder && typeof holder === "object" && "checkboxSelection" in holder
+    ? { ...holder, checkboxSelection: null } : holder;
+  if (context.paperclipWake) context.paperclipWake = withoutSelection(context.paperclipWake);
+  return withoutSelection(wakePayload);
 }
 
 /** Each item masked on its own with `mask`: one whose ids hold a registered value is left out (its id is returned). */
@@ -162,11 +188,13 @@ export async function agentVisibleQueue<Q extends { entries: readonly object[] }
  */
 export async function withholdAfterEnvironment<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
   input: { continuation: ExecutionContinuationEnvelope | null; context: Record<string, unknown>; wakePayload: Payload }) {
+  // A checkbox selection whose option ids hold a value this environment resolved to is left out too.
+  const wakePayload = await leaveOutRefusedSelection(db, scope, input.context, input.wakePayload) as Payload;
   const kept = await withholdUnsendableAnswers(db, input.continuation, scope);
-  if (!kept || kept === input.continuation) return { continuation: input.continuation, wakePayload: input.wakePayload };
+  if (!kept || kept === input.continuation) return { continuation: input.continuation, wakePayload };
   const carrying = <T>(holder: T): T => holder && typeof holder === "object" && "executionContinuation" in holder
     ? { ...holder, executionContinuation: kept } : holder;
   if (input.context.executionContinuation) input.context.executionContinuation = kept;
   if (input.context.paperclipWake) input.context.paperclipWake = carrying(input.context.paperclipWake);
-  return { continuation: kept, wakePayload: carrying(input.wakePayload) };
+  return { continuation: kept, wakePayload: carrying(wakePayload) };
 }
