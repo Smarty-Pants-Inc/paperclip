@@ -159,6 +159,12 @@ export const heartbeatRuns = pgTable(
       .on(table.id).where(sql`${table.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
         and not (coalesce(${table.resultJson}, '{}'::jsonb) ? 'systemRecoveryAdoption')
         and ${table.status} in ('failed', 'interrupted', 'timed_out', 'cancelled', 'succeeded')`),
+    // Finished native runs that acknowledged steered messages and have no recorded decision about them yet: the steered-message release work reads only these rows.
+    // The predicate must stay identical to the load in the server's steered-wake-release-work.ts.
+    steeredWakeReleaseIdx: index("heartbeat_runs_steered_wake_release_idx").on(table.id)
+      .where(sql`${table.runtimeMode} = 'native' and ${table.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
+        and ${table.resultJson} ? 'queuedSteeringAcknowledgements' and not (${table.resultJson} ? 'steeredWakeReviewed')`)
+      .concurrently(),
     scopeBindingCheck: check(
       "heartbeat_runs_scope_binding_check",
       sql`(${table.scopeKind} = 'company' AND ${table.issueId} IS NULL)

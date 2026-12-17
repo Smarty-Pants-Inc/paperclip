@@ -1,9 +1,19 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
-import { logger } from "../middleware/logger.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
+
+/**
+ * A message the run's Stop path already owns: it went back to the stopper's input box (personStop.returned / returnedProvider), was admitted again as its own wake (personStopReadmitted,
+ * pauseReturnedReadmitted), or is held for a Resume (treeHoldReturned). The release never reopens it.
+ */
+function stopOwns(result: Record<string, unknown>, commentId: string): boolean {
+  const stop = record(result.personStop);
+  const lists = [stop.returned, stop.returnedProvider, result.treeHoldReturned];
+  return lists.some(list => Array.isArray(list) && list.some(id => typeof id === "string" && id.toLowerCase() === commentId.toLowerCase()))
+    || Boolean(record(result.personStopReadmitted)[commentId]) || Boolean(record(result.pauseReturnedReadmitted)[commentId]);
+}
 
 /**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
@@ -17,10 +27,10 @@ const record = (value: unknown): Record<string, unknown> => (value && typeof val
  * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). The run records the release
  * (`steeredWakeReleases`), so a second end of the same run releases nothing. Returns the comment ids released.
  */
-export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date }): Promise<string[]> {
+export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date; final?: boolean }): Promise<string[]> {
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
-    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
     if (!run) return [];
     const result = record(run.resultJson);
@@ -33,6 +43,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       await tx.update(heartbeatRuns).set({ resultJson: kept, updatedAt: now }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     };
     if (acknowledgements.length === 0) { await settleFailureMark(); return []; }
+    if (result.steeredWakeReviewed) return [];
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
@@ -40,6 +51,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
+      if (stopOwns(result, ack.commentId)) continue;
       const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments).where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
@@ -74,9 +86,14 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         payload: withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, ordered),
       }).where(eq(agentWakeupRequests.id, wake.id));
     }
-    if (done.length > 0 || result.steeredWakeReleaseFailure) {
+    // Every acknowledged message of a finished run is decided once: released, covered, or owned by the Stop path. A succeeded run is decided only after its reply is presented (its
+    // presentation decision is recorded), or when the caller says this is the last word (`final`), so a reply still being written is never mistaken for none.
+    const terminal = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
+    const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || input.final === true);
+    if (done.length > 0 || decided || result.steeredWakeReleaseFailure) {
       const { steeredWakeReleaseFailure: _settled, ...kept } = result;
-      await tx.update(heartbeatRuns).set({ resultJson: { ...kept, steeredWakeReleases: released }, updatedAt: now })
+      await tx.update(heartbeatRuns).set({ resultJson: { ...kept, ...(done.length > 0 ? { steeredWakeReleases: released } : {}),
+        ...(decided ? { steeredWakeReviewed: now.toISOString() } : {}) }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     }
     return done;
@@ -91,22 +108,4 @@ export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: { at: now.toISOString(), message } })}::jsonb`,
     updatedAt: now,
   }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-}
-
-/**
- * A release that failed is retried: every run end first re-runs the release of the runs that recorded a failure (the release is idempotent: its own marker keeps it from releasing a
- * message twice), and a run whose release now succeeds drops the failure key. A bounded number per call; the oldest failures first.
- */
-export async function retryFailedSteeredWakeReleases(db: Db, input: { companyId?: string; now?: Date; limit?: number }): Promise<string[]> {
-  const now = input.now ?? new Date();
-  // Bounded to the last day (the key has no index of its own; the update time keeps the scan small).
-  const failed = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(and(input.companyId ? eq(heartbeatRuns.companyId, input.companyId) : undefined,
-    sql`${heartbeatRuns.updatedAt} > ${new Date(now.getTime() - 24 * 3_600_000).toISOString()}::timestamptz`,
-    sql`${heartbeatRuns.resultJson} ? 'steeredWakeReleaseFailure'`)).orderBy(heartbeatRuns.updatedAt).limit(input.limit ?? 5);
-  const retried: string[] = [];
-  for (const run of failed) {
-    try { await releaseUncoveredSteeredWakes(db, { companyId: run.companyId, runId: run.id, now: input.now }); retried.push(run.id); }
-    catch (error) { await recordSteeredWakeReleaseFailure(db, { companyId: run.companyId, runId: run.id, error }).catch(markError => logger.error({ error: markError, runId: run.id }, "could not record a steered wake release failure")); }
-  }
-  return retried;
 }

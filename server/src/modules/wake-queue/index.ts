@@ -15,7 +15,7 @@ import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./
 import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
-import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes, retryFailedSteeredWakeReleases } from "../../services/steered-wake-release.js";
+import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
@@ -134,8 +134,6 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
         logger.error({ error, runId: input.runId }, "could not release uncovered steered wakes");
         await recordSteeredWakeReleaseFailure(db, { companyId: input.companyId, runId: input.runId, error }).catch(markError => logger.error({ error: markError, runId: input.runId }, "could not record a steered wake release failure"));
       }
-      // An earlier run's release that failed is retried at every run end, so a transient failure leaves the message without an owner only until the next one.
-      await retryFailedSteeredWakeReleases(db, { companyId: input.companyId, now: input.now }).catch(error => logger.error({ error }, "could not retry failed steered wake releases"));
       return releaseIssue(input);
     },
     async admitIssueWake(
