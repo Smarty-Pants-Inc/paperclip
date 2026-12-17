@@ -176,7 +176,9 @@ interface TaskChatComposerProps {
   };
   deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean;
     /** The agent's own default for a plain Send while it works (Queue or Interrupt); absent keeps Steer as today. */
-    defaultMode?: Exclude<ChatSendMode, "steer">; };
+    defaultMode?: Exclude<ChatSendMode, "steer">;
+    /** The server would take a Steer into this reply now; absent falls back to canSteer. */
+    offersSteer?: boolean; };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -2030,6 +2032,7 @@ export function TaskChatComposer({
                 allowAssigneeChange={showAssignee && !conversationMode}
                 triggerLayout={phoneRow ? "stacked" : "inline"}
                 replyRunning={showStop}
+                showDeliveryDefault={conversationMode}
                 steerUnavailable={deliveryRun?.waitsForReply === true}
                 renderAssigneeIdentity={(value, label, placement) => (
                   <AssigneeIdentityAvatar
@@ -2186,9 +2189,10 @@ export function TaskChatComposer({
                   <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
                 ) : null}
                 {offerDelivery ? [
-                  // Steer is offered whenever the live reply can take it, now or at its next boundary (not "unsupported").
-                  // The send key shows beside it only when a plain Send steers (no Queue or Interrupt default).
-                  ...(offerDelivery.canSteer || !offerDelivery.waitsForReply
+                  // Steer is offered only where the server would take it into this reply (offersSteer); otherwise the
+                  // menu offers Queue ("After this reply finishes") and Interrupt. The send key shows beside Steer only
+                  // when a plain Send steers (no Queue or Interrupt default).
+                  ...((offerDelivery.offersSteer ?? offerDelivery.canSteer)
                     ? [["steer", "Steer", "After the current tool calls", offerDelivery.defaultMode ? "" : defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],

@@ -778,6 +778,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
+  /** The server's queue already holds this chat's messages (a pending wake, an admission wait or a message hold). */
+  chatDeliveryHeld?: boolean;
   hiddenThreadCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
   /** Local send identities of queue discards confirmed by the server. */
@@ -1241,6 +1243,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
   const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, browserSteerDelayMs == null ? null : queuedMessageQueue);
   const hasBacklog = Boolean(queuedMessageQueue?.entries.length || queuedMessageQueue?.pendingQueue?.entries.length);
+  // Something already holds this chat's messages from the live reply: a pending wake (the queue exists), a wait on
+  // admission, or a message's own hold. Then a Steer would become next-run delivery, so it is not offered.
+  const chatDeliveryHeld = Boolean(props.chatDeliveryHeld || queuedMessageQueue?.queueId || queuedMessageQueue?.executionWait ||
+    queuedMessageQueue?.pendingQueue?.executionWait ||
+    [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])].some(entry => entry.automaticHold));
   const resubmittedCommentIds = useMemo(() => {
     const ids = new Set<string>();
     if (!conversationMode || !currentUserId) return ids;
@@ -6584,6 +6591,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               // but it steers a plain Send into this live reply by default (no countdown).
                               steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
                                 (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)),
+                              // Steer is offered only where the server would take it into this reply now: steering available,
+                              // or briefly unavailable with no queue yet, nothing waiting and no hold.
+                              offersSteer: props.chatSteeringDisposition === "available" ||
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog && !chatDeliveryHeld),
                               // The agent's own default for a plain Send while it works; Steer (or none saved) keeps today's choice.
                               defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
