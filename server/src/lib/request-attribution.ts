@@ -42,6 +42,11 @@ export function runWithNameAuthority<T>(work: () => T): T {
   return store.run({ ...(store.getStore() ?? { personUserId: null, instanceAdmin: false }), nameAuthorized: true }, work);
 }
 
+/** Run work whose hires never become anyone's automatic primary agent (a hire made by an approval decision). */
+export function runWithoutAutomaticPrimary<T>(work: () => T): T {
+  return store.run({ ...(store.getStore() ?? { personUserId: null, instanceAdmin: false }), personUserId: null }, work);
+}
+
 export function runWithAttribution<T>(attribution: RequestAttribution, work: () => T): T {
   return store.run(attribution, work);
 }
