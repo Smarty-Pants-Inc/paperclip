@@ -771,7 +771,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     // Only where the new session's start-over line names it (read_previous_session is offered to the company).
-    previousSessionId: previousSessionDefinition(run.companyId) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(run.sessionIdAfter ?? "") ? run.sessionIdAfter : null,
+    previousSessionId: previousSessionDefinition(run.companyId) && run.driverKind === "pi_rpc" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(run.sessionIdAfter ?? "") ? run.sessionIdAfter : null,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
   const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent

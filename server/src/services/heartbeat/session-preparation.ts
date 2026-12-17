@@ -36,6 +36,10 @@ type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
+/** A skill test's tool set does not carry read_previous_session (native-skill-test-scope.ts). */
+const isSkillTestContext = (context: Record<string, unknown>) => Boolean(context.paperclipSkillTest)
+  || context.workMode === "skill_test" || (context.paperclipIssue as { workMode?: unknown } | undefined)?.workMode === "skill_test";
+
 export interface HeartbeatSessionPreparationInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
   agent: typeof agents.$inferSelect;
@@ -318,8 +322,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
-    // A native fresh start names the agent's previous session on the task (only the Runner serves read_previous_session).
-    ...(agent.adapterType === "paperclip_runner" ? { runId: run.id, startOverReason: startOverReason({ resetTaskSession,
+    // A Pi Runner fresh start names the agent's previous session on the task (read_previous_session reads Pi sessions;
+    // a skill test's tool set does not carry it).
+    ...(piSession && !isSkillTestContext(context) ? { runId: run.id, startOverReason: startOverReason({ resetTaskSession,
       sessionResetReason, context, hasTaskSession: taskSession != null }) } : {}),
   }) : undefined;
   const previousSessionParams =
