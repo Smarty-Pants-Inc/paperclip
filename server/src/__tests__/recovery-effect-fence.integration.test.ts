@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, toolApplications, toolConnections, toolInvocations } from "@paperclipai/db";
+import type { ToolInvocationStatus } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { unresolvedRecoveryToolInvocation } from "../services/recovery-effect-receipts.js";
 
@@ -44,7 +45,7 @@ suite("the recovery fence on a repeated tool call", () => {
       return row!.id;
     };
     /** A non-read call the run made, and how it ended. */
-    const call = async (runId: string, toolName: string, status: string) => {
+    const call = async (runId: string, toolName: string, status: ToolInvocationStatus) => {
       const [row] = await db.insert(toolInvocations).values({ companyId, issueId, runId, agentId,
         connectionId: connection!.id, toolName, riskLevel: "write", status, startedAt: new Date() }).returning();
       return row!.id;
@@ -67,7 +68,7 @@ suite("the recovery fence on a repeated tool call", () => {
 
   it("still fences a retry over a call whose outcome is unknown", async () => {
     const { run, call, fenced } = await task();
-    for (const status of ["executing", "timed_out", "failed"]) {
+    for (const status of ["executing", "timed_out", "failed"] as const) {
       const source = await run("failed");
       const id = await call(source, `aws:unknown_${status}`, status);
       expect(await fenced(await run("running", source), `aws:unknown_${status}`), status).toBe(id);
