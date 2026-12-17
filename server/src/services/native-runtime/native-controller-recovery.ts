@@ -313,10 +313,11 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
       || owner.leaseOwner !== (input.leaseOwner ?? null)
       || (input.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)))
       || run.resultJson?.startupCancellation || stop
-      || (["run", "issue"].includes(String(cancellation.scope)) && ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))
-      || deferrals >= input.maxDeferrals) return "refused";
+      || (["run", "issue"].includes(String(cancellation.scope)) && ["pending", "acknowledged"].includes(String(cancellation.dispatchState))))
+      return "refused";
     // The owner wait the attempt's claim carried is past its hand-over bound: the run ends there, before any write of
-    // a deferral, instead of being due again at a bound that has already passed.
+    // a deferral, instead of being due again at a bound that has already passed. The bound decides before the
+    // deferral limit, so a run reaching both ends with the named hand-over timeout.
     const claimedWait = sameRunClaimOwnerWait(owner).waitingForOwner;
     const claimedSince = typeof claimedWait?.since === "string" ? Date.parse(claimedWait.since) : Number.NaN;
     const waitedMs = new Date(clock.now).getTime() - claimedSince;
@@ -327,6 +328,7 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
         run, waitingSince: claimedWait.since as string, waitedMs, now: clock.now }));
       return "refused";
     }
+    if (deferrals >= input.maxDeferrals) return "refused";
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: current.issueId, runId: input.runId });
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
