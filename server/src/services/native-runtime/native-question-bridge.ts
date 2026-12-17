@@ -17,7 +17,7 @@ import {
   type PaperclipQuestionSet,
 } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_UNMASKABLE, providerInputRedactor } from "../provider-input-redaction.js";
 import { unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -311,15 +311,15 @@ export async function deliverNativeQuestionResponse(
     return "pending";
   }
   // Ours: the answers reach the provider masked like any other live-provider copy of a person's input
-  // (provider-input-redaction.ts). When they cannot be masked nothing is sent; the saved answer stays durable for the
-  // session recovery, as on any other delivery failure.
+  // (provider-input-redaction.ts). When they cannot be masked nothing is sent, and the delivery fails with
+  // PROVIDER_INPUT_UNMASKABLE: it retries a bounded number of times, then tells the person (question-response-delivery.ts).
   let masked: Record<string, unknown>;
   try {
     masked = (await providerInputRedactor(db, { companyId: run.companyId, runId: run.id, issueId: run.issueId }))(
       response as unknown as Record<string, unknown>);
   } catch (error) {
-    logger.warn({ err: error, runId: run.id, interactionId: interaction.id }, "native question response held: its answers could not be masked");
-    return "pending";
+    logger.warn({ err: error, runId: run.id, interactionId: interaction.id }, "native question response not sent: its answers could not be masked");
+    throw new Error(PROVIDER_INPUT_UNMASKABLE);
   }
   try {
     await target.queueCommand(
