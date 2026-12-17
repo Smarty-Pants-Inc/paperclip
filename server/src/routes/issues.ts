@@ -19613,18 +19613,26 @@ export function issueRoutes(
     }).allowed;
   }
 
-  async function projectResumeReviewActions(
+  // Ours: the one projection of a task's cards for an agent (GET .../interactions and both chat-bootstrap forms): each
+  // masked with the values registered for the task's runs and the reading run, both registries; a card whose ids hold
+  // one of them, pending or answered, is left out (withheld-answers.ts). Board users get the cards as stored.
+  async function interactionsVisibleToActor(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
   ) {
-    // Ours: the one projection of a task's cards for an agent (GET .../interactions and both chat-bootstrap forms): each
-    // masked with the values registered for the task's runs and the reading run, both registries; a card whose ids hold
-    // one of them, pending or answered, is left out (withheld-answers.ts). Board users get the cards as stored, and every
-    // read receipt is still taken from the stored cards.
-    const interactions = req.actor.type === "agent"
+    return req.actor.type === "agent"
       ? await agentVisibleInteractions(db, stored, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
       : stored;
+  }
+
+  async function projectResumeReviewActions(
+    req: Request,
+    issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+    visible?: Awaited<ReturnType<typeof interactionsVisibleToActor>>,
+  ) {
+    const interactions = visible ?? await interactionsVisibleToActor(req, issue, stored);
     return Promise.all(interactions.map(async interaction => {
       if (interaction.kind !== "request_confirmation") return interaction;
       const target = interaction.payload.target;
@@ -19672,8 +19680,13 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
+    const stored =
       await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
+    // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
+    const visible = await interactionsVisibleToActor(req, issue, stored);
+    const returned = new Set(visible.map(interaction => interaction.id));
+    const interactions = stored.filter(interaction => returned.has(interaction.id));
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.
@@ -19694,7 +19707,7 @@ export function issueRoutes(
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
-    res.json(await projectResumeReviewActions(req, issue, interactions));
+    res.json(await projectResumeReviewActions(req, issue, stored, visible));
   });
 
   router.post(
