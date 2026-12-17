@@ -12,7 +12,7 @@ import { taskChatHashAnchor } from "@/components/task-chat/scroll-navigation";
 import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/hooks/useAgentChatOwnership";
-import { ownerLabel, useOtherPrimaryAgents } from "@/components/SidebarPrimaryAgents";
+import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
@@ -1614,10 +1614,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   linkCaseReferences,
 }: IssueDetailChatTabProps) {
   const canReadConversationDetails = chatViewer === "owner";
-  // Another person's conversation with their Smarty (the sidebar opens it): readable, never writable.
-  const otherPrimaryAgents = useOtherPrimaryAgents(chatViewer === "other" ? companyId : null, currentUserId).data;
-  const viewedPrimaryConversation = chatViewer === "other"
-    ? otherPrimaryAgents?.find((entry) => entry.conversationIssueId === issueId) : undefined;
+  // Another person's conversation with their Smarty (the sidebar opens it): readable, never writable, unless
+  // the viewer is an instance admin (one server-backed answer, shared with the page's controls).
+  const { entry: viewedPrimaryConversation } = useReadOnlyPrimaryConversation(chatViewer === "other"
+    ? { id: issueId, companyId, conversationAgentId: conversationMode ? issueAssigneeAgentId : null, conversationUserId } : null,
+  currentUserId);
   const conversationReadOnlyNotice = chatViewer === "checking"
     ? "Checking access to this chat…"
     : chatViewer === "other"
@@ -4428,9 +4429,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: !!session?.user?.id,
   });
-  // Another person's conversation with their Smarty is read only: no Stop, pause or resume there.
-  const viewingOthersPrimaryConversation = useOtherPrimaryAgents(chatViewer === "other" ? selectedCompanyId ?? null : null, currentUserId)
-    .data?.some((entry) => entry.conversationIssueId === issue?.id) ?? false;
+  // Another person's conversation with their Smarty is read only (an instance admin's is not): no Stop, pause or resume there.
+  const viewingOthersPrimaryConversation = useReadOnlyPrimaryConversation(chatViewer === "other" ? issue : null, currentUserId).readOnly;
   const canManageTreeControl = Boolean(
     selectedCompanyId && boardAccess?.companyIds?.includes(selectedCompanyId),
   ) && !viewingOthersPrimaryConversation;

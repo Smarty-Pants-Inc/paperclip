@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
+import { accessApi } from "@/api/access";
 import { primaryAgentApi } from "@/api/primaryAgent";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { useSidebar } from "@/context/SidebarContext";
@@ -80,6 +81,27 @@ function ReadOnlyAgentRow({ agent, owner, conversationIssueId }: { agent: Agent;
       <PrimaryAgentCard agent={agent} owner={owner} />
     </FlyoutContent>
   </Flyout>;
+}
+
+/**
+ * The one answer for every control on another person's Smarty conversation: read only unless the viewer is its
+ * owner or an instance admin (as the server decides). `entry` names whose it is. Server-backed: the conversation
+ * comes from the primary agents list, the admin capability from the viewer's board access.
+ */
+export function useReadOnlyPrimaryConversation(
+  issue: { id: string; companyId: string; conversationAgentId?: string | null; conversationUserId?: string | null } | null | undefined,
+  viewerUserId: string | null,
+) {
+  const isConversation = Boolean(issue?.conversationAgentId) && issue?.conversationUserId !== viewerUserId;
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: isConversation,
+  });
+  const others = useOtherPrimaryAgents(isConversation ? issue!.companyId : null, viewerUserId);
+  const entry = isConversation ? others.data?.find((row) => row.conversationIssueId === issue!.id) : undefined;
+  const mayWrite = access.data?.isInstanceAdmin === true || access.data?.source === "local_implicit";
+  return { readOnly: Boolean(entry) && !mayWrite, entry: entry && !mayWrite ? entry : undefined };
 }
 
 /** Other people's main agents in this company; shared by the section and by Recents. */
