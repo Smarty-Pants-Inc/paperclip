@@ -11,6 +11,7 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -204,7 +205,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
             ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
-          })
+          // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
+          // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
+          }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
         : Promise.resolve(null);
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,
