@@ -1,0 +1,183 @@
+import { createHash, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { agents, heartbeatRuns, toolConnections } from "@paperclipai/db";
+import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
+import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
+import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
+import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
+import {
+  createRemoteMcpToolFixture,
+  createRunFixture,
+  createToolGatewayDbHarness,
+  describeToolGatewayEmbeddedPostgres,
+} from "./helpers/tool-gateway-service-harness.js";
+
+// A kept Pi session resumes under an authorization the saved native context needs (the availability notice that was part of its
+// connection instructions, or the skill versions it held), built by session preparation and checked byte for byte by the native
+// gate. Preparation built it only when the task session row's fingerprint differed from the run's. A run that was live across an
+// install and finished under the new controller leaves the row republished in the NEW composition while its checkpoint still holds
+// the OLD one: the fingerprints are equal, no authorization was built, the native gate refused the saved context, and the session
+// restarted. The authorization is built whenever the run has a saved session, whatever the fingerprint comparison says; the native
+// gate still refuses a saved context that is not exactly the authorized composition.
+const OMISSION_REASON = "Instructions were omitted because this connection is not available to this run's managed GitHub identity.";
+const STANDING_TEXT = "## Connection instructions\n\nThe following instructions apply to your authorized connections. Use the release checklist.";
+const block = (text: string) => ({ text, digest: createHash("sha256").update(text).digest("hex") });
+const skillEntry = (versionId: string) => ({ key: "company/c/hiring", runtimeName: "hiring", versionId });
+
+describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved row was republished in the new composition (fork)", () => {
+  const harness = createToolGatewayDbHarness();
+  const agentConfig = { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" };
+
+  /** A Pi runner agent on a task, its connection "GitHub beta" (which the run's identity cannot use), and a saved run of the task. */
+  async function straddleFixture(savedSkillVersion = "v1") {
+    const db = harness.db;
+    const run = await createRunFixture(db);
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: agentConfig }).where(eq(agents.id, run.agent.id));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, run.agent.id));
+    const { connection } = await createRemoteMcpToolFixture(db, run.company.id);
+    await db.update(toolConnections).set({ name: "GitHub beta" }).where(eq(toolConnections.id, connection.id));
+    const [saved] = await db.insert(heartbeatRuns).values({ companyId: run.company.id, agentId: run.agent.id, invocationSource: "on_demand",
+      status: "succeeded", contextSnapshot: { issueId: run.issue.id, skillVersions: { "company/c/hiring": savedSkillVersion } } }).returning();
+    const omissions = [{ id: connection.id, name: "GitHub beta", reason: OMISSION_REASON }];
+    const sessionId = randomUUID();
+    const prepare = async (input: { taskSession: Record<string, unknown> | null; standing: string; skillVersion: string; omit: boolean }) => {
+      const taskSession = input.taskSession as never;
+      const runId = randomUUID();
+      const standing = block(input.standing);
+      return await prepareHeartbeatSession(db, {
+        run: { id: runId, createdAt: new Date() }, agent: agent!,
+        task: { context: { issueId: run.issue.id, taskKey: run.issue.id }, issueRef: { id: run.issue.id }, issueContext: null, taskProjectContext: null,
+          workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
+        session: { taskSession, taskSessionDecodedParams: ((taskSession as { sessionParamsJson?: unknown } | null)?.sessionParamsJson ?? null) as Record<string, unknown> | null,
+          explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
+        config: { runtimeConfig: { ...agentConfig, paperclipConnectionInstructions: standing }, agentIdentity: undefined, issueAssigneeOverrides: null,
+          originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined, secretManifest: [],
+          runtimeSkillEntries: [skillEntry(input.skillVersion)], routineEnvContext: { env: null },
+          ...(input.omit ? { connectionInstructionOmissions: omissions } : {}) },
+        workspace: { requestedExecutionWorkspaceMode: "agent_default", effectiveExecutionWorkspaceMode: "agent_default",
+          projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
+          requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null } as never,
+        environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
+        getLatestAgentConfigRevision: async () => null,
+      } as never);
+    };
+    /** The row as the NEW controller publishes it: this run's own fingerprint and the saved session's id, last run the saved one. */
+    const republishedRow = async (standing: string, skillVersion: string) => {
+      const first = await prepare({ taskSession: null, standing, skillVersion, omit: true });
+      return { lastRunId: saved!.id, sessionDisplayId: "provider-thread", goalSourceId: null,
+        sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, first.configuredModel, first.sessionConfigMetadata) };
+    };
+    return { db, prepare, republishedRow, omissions, sessionId };
+  }
+
+  const companyId = "10000000-0000-4000-8000-000000000001";
+  const issueId = "20000000-0000-4000-8000-000000000002";
+  const agentId = "30000000-0000-4000-8000-000000000003";
+  const previousRunId = "40000000-0000-4000-8000-000000000004";
+  const currentRunId = "50000000-0000-4000-8000-000000000005";
+  const normalizedSessionId = "60000000-0000-4000-8000-000000000006";
+
+  /** The saved native context (what the OLD controller started the run with) and this run's, for the native gate. */
+  function nativePair(saved: { connection: string; skill: string }, current: { connection: string | null; skill: string }) {
+    const build = (runId: string) => {
+      const value = buildNativeExecutionInput({
+        companyId, runId, issue: { id: issueId, identifier: "DOT-2", title: "Test", description: null, workMode: "standard" },
+        taskPrompt: "Only the current turn", agentId, workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId, provider: "codex",
+        completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Test session resumption", criteria: [{ id: "objective", requirement: "Answer the current turn" }] } },
+        runtimeContext: nativeRuntimeContextFixture(),
+      });
+      value.provider = { kind: "pi_rpc", model: "fixture/model" };
+      value.session.driverKind = "pi_rpc";
+      return value;
+    };
+    const skill = (versionId: string) => ({ key: "company/c/hiring", runtimeName: "hiring", versionId, bundle: {
+      ...nativeRuntimeContextFixture().instructions.bundle, digest: createHash("sha256").update(versionId).digest("hex") } });
+    const prior = build(previousRunId), current_ = build(currentRunId);
+    prior.runtimeContext.connectionInstructions = block(saved.connection);
+    if (current.connection !== null) current_.runtimeContext.connectionInstructions = block(current.connection);
+    prior.runtimeContext.skills = [skill(saved.skill)];
+    current_.runtimeContext.skills = [skill(current.skill)];
+    for (const value of [prior, current_]) value.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(value.runtimeContext);
+    const source = {
+      id: previousRunId, companyId, agentId, nativeSessionId: normalizedSessionId,
+      runnerProfileJson: {
+        nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local"),
+        nativeExecutionInput: prior,
+        sessionCheckpoint: {
+          backendKind: "runner", driverKind: "pi_rpc", sessionId: "provider-thread-123", providerSessionId: "provider-thread-123", cursor: "42",
+          identity: { runId: previousRunId, sessionId: normalizedSessionId, companyId, issueId, agentId },
+          semanticResult: { schema: "paperclip.run-result.v1", reportedWorkDisposition: "done", summary: "old" },
+          terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" },
+          activeTurnId: "old-turn", terminalTurns: [{ turnId: "old-turn", state: "completed" }], pendingRuntimeRequests: [], lineage: [{ threadId: "provider-thread-123" }],
+        },
+      },
+    };
+    return { source, current: current_ };
+  }
+  const resumes = (pair: ReturnType<typeof nativePair>, authorization: { allowPiConnectionNotice?: readonly { id: string; name: string; reason: string }[]; allowPiSkillVersionChange?: boolean }) =>
+    rebindNativeSessionCheckpoint({ previousRun: pair.source as never, currentExecution: pair.current, ...authorization })?.sessionId ?? null;
+  const notice = (name = "GitHub beta") => `## Unavailable connection instructions\n\n- "${name}": ${OMISSION_REASON}`;
+
+  it("a straddle with the notice: the row is in the new composition, the saved native context holds the notice, and the session resumes", async () => {
+    const f = await straddleFixture();
+    const row = await f.republishedRow(STANDING_TEXT, "v1");
+
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
+
+    expect(prepared.resetTaskSession).toBe(false);
+    expect(prepared.taskResumeSessionId).toBe(f.sessionId);
+    expect(prepared.connectionNoticeReplayed).toEqual(f.omissions);
+    // The native gate, with the authorization preparation built: the saved context is exactly the standing block with the notice.
+    const pair = nativePair({ connection: `${STANDING_TEXT}\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
+    expect(resumes(pair, { allowPiConnectionNotice: prepared.connectionNoticeReplayed })).toBe("provider-thread-123");
+    expect(resumes(pair, {})).toBeNull();
+  });
+
+  it("a straddle with a skill version: the row holds the new version, the saved native context the old one, and the session resumes", async () => {
+    const f = await straddleFixture("v1");
+    const row = await f.republishedRow(STANDING_TEXT, "v2");
+
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
+
+    expect(prepared.resetTaskSession).toBe(false);
+    expect(prepared.taskResumeSessionId).toBe(f.sessionId);
+    expect(prepared.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    const pair = nativePair({ connection: STANDING_TEXT, skill: "v1" }, { connection: STANDING_TEXT, skill: "v2" });
+    expect(resumes(pair, { allowPiSkillVersionChange: prepared.skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
+    expect(resumes(pair, {})).toBeNull();
+  });
+
+  it("control: a genuine guidance change still refuses, whichever way the row was published", async () => {
+    const f = await straddleFixture();
+    // Row published in the new composition with the guidance as it is now; the saved native context holds older guidance with the notice.
+    const row = await f.republishedRow(STANDING_TEXT, "v1");
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
+    const edited = nativePair({ connection: `${STANDING_TEXT} Also use the beta checklist.\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
+    expect(resumes(edited, { allowPiConnectionNotice: prepared.connectionNoticeReplayed })).toBeNull();
+    // A notice for another connection than this run's is not the composition of this run.
+    const other = nativePair({ connection: `${STANDING_TEXT}\n\n${notice("GitHub gamma")}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
+    expect(resumes(other, { allowPiConnectionNotice: prepared.connectionNoticeReplayed })).toBeNull();
+    // And a row that really differs from the run (the guidance changed after it was saved) still resets the task session.
+    const stale = await f.prepare({ taskSession: row, standing: `${STANDING_TEXT} Also use the gamma checklist.`, skillVersion: "v1", omit: true });
+    expect(stale.resetTaskSession).toBe(true);
+    expect(stale.connectionNoticeReplayed).toEqual([]);
+  });
+
+  it("control: a run with nothing to authorize builds nothing, and a notice of an unverifiable name builds nothing", async () => {
+    const f = await straddleFixture();
+    const row = await f.republishedRow(STANDING_TEXT, "v1");
+    const plain = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: false });
+    expect(plain.resetTaskSession).toBe(false);
+    expect({ notice: plain.connectionNoticeReplayed, skills: plain.skillVersionsReplayed }).toEqual({ notice: [], skills: [] });
+    // The named connection was renamed since the save: the id check refuses the legacy name, so nothing is authorized.
+    await f.db.update(toolConnections).set({ name: "GitHub renamed" }).where(eq(toolConnections.id, f.omissions[0]!.id));
+    const renamed = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
+    expect(renamed.connectionNoticeReplayed).toEqual([]);
+  });
+});
