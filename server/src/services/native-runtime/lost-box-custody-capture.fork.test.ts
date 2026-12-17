@@ -36,7 +36,7 @@ function box(version: number | "none" = 3) {
   mkdirSync(join(root, "control-plane"), { recursive: true });
   writeFileSync(join(root, "control-plane", "control-plane-state.json"), '{"commands":[]}');
   writeFileSync(join(root, "warm.json"), '{"warm":true}');
-  const capture = (ownerRunId = randomUUID()) => captureLostBoxCustody({ runner: shellRunner, remoteStateDirectory: state, root, ownerRunId, normalizedSessionId: sessionId, providerStateFilename: "codex-provider-state.json",
+  const capture = (ownerRunId = randomUUID(), expectedProviderSessionId = "abc") => captureLostBoxCustody({ runner: shellRunner, remoteStateDirectory: state, root, ownerRunId, normalizedSessionId: sessionId, expectedProviderSessionId, providerStateFilename: "codex-provider-state.json",
     localFiles: [{ name: "warm-checkpoint.json", path: join(root, "warm.json") }, { name: "absent.json", path: join(root, "does-not-exist.json") }],
     inlineFiles: [{ name: "controller-checkpoint-rows.json", bytes: Buffer.from('[{"part":"header"}]'), source: "native_runner_checkpoints" }] });
   return { state, root, pi, capture, sessionRoot };
@@ -69,6 +69,14 @@ describe("the lost-box custody capture from the box", () => {
     expect(readFileSync(join(directory, "pi-session.jsonl")).equals(live)).toBe(true);
   });
 
+  it("refuses a Pi session file whose header is another session's, before anything is kept or recorded", async () => {
+    const b = box();
+    const owner = randomUUID();
+    await expect(b.capture(owner, "the-owners-session")).rejects.toThrow("lost_box_custody_pi_session_not_the_owners");
+    expect(existsSync(join(b.root, "lost-box-custody"))).toBe(false);
+    expect(lostBoxAttemptStates(b.root, owner)).toEqual([]);
+    await expect(b.capture(owner, "")).rejects.toThrow("lost_box_custody_pi_session_not_the_owners");
+  });
   it("refuses when the process marker cannot be read: nothing is kept and no attempt is recorded", async () => {
     const b = box();
     rmSync(join(b.state, "runner-process.identity"));
@@ -96,7 +104,7 @@ describe("the lost-box custody capture from the box", () => {
     const b = box();
     const big = Buffer.concat([Buffer.from(`${JSON.stringify({ type: "session", version: 3, id: "big" })}\n`), Buffer.alloc(2_500_000, "x")]);
     writeFileSync(b.pi, big);
-    const { directory, piSession } = await b.capture();
+    const { directory, piSession } = await b.capture(undefined, "big");
     expect(readFileSync(join(directory, "pi-session.jsonl")).equals(big)).toBe(true);
     expect(piSession.size).toBe(big.length);
     expect(verifyLostBoxCustody(directory)).toMatchObject({ ok: true });

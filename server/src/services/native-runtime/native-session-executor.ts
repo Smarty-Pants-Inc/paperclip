@@ -22796,7 +22796,8 @@ async function createRunnerdBackendWithinSessionClaim(
         if ((checkpointTurn !== null && checkpointTurn !== provider.activeProviderTurnId)
           || (recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId !== provider.threadId) return await refuse("lost_box_checkpoint_not_the_boxes");
         const capture = await captureLostBoxCustody({ runner: remoteCommandRunner, remoteStateDirectory, root: scopedRunnerdStateRoot(input.execution), ownerRunId: identity.runId,
-          normalizedSessionId: nativeSessionKey(input.execution), providerStateFilename: runnerProviderStateFilename(input.execution),
+          normalizedSessionId: nativeSessionKey(input.execution),
+          expectedProviderSessionId: String((recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId ?? ""), providerStateFilename: runnerProviderStateFilename(input.execution),
           localFiles: [{ name: "warm-checkpoint.json", path: nativeSessionCheckpointPath(input.execution) }],
           // The owner's controller checkpoint as the database holds it (every part, as stored): the warm restore projected it into the local root before this claim, so the
           // projected files are not the original.
