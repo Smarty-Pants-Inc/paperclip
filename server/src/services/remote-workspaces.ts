@@ -16,7 +16,7 @@ import {
 } from "@paperclipai/db";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
-  type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
+  type RemoteWorkspaceAuthority, type RemoteWorkspaceCloneMode, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
   type EnvironmentLease,
 } from "@paperclipai/shared";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -575,6 +575,7 @@ export async function prepareRemoteWorkspace(input: {
         // descriptors still follow normal acquisition and origin verification.
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
+          ...(repository.cloneMode ? { cloneMode: repository.cloneMode } : {}),
           savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
           resolveGitAuth });
       }
@@ -1110,7 +1111,8 @@ export async function saveRemoteWorkspace(input: {
 
 export async function prepareRemoteWorkspaceRepository(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
-  repository: { id: string; relativePath: string; repoUrl: string; ref: string | null; pinnedCommit?: string; readOnly?: boolean };
+  repository: { id: string; relativePath: string; repoUrl: string; ref: string | null; pinnedCommit?: string; readOnly?: boolean;
+    cloneMode?: RemoteWorkspaceCloneMode };
   assertOwned?: () => Promise<void>; resolveGitAuth?: ReturnType<typeof createGitRemoteAuthProvider>; verifyOnly?: boolean; storage?: StorageService; deferSave?: boolean;
 }) {
   input = { ...input, workspace: await input.db.transaction(tx => currentWorkspace(tx, input.workspace.companyId, input.workspace.id)) };

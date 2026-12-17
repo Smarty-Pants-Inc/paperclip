@@ -1,6 +1,6 @@
 import { asc, and, eq, notExists } from "drizzle-orm";
 import { projects, projectWorkspaces, type Db } from "@paperclipai/db";
-import type { TaskWorkspaceIntent } from "@paperclipai/shared";
+import { remoteWorkspaceCloneModeSchema, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
 import { sourcelessProjectWorkspacePolicy } from "../project-workspace-provider.js";
 import { ProjectAccessDeniedError } from "../project-access-denial.js";
@@ -14,6 +14,13 @@ import { readRemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "../rem
 import { isMultiProjectWorkspaceSyncEnabled, isMultiProjectWorkspaceSyncRemoteEnabled,
   resolveRunReferencedProjects, WorkspaceValidationFailure, type ResolvedWorkspaceForRun } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
+
+/** Fork: a project folder's configured clone mode (metadata `remoteCloneMode`); anything else keeps the default clone. */
+function configuredCloneMode(metadata: unknown) {
+  const value = (metadata as Record<string, unknown> | null | undefined)?.remoteCloneMode;
+  const parsed = remoteWorkspaceCloneModeSchema.safeParse(value);
+  return parsed.success ? { cloneMode: parsed.data } : {};
+}
 
 function remoteRepositorySource(repoUrl: string): boolean {
   const value = repoUrl.trim();
@@ -122,7 +129,7 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
           extra.push({ id: repository.id, projectId, projectWorkspaceId: repository.id,
             relativePath: `.paperclip-repositories/${managedProjectCheckoutName({
               id: repository.id, repoUrl: repository.repoUrl, repoRef: ref,
-            })}`, repoUrl: repository.repoUrl, ref });
+            })}`, repoUrl: repository.repoUrl, ref, ...configuredCloneMode(repository.metadata) });
         }
       }
     }
@@ -200,12 +207,13 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
     repositories.push({ id: repository.id, relativePath: `.paperclip-repositories/${managedProjectCheckoutName({
       id: repository.id, repoUrl: repository.repoUrl, repoRef: ref,
     })}`, repoUrl: repository.repoUrl, ref, projectId: source.projectId,
-      projectWorkspaceId: repository.id });
+      projectWorkspaceId: repository.id, ...configuredCloneMode(repository.metadata) });
   }
   return withReferences({ kind: "git", repoUrl: source.repoUrl,
     ref: input.ref ?? source.repoRef ?? source.defaultRef ?? null,
     ...(input.branchName ? { branchName: input.branchName } : {}),
     ...(input.branchMode ? { branchMode: input.branchMode } : {}),
+    ...configuredCloneMode(source.metadata),
     ...(repositories.length ? { repositories } : {}),
   }, source.projectId, source.id);
 }
