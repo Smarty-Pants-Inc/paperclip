@@ -24,7 +24,11 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
 
   const FINAL = "I looked at both projects. The billing one owns this: I made a card to confirm the move, and I am waiting for your answer on it.";
 
-  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean }) {
+  // What a real Pi chat turn records when the model writes, makes its card, and is parked at the card: the prose is a COMMENTARY item (channel progress), there is no final item,
+  // and the run's result is the server's own governed wait (yielded, turn completed).
+  const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
+
+  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; parked?: boolean; commentary?: string[]; replay?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -60,6 +64,16 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       await event(2, `${turnId}:m1:b1`, { kind: "agentMessage", channel: "final", text: FIRST, answers: [] });
       await event(3, `${turnId}:input:${steerId}`, { kind: "userMessage", text: "Also check billing." });
       await event(4, `${turnId}:m2:b1`, { kind: "agentMessage", channel: "final", text: FINAL, answers: [steerId] });
+    } else if (input.parked) {
+      // turn.started, the person's message entering the turn, the model's commentary prose, then the tool call that made the card. The turn is cut there: no final item follows.
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", stream: "system", level: "info", sourceEventId: `${runId}:turn`,
+        protocolSchemaVersion: 1, payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId } } });
+      await event(2, `${turnId}:input:opening`, { kind: "userMessage", text: "Should this move to billing?" });
+      let seq = 3;
+      for (const [index, text] of (input.commentary ?? [COMMENTARY]).entries()) {
+        await event(seq++, `${turnId}:m${index + 1}:b1`, { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text });
+      }
+      await event(seq, `${turnId}:tool:card`, { kind: "dynamicToolCall", text: "" });
     } else {
       await event(1, `${turnId}:m2:b1`, { kind: "agentMessage", channel: "final", text: FINAL });
     }
@@ -81,10 +95,13 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", resultId });
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
     await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+    // A retry: the same recovery run again must post nothing more.
+    if (input.replay) await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(asc(issueComments.createdAt));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const decision = (run!.resultJson as Record<string, unknown> | null)?.presentationDecision as { reasonCodes?: string[]; chosenSource?: string } | undefined;
-    return { bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource };
+    return { bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
+      chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
   }
 
   it("control: a finished turn with no card of its own puts its final text in the chat", async () => {
@@ -121,6 +138,28 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const settled = await chatRun({ disposition: "yielded", ownCard: true, setting: false });
     expect(settled.bodies).toEqual([]);
     expect(settled.reasons).toContain("interaction_owns_conversation_response");
+  }, 60_000);
+
+  it("a turn parked at its own card posts the commentary prose written before the card, once, beside the card", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, replay: true });
+    process.stdout.write(`CHAT parked at own card: bodies=${JSON.stringify(settled.bodies)} reasons=${settled.reasons} source=${settled.chosenSource}\n`);
+    expect(settled.bodies).toEqual([COMMENTARY]);
+    expect(settled.chat).toMatchObject({ state: "waiting" });
+  }, 60_000);
+
+  it("every commentary item of the parked turn after the person's last message is posted as one comment, in order", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, commentary: ["First I read the billing project.", "Then I read the other one."] });
+    expect(settled.bodies).toEqual(["First I read the billing project.\n\nThen I read the other one."]);
+  }, 60_000);
+
+  it("a parked turn whose model wrote no prose posts nothing", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, commentary: [] });
+    expect(settled.bodies).toEqual([]);
+  }, 60_000);
+
+  it("with the setting off the parked turn's commentary is not posted", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, setting: false });
+    expect(settled.bodies).toEqual([]);
   }, 60_000);
 
   it("a run that ends yielded with no card puts its final text in the chat", async () => {
