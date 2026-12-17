@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agentApiKeys, agentWakeupRequests, agents, authUsers, companyMemberships, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { agentApiKeys, agentWakeupRequests, agents, authUsers, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -183,6 +183,25 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const holdId = ((await placed.json()) as { hold: { id: string } }).hold.id;
     expect.soft(await status(member, "POST", `/issues/${chatId}/tree-holds/${holdId}/release`, {}), "release").toBe(403);
     expect(await status(owner, "POST", `/issues/${chatId}/tree-holds/${holdId}/release`, {}), "control: the owner releases it").toBeLessThan(300);
+  });
+
+  it("(3e) refuses another person deleting or changing a file or work product in the owner's conversation; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const file = new FormData();
+    file.append("file", new Blob(["notes"], { type: "text/plain" }), "notes.txt");
+    const uploaded = await call(owner, "POST", `/companies/${companyId}/issues/${chatId}/attachments`, file);
+    expect(uploaded.status, "control: the owner attaches a file").toBeLessThan(300);
+    const attachmentId = ((await uploaded.json()) as { id: string }).id;
+    const [product] = await server.db.insert(issueWorkProducts).values({ companyId, issueId: chatId, type: "preview_url", provider: "fixture",
+      title: "Preview", status: "active" }).returning();
+    expect.soft(await status(member, "DELETE", `/attachments/${attachmentId}`), "delete a file").toBe(403);
+    expect.soft(await status(member, "PATCH", `/work-products/${product.id}`, { title: "Changed by someone else" }), "change a work product").toBe(403);
+    expect.soft(await status(member, "DELETE", `/work-products/${product.id}`), "delete a work product").toBe(403);
+    expect((await server.db.select().from(issueWorkProducts).where(eq(issueWorkProducts.id, product.id)))[0]?.title).toBe("Preview");
+    // controls
+    expect(await status(owner, "DELETE", `/attachments/${attachmentId}`)).toBeLessThan(300);
+    expect(await status(owner, "DELETE", `/work-products/${product.id}`)).toBeLessThan(300);
   });
 
   it("(3b) keeps a conversation its owner made private closed to other members", async () => {
