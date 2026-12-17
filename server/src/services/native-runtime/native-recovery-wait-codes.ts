@@ -3,3 +3,5 @@
 // standalone tools that must not pull in the heartbeat service graph.
 export const NATIVE_RETAINED_OWNER_WAIT = "native_controller_recovery_waiting_for_owner";
 export const NATIVE_AGENT_DIRECTORY_BUSY_WAIT = "agent_directory_operation_busy";
+/** A same-run retry handed back after its preparation failed before any provider work. */
+export const NATIVE_RESUME_PREPARATION_FAILED = "resume_preparation_failed";
