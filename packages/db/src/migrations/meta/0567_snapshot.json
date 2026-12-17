@@ -52173,6 +52173,66 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.person_scoped_reads": {
+      "name": "person_scoped_reads",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "first_source": {
+          "name": "first_source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "first_read_at": {
+          "name": "first_read_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "person_scoped_reads_company_id_companies_id_fk": {
+          "name": "person_scoped_reads_company_id_companies_id_fk",
+          "tableFrom": "person_scoped_reads",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "person_scoped_reads_pk": {
+          "name": "person_scoped_reads_pk",
+          "columns": [
+            "company_id",
+            "run_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.pipeline_automation_executions": {
       "name": "pipeline_automation_executions",
       "schema": "",

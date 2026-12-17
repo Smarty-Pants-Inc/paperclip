@@ -1,5 +1,6 @@
 import { nativeQuestionSourceCommentId } from "./native-question-source.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
+import { PERSON_AGNOSTIC_TOOLS, recordPersonScopedRead } from "../managed-ai-session-personal-use.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { fitNativeTaskContext, nativeChildTaskContext, pageNativeTaskContextSnapshot, prepareNativeTaskContextSnapshot,
@@ -570,6 +571,7 @@ export class PaperclipRunnerToolAuthority {
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     await this.#assertToolScope(call.tool);
+    await this.#recordPersonScopedRead(call.tool);
     if (!this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
     const context = await this.#boundContext({ tool: call.tool });
     const { run } = context;
@@ -766,6 +768,18 @@ export class PaperclipRunnerToolAuthority {
     return JSON.parse(text);
   }
 
+  #personScopedReadRecorded = false;
+  /**
+   * Ours. Every tool call is answered as the run's responsible person; unless the tool is person-agnostic, its result may
+   * hold what only that person may see. The run is marked durably once, before the tool runs, so the conversation never
+   * continues for another person (managed-ai-session-personal-use.ts).
+   */
+  async #recordPersonScopedRead(tool: string): Promise<void> {
+    if (this.#personScopedReadRecorded || PERSON_AGNOSTIC_TOOLS.has(tool)) return;
+    await recordPersonScopedRead(this.db, { companyId: this.binding.companyId, runId: this.binding.runId, source: tool });
+    this.#personScopedReadRecorded = true;
+  }
+
   async #assertToolScope(tool: string): Promise<void> {
     if (this.binding.museRuntime) {
       await this.binding.assertBridgeAuthority?.();
@@ -789,6 +803,7 @@ export class PaperclipRunnerToolAuthority {
       if (variantError) throw unprocessable(variantError);
     }
     await this.#assertToolScope(call.tool);
+    await this.#recordPersonScopedRead(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
       const authorize = async () => {

@@ -5,7 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { managedAiTaskSessionCompatible, readSharedAudience, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
+import { managedAiTaskSessionCompatible, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -119,6 +119,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
     sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
     portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
+    readsCounted: readsAreCounted(agent.adapterType),
   }) : null;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const willForceFreshForToolRefresh = (() => {

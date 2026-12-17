@@ -613,6 +613,7 @@ import { resolveAndRetainRunTrustPreset } from "./run-trust-preset.js";
 
 import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { recordPreparedPersonScopedContext } from "./managed-ai-session-personal-use.js";
 
 import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
   subscribeTaskDrainExpiry } from "./task-admission.js";
@@ -3784,6 +3785,12 @@ export function heartbeatService(
         })(),
       };
       context.paperclipWorkspaces = buildRunWorkspaceHints(resolvedWorkspace);
+      // Ours: context prepared through the responsible person's own access (a referenced project's workspace, a skill
+      // shared with some projects only) marks the run, so its conversation never continues for another person.
+      await recordPreparedPersonScopedContext(db, { companyId: agent.companyId, runId: run.id,
+        skillKeys: runtimeSkillEntries.map(entry => entry.key),
+        referencedProjectIds: [...(resolvedWorkspace.runnerTaskProjectIds ?? []), ...resolvedWorkspace.additionalWorkspaces.map(additional => additional.projectId)]
+          .filter(id => id !== resolvedWorkspace.projectId) });
       // Emit exactly one requested-vs-synced observability line for the referenced-project set. A run
       // with no referenced project stays silent, so this adds no noise to the anchor-only default. The
       // per-drop human warning already rides `runtimeWorkspaceWarnings`; this line carries the counts

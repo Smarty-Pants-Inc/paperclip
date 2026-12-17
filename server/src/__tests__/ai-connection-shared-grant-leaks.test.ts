@@ -71,11 +71,14 @@ async function savedBy(runId: string, runtime: Runtime, _person: string, company
     await sharedAudienceForSave(db, { companyId: company, runId, carry: { continued: false, previous: null } }));
 }
 
-/** The session decision as the product makes it (session-preparation.ts); a run placed on the host unless `portableTask`. */
+/**
+ * The session decision as the product makes it (session-preparation.ts); a Runner run (its reads counted) placed on the
+ * host unless `portableTask`.
+ */
 async function decision(saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, responsibleUserId: string | null,
   company = companyId, explicitResume: { runId: string | null } | null = null, portableTask = false) {
   return managedAiTaskSessionCompatible(db, { companyId: company, responsibleUserId, sessionParams: saved, lastRunId,
-    managedAiRuntime: runtime, explicitResume, portableTask } as Parameters<typeof managedAiTaskSessionCompatible>[1]);
+    managedAiRuntime: runtime, explicitResume, portableTask, readsCounted: true } as Parameters<typeof managedAiTaskSessionCompatible>[1]);
 }
 async function continues(saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, responsibleUserId: string | null,
   company = companyId, explicitResume: { runId: string | null } | null = null) {
@@ -355,7 +358,7 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company) };
       console.log("OBS published-clean", JSON.stringify(observed));
       expect(observed).toEqual({ outcome: "published", lastRunId: true,
-        record: { version: 2, runId: published.runId, persons: ["carol"], historyKnown: true }, daveContinues: true });
+        record: { version: 3, runId: published.runId, persons: ["carol"], historyKnown: true, personScopedReads: false }, daveContinues: true });
     });
 
     it("A1/B1: a published turn steered by a person who holds a personal credential never continues for anyone else; its writer keeps it", async () => {

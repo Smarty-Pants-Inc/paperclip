@@ -42,10 +42,13 @@ beforeAll(async () => {
 }, 90_000);
 afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
 
-/** The session decision as the product makes it (session-preparation.ts), for a run placed on the host (no plugin environment). */
+/**
+ * The session decision as the product makes it (session-preparation.ts), for a Runner run (its reads counted) placed on
+ * the host (no plugin environment).
+ */
 async function continues(saved: Saved, runtime: Runtime, responsibleUserId: string | null) {
   return (await managedAiTaskSessionCompatible(db, { companyId, responsibleUserId, sessionParams: saved.params,
-    lastRunId: saved.lastRunId, managedAiRuntime: runtime, portableTask: false })).compatible;
+    lastRunId: saved.lastRunId, managedAiRuntime: runtime, portableTask: false, readsCounted: true })).compatible;
 }
 
 /**
