@@ -241,8 +241,8 @@ function intersectSets(left: string[] | undefined, right: string[] | undefined):
 }
 
 /**
- * The permission lists of a low-trust boundary (agents, secret bindings, tool classes) are default-deny: a boundary that
- * omits one grants nothing from it (run-preparation, authorization, the tool classes checks all read it as []). Two
+ * The secret-binding and tool-class lists of a low-trust boundary are default-deny: a boundary that omits one grants
+ * nothing from it (run-preparation and the tool-class checks read it as []). (The agent list keeps its own rule.) Two
  * boundaries are therefore intersected on what each one EFFECTIVELY allows, never on the optional field: a list one
  * boundary names and the other omits comes out empty, not as the one that was named. The scope lists (projects, issues)
  * are different: omitting one leaves that dimension to the other boundary.
@@ -284,7 +284,7 @@ function mergeBoundary(
     rootIssueId: base.rootIssueId ?? next.rootIssueId,
     issueIds: intersectSets(base.issueIds, next.issueIds),
     // The first boundary is adopted as it is; each further one narrows what the earlier ones allow.
-    allowedAgentIds: current === null ? normalizeSet(next.allowedAgentIds) : intersectEffective(base.allowedAgentIds, next.allowedAgentIds),
+    allowedAgentIds: intersectSets(base.allowedAgentIds, next.allowedAgentIds),
     allowedSecretBindingIds: current === null ? normalizeSet(next.allowedSecretBindingIds) : intersectEffective(base.allowedSecretBindingIds, next.allowedSecretBindingIds),
     allowedToolClasses: current === null ? normalizeSet(next.allowedToolClasses) : intersectEffective(base.allowedToolClasses, next.allowedToolClasses),
     outputPromotionTarget: next.outputPromotionTarget ?? base.outputPromotionTarget,
