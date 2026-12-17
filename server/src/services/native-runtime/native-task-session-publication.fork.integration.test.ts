@@ -1,0 +1,120 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { agents, agentTaskSessions, companies, completionContracts, createDb, heartbeatRuns, issues,
+  nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
+import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
+import { PaperclipControlPlanePort, type PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
+import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
+
+// A task session whose saved fingerprint no longer matches the current configuration cannot be resumed by any run. When the
+// task is blocked, a comment's run is not the execution owner, so the upstream fence (runner-goals.ts currentFreshSession)
+// kept its fresh session from replacing the row: the row stayed stale, and every later comment reset again. The fork lets
+// that run publish its fresh session only when nobody else can own the row: no run holds execution, the run is the
+// assignee's, the earlier owner is terminal with no unfinished goal, and the saved fingerprint differs from this run's.
+const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NATIVE_PUBLICATION_TEST_DATABASE_URL");
+describe("a stale task session on a blocked task (fork)", () => {
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>> | null = null;
+  let db: Db;
+  beforeAll(async () => {
+    if (!external) temporary = await startRecoveryPostgres("native-publication-fork-");
+    db = createDb(external ?? temporary!.connectionString, { maxConnections: 2 });
+  });
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
+  });
+
+  /** A blocked task, its assignee, and a task session saved by an earlier, finished run under fingerprint `stored`. */
+  async function blockedTask(stored = "fingerprint-before") {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), contractId = randomUUID();
+    const priorRunId = randomUUID(), priorSessionId = randomUUID(), priorRunner = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stale pointer", issuePrefix: `S${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Stale pointer", adapterType: "paperclip_runner", status: "running" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Stale pointer", status: "blocked", assigneeAgentId: agentId });
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "standalone-v1", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "standalone-v1", objective: "Conformance", criteria: [{ id: "objective", requirement: "Complete" }] },
+      canonicalSha256: "stale-contract", createdByActorType: "system", createdByActorId: "test" });
+    await db.insert(heartbeatRuns).values({ id: priorRunId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: priorSessionId,
+      runnerInstanceId: priorRunner, runtimeMode: "native", status: "succeeded",
+      createdAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 30_000) });
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+      sessionParamsJson: { sessionId: priorSessionId, __paperclipConfigFingerprint: stored, __paperclipConfigFingerprintVersion: 1 },
+      sessionDisplayId: "prior-provider-thread", lastRunId: priorRunId,
+      goalSourceId: `${priorRunner}:${priorRunId}`, goalSourceCursor: 139 });
+    return { companyId, agentId, issueId, contractId, priorRunId, priorSessionId };
+  }
+
+  /** One comment's run on the task: its goal event, its accepted result, then its terminal checkpoint. */
+  async function commentRun(task: Awaited<ReturnType<typeof blockedTask>>, input: { sessionId?: string; fingerprint: string }) {
+    const { companyId, agentId, issueId, contractId } = task;
+    const runId = randomUUID(), sessionId = input.sessionId ?? randomUUID(), runner = randomUUID(), control = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
+      nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runner, completionContractId: contractId,
+      completionContractSha256: "stale-contract", startedAt: new Date(), runnerProfileJson: {} });
+    const owner = { companyId, issueId, runId, authorityRunId: runId, bootId: "stale-boot", generation: 1, leaseOwner: "stale-owner" };
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
+      controllerBootId: owner.bootId, controllerGeneration: owner.generation, leaseOwner: owner.leaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 60_000) });
+    const binding: PaperclipControlPlaneBinding = { companyId, agentId, issueId, runId, sessionId,
+      completionContractId: contractId, completionContractSha256: "stale-contract", sourceInstanceId: runner,
+      controlPlaneSourceInstanceId: control };
+    const context: NativeTaskSessionPublicationContext = { taskKey: issueId, adapterType: "paperclip_runner",
+      sessionParamsJson: { cwd: "/working", __paperclipConfigFingerprint: input.fingerprint, __paperclipConfigFingerprintVersion: 1 } };
+    const snapshot: PersistedNativeSession = { backendKind: "mock", sessionId, identity: { companyId, agentId, issueId, runId, sessionId },
+      providerSessionId: `provider-${runId}`, activeTurnId: null, pendingRuntimeRequests: [], goal: null,
+      semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL };
+    const port = new PaperclipControlPlanePort(db, binding, { taskSessionPublication: context, taskSessionPublicationOwner: owner });
+    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: snapshot.identity, sourceInstanceId: runner });
+    await applyRunnerGoalPrpEvent(db, { ...binding, adapterType: context.adapterType }, {
+      eventType: "session.goal.snapshot", sourceInstanceId: runner, sourceRunId: runId, sourceSeq: 1, payload: { goal: null, workingNow: false },
+    });
+    await new PaperclipControlPlanePort(db, binding).completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT,
+      terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: `turn-${runId}` });
+    await port.checkpointSession(snapshot);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [session] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
+    return { runId, sessionId, runner, outcome: (run.runnerProfileJson?.nativeTaskSessionPublication as { outcome?: string } | undefined)?.outcome, session };
+  }
+
+  it("publishes a comment's fresh session over a stale row, and the next comment keeps it", async () => {
+    const task = await blockedTask("fingerprint-before");
+    const first = await commentRun(task, { fingerprint: "fingerprint-now" });
+    expect(first.outcome).toBe("published");
+    expect(first.session).toMatchObject({ lastRunId: first.runId, sessionDisplayId: `provider-${first.runId}`,
+      sessionParamsJson: { sessionId: first.sessionId, __paperclipConfigFingerprint: "fingerprint-now" },
+      goalSourceId: `${first.runner}:${first.runId}` });
+    // The next comment resumes that session under the same configuration: the row follows it, as for any kept session.
+    const next = await commentRun(task, { sessionId: first.sessionId, fingerprint: "fingerprint-now" });
+    expect(next.outcome).toBe("published");
+    expect(next.session).toMatchObject({ lastRunId: next.runId, sessionParamsJson: { sessionId: first.sessionId },
+      goalSourceId: `${next.runner}:${next.runId}` });
+  });
+
+  it.each(["another run holds execution", "same fingerprint", "not the assignee", "earlier goal unfinished", "earlier owner still running"] as const)(
+    "keeps the row when someone else could still own it (%s)", async kind => {
+      const task = await blockedTask(kind === "same fingerprint" ? "fingerprint-now" : "fingerprint-before");
+      if (kind === "another run holds execution") {
+        const holder = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: holder, companyId: task.companyId, agentId: task.agentId, status: "running",
+          runtimeMode: "native", nativeIssueId: task.issueId });
+        await db.update(issues).set({ executionRunId: holder }).where(eq(issues.id, task.issueId));
+      }
+      if (kind === "not the assignee") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, task.issueId));
+      if (kind === "earlier goal unfinished") await db.update(agentTaskSessions).set({ goalJson: { objective: "Unfinished", status: "active" },
+        goalStatus: "active" }).where(eq(agentTaskSessions.taskKey, task.issueId));
+      if (kind === "earlier owner still running") await db.update(heartbeatRuns).set({ status: "running", finishedAt: null })
+        .where(eq(heartbeatRuns.id, task.priorRunId));
+      const run = await commentRun(task, { fingerprint: "fingerprint-now" });
+      expect(run.outcome).toBe("suppressed_newer");
+      expect(run.session).toMatchObject({ lastRunId: task.priorRunId, sessionParamsJson: { sessionId: task.priorSessionId } });
+    });
+});
