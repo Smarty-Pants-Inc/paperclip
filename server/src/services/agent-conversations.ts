@@ -713,6 +713,27 @@ export async function heldConversationComments(
   return comments.length ? { hold, comments } : null;
 }
 
+/** The person's explicit Steer of a message that a delivery hold deferred, saved on the message (see rememberExplicitSteer). */
+function savedExplicitSteerRunId(comment: typeof issueComments.$inferSelect): string | null {
+  const runId = comment.metadata?.chatExplicitSteer?.runId;
+  return typeof runId === "string" ? runId : null;
+}
+
+/**
+ * Ours: a hold (a pause, the daily limit) defers a message before its wake exists, and the explicit Steer chosen at
+ * Send travels only on that wake. Save it on the still-owed message, so the later delivery (the recovery retry) carries
+ * it for the run it was sent into, not the agent's default. It still names only that run.
+ */
+async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: string }, steer?: { commentId: string; runId: string }) {
+  if (!steer) return;
+  await tx.update(issueComments).set({
+    metadata: sql`coalesce(${issueComments.metadata}, '{"version":1}'::jsonb) || ${JSON.stringify({ chatExplicitSteer: { runId: steer.runId } })}::jsonb`,
+  }).where(and(eq(issueComments.id, steer.commentId), eq(issueComments.companyId, issue.companyId),
+    eq(issueComments.issueId, issue.id),
+    sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${issue.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`));
+}
+
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
@@ -766,7 +787,11 @@ export async function deliverConversationComments(
         issue.companyId,
         issue.id,
       )) {
-        if (!(await canDeliver(tx as unknown as Db)).invokable) return "deferred" as const;
+        if (!(await canDeliver(tx as unknown as Db)).invokable) {
+          await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
+          return "deferred" as const;
+        }
+        const steerRunId = options.explicitSteer?.commentId === comment.id ? options.explicitSteer.runId : savedExplicitSteerRunId(comment);
         await resumeConversationForReset(db, comment);
         try {
           await enqueue(issue.conversationAgentId!, {
@@ -777,7 +802,7 @@ export async function deliverConversationComments(
             requestedByActorType: "user",
             requestedByActorId: comment.authorUserId,
             payload: { issueId: issue.id, commentId: comment.id,
-              ...(options.explicitSteer?.commentId === comment.id ? chatExplicitSteerPayload(options.explicitSteer.runId) : {}) },
+              ...(steerRunId ? chatExplicitSteerPayload(steerRunId) : {}) },
             contextSnapshot: {
               issueId: issue.id,
               taskKey: issue.id,
@@ -795,7 +820,10 @@ export async function deliverConversationComments(
             ? await canDeliver(tx as unknown as Db) : null;
           const reason = error instanceof HttpError && error.details && typeof error.details === "object"
             ? (error.details as Record<string, unknown>).reason : null;
-          if (current && !current.invokable && reason === current.reason) return "deferred" as const;
+          if (current && !current.invokable && reason === current.reason) {
+            await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
+            return "deferred" as const;
+          }
           throw error;
         }
       }
