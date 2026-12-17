@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT } from "./sandbox-runner-port-holders.js";
+import { inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, SANDBOX_RUNNER_HOLDER_LIST_SCRIPT,
+  SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT } from "./sandbox-runner-port-holders.js";
 
 vi.mock("../activity-log.js", () => ({ persistActivity: vi.fn(async () => undefined) }));
 
@@ -111,5 +112,51 @@ describe("sandbox Runner port holders of an ended run", () => {
       await expect(retire()).rejects.toMatchObject({ cause: expect.objectContaining({ message: "runner_port_holder_owner_not_settled" }) });
       expect(signals).toEqual([]);
     }
+  });
+});
+
+// A run failed in setup on a box after a server restart, and its Runner stayed alive holding the box's Runner port.
+// Recovery then continued FRESH six times on the same (resumed) box: each hop has a new session directory, so the failed
+// run's Runner is listed as another session's port holder, and every hop was refused runner_port_holder_owner_not_settled.
+// This reads the holder from a real session tree with the real listing script.
+describe("fresh recovery hops on a box whose failed run's Runner still holds the port", () => {
+  it("the first fresh hop stops the failed run's Runner, and no later hop is refused", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-port-holder-fresh-"));
+    const failedRunId = "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f";
+    const sessionDirectory = (key: string) => createHash("sha256").update(key).digest("hex");
+    try {
+      const runtimeRoot = join(root, ".paperclip-runtime", "paperclip-runner");
+      const holderDirectory = join(runtimeRoot, "sessions", sessionDirectory("session-of-the-failed-run"), "runner");
+      await mkdir(holderDirectory, { recursive: true });
+      await writeFile(join(holderDirectory, "runner-process.identity"), "setupnonce\n4711\n2026-12-17T05:40:00.000Z\nrunner-setup\nlinux:abcd-1234:100\n");
+      // A setup failure leaves the Runner's terminal undelivered: not idle.
+      await writeFile(join(holderDirectory, "runner-state.json"), JSON.stringify({ runnerInstanceId: "runner-setup", runId: failedRunId,
+        normalizedSessionId: "session-of-the-failed-run", lifecycle: "ready", outbox: [{ seq: 1 }], pendingTerminalDelivery: { status: "failed" },
+        pendingProviderCleanup: null, warmTransition: null }));
+      let alive = true;
+      const signals: string[] = [];
+      const runner = { execute: vi.fn(async (request: { command: string; args?: string[] }) => {
+        const args = request.args ?? [];
+        if (args[2] === "paperclip-runner-port-holders") {
+          const listed = spawnSync(request.command, args, { encoding: "utf8", timeout: 10_000 });
+          return { exitCode: listed.status, timedOut: listed.error !== undefined, stdout: listed.stdout ?? "", stderr: listed.stderr ?? "" };
+        }
+        expect(args[2]).toBe("paperclip-runner-port-holder-check");
+        expect(args[6]).toBe("4711");
+        const signal = args.length === 9 ? args[8]! : null;
+        if (signal) { signals.push(signal); alive = false; return { exitCode: 0, timedOut: false, stdout: "", stderr: "" }; }
+        return { exitCode: alive ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
+      }) };
+      const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ status: "failed", agentId: "agent-1" }] }) }) }) };
+      const outcomes: string[][] = [];
+      for (let hop = 1; hop <= 6; hop += 1) {
+        const runId = `9a8b7c6d-5e4f-4a3b-8c2d-00000000000${hop}`;
+        outcomes.push(await retireSandboxRunnerPortHolders({ db: db as never, companyId: "company-1", agentId: "agent-1", runId,
+          runner: runner as never, runtimeRoot, ownSessionRoot: join(runtimeRoot, "sessions", sessionDirectory(`fresh-hop-${hop}`)),
+          providerLeaseId: "resumed-box-1", retireInProcess: async () => false, waitMs: 0, pollMs: 0 }));
+      }
+      expect(outcomes).toEqual([[failedRunId], [], [], [], [], []]);
+      expect(signals).toEqual(["TERM"]);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
