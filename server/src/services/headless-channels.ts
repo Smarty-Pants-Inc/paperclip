@@ -283,6 +283,8 @@ export async function createChannelPost(
   companyId: string,
   actor: HeadlessActorContext,
   rawBody: unknown,
+  /** Runs before any write with the agent the post would be assigned to; throws to refuse. */
+  options: { assertMayAssignAgent?: (agentId: string) => Promise<void> } = {},
 ): Promise<{ issue: HeadlessIssueView; created: boolean }> {
   const parsedBody = createChannelPostInputSchema.safeParse(rawBody);
   if (!parsedBody.success) {
@@ -450,6 +452,7 @@ export async function createChannelPost(
     resolvedResultSchemaRef,
     originId,
     requestHash,
+    assertMayAssignAgent: options.assertMayAssignAgent,
   };
 
   if (!originId) {
