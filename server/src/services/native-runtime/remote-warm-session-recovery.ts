@@ -13,6 +13,7 @@ import {
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
+import { lostBoxOwnerAdmitted } from "./lost-box-owner.js";
 
 export { liveWarmSessionOwnerRetryAt, WARM_OWNER_RECHECK_MS };
 
@@ -54,6 +55,10 @@ export type RemoteWarmSessionRecovery = {
   releasedSource?: DurableRecoveryIdentity;
   releasedSourceRunner?: { version: string; digest: string };
   portableSourceTaskId?: string;
+  /** The owner is a result-less run whose box the product stopped (lost_box_stopped): its recovery is the suspend-only relaunch of that owner, never a live adoption. */
+  lostBoxOwner?: boolean;
+  /** The ids of the trailing pending maintenance commands of the cut owner's journal (see lostBoxTrailingMaintenance): the executor proves the box never received them. */
+  lostBoxTrailingCommandIds?: string[];
   remote: { providerLeaseId: string; remoteCwd: string };
   revalidate: (leaseOwner: string) => Promise<void>;
 };
@@ -126,6 +131,43 @@ export function withoutOwedRunnerClose(control: Record<string, unknown>): Record
     || owed.some((command, index) => Number(command.controllerSeq) !== before + index + 1
       || Number(command.controllerSeq) <= lastCompletedTurnStart)) return control;
   return { ...control, commands: commands.slice(0, start) };
+}
+
+/**
+ * The controller journal of a run cut mid-turn by the loss of its box: its own identity, every command completed, the last one the turn's start, and NO terminal and no close
+ * after it (a lost box never gets one). Every committed event belongs to that identity. The journal is evidence of a cut, not of a settled turn.
+ */
+/** What the cut run's own controller queued after its completed turn start and never got to deliver (its transport was already dead): a trailing run of PENDING turn.stop and
+ * runner.suspend commands, each with an id. Nothing else is admitted as a trailing command (runner.drain, a snapshot, any business command refuse the journal). The settle
+ * withdraws them, and the executor proves from the box's own processed commands that none of them was delivered. */
+export function lostBoxTrailingMaintenance(commands: readonly unknown[]): { kept: unknown[]; trailing: Record<string, unknown>[] } {
+  let end = commands.length;
+  const trailing: Record<string, unknown>[] = [];
+  while (end > 0) {
+    const command = record(commands[end - 1]);
+    if (!["turn.stop", "runner.suspend"].includes(String(command.type)) || command.status !== "pending" || typeof command.commandId !== "string" || !command.commandId) break;
+    trailing.unshift(command);
+    end -= 1;
+  }
+  return trailing.length > 4 ? { kept: [...commands], trailing: [] } : { kept: commands.slice(0, end), trailing };
+}
+
+export function isCutRemoteWarmControlState(control: Record<string, unknown>, identity: Record<string, unknown>): boolean {
+  const events = control.committedEvents;
+  if (!Array.isArray(control.commands)) return false;
+  const commands = lostBoxTrailingMaintenance(control.commands).kept;
+  if (commands.length === 0 || unsettledControllerCommands(commands.map(record)).length > 0 ||
+      !Array.isArray(events) || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  const last = record(commands[commands.length - 1]);
+  if (last.type !== "turn.start" || last.status !== "completed") return false;
+  // A tool call the model made and the controller has not answered is work the cut turn left unsettled: more semantic inputs than completed results refuses (counted, so it fails closed).
+  const semanticInputs = events.filter(event => ["semantic_tool.input", "mcp_app.tool_input"].includes(String(record(event).eventType))).length;
+  const semanticResults = commands.filter(command => record(command).type === "semantic_tool.result" && record(command).status === "completed").length;
+  if (semanticInputs > semanticResults) return false;
+  return events.every(event => {
+    const envelope = record(record(event).envelope);
+    return record(event).eventType !== "run.terminal" && envelope.runId === identity.runId && envelope.normalizedSessionId === identity.normalizedSessionId;
+  });
 }
 
 export function isSettledRemoteWarmControlState(control: Record<string, unknown>, identity: Record<string, unknown>,
@@ -205,6 +247,8 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   loadCheckpoint: (previous: NativeExecutionInput) => PersistedNativeSession | null;
   canReuseProcess: (previous: NativeExecutionInput) => boolean;
   portableSourceTaskId?: string;
+  /** The run asking to resume the owner's session. Given only for the continuation the restore admitted onto a lost-box owner (lost-box-owner.ts decides). */
+  lostBoxKeptRunId?: string;
 }): Promise<RemoteWarmSessionRecovery | null> {
   const { binding } = input.execution;
   const { target } = input;
@@ -242,20 +286,29 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .where(and(eq(heartbeatRuns.id, identity.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId)));
-  if (!prior || prior.run.status !== "succeeded" || !prior.owner.resultId || !prior.owner.controllerPid ||
-      !prior.owner.controllerProcessStartedAt || !prior.owner.controllerBootId) return deny("owner_unsettled");
+  // A result-less owner whose box the product stopped is judged by its own sealed evidence (the one predicate every demand for a committed result asks), for its one stamped
+  // continuation; everything below that this owner cannot satisfy (a result, a committed phase, an idle checkpoint and journal, a stopped controller process) is replaced by
+  // the matching lost-box evidence, and every other check stays.
+  const lostBox = input.lostBoxKeptRunId !== undefined && await lostBoxOwnerAdmitted(input.db, { companyId: binding.companyId, issueId: binding.issueId,
+    priorRunId: identity.runId, keptRunId: input.lostBoxKeptRunId });
+  if (input.lostBoxKeptRunId !== undefined && !lostBox) return deny("owner_unsettled");
+  if (!prior || (lostBox ? prior.run.status !== "failed" || prior.owner.resultId !== null
+    : prior.run.status !== "succeeded" || !prior.owner.resultId) ||
+    // Every owner, this one included, names the controller that held it: a row that names none is not an owner this recovery can reason about.
+    !prior.owner.controllerPid || !prior.owner.controllerProcessStartedAt || !prior.owner.controllerBootId) return deny("owner_unsettled");
   const previous = parseNativeExecutionInput(prior.run.runnerProfileJson?.nativeExecutionInput);
   if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous)) return deny("execution_mismatch");
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
-  if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
-  const liveOwnerRetryAt = previous.session?.lifecyclePolicy?.mode === "warm"
+  if (prior.owner.phase !== (lostBox ? "terminal_failure" : "committed") || prior.owner.leaseOwner) return deny("owner_unsettled");
+  // A stopped box has no live warm session to wait for (its stop receipt is part of the evidence).
+  const liveOwnerRetryAt = !lostBox && previous.session?.lifecyclePolicy?.mode === "warm"
     ? await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
         idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null })
     : null;
   if (liveOwnerRetryAt) {
-    throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
+    throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId ?? "" });
   }
   if (sourceProviderLeaseId === providerLeaseId) settledPredecessor = { runId: identity.runId, providerLeaseId };
   const checkpoint = input.loadCheckpoint(previous);
@@ -263,14 +316,15 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       checkpoint.identity.companyId !== binding.companyId || checkpoint.identity.issueId !== binding.issueId ||
       checkpoint.identity.agentId !== binding.agentId || checkpoint.identity.sessionId !== identity.normalizedSessionId ||
       checkpoint.driverKind !== previous.session.driverKind || !checkpoint.providerSessionId ||
-      checkpoint.activeTurnId !== null || checkpoint.pendingRuntimeRequests?.length !== 0) return deny("checkpoint_unsettled");
+      // The cut turn is open in the owner's checkpoint, and that is the shape; nothing else the checkpoint owes (a runtime request) may be pending.
+      (!lostBox && checkpoint.activeTurnId !== null) || checkpoint.pendingRuntimeRequests?.length !== 0) return deny("checkpoint_unsettled");
   const control = input.readControlState();
   // A finalized Pi conversation has a server terminal but may lack a Runner terminal.
   const completedPiConversation = previous.provider?.kind === "pi_rpc" && previous.provider.conversationMode === true;
   // A close the stopped sandbox never received is owed by the Runner, not unsettled work: the adoption
   // or exited-idle proof below decides who completes it.
-  const settledControl = withoutOwedRunnerClose(control);
-  if (!isSettledRemoteWarmControlState(settledControl, identity, completedPiConversation)) {
+  const settledControl = lostBox ? control : withoutOwedRunnerClose(control);
+  if (lostBox ? !isCutRemoteWarmControlState(control, identity) : !isSettledRemoteWarmControlState(settledControl, identity, completedPiConversation)) {
     return deny("journal_unsettled");
   }
   // The owed close is completed before any turn: the Runner is suspended and saved, then resumed.
@@ -285,7 +339,8 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     if (!stopped.allowed) return deny("controller_not_stopped");
     await recordLegacyHostFallbackProof(input.db, prior.run, stopped, "remote_warm_session_recovery");
   };
-  await assertPriorStopped();
+  // The owner's finalization is complete and no controller holds it: its stop is proven by the lease's confirmed stop receipt (the lost-box predicate), not by a controller takeover.
+  if (!lostBox) await assertPriorStopped();
   const priorLeases = await input.db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, binding.companyId), eq(environmentLeases.heartbeatRunId, identity.runId),
     eq(environmentLeases.issueId, binding.issueId), eq(environmentLeases.environmentId, target.environmentId),
@@ -296,11 +351,14 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: !owedClose && input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: !lostBox && !owedClose && input.canReuseProcess(previous),
+    ...(lostBox ? { lostBoxOwner: true, lostBoxTrailingCommandIds: lostBoxTrailingMaintenance(Array.isArray(control.commands) ? control.commands : []).trailing.map(command => String(command.commandId)) } : {}),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {
-      await assertPriorStopped();
+      if (lostBox) {
+        if (!await lostBoxOwnerAdmitted(input.db, { companyId: binding.companyId, issueId: binding.issueId, priorRunId: identity.runId, keptRunId: input.lostBoxKeptRunId! })) return deny("owner_changed");
+      } else await assertPriorStopped();
       if (input.portableSourceTaskId &&
           (await readyPortableTaskSource(input.db, binding.companyId, target.leaseId!, identity))?.taskId !== input.portableSourceTaskId) {
         return deny("prior_lease_mismatch");
@@ -330,8 +388,10 @@ export async function inspectRemoteWarmSessionRecovery(input: {
           current.owner.controllerBootId !== controller.bootId || current.owner.controllerPid !== controller.pid) {
         return refuseCurrentRun("current_owner_changed");
       }
-      if (!priorOwner || priorOwner.leaseOwner || priorOwner.phase !== "committed" ||
-          priorOwner.resultId !== prior.owner.resultId || priorOwner.controllerBootId !== prior.owner.controllerBootId) {
+      if (!priorOwner || priorOwner.leaseOwner || (lostBox
+        ? priorOwner.phase !== "terminal_failure" || priorOwner.resultId !== null || priorOwner.failureCode !== prior.owner.failureCode
+          || priorOwner.controllerBootId !== prior.owner.controllerBootId
+        : priorOwner.phase !== "committed" || priorOwner.resultId !== prior.owner.resultId || priorOwner.controllerBootId !== prior.owner.controllerBootId)) {
         return deny("owner_changed");
       }
       if (!lease || lease.status !== "active" ||

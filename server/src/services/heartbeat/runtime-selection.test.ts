@@ -184,6 +184,18 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(f.run.id)).toHaveLength(1);
   });
 
+  // A continuation stamped as the chain's one kept resume that the builder then starts FRESH (nothing to resume) spent nothing: the stamp is not left on its context, so a person's next Retry
+  // judges the run as it would without the stamp.
+  it("clears the keep stamp of a continuation the builder starts fresh", async () => {
+    const f = await fixture();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issue.id, keptSessionContinuation: true } }).where(eq(heartbeatRuns.id, f.run.id));
+    f.input.run = await read(f.run.id);
+    f.input.task.context = { ...f.input.task.context, keptSessionContinuation: true };
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    expect(selected.selected).toBe(true);
+    expect((await read(f.run.id)).contextSnapshot).not.toHaveProperty("keptSessionContinuation");
+  });
+
   it.each(["isolated", "preconfigured"] as const)("pins the prepared %s home mode into fresh native selection and recovery", async homeMode => {
     const f = await fixture();
     f.agent.adapterConfig = { ...f.agent.adapterConfig, homeMode: homeMode === "isolated" ? "preconfigured" : "isolated" };
