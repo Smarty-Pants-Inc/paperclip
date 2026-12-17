@@ -1,7 +1,6 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions,
-  nativeHarnessBackups, runIdentityContexts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
-import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { and, eq, sql } from "drizzle-orm";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
+  statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
@@ -103,94 +102,4 @@ export async function retryKeepsSession(tx: Db, input: {
       eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
   return saved?.lastRunId === source.id && record(saved.params).sessionId === sessionId;
-}
-
-/** Ours. The caller holds the issue lock and has already admitted a person's queued-comment INTERRUPT of this task
- * (explicitContinuation.queuedCommentInterruptId). True only in the owner's own Agent Chat with this agent, for the owner's own Interrupt
- * (that person's click on that queue item, recorded on the run and on the queue item) and the owner's own messages, when the interrupted
- * run is the assignee's own CANCELLED native Pi run of this task that the owner stopped (errorCode operator_interrupted), its own checkpoint names its own session with nothing active
- * (no active turn, no pending runtime request), the task's saved session pointer names that same session (the pointer's run may be
- * the interrupted run or the last run that saved it: only the session id has to match), no exact resume was refused, nothing in
- * SESSION_CANNOT_CONTINUE_CODES, and the task has no external chat. It only withdraws the interrupt's own reset: stock preparation
- * (workspace, configuration, credential identity, deleted content), checkpoint selection, the sandbox and the provider still decide.
- * RISK: an interrupt that cut a turn mid tool call. The provider must resume a session whose last turn ended turn.cancelled; the
- * checkpoint's activeTurnId must be null (the stopped turn is settled), which is what is checked, but whether the provider's own
- * saved state is consistent after a cut tool call is not proven here (Pi: the session file ends at the last durable entry; Codex: unproven). */
-export async function interruptKeepsSession(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
-  /** The wake's own authenticated requester and its queue item: the Interrupt must be THIS person's click on THIS queue item. */
-  queuedCommentInterruptId: string; actorType: string | null | undefined; actorId: string | null | undefined;
-  /** Every message this wake adopts (the wake's comment ids), each of which must be written by that same person. */
-  adoptedCommentIds: readonly string[];
-}): Promise<boolean> {
-  if (input.adapterType !== "paperclip_runner" || input.actorType !== "user" || !input.actorId || input.adoptedCommentIds.length === 0) return false;
-  const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
-  const sessionId = source?.nativeSessionId;
-  if (!source || !sessionId || source.status !== "cancelled" || source.errorCode !== "operator_interrupted"
-      || source.driverKind !== "pi_rpc" || (source.nativeIssueId ?? source.issueId) !== input.issueId
-      || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
-      || record(source.resultJson).nativeExactResumeRefusal !== undefined) return false;
-  // The exact live cancellation by THIS writer: the run records the person who clicked and the queue item, and the queue item records its target run and that same person. Another
-  // person's Interrupt, a manager's Send, or a steer turned Interrupt does not carry this record for this actor and queue item, and starts fresh as before.
-  const stop = record(source.resultJson);
-  if (stop.operatorInterrupted !== true || stop.interruptionSource !== "issue_comment_interrupt" || stop.interruptedIssueId !== input.issueId
-      || stop.interruptedByActorType !== "user" || stop.interruptedByActorId !== input.actorId
-      || stop.queuedCommentInterruptQueueId !== input.queuedCommentInterruptId) return false;
-  const [queued] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId))).limit(1);
-  const intent = record(record(queued?.payload).queuedCommentInterrupt);
-  if (intent.targetRunId !== source.id || intent.actorId !== input.actorId) return false;
-  // The session is that writer's own: only the owner's Agent Chat with this agent, where no other person can write (the comment route refuses
-  // any other user, routes/issues.ts "Only the conversation owner"), so neither the interrupted run's messages nor any message that joins the
-  // successor, now or later, can be another person's. An ordinary task is not: a run one person launched can carry another person's message
-  // (Send on their waiting message makes the run the sender's), and admission adopts every waiting message of the task, whoever wrote it.
-  const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId }).from(issues)
-    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
-  if (issue?.conversationAgentId !== input.agentId || issue?.conversationUserId !== input.actorId) return false;
-  // ... but the chat route is not the only way in: the headless comment route and a person-attributing plugin save a member's comment under
-  // ordinary issue access, and it can be steered into the owner's live turn before the owner interrupts. So the session's whole provenance must
-  // be the owner's, whatever the ingress and whether or not it still waits: every comment the chat ever held (deleted ones included) is the
-  // owner's own, the agent's own or the system's; every answered question was the owner's; every run of the chat acted for the owner only
-  // (its identity contexts record each steer's sender). Anything else, or anything unattributed, starts fresh.
-  const [foreignComment] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-    sql`not coalesce((${issueComments.authorUserId} = ${input.actorId} and ${issueComments.authorAgentId} is null
-        and ${issueComments.derivedAuthorAgentId} is null and coalesce(${issueComments.authorType}, 'user') = 'user')
-      or (${issueComments.authorAgentId} = ${input.agentId} and ${issueComments.authorUserId} is null)
-      or (${issueComments.authorType} = 'system' and ${issueComments.authorUserId} is null and ${issueComments.authorAgentId} is null), false)`)).limit(1);
-  if (foreignComment) return false;
-  const [foreignAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-    eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId),
-    sql`${issueThreadInteractions.resolvedByUserId} is not null and ${issueThreadInteractions.resolvedByUserId} <> ${input.actorId}`)).limit(1);
-  if (foreignAnswer) return false;
-  const [foreignIdentity] = await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts)
-    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, runIdentityContexts.runId)).where(and(
-      eq(runIdentityContexts.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), sql`${boundRunIssueIdSql()} = ${input.issueId}`,
-      sql`${runIdentityContexts.responsibleUserId} is not null and ${runIdentityContexts.responsibleUserId} <> ${input.actorId}`)).limit(1);
-  if (foreignIdentity) return false;
-  const [foreignRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), sql`${boundRunIssueIdSql()} = ${input.issueId}`,
-    sql`${heartbeatRuns.responsibleUserId} is not null and ${heartbeatRuns.responsibleUserId} <> ${input.actorId}`)).limit(1);
-  if (foreignRun) return false;
-  // Every message the wake adopts (the ones it carries and the ones its queue item holds) is that writer's own comment.
-  const queuedIds = (Array.isArray(record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds) ? record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds as unknown[] : [])
-    .concat(record(queued?.payload).commentId).filter((id): id is string => typeof id === "string");
-  const adoptedIds = [...new Set([...input.adoptedCommentIds, ...queuedIds])];
-  const adopted = await tx.select({ id: issueComments.id, authorType: issueComments.authorType, authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId })
-    .from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, adoptedIds)));
-  if (adopted.length !== adoptedIds.length
-      || adopted.some(row => row.authorUserId !== input.actorId || row.authorAgentId !== null || (row.authorType ?? "user") !== "user")) return false;
-  const checkpoint = record(record(source.runnerProfileJson).sessionCheckpoint);
-  const identity = record(checkpoint.identity);
-  if (identity.runId !== source.id || identity.sessionId !== sessionId || checkpoint.activeTurnId != null
-      || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
-  const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
-    eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId))).limit(1);
-  if (connected) return false;
-  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson })
-    .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
-      eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
-      eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
-  return record(saved?.params).sessionId === sessionId;
 }
