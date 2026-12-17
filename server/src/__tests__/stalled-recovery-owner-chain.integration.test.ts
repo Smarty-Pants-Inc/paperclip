@@ -198,4 +198,41 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     await sweep(companyId);
     expect((await wakesFor(ids.lead!)).length, "no new wake row per pass").toBe(afterFirst);
   }, 60_000);
+  it("never hands a task under a private parent to an agent that cannot read that parent", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    // A person's private task, with no agent on it, holds the stalled one.
+    const parentId = randomUUID();
+    await db.insert(issues).values({ id: parentId, companyId, title: "A person's private plan", status: "in_progress",
+      visibility: "private", createdByUserId: PERSON, assigneeUserId: PERSON });
+    const spent = await spentRecovery(companyId, ids.worker!, { parentId });
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
+
+  it("never hands a person's private automation conversation to another agent", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!, { originKind: "automation_conversation",
+      responsibleUserId: PERSON });
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
+
+  it("does not wake the agent again once it may no longer read the stalled task", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+    // The first wake was refused over ten minutes ago, and the task has since become private.
+    await db.update(agentWakeupRequests).set({ status: "skipped", requestedAt: new Date(Date.now() - 11 * 60_000) })
+      .where(eq(agentWakeupRequests.agentId, ids.lead!));
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, spent.issueId));
+    const before = (await wakesFor(ids.lead!)).length;
+
+    await sweep(companyId);
+    expect((await wakesFor(ids.lead!)).length, "no wake for an agent that may not read it").toBe(before);
+  }, 60_000);
 });
