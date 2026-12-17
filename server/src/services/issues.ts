@@ -5665,10 +5665,19 @@ async function listIssueBlockedInboxAttentionMap(
   companyId: string,
   issueRows: BlockedInboxIssueRow[],
   readExternalReviewWaits: ExternalReviewWaitReader = createExternalReviewWaitReader(dbOrTx, companyId),
+  /** The viewer's issue read condition: a recovery task names its source only to a viewer who may read it. */
+  viewerReadCondition?: SQL<boolean>,
 ): Promise<Map<string, IssueBlockedInboxAttention>> {
   const rowIssueIds = [...new Set(issueRows.map((row) => row.id))];
   const result = new Map<string, IssueBlockedInboxAttention>();
   if (rowIssueIds.length === 0) return result;
+  const strandedOriginIds = [...new Set(issueRows.flatMap((row) =>
+    row.originKind === "stranded_issue_recovery" && row.originId ? [row.originId] : []))];
+  const viewerReadableOrigins = viewerReadCondition && strandedOriginIds.length > 0
+    ? new Set((await dbOrTx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+      sql`${issues.id}::text in (${sql.join(strandedOriginIds.map((id) => sql`${id}`), sql`, `)})`,
+      viewerReadCondition)) as Array<{ id: string }>).map((row) => row.id))
+    : null;
 
   const [graphIssueRows, graphRelationRows, companyAgentRows] =
     await Promise.all([
@@ -6093,7 +6102,8 @@ async function listIssueBlockedInboxAttentionMap(
           sourceIssue = issueRef(issuesById.get(parsed.issueId));
           leafIssue = issueRef(issuesById.get(parsed.leafIssueId));
         }
-      } else if (row.originKind === "stranded_issue_recovery" && row.originId) {
+      } else if (row.originKind === "stranded_issue_recovery" && row.originId
+        && (!viewerReadableOrigins || viewerReadableOrigins.has(row.originId))) {
         sourceIssue = issueRef(issuesById.get(row.originId));
       }
       result.set(
@@ -6590,7 +6600,7 @@ async function listBlockedInboxIssues(
     blockedByMapForIssues(dbOrTx, companyId, issueIds),
     listIssueBlockerAttentionMap(dbOrTx, companyId, withRuns),
     listIssueReviewAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
-    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
+    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits, filters?.readCondition),
     includeLiveDescendantSummary
       ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)
       : Promise.resolve(new Map<string, LiveDescendantCounts>()),
@@ -6716,7 +6726,7 @@ async function countBlockedInboxIssues(
   if (rows.length === 0) return 0;
 
   const blockedInboxAttentionByIssueId =
-    await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows);
+    await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows, undefined, filters?.readCondition);
   const rawSearchInput = filters?.q?.trim() ?? "";
   const rawSearch = rawSearchInput.toLowerCase();
   const commentSearchMatchIssueIds = new Set<string>();
