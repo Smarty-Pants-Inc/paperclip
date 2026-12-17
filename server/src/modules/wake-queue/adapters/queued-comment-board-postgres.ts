@@ -388,8 +388,9 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   if (!run || run.status !== "running") return;
   const separate = waitsForCarriedOpening(run, wake);
   if (separate) queue.steeringDisposition = "unsupported";
+  // The boundary is the run's creation (or Infinity behind a carried opening): a message saved before it is the pre-creation backlog, and the loop below marks it. It must not return here: the
+  // boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
-  if (boundary <= run.createdAt.getTime()) return;
   let held = false;
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
     if (held) { entry.automaticHold = "behind_held"; continue; }
