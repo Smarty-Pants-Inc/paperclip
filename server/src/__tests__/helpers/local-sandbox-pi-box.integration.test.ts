@@ -1,13 +1,15 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { completionContracts, environmentLeases, environments, heartbeatRuns } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./native-restart.js";
-import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable } from "./local-sandbox-pi-box.js";
+import { createLocalSandboxPiBox, LOCAL_BOX_PI_SESSION_ID, localSandboxPiBoxUnavailable } from "./local-sandbox-pi-box.js";
 import { createRunnerdBackend } from "../../services/native-runtime/native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "../../services/native-runtime/native-session-resume.js";
 
@@ -15,6 +17,45 @@ import { nativeToolContractFingerprintForTarget } from "../../services/native-ru
 // through the box's TLS ingress, and the box's Pi proxy (the fake app server) opens the thread. Synthetic ids only.
 if (localSandboxPiBoxUnavailable) process.stdout.write(`LOCAL_SANDBOX_PI_BOX skipped: ${localSandboxPiBoxUnavailable}\n`);
 const suite = localSandboxPiBoxUnavailable ? describe.skip : describeEmbeddedPostgres;
+const plainSuite = localSandboxPiBoxUnavailable ? describe.skip : describe;
+
+plainSuite("a local sandbox box's Pi proxy that files a result", () => {
+  it("writes the final assistant reply into the Pi session file where Pi keeps it, before the result is visible", async () => {
+    const resultFile = join(await mkdtemp(join(tmpdir(), "local-box-result-")), "report.json");
+    await writeFile(resultFile, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done." }));
+    const reply = "The output is ready: the long command finished.";
+    const box = await createLocalSandboxPiBox({ providerFlags: ["--proxy-run-result-file", resultFile], finalAssistantReply: reply });
+    try {
+      const normalizedSessionId = "local-box-reply-session";
+      const runtimeDir = join(box.root, "pi-runtime-dir");
+      await mkdir(runtimeDir, { recursive: true });
+      const proxy = spawn("sh", [join(box.providerPackPath, "dist", "cli", "pi-rpc-command.sh")], { stdio: ["pipe", "pipe", "ignore"],
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", PAPERCLIP_PI_RUNTIME_DIR: runtimeDir, PAPERCLIP_NORMALIZED_SESSION_ID: normalizedSessionId } });
+      const lines: string[] = [];
+      proxy.stdout.setEncoding("utf8").on("data", (chunk: string) => lines.push(...chunk.split("\n").filter(Boolean)));
+      try {
+        const send = (message: Record<string, unknown>) => proxy.stdin.write(`${JSON.stringify(message)}\n`);
+        send({ id: 1, method: "initialize", params: {} });
+        send({ method: "initialized" });
+        send({ id: 2, method: "thread/start", params: { cwd: box.remoteCwd } });
+        await vi.waitFor(() => expect(lines.some(line => line.includes('"id":2'))).toBe(true), { timeout: 10_000 });
+        send({ id: 3, method: "turn/start", params: { input: [{ type: "text", text: "Run it." }] } });
+        await vi.waitFor(() => expect(lines.some(line => line.includes("paperclip/runResult"))).toBe(true), { timeout: 10_000 });
+      } finally {
+        proxy.kill("SIGKILL");
+      }
+      const session = join(runtimeDir, "pi-sessions", createHash("sha256").update(normalizedSessionId).digest("hex"), "session.jsonl");
+      const entries = (await readFile(session, "utf8")).trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(entries[0]).toMatchObject({ type: "session", version: 3, id: LOCAL_BOX_PI_SESSION_ID });
+      expect(entries.at(-1)).toMatchObject({ type: "message", message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } });
+      const calls = await box.callLog();
+      expect(calls.indexOf("pi-session-final-reply:written")).toBeGreaterThan(-1);
+      expect(calls.indexOf("pi-session-final-reply:written")).toBeLessThan(calls.indexOf("proxy-run-result:sent"));
+    } finally {
+      await box.close();
+    }
+  }, 60_000);
+});
 suite("a local sandbox box running a real Runner and a Pi proxy", () => {
   const environment = nativeRestartFixture();
 
