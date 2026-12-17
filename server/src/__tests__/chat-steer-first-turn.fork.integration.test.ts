@@ -164,6 +164,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(two).not.toContain(marker);
   }, 60_000);
 
+  // A progress note is a status line, not a reply: it does not answer the opening, so the steered message still carries the reminder.
+  it("still tells the agent the opening is unanswered after the run posted only a progress note", async () => {
+    const f = await seed();
+    const [note] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.agentId, createdByRunId: f.runId, body: "Still looking into it.", createdAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: { semanticToolReceipts: { r1: { operationId: "report_progress", result: { commentId: note!.id } } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const text = await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId });
+    expect(text).toContain("an earlier message");
+  }, 60_000);
+
   it("adds no note when the run already replied, for a task, or when nothing but the message itself opened the turn", async () => {
     const replied = await seed({ reply: true });
     expect(await steeredOpeningNote(db, { companyId: replied.companyId, runId: replied.runId, messageId: replied.kiwiId })).toBeNull();
