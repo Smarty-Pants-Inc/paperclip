@@ -16,12 +16,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolApplications, toolConnectionInstalls,
+import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolApplications, toolConnectionInstalls,
   toolConnections, toolMcpGateways, toolPolicies, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
@@ -199,6 +200,49 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     return run!;
   }
 
+  it("admits a NEW run of the task, such as its scheduled retry, under the task's CURRENT project", async () => {
+    const f = await seed();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    const failedRunId = randomUUID();
+    // A run admitted under P1 that failed; its saved context names P1 as the project it was admitted under.
+    await db.insert(heartbeatRuns).values({ id: failedRunId, companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment", status: "failed",
+      error: "runner exited", errorCode: "native_runner_process_exited", finishedAt: now, createdAt: now, updatedAt: now,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned", projectId: f.p1, admittedProjectId: f.p1 } });
+    await f.moveTask();
+    expect(await heartbeat.scheduleBoundedRetry(failedRunId, { now, random: () => 0 })).toMatchObject({ outcome: "scheduled" });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, failedRunId));
+    // The retry is a new admission: it is admitted under the project the task is in now, not the failed run's.
+    expect(retry!.contextSnapshot).toMatchObject({ admittedProjectId: f.p2 });
+  }, 60_000);
+
+  it("admits a deferred wake that is promoted into a new run under the task's CURRENT project, not the one it was saved with", async () => {
+    const f = await seed();
+    const [{ id: userId }] = await db.select({ id: authUsers.id }).from(authUsers).limit(1);
+    const finishedId = randomUUID(), wakeId = randomUUID();
+    const now = new Date();
+    await db.insert(heartbeatRuns).values({ id: finishedId, companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment", status: "succeeded",
+      finishedAt: now, contextSnapshot: { issueId: f.issueId, projectId: f.p1, admittedProjectId: f.p1 } });
+    // The wake was saved while the task was in P1, so it carries P1; the task has moved to P2 since.
+    const saved = { issueId: f.issueId, projectId: f.p1, admittedProjectId: f.p1, wakeReason: "issue_commented" };
+    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: f.agentId, source: "automation", reason: "issue_commented",
+      status: "deferred_issue_execution", payload: { issueId: f.issueId } });
+    await f.moveTask();
+    const adapter = createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => userId!, getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null });
+    const promoted = await adapter.withIssueExecutionLock({ companyId: f.companyId, runId: finishedId, now }, async (locked, { transaction }) => {
+      const claimed = await transaction.claimDeferredWakeForPromotion?.({ companyId: f.companyId, wakeId, now });
+      expect(claimed, "the deferred wake was claimed for promotion").toBe(true);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+      const run = await transaction.finalizePromotedWake({ companyId: f.companyId, wakeId, issue: locked.primaryIssue, finishingRun: locked.run,
+        deferredAgent: { id: agent!.id, companyId: f.companyId, name: agent!.name } as never, contextSnapshot: saved, reason: "issue_commented",
+        source: "automation", triggerDetail: "system", payload: { issueId: f.issueId }, responsibleUserId: userId!, sessionBefore: null, now });
+      return { outcome: { kind: "promoted", run }, postCommitEffects: [] } as never;
+    });
+    const newRunId = (promoted as unknown as { outcome: { run: { id: string } } }).outcome.run.id;
+    expect(await snapshotOf(newRunId)).toMatchObject({ admittedProjectId: f.p2 });
+  }, 60_000);
+
   it("keeps the admitted project's trust boundary when the task moves to a project with no restriction", async () => {
     const f = await seed();
     const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
@@ -206,6 +250,16 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
       .where(eq(projects.id, f.p1));
     const run = await runMovedAtPreparation(f);
     // Retained for the run (authorization and operation-time GitHub credential resolution read it), not the moved-to project's none.
+    expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
+  }, 60_000);
+
+  it("tightens the trust boundary to the project the task moved INTO, even when that project has no workspace to supply it", async () => {
+    const f = await seed();
+    const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
+    // The admitted project is unrestricted; the moved-to project is low-trust and has no workspace of its own.
+    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: boundary } } })
+      .where(eq(projects.id, f.p2));
+    const run = await runMovedAtPreparation(f);
     expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
   }, 60_000);
 
