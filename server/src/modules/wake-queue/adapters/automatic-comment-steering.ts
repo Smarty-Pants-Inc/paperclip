@@ -9,7 +9,7 @@ import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
-import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
+import { chatSteerBlock, createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -119,6 +119,9 @@ export async function steerCommittedQueuedComment(
       ? { actorType: "user" as const, actorId: userId, agentId: null, runId: null, agentApiKeyId: null }
       : null;
   if (!actor) return;
+  // Ours: a chat's live reply takes a steer only through the gate the queue read's sendWouldSteer also uses
+  // (chatSteerBlock), so the read says what this Send then does.
+  if (inChat && await chatSteerBlock(db, row.issue, row.run, { personMessage: !comment?.authorAgentId })) return;
   const allowLegacyAgentTurn = !split && comment?.authorType === "agent" &&
     Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
     comment.authorAgentId !== row.issue.assigneeAgentId &&
@@ -133,7 +136,8 @@ export async function steerCommittedQueuedComment(
         entry.source.interactionKind !== "ask_user_questions" || entry.source.requiresFreshSession ||
         entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
   } else if (entry.source?.kind === "interaction") return;
-  if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
+  // In a chat the gate above holds a person's message for the countdown.
+  if (!inChat && comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
   const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
     targetRunId: row.run.id, commentId: head.commentId });
   const accepted = split
