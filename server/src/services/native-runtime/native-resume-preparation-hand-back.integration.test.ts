@@ -173,8 +173,12 @@ describe("a same-run retry whose preparation fails before provider work", () => 
         expect(await readRun()).toMatchObject({ processPid: null, processGroupId: null, processStartedAt: null });
       } else {
         await expect.poll(async () => (await readOwner()).leaseOwner, { timeout: 10_000 }).not.toBeNull();
+        // Past the 5 s a hand-back would be due: it was never handed back, and keeps its own process identity.
         await new Promise(resolve => setTimeout(resolve, 7_000));
-        expect(failedPreparations.length).toBe(1);
+        const handBacks = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "lifecycle")));
+        expect(handBacks.filter(event => (event.payload as Record<string, unknown> | null)?.retryReasonCode === "resume_preparation_failed"))
+          .toEqual([]);
         expect(await readOwner()).toMatchObject({ phase: "observed" });
         expect(await readRun()).toMatchObject({ status: "running", processPid: 4242 });
       }
