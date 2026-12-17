@@ -16,10 +16,23 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** The agent's saved default for a message sent while it works. Absent or unknown is Steer. */
-export function agentChatDeliveryDefault(agent: Pick<Agent, "runtimeConfig"> | null | undefined): AgentChatDelivery {
+/**
+ * Whether an Interrupt default may be chosen and applied. Off until an interrupted reply keeps the conversation: the
+ * option shows disabled with a note, and a saved Interrupt default is not applied (a plain Send steers as without one).
+ * The per-message Interrupt in the Send menu is not affected. Turn this on, and nothing else changes, once it does.
+ */
+export const INTERRUPT_DEFAULT_ENABLED = false;
+
+/** The agent's saved default as stored. Absent or unknown is Steer. */
+function savedAgentChatDelivery(agent: Pick<Agent, "runtimeConfig"> | null | undefined): AgentChatDelivery {
   const value = record(record(agent?.runtimeConfig)?.heartbeat)?.chatDelivery;
   return DELIVERIES.includes(value as AgentChatDelivery) ? value as AgentChatDelivery : "steer";
+}
+
+/** The default a plain Send applies: the saved one, except an Interrupt default while it is not enabled. */
+export function agentChatDeliveryDefault(agent: Pick<Agent, "runtimeConfig"> | null | undefined): AgentChatDelivery {
+  const saved = savedAgentChatDelivery(agent);
+  return saved === "interrupt" && !INTERRUPT_DEFAULT_ENABLED ? "steer" : saved;
 }
 
 /**
@@ -35,7 +48,8 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
   steerUnavailable?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const saved = agentChatDeliveryDefault(agent);
+  // The control shows what is stored, so a saved Interrupt default reads as chosen (and not available).
+  const saved = savedAgentChatDelivery(agent);
   const [chosen, setChosen] = useState<{ agentId: string; value: AgentChatDelivery } | null>(null);
   const [refusal, setRefusal] = useState<{ agentId: string; text: string; readOnly: boolean } | null>(null);
   const value = chosen?.agentId === agent.id ? chosen.value : saved;
@@ -74,8 +88,10 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
       className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in, or next turn</option>
       <option value="queue">Queue for after</option>
-      <option value="interrupt">Interrupt and answer now</option>
+      <option value="interrupt" disabled={!INTERRUPT_DEFAULT_ENABLED}>Interrupt and answer now</option>
     </select>
+    {INTERRUPT_DEFAULT_ENABLED ? null
+      : <p className="mt-1 text-xs text-muted-foreground">Interrupt is available once it keeps the conversation.</p>}
     <p className="mt-1 text-xs text-muted-foreground">
       {problem ? problem.text : steerUnavailable && value === "steer"
         ? `${agent.name}'s current reply can't take a steer, so a message waits for it to finish.`
