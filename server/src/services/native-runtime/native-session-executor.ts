@@ -9207,6 +9207,20 @@ export function matchesRemoteWarmExecution(
 /** The retained pack's hash must name a real selection of this exact predecessor.
  * Its local binding does not name a writer run; do not search older runs or
  * manufacture provider variants to explain a digest mismatch. */
+/** The bound predecessor a Pi model switch may take its provider pack from (recordedPiPredecessorProviderDigest's match). */
+export function piPackPredecessorMatches(
+  previous: NativeExecutionInput,
+  execution: NativeExecutionInput,
+  predecessorRunId: string,
+  toolRefreshOnResume?: boolean,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+): boolean {
+  return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
+    previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
+    previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
+    matchesNativeSessionContinuation(previous, execution, "remote", toolRefreshOnResume, allowPiConnectionNotice);
+}
+
 async function recordedPiPredecessorProviderDigest(input: {
   db: Db;
   execution: NativeExecutionInput;
@@ -9246,10 +9260,7 @@ async function recordedPiPredecessorProviderDigest(input: {
           prior.toolContract !== nativeToolContractFingerprintForTarget("remote", "pi_rpc")) return undefined;
       previous = parseNativeExecutionInput(prior.execution);
     }
-    if (previous.binding.runId !== identity.runId || previous.binding.issueId !== binding.issueId ||
-        previous.provider.kind !== "pi_rpc" || previous.provider.model === execution.provider.model ||
-        previous.schema !== execution.schema || !nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) ||
-        !matchesNativeSessionContinuation(previous, execution, "remote", input.toolRefreshOnResume, input.allowPiConnectionNotice)) return undefined;
+    if (!piPackPredecessorMatches(previous, execution, identity.runId, input.toolRefreshOnResume, input.allowPiConnectionNotice)) return undefined;
     // The exact source's persisted PRP header independently binds the Runner
     // and protocol lease. This bounded read does not restore or adopt state.
     const header = await loadNativeRunnerCheckpointHeader(input.db, previous.binding);
