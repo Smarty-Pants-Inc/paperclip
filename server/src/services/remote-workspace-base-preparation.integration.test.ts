@@ -17,6 +17,10 @@ import { collectEnvironmentSecretRefs, normalizeEnvironmentConfigForPersistence 
 import { secretService } from "./secrets.js";
 import { heartbeatService } from "./heartbeat.js";
 import { sshWorkspaceTestsSupported, useSshWorkspaceFixture } from "./__tests__/ssh-remote-workspace-fixture.js";
+import request from "supertest";
+import { agentWakeupRequests } from "@paperclipai/db";
+import { agentRoutes } from "../routes/agents.js";
+import { routeApp } from "../__tests__/helpers/route-test-harness.js";
 
 /**
  * A base preparation, through the real heartbeat over SSH: the board asks for it on a task, the run prepares the task's
@@ -109,5 +113,46 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
       .then(run => ({ run: run?.id ?? null }), (error: { status?: number }) => ({ status: error.status }));
     await heartbeat.drainActiveRunExecutions();
     expect(refused).toEqual({ status: 403 });
+  }, 90_000);
+
+  // Through the API the board uses: POST /api/agents/:id/wakeup.
+  const wake = (actor: object, agentId: string, issueId: string) => request(routeApp(fixture.db, actor as never, agentRoutes))
+    .post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId }, workspaceBasePreparation: true });
+  async function settled(runId: string) {
+    for (let tries = 0; tries < 300; tries += 1) {
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      if (run && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return run;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    throw new Error("the run did not settle");
+  }
+
+  it("RED: the board's wake API takes a base preparation, and the run it starts ends after preparation with no agent turn", async () => {
+    const f = await setup("3");
+    const res = await wake({ type: "board", source: "local_implicit", userId: f.userId }, f.agentId, f.issueId);
+    const runId = (res.body as { id?: string }).id ?? null;
+    const [request_] = runId ? await fixture.db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.runId, runId)) : [];
+    const run = runId ? await settled(runId) : null;
+    expect({ status: res.status, flagged: request_?.payload?.workspaceBasePreparation ?? null, run: run?.status ?? null,
+      prepared: Boolean(run?.resultJson?.workspaceBasePreparation), runtimeResolved: Boolean(run?.runtimeModeResolvedAt) })
+      .toEqual({ status: 202, flagged: true, run: "succeeded", prepared: true, runtimeResolved: false });
+  }, 90_000);
+
+  it("RED: an agent waking itself cannot ask for a base preparation (403), and no wake is recorded", async () => {
+    const f = await setup("4");
+    const res = await wake({ type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId }, f.agentId, f.issueId);
+    const wakes = await fixture.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    expect({ status: res.status, wakes: wakes.length }).toEqual({ status: 403, wakes: 0 });
+  }, 90_000);
+
+  it("RED: a base preparation on a task with a run in progress is refused (409), so it is never merged with that work", async () => {
+    const f = await setup("5");
+    await fixture.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", invocationSource: "on_demand",
+      contextSnapshot: { issueId: f.issueId } });
+    const res = await wake({ type: "board", source: "local_implicit", userId: f.userId }, f.agentId, f.issueId);
+    expect({ status: res.status, code: (res.body as { details?: { code?: string } }).details?.code ?? null })
+      .toEqual({ status: 409, code: "workspace_base_preparation_task_busy" });
   }, 90_000);
 });

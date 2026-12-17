@@ -93,7 +93,7 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
 
   /** A task's run, prepared the way the run orchestrator prepares it, from a project workspace with its commands. */
   async function task(name: string, options: { projectWorkspaceId?: string; provision?: string; runtimeProvision?: string;
-    agentId?: string; environmentId?: string; privateTask?: boolean } = {}) {
+    agentId?: string; environmentId?: string; privateTask?: boolean; failFirstRestore?: boolean } = {}) {
     const run = randomUUID(), issue = randomUUID(), leaseId = randomUUID(), projectWorkspaceId = options.projectWorkspaceId ?? ids.source;
     const provision = options.provision ?? PROVISION, agentId = options.agentId ?? ids.agent;
     await db.insert(issues).values({ id: issue, companyId: ids.company, title: name, status: "in_progress", assigneeAgentId: agentId,
@@ -111,8 +111,19 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, reserved.id));
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
     const sandbox = await target(name, leaseId);
-    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: workspace!, runId: run, lease: lease as EnvironmentLease,
-      target: sandbox, provisionCommand: provision, runtimeProvisionCommand: options.runtimeProvision ?? null });
+    const prepare = (from: StorageService, current: typeof workspace) => prepareRemoteWorkspace({ db, storage: from, workspace: current!,
+      runId: run, lease: lease as EnvironmentLease, target: sandbox, provisionCommand: provision, runtimeProvisionCommand: options.runtimeProvision ?? null });
+    // A transient storage fault: the first read of a saved object fails; the run's preparation is then tried again.
+    let failing = options.failFirstRestore === true;
+    const flaky: StorageService = { ...storage, getObject: async (...args: Parameters<StorageService["getObject"]>) => {
+      if (failing) { failing = false; throw new Error("transient storage read failure"); }
+      return storage.getObject(...args);
+    } };
+    const prepared = await prepare(flaky, workspace).catch(async error => {
+      if (!options.failFirstRestore || failing) throw error;
+      const [again] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, reserved.id));
+      return prepare(storage, again);
+    });
     const saves = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.executionWorkspaceId, reserved.id),
       eq(workspaceOperations.phase, "remote_workspace_snapshot")));
     const authority = readRemoteWorkspaceAuthority(prepared.workspace.metadata)!;
@@ -194,6 +205,23 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     expect({ agent: await mark(prepared.first.id, agent), nobody: await projectService(db).updateWorkspace(ids.project, ids.source,
       { metadata: { remoteWorkspaceBaseSnapshotId: prepared.first.id } }).then(() => "accepted", (error: { status?: number }) => error.status),
     board: await mark(prepared.first.id) }).toEqual({ agent: 403, nobody: 403, board: "accepted" });
+  }, 120_000);
+
+  it("RED: an adopted workspace whose first restore fails runs the provision command when its preparation is tried again", async () => {
+    await base();
+    const next = await task("next", { failFirstRestore: true });
+    const installed = await fs.readFile(path.join(next.prepared.remoteRoot, "node_modules", "dep", "index.js"), "utf8").catch(() => null);
+    const [kept] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, next.first.id));
+    expect({ adopted: next.first.metadata?.adoptedFrom !== undefined, installed, pending: kept!.metadata?.provisionPending ?? null })
+      .toEqual({ adopted: true, installed: "module\n", pending: null });
+  }, 120_000);
+
+  it("RED: a base whose workspace lost its saved-repository receipt is not adopted", async () => {
+    const made = await base();
+    await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} - 'remoteWorkspaceSnapshotRepositories'` })
+      .where(eq(executionWorkspaces.id, made.workspaceId));
+    const next = await task("next");
+    expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 1, adopted: null });
   }, 120_000);
 
   it("RED: with adoption switched off, a new task is prepared and captured as before", async () => {
