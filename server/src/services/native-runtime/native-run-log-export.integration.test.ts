@@ -474,6 +474,11 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
     expect((await read).content.trim().split("\n")).toHaveLength(1);
     await a.finalize(h);
   });
+});
+
+// Needs no database or object store: the proof write is a stub, and an empty log never reads either. So it runs in every
+// CI job that runs this file, unlike the gated suite above.
+describe("native run log source proof warning", () => {
   it("logs an unrecorded source proof by the error's name and code only, never its message or cause", async () => {
     const credentialed = "https://AKIAFORKPROOF:proof-secret-token@run-logs.example.test/log";
     const sdkError = Object.assign(new Error(`PutObject ${credentialed} was refused`), {
@@ -484,7 +489,7 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
     try {
       const cursor = await nativeRunLogPrefixCursor({
-        db,
+        db: {} as Db,
         companyId: randomUUID(),
         runId: randomUUID(),
         store: { recordVerifiedSourcePrefix: async () => { throw sdkError; } },
