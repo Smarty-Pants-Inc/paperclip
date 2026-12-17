@@ -31,7 +31,7 @@ vi.mock("../middleware/logger.js", () => {
 
 import { logger } from "../middleware/logger.js";
 import { PluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../services/plugin-worker-unavailable-error.js";
-import { withRunExecutionTiming } from "../services/execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunPreparationPhases, withRunExecutionTiming } from "../services/execution-preparation-timing.js";
 import {
   appendStderrExcerpt,
   createDuplexRouteSlotController,
@@ -308,6 +308,24 @@ describe("plugin-worker-manager stderr failure context", () => {
       process.off("unhandledRejection", unhandledRejection);
       await handle.stop().catch(() => undefined);
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("names the plugin, the RPC method and the enclosing prepare phase on a slow dispatch", async () => {
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: DELAYED_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
+    });
+    try {
+      await handle.start();
+      await createRunPreparationTiming("run-dispatch-naming")("instructions", () => handle.call(
+        "environmentExecute" as keyof HostToWorkerMethods,
+        { driverKey: "e2b", companyId: "company-1", environmentId: "environment-1", config: {}, lease: { providerLeaseId: "lease-1" }, command: "echo", delayMs: 120 } as HostToWorkerMethods[keyof HostToWorkerMethods][0],
+      ));
+      const dispatch = drainRunPreparationPhases("run-dispatch-naming").find(phase => phase.name === "execution.plugin_dispatch");
+      expect(dispatch?.attributes).toEqual({ plugin: "test.plugin", method: "environmentExecute", enclosingPhase: "heartbeat.prepare.instructions" });
+    } finally {
+      await handle.stop().catch(() => undefined);
     }
   });
 
