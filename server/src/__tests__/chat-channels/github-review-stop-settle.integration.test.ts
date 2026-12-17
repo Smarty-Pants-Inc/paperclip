@@ -35,12 +35,18 @@ describeEmbeddedPostgres("chat channels: github review stops itself inside begin
       .where(eq(chatDeliveries.id, delivery.id));
     const heartbeat = heartbeatService(db);
     const adapterType = `github-review-stop-settle-${randomUUID()}`;
-    const execute = vi.fn(async (_input: { runId: string }) => ({
-      exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Checked the replacement head" }));
+    // The replacement run stays running until the test has used it.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const execute = vi.fn(async (_input: { runId: string }) => {
+      await gate;
+      return {
+      exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Checked the replacement head" }; });
     registerServerAdapter({ type: adapterType, supportsLocalAgentJwt: false, execute,
       testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }) });
     vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
     onTestFinished(async () => {
+      release();
       await heartbeat.drainActiveRunExecutions();
       unregisterServerAdapter(adapterType);
       vi.unstubAllEnvs();
@@ -73,30 +79,47 @@ describeEmbeddedPostgres("chat channels: github review stops itself inside begin
       "A replacement GitHub review is queued for the current head",
       { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true }) });
     const tool = (await githubBotToolsForSession(db, f.session)).find(item => item.upstreamToolName === "begin_review")!;
-    const beginReview = async (runId: string) => {
+    const beginReview = async (runId: string, reviewedCommit = staleHead) => {
       const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId });
       return gateway.executeTool({ sessionToken: session.token, tool: tool.name, idempotencyKey: randomUUID(),
-        parameters: { reviewedCommit: staleHead } });
+        parameters: { reviewedCommit } });
     };
 
     // 1. R calls begin_review on the superseded head: refused, and R is stopped.
-    await expect(beginReview(f.run.id)).rejects.toMatchObject({ details: { reasonCode: "github_review_superseded" } });
+    await expect(beginReview(f.run.id)).resolves.toMatchObject({ status: "completed",
+      result: { data: { status: "superseded", reasonCode: "github_review_superseded", retryable: false, newerReviewQueued: true } } });
     const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
     const [invocation] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.runId, f.run.id),
       eq(toolInvocations.toolName, tool.name)));
-    console.log("RED-READ", JSON.stringify({ run: { status: stopped.status, errorCode: stopped.errorCode },
-      invocation: { status: invocation.status, startedAt: invocation.startedAt, errorCode: invocation.errorCode,
-        completedAt: invocation.completedAt } }));
     expect(stopped).toMatchObject({ status: "cancelled", errorCode: "github_review_superseded" });
     // The refused call must read as settled, not as an unknown or failed write.
-    expect.soft(invocation.startedAt === null || !["executing", "failed", "timed_out"].includes(invocation.status)).toBe(true);
+    expect(invocation.startedAt === null || !["executing", "failed", "timed_out"].includes(invocation.status)).toBe(true);
 
     // 2. A run linked to R (retry_of_run_id) calls begin_review: the fence must not refuse it.
     const [linked] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
       issueId: f.session.issueId, status: "running", runtimeMode: "legacy", startedAt: new Date(), retryOfRunId: f.run.id,
       contextSnapshot: f.run.contextSnapshot }).returning();
     const outcome = await beginReview(linked.id).then(() => null, (error: { status?: number; reasonCode?: string }) => error);
-    console.log("RED-LINKED", JSON.stringify({ status: outcome?.status, reasonCode: outcome?.reasonCode }));
-    expect(outcome?.reasonCode).not.toBe("recovery_effect_outcome_unresolved");
+    expect(outcome).toBeNull();
+
+    // 3. The old head's submit_review is still refused (a thrown refusal).
+    const submit = (await githubBotToolsForSession(db, f.session)).find(item => item.upstreamToolName === "submit_review")!;
+    const submitSession = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: linked.id });
+    await expect(gateway.executeTool({ sessionToken: submitSession.token, tool: submit.name, idempotencyKey: randomUUID(),
+      parameters: {} })).rejects.toThrow(/older pull request head/);
+
+    // 4. The independently queued review's run, on the same task, gets its own begin_review on the new head:
+    // it runs fresh (no stored refusal handed back) and is not fenced.
+    const replacementRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.assignedAgentId)))
+      .find(run => run.id !== f.run.id && run.id !== linked.id && run.status === "running");
+    await expect.poll(replacementRun, { timeout: 30_000 }).toBeTruthy();
+    const replacement = (await replacementRun())!;
+    const fresh = await beginReview(replacement.id, currentHead).then(
+      result => ({ result }), (error: { status?: number; reasonCode?: string; message?: string }) => ({ error }));
+    expect("error" in fresh ? fresh.error : null).toBeNull();
+    expect(fresh).toMatchObject({ result: { status: "completed" } });
+    expect((fresh as { result: { result: { data: { status?: string } } } }).result.result.data.status).not.toBe("superseded");
+    const [stillRunning] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, replacement.id));
+    expect(stillRunning.status).toBe("running");
   }, 120_000);
 });
