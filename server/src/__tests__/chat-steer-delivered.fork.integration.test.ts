@@ -10,6 +10,7 @@ import {
 // delivery step returns it without asking the provider again. A message with no such record is refused by the real steering step (no provider session is attached), which is the refusal the drain skips past.
 process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
 const { steerCommittedQueuedComment } = await import("../modules/wake-queue/index.js");
+const { readBoardQueuedComments } = await import("../modules/wake-queue/adapters/queued-comment-board-postgres.js");
 const { currentControllerBootId } = await import("../services/controller-process-identity.js");
 const { releaseUncoveredSteeredWakes } = await import("../services/steered-wake-release.js");
 const { queuedCommentIdsFromWakePayload } = await import("../lib/queued-comment-context.js");
@@ -194,5 +195,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
     const [row] = await db.select({ payload: agentWakeupRequests.payload, status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
     expect({ ids: queuedCommentIdsFromWakePayload(row!.payload), status: row!.status }).toEqual({ ids: [f.second], status: "deferred_issue_execution" });
+  }, 60_000);
+
+  // The board says what the head search does: a message saved before the run was created is held for its own run (shown as held, so nothing offers to steer it automatically), and one saved after it is not.
+  it("the board marks a message saved before the run was created as held for its own run, and the later one as not held", async () => {
+    const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.scope.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const queue = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run! as never, actor: { actorType: "user", actorId: "local-board" } as never });
+    expect(queue.entries.map(entry => [entry.comment.id, entry.automaticHold ?? null])).toEqual([[f.first, "next_run"], [f.second, null]]);
   }, 60_000);
 });
