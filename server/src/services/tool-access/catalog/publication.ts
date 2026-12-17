@@ -228,6 +228,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         sourceTemplateKey === "posthog" ||
         refreshOptions.quarantineManagedOAuthDraft === true);
     const safeDefault = asRecord(connection.config).safeDefault === true;
+    const ordinaryHoldNames = new Set<string>();
     for (const descriptor of descriptors) {
       // A plugin-served connection's tools carry the risk its plugin declared
       // (statically, or per connection from its worker). Other transports keep
@@ -271,6 +272,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         existing?.status !== "disabled" &&
         (!safeDefault || riskLevel !== "read" || nativeProvider));
       const shouldQuarantine = newRiskyTool || ordinaryQuarantine;
+      if (ordinaryQuarantine) ordinaryHoldNames.add(descriptor.name);
       const providerPermanentlyBlocked = Boolean(
         googleProfile &&
         !isGoogleWorkspaceToolAllowed(googleProfile, descriptor),
@@ -316,6 +318,16 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         const current = await tx.select({ name: toolCatalogEntries.name, status: toolCatalogEntries.status })
           .from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connection.id), inArray(toolCatalogEntries.name, chunk.map(entry => entry.name))));
         const existingNonQuarantinedNames = new Set(current.filter(entry => entry.status !== "quarantined").map(entry => entry.name));
+        // Fork: the values above were computed from rows read before this lock. A new write tool that was held then and has been reviewed since
+        // (the finish step commits in between) must not be written back as the old hold: reconcile it as the base does for a released entry
+        // (active, unless the ordinary rule holds a changed entry).
+        const releasedSinceRead = new Set(current.filter(entry => entry.status !== "quarantined"
+          && existingByName.get(entry.name)?.status === "quarantined" && existingByName.get(entry.name)?.quarantineReason === NEW_WRITE_TOOL_REASON).map(entry => entry.name));
+        for (const value of chunk) {
+          if (!releasedSinceRead.has(value.name) || value.status !== "quarantined") continue;
+          if (ordinaryHoldNames.has(value.name)) { value.quarantineReason = "pending_review"; continue; }
+          value.status = "active"; value.quarantinedAt = null; value.quarantineReason = null;
+        }
         const rows = await tx.insert(toolCatalogEntries).values(chunk)
           .onConflictDoUpdate({ target: [toolCatalogEntries.connectionId, toolCatalogEntries.name], set: {
             title: sql`excluded.title`, description: sql`excluded.description`, inputSchema: sql`excluded.input_schema`,
