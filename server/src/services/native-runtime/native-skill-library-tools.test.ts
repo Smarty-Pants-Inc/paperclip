@@ -288,9 +288,9 @@ describe("native-skill-library-tools", () => {
     });
   });
 
-  it("loads typical SKILL.md files up to 24,000 chars in a single load_skill round trip", async () => {
+  it("loads SKILL.md files up to 64,000 chars in a single load_skill round trip", async () => {
     const singlePageBody = `# Medium Skill\n\n${"A".repeat(15_000)}`;
-    const multiPageBody = `# Large Skill\n\n${"B".repeat(30_000)}`;
+    const multiPageBody = `# Large Skill\n\n${"B".repeat(70_000)}`;
     const medium = await seedSkill({
       key: "company/medium-skill",
       slug: "medium-skill",
@@ -326,8 +326,8 @@ describe("native-skill-library-tools", () => {
       authorize: async () => actor,
     })) as { text: string; nextOffset: number | null; versionId: string };
 
-    expect(largePage1.text.length).toBe(24_000);
-    expect(largePage1.nextOffset).toBe(24_000);
+    expect(largePage1.text.length).toBe(64_000);
+    expect(largePage1.nextOffset).toBe(64_000);
 
     const largePage2 = (await executeSkillLibraryTool({
       db,

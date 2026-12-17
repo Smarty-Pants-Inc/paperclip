@@ -10,10 +10,10 @@ import { assertSkillSnapshotPath } from "../skill-snapshot.js";
 import { MAX_SKILL_PACKAGE_PATH_LENGTH, SkillPackageFileTooLarge } from "../skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR } from "../skill-repository-package.js";
 import { emitSkillSearched, emitSkillUsed } from "../skill-telemetry.js";
-import { settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { SKILL_FILE_PAGE_CHARS, fileContinuesInstruction, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
-const LOAD_SKILL_PAGE_CHARS = 24_000;
+const LOAD_SKILL_PAGE_CHARS = SKILL_FILE_PAGE_CHARS;
 const SEARCH_DESCRIPTION_MAX_CHARS = 400;
 const MAX_SEARCH_TOKENS = 12;
 const MAX_PG_INT4 = 2_147_483_647;
@@ -271,7 +271,7 @@ export async function executeSkillLibraryTool(input: {
       nextOffset: end < text.length ? end : null,
       files: files.slice(args.fileOffset, args.fileOffset + 50), fileCount: files.length,
       nextFileOffset: args.fileOffset + 50 < files.length ? args.fileOffset + 50 : null,
-      instruction: "Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions." };
+      instruction: `${end < text.length ? `${fileContinuesInstruction(end)}. ` : ""}Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions.` };
   });
   await skillAccessService(input.db, await input.authorize()).assertSkill(input.companyId, skill.id);
   if (
