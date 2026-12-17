@@ -683,6 +683,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .any(|value| value == "--require-existing-resume-state")
         && !state_path.exists();
+    // The first provider process of a state file is the one that starts with no saved thread.
+    let first_process = !state_path.exists();
     let call_log = argument(&args, "--call-log").map(PathBuf::from);
     let request_log = argument(&args, "--request-log").map(PathBuf::from);
     if args.iter().any(|value| value == "--record-process-start") {
@@ -824,9 +826,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let account_session_is_thread = args
         .iter()
         .any(|value| value == "--account-session-is-thread");
+    // --linger-first-process-only lingers like --linger-after-turn-start in the first provider process of the state file
+    // only: a provider started again later (a settle, the next run) completes its turns.
     let linger_after_turn_start = args
         .iter()
-        .any(|value| value == "--linger-after-turn-start");
+        .any(|value| value == "--linger-after-turn-start")
+        || (first_process
+            && args
+                .iter()
+                .any(|value| value == "--linger-first-process-only"));
     // A tool job that leaves the provider's session (like `nohup job &` in a
     // Bash tool) and outlives the provider's process group.
     let escaped_tool_pid_file = argument(&args, "--spawn-escaped-tool-job");
