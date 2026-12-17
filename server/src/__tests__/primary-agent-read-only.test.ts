@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -401,6 +401,24 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const [after] = await server.db.select({ title: issues.title, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
       .from(issues).where(eq(issues.id, chatId));
     expect(after, "the conversation is unchanged").toEqual(before);
+  });
+
+  it("(3g) lets the person whose conversation it is make it private, even when the agent is now another person's primary agent", async () => {
+    // The member chatted with a shared agent; the agent later became the owner's primary agent.
+    const agentId = await agent(admin);
+    const chatId = await chatWith(member, agentId);
+    await server.db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: agentId, primaryAgentInitialized: true })
+      .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: agentId } });
+    expect.soft(await status(member, "POST", `/issues/${chatId}/comments`, { body: "A new message would wake the owner's agent" }),
+      "writing in it is refused").toBe(403);
+    expect(await status(member, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "making their own conversation private").toBe(200);
+    expect((await server.db.select({ visibility: issues.visibility }).from(issues).where(eq(issues.id, chatId)))[0]?.visibility).toBe("private");
+    // ... and revoke someone's access to it
+    const [grant] = await server.db.insert(issueAccessGrants).values({ issueId: chatId, subjectType: "user", subjectId: admin, source: "explicit" }).returning();
+    expect(await status(member, "POST", `/issues/${chatId}/access-grants/${grant!.id}/revoke`, {}), "revoking access to their own conversation").toBe(200);
+    expect((await server.db.select({ revokedAt: issueAccessGrants.revokedAt }).from(issueAccessGrants).where(eq(issueAccessGrants.id, grant!.id)))[0]?.revokedAt).not.toBeNull();
+    expect.soft(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "open" }), "the agent's owner cannot open it").not.toBe(200);
+    expect((await server.db.select({ visibility: issues.visibility }).from(issues).where(eq(issues.id, chatId)))[0]?.visibility).toBe("private");
   });
 
   it("(3d) refuses another person pausing the owner's conversation with a hold, or releasing one; the owner may", async () => {

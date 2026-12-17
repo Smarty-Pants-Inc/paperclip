@@ -94,6 +94,21 @@ export async function assertMayWriteConversation(db: Db, req: Request, issue: Ga
 const READ_OR_OWN_STATE_PATHS = /^\/(read|inbox-archive|file-resources\/availability|tree-control\/preview)\/?$/i;
 
 /**
+ * The conversation's own person narrowing who can see it: making it private, or revoking an access grant. That
+ * stays theirs even when the agent has since become another person's primary agent; the routes' own creator
+ * checks decide it.
+ */
+function narrowsOwnConversation(req: Request, issue: GatedConversationIssue): boolean {
+  const person = req.actor.type === "board" ? req.actor.userId ?? null
+    : req.actor.type === "agent" ? req.actor.onBehalfOfUserId?.trim() || null : null;
+  if (!person || person !== issue.conversationUserId) return false;
+  if (req.method === "POST" && /^\/access-grants\/[^/]+\/revoke\/?$/i.test(req.path)) return true;
+  const body = req.body as Record<string, unknown> | undefined;
+  return req.method === "PATCH" && /^\/?$/.test(req.path) && !!body && typeof body === "object"
+    && Object.keys(body).length === 1 && body.visibility === "private";
+}
+
+/**
  * One gate for every write under /issues/:id to a person's conversation with their primary agent (see
  * assertMayWriteConversation), mounted on the API router before every router, so each router that serves an
  * /issues/:id path, now or later, sits behind it. It is bound to the route parameter, and so matches paths the
@@ -106,7 +121,9 @@ export function primaryConversationWriteGate(db: Db) {
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
     if (READ_OR_OWN_STATE_PATHS.test(req.path)) return next();
     if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
-    await assertMayWriteConversation(db, req, await gatedIssueByReference(db, req.params.id as string));
+    const issue = await gatedIssueByReference(db, req.params.id as string);
+    if (issue && narrowsOwnConversation(req, issue)) return next();
+    await assertMayWriteConversation(db, req, issue);
     next();
   });
   return router;
