@@ -410,6 +410,27 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   }
 }
 
+/**
+ * A person's Queue choice holds the message out of the reply it was sent during (its runId). Once that reply has ended,
+ * the hold is spent: the message was owed to the next run, and where that run never took it (its start failed and parked
+ * it, or its opening left it out) nothing else delivers it. A Queue choice that names no reply is spent once its
+ * message is parked input. A fresh Queue (its reply still running), a withdrawn choice and an Interrupt keep holding.
+ */
+export async function queueHoldSpent(executor: Pick<Db, "select">, input: {
+  companyId: string;
+  intent: IssueComment["chatDeliveryIntent"];
+  activeRunId: string;
+  parked: boolean;
+}): Promise<boolean> {
+  const intent = input.intent;
+  if (intent?.mode !== "queue" || intent.state !== "pending") return false;
+  if (!intent.runId) return input.parked;
+  if (intent.runId === input.activeRunId) return false;
+  const [held] = await executor.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, intent.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  return !held || !["queued", "running", "scheduled_retry"].includes(held.status);
+}
+
 export async function findAutomaticSteeringHead(
   executor: IssueQueueDb,
   issue: AutomaticSteeringIssue,
@@ -487,7 +508,9 @@ export async function findAutomaticSteeringHead(
     for (const comment of ordered) {
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       const intent = comment.chatDeliveryIntent;
-      if ((intent?.mode === "queue" && comment.id !== target) || intent?.mode === "interrupt") continue;
+      if (intent?.mode === "interrupt") continue;
+      if (intent?.mode === "queue" && comment.id !== target &&
+        !await queueHoldSpent(executor, { companyId: issue.companyId, intent, activeRunId: activeRun.id, parked })) continue;
       if (heldByDefault && !exempt) continue;
       return { queueId: wake.id, commentId: comment.id };
     }
