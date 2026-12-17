@@ -401,17 +401,12 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   // the queue shows the next message held for its own turn and offers no Steer, as for a carried opening.
   const separate = waitsForCarriedOpening(run, wake) || holdsUnansweredSteer(run, "");
   if (separate) queue.steeringDisposition = "unsupported";
-  // The boundary is the run's creation (or Infinity behind a carried opening): a message saved before it is the pre-creation backlog, and the loop below marks it. It must not return here: the
-  // boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
-  let held = false;
+  if (boundary <= run.createdAt.getTime()) return;
+  // Each message saved before the run was created waits for its own run; the ones saved after it are not held behind it.
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
-    if (held) { entry.automaticHold = "behind_held"; continue; }
     if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
-      && new Date(entry.comment.createdAt).getTime() < boundary) {
-      entry.automaticHold = "next_run";
-      held = true;
-    }
+      && new Date(entry.comment.createdAt).getTime() < boundary) entry.automaticHold = "next_run";
   }
 }
 
@@ -472,16 +467,20 @@ export async function findAutomaticSteeringHead(
     if (issue.conversationAgentId && !parked && ordered.some(comment => holdsUnansweredSteer(activeRun, comment.id))) return null;
     if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
       ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
-    if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
-      isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt.getTime() < chatBoundary!))) {
+    if (pauseSaved(wake)) {
       if (wake.requestedByActorType === "user" && !parked) return null;
       continue;
     }
+    // A chat message saved before this run was created is held for its own run: that run answers the message that woke it. It no longer holds the messages saved after it (they are steered into the
+    // live turn; the held one is still answered, by its own run).
+    const heldForOwnRun = new Set(!parked && issue.conversationAgentId ? ordered.filter(comment =>
+      isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt.getTime() < chatBoundary!).map(comment => comment.id) : []);
     if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
     for (const comment of ordered) {
+      if (heldForOwnRun.has(comment.id)) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       const intent = comment.chatDeliveryIntent;
       if (intent?.mode === "queue" || intent?.mode === "interrupt") continue;
