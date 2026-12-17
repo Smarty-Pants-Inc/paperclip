@@ -459,6 +459,44 @@ describe("control plane outputs", () => {
       socket.destroy();
     }
   });
+  it("settles a live tool call whose handler edited its input, with the journal input's digest and the journal unchanged", async () => {
+    // The journal keeps the event's input; the handler gets the call. An edit by the handler must reach neither the journal record
+    // (which a restart re-checks against the runner's digest) nor the digest the result is bound to.
+    const sha = (value: unknown) => createHash("sha256").update(durableRecoveryInternals.canonicalJson(value)).digest("hex");
+    const input = { args: { n: 1, tags: ["a"] } };
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-live-input-"));
+    const handler = vi.fn(async (call: { input: unknown }) => {
+      const edited = call.input as { args: { n: number; tags: string[] }; added?: boolean };
+      edited.args.n = 2; edited.args.tags.push("b"); edited.added = true;
+      return { result: { ok: true } };
+    });
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest, onSemanticToolInput: handler });
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket());
+      runner.send(eventFrame(1, "semantic_tool.input", { semantic_tool: {
+        schema: "paperclip.prp.semantic_tool.v1", schemaVersion: 1, phase: "input", callId: "call-live-input", operationId: "list_agents",
+        correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId },
+        idempotencyKey: null, content: { digest: `sha256:${sha(input)}`, redactionDisposition: "digest_only", references: [] }, input } }));
+      expect(await runner.next()).toMatchObject({ kind: "ack" });
+      await vi.waitFor(() => expect(core.store.state.commands.some(command => command.type === "semantic_tool.result")).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(handler).toHaveBeenCalledOnce();
+      const journaled = (core.store.state.committedEvents[0]!.envelope.payload as { payload: { semantic_tool: { input: unknown } } }).payload.semantic_tool.input;
+      expect(journaled).toEqual(input);
+      const result = core.store.state.commands.find(command => command.type === "semantic_tool.result")!;
+      expect(result.payload.inputDigest).toBe(sha(input));
+      // The runner answers the result command; the call is then settled against the journal's input.
+      const delivered = await runner.nextCommand(5_000);
+      expect(delivered).toMatchObject({ kind: "command", payload: { type: "semantic_tool.result" } });
+      runner.send(commandResult(result));
+      await vi.waitFor(() => expect(core.commandOutcome(result.commandId)?.status).toBe("completed"), { timeout: 5_000, interval: 10 });
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      runner.close();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
   it("keeps a command's payload isolated from the caller after it is queued", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-isolation-"));
     const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
