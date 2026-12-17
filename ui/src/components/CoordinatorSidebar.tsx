@@ -189,6 +189,14 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
   // Every agent shown in the primary-agents section stays out of Recents.
   const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
+  // An unread chat is marked once: on its row in the agents section, else on its pin, else in Recents.
+  const pinnedItems = useMemo(() => orderedPins.map(item => {
+    const agentId = item.key.startsWith(`agent-chat:${companyId}:`) ? item.key.slice(`agent-chat:${companyId}:`.length) : null;
+    return agentId && !item.project && !item.task && unreadChatAgentIds.has(agentId) && !primaryAgentIdsShown.includes(agentId)
+      ? { ...item, unreadChat: true } : item;
+  }), [orderedPins, companyId, unreadChatAgentIds, primaryAgentIdsShown]);
+  const pinnedChatAgentIds = useMemo(() => new Set(pinnedItems.flatMap(item => item.key.startsWith(`agent-chat:${companyId}:`)
+    ? [item.key.slice(`agent-chat:${companyId}:`.length)] : [])), [pinnedItems, companyId]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
@@ -221,7 +229,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
               className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
           </div>
           <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
-          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
+          {pinnedItems.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={pinnedItems} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
         </div>
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
@@ -248,7 +256,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
             ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
                 <SidebarNavItem className={cn("design-sidebar-item", unreadChatAgentIds.has(item.agent.id) && "font-semibold !text-foreground")}
                   to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={16} />}
-                  badge={unreadChatAgentIds.has(item.agent.id) ? 1 : undefined} badgeLabel="unread chats" />
+                  badge={unreadChatAgentIds.has(item.agent.id) && !pinnedChatAgentIds.has(item.agent.id) ? 1 : undefined} badgeLabel="unread chats" />
               </RecentPinRow>
             : <SidebarProjectTasks key={`${scope}:${item.id}`} project={item.project} userId={userId}
                 renderTask={task => <RecentTaskPinRow task={task} pins={pinnedNavigation} />}
