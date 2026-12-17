@@ -1349,7 +1349,8 @@ export const sendChatMessageSchema = z.object({
 }).strict();
 
 export const chatDeliveryChoiceSchema = z.object({
-  mode: z.enum(["queue", "interrupt"]),
+  // 'steer' is the person's choice to send into the live turn: it saves no intent and overrides the agent's default.
+  mode: z.enum(["steer", "queue", "interrupt"]),
   runId: z.uuid().nullable(),
 }).strict();
 
