@@ -1,6 +1,6 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
-  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
+  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, issues, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
   toolConnectionAppSyncs, toolConnections,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -177,6 +177,39 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "questionResponse",
 ]);
 
+/**
+ * The sections of a run's task prompt, as task-context.ts assembles it (the task markdown's input, and the sections it adds around it), that carry
+ * only the run's own task, its conversation's own settings, the server's settings or flags, for any person who runs it. Every other section with
+ * content marks the run as the prompt is assembled: a parent task's title and description (`ancestors`), the tasks another run of the agent holds
+ * (`tasksHeldByOtherRuns`), the agent's standing checks (`standingChecks`), a live call's guidance (`liveVoiceGuidance`), a responsibility's, an
+ * automated task's or a person's dashboard guidance, an onboarding lookup of a person (`interviewLookup`), and any section added later. The PR body
+ * lists each section, its source and why.
+ */
+export const TASK_OWN_PROMPT_SECTIONS = new Set([
+  "companyPrefix", "coordinatorWorkspace", "personTimeZone", "conferenceRoomEnabled", "statusCardsEnabled", "responsibilitiesEnabled",
+  "routineSuggestionsEnabled", "conversationConfirmations", "onboardingChat", "onboardingStartingPoint", "onboardingGreeting", "issue",
+  "wakeComment", "wakeComments", "attachmentOmissions", "addressedInteraction", "externalChatProvider", "slackCommand", "nativeRunner",
+  "interaction", "planReview", "acceptedPlanContinuation", "acceptedPlan", "taskPlan",
+]);
+
+/** Run-context key: the task prompt's sections beyond the run's own task, as task-context.ts assembled them. */
+export const PROMPT_SECTIONS_BEYOND_TASK_KEY = "paperclipPromptSectionsBeyondTask" as const;
+
+/** The task prompt's sections, by name, that carry content beyond the run's own task (TASK_OWN_PROMPT_SECTIONS). */
+export function promptSectionsBeyondTask(sections: Record<string, unknown>): string[] {
+  return Object.entries(sections).filter(([key, value]) => hasContent(value) && !TASK_OWN_PROMPT_SECTIONS.has(key)).map(([key]) => key);
+}
+
+const NESTED_TASK_KEYS = new Set(["issueId", "taskId", "childTaskId", "parentIssueId", "sourceIssueId"]);
+
+/** Whether a value names, at any depth, a task (by one of NESTED_TASK_KEYS) other than `ownTaskId`; with no own task, any named task counts. */
+function namesTaskOtherThan(value: unknown, ownTaskId: string | null, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(item => namesTaskOtherThan(item, ownTaskId, depth + 1));
+  return Object.entries(value as Record<string, unknown>).some(([key, item]) =>
+    (NESTED_TASK_KEYS.has(key) && typeof item === "string" && item.length > 0 && item !== ownTaskId) || namesTaskOtherThan(item, ownTaskId, depth + 1));
+}
+
 const hasContent = (value: unknown): boolean => value !== null && value !== undefined && value !== false && value !== ""
   && !(Array.isArray(value) && value.length === 0)
   && !(typeof value === "object" && !Array.isArray(value) && Object.keys(value as object).length === 0);
@@ -190,6 +223,8 @@ const hasContent = (value: unknown): boolean => value !== null && value !== unde
 export function promptSourcesBeyondTask(input: { wake: unknown; projectRepositoryPaths?: readonly string[]; otherSources?: readonly string[] }): string[] {
   const wake = input.wake && typeof input.wake === "object" && !Array.isArray(input.wake) ? input.wake as Record<string, unknown> : {};
   const sources: string[] = [];
+  const issue = wake.issue && typeof wake.issue === "object" ? wake.issue as Record<string, unknown> : {};
+  const ownTaskId = typeof issue.id === "string" ? issue.id : null;
   for (const [key, value] of Object.entries(wake)) {
     if (!hasContent(value)) continue;
     if (key === "executionContinuation") {
@@ -199,10 +234,51 @@ export function promptSourcesBeyondTask(input: { wake: unknown; projectRepositor
       continue;
     }
     if (!TASK_OWN_WAKE_FIELDS.has(key)) sources.push(key);
+    // Nested: an allowed field never carries another task. Every task it names inside (a comment's, an annotation's, a plan or document
+    // review's `issueId`) must be the run's own task; otherwise the field marks the run. Keys outside a field's typed shape never reach a
+    // Runner's prompt: it is built from the normalized wake (native-continuation.ts, normalizePaperclipWakePayload), whose nested shapes are fixed.
+    else if (namesTaskOtherThan(value, ownTaskId)) sources.push(`${key}.issueId`);
   }
   if ((input.projectRepositoryPaths ?? []).length > 0) sources.push("projectRepositories");
   sources.push(...(input.otherSources ?? []));
   return sources;
+}
+
+const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const ISSUE_IDENTIFIER_PATTERN = /\b[A-Z][A-Z0-9]{0,15}-\d+\b/g;
+
+/**
+ * Whether server-built content names another task of the company: an issue id or an issue identifier, other than the run's own task, that
+ * exists in the company. With no task of its own to compare, any such content counts.
+ */
+async function namesAnotherTask(db: Db, input: { companyId: string; issueId: string | null; content: unknown }): Promise<boolean> {
+  if (!hasContent(input.content)) return false;
+  const text = JSON.stringify(input.content);
+  const own = input.issueId?.toLowerCase() ?? null;
+  const ids = [...new Set((text.match(UUID_PATTERN) ?? []).map(id => id.toLowerCase()))].filter(id => id !== own);
+  const identifiers = [...new Set(text.match(ISSUE_IDENTIFIER_PATTERN) ?? [])];
+  if (!ids.length && !identifiers.length) return false;
+  const [other] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId),
+    own ? ne(issues.id, own) : undefined,
+    or(ids.length ? inArray(issues.id, ids) : sql`false`, identifiers.length ? inArray(issues.identifier, identifiers) : sql`false`))).limit(1);
+  return Boolean(other);
+}
+
+/**
+ * The parts of a run's execution continuation (the wake's `executionContinuation`) that the server builds from earlier runs' results and
+ * decisions, not from this task's own text: completed actions' results, recovery decisions, interaction outcomes and human responses. The
+ * continuation marks the run when any of them names another task of the company (a completed action on another task, a child's review outcome);
+ * its messages, objective, summary and files are this task's own.
+ */
+async function executionContinuationNamesAnotherTask(db: Db, companyId: string, continuation: unknown): Promise<boolean> {
+  if (!continuation || typeof continuation !== "object" || Array.isArray(continuation)) return false;
+  const envelope = continuation as Record<string, unknown>;
+  const issueId = typeof envelope.issueId === "string" ? envelope.issueId : null;
+  const items = (key: string, field: string) => Array.isArray(envelope[key])
+    ? (envelope[key] as unknown[]).map(item => item && typeof item === "object" ? (item as Record<string, unknown>)[field] : item) : [];
+  const content = [...items("completedActions", "result"), ...items("recoveryOutcomes", "decision"), ...items("interactionOutcomes", "result"),
+    ...items("humanResponses", "result")].filter(hasContent);
+  return namesAnotherTask(db, { companyId, issueId, content });
 }
 
 /** Mark the run, before its prompt is built, when the prompt carries anything that is not its own task's. */
@@ -210,8 +286,27 @@ export async function recordPromptSourcesBeyondTask(db: Db, input: {
   companyId: string; runId: string; wake: unknown; projectRepositoryPaths?: readonly string[]; otherSources?: readonly string[];
 }): Promise<string[]> {
   const sources = promptSourcesBeyondTask(input);
+  const wake = input.wake && typeof input.wake === "object" && !Array.isArray(input.wake) ? input.wake as Record<string, unknown> : {};
+  if (!sources.includes("executionContinuation") && await executionContinuationNamesAnotherTask(db, input.companyId, wake.executionContinuation)) {
+    sources.push("executionContinuation");
+  }
   if (sources.length > 0) await recordPersonScopedRead(db, { companyId: input.companyId, runId: input.runId, source: `prompt:${sources[0]}` });
   return sources;
+}
+
+/**
+ * The marking runtime selection makes before a run's prompt is built (runtime-selection.ts): the run's wake (`paperclipWake` on its context), the task
+ * prompt's sections beyond its own task that task-context.ts named on the context, the project repositories it was prepared with, and a native
+ * review's request.
+ */
+export async function recordRunPromptSources(db: Db, input: {
+  companyId: string; runId: string; context: Record<string, unknown>; projectRepositoryPaths?: readonly string[]; nativeReview?: boolean;
+}): Promise<string[]> {
+  const sections = Array.isArray(input.context[PROMPT_SECTIONS_BEYOND_TASK_KEY])
+    ? (input.context[PROMPT_SECTIONS_BEYOND_TASK_KEY] as unknown[]).filter((name): name is string => typeof name === "string") : [];
+  return recordPromptSourcesBeyondTask(db, { companyId: input.companyId, runId: input.runId, wake: input.context.paperclipWake,
+    projectRepositoryPaths: input.projectRepositoryPaths,
+    otherSources: [...(input.nativeReview ? ["nativeReview"] : []), ...sections.map(name => `taskPrompt.${name}`)] });
 }
 
 /**

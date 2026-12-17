@@ -25,6 +25,7 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { PROMPT_SECTIONS_BEYOND_TASK_KEY, promptSectionsBeyondTask } from "../managed-ai-session-personal-use.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 
@@ -607,6 +608,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   const heldElsewhere = await tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null });
+  // Ours (a shared AI connection): the task prompt's sections beyond the run's own task, named as the prompt is assembled
+  // (managed-ai-session-personal-use.ts TASK_OWN_PROMPT_SECTIONS, default-deny: a section added later counts too). Runtime selection marks the
+  // run with them before the prompt is built (recordPromptSourcesBeyondTask).
+  const sectionsBeyondTask = promptSectionsBeyondTask({ ...taskMarkdownInput, taskPlan, tasksHeldByOtherRuns: heldElsewhere, standingChecks,
+    liveVoiceGuidance });
+  if (sectionsBeyondTask.length > 0) context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = sectionsBeyondTask;
+  else delete context[PROMPT_SECTIONS_BEYOND_TASK_KEY];
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
   const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>

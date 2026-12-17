@@ -9,7 +9,8 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
-import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
+import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { issueService } from "../services/issues.js";
 import { managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave } from "../services/managed-ai-session-personal-use.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -233,5 +234,65 @@ describe("shared AI connection: the whole native session decides, not the task r
     const observed = await daveJoinsAndStops(false);
     console.log("OBS writer-after-clean-join", JSON.stringify(observed));
     expect(observed).toEqual({ daveMayJoin: true, daveFoundY: false, resumesDavesTurn: true, carolContinues: true });
+  }, 60_000);
+
+  /** carol's run of S, whose prompt is assembled as task-context.ts and runtime-selection.ts assemble it; then the row it saves and dave's decision. */
+  async function promptedRun(f: Awaited<ReturnType<typeof company>>, context: Record<string, unknown>) {
+    const run = await f.runOfS(f.carol, { context });
+    const preparation = createHeartbeatRunPreparation(db);
+    const issueContext = await preparation.getIssueExecutionContext(f.companyId, f.shared);
+    const taskContext = { ...context };
+    await prepareHeartbeatTaskContext(db, { run: { id: run.id }, agent: { id: f.agentId, companyId: f.companyId, adapterType: "paperclip_runner" },
+      task: { issueRef: issueContext as never, issueContext: issueContext as never, context: taskContext, taskSession: null },
+      policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext } });
+    // Runtime selection's marking, before the prompt is built (the build before marks the wake only).
+    const steps = await personalUse();
+    if (steps.recordRunPromptSources) await steps.recordRunPromptSources(db as never, { companyId: f.companyId, runId: run.id, context: taskContext } as never);
+    else await steps.recordPromptSourcesBeyondTask?.(db as never, { companyId: f.companyId, runId: run.id, wake: taskContext.paperclipWake } as never);
+    const wake = taskContext.paperclipWake;
+    await f.finish(run.id, "succeeded");
+    const row = await f.saved(run.id, await f.runtime(f.carol));
+    return { prompt: `${String(taskContext.paperclipTaskMarkdown ?? "")}\n${JSON.stringify(wake)}`,
+      daveContinues: await f.continues(row, await f.runtime(f.dave), f.dave) };
+  }
+
+  it("RED: S's parent task's description in carol's task prompt (the ancestors section) marks the run; dave is refused", async () => {
+    const f = await company();
+    const marker = `parent-marker-${randomUUID().slice(0, 8)}`;
+    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: `Budget review ${marker}`, description: `Parent note ${marker}`,
+      status: "in_progress", assigneeAgentId: f.agentId }).returning();
+    await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, f.shared));
+    const observed = await promptedRun(f, { issueId: f.shared, taskId: f.shared, wakeReason: "issue_assigned" });
+    console.log("OBS ancestors", JSON.stringify({ promptCarriesParent: observed.prompt.includes(marker), daveContinues: observed.daveContinues }));
+    expect({ promptCarriesParent: observed.prompt.includes(marker), daveContinues: observed.daveContinues }).toEqual({ promptCarriesParent: true, daveContinues: false });
+  }, 60_000);
+
+  // carol's earlier run of S, in an EARLIER native session, updated her private task X through the API tool (its receipt is in its result; that run
+  // was marked, but it is not a run of the new session). A new session begins; its first run's execution continuation lists that completed action.
+  it("RED: a new session's execution continuation naming carol's private task (an earlier session's completed action) marks the run; dave is refused", async () => {
+    const f = await company();
+    const marker = `action-marker-${randomUUID().slice(0, 8)}`;
+    const privateId = await f.privateTask(marker);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded", runtimeMode: "native",
+      invocationSource: "on_demand", responsibleUserId: f.carol, nativeIssueId: f.shared, issueId: f.shared, nativeSessionId: randomUUID(),
+      createdAt: new Date(Date.now() - 60 * 60_000), finishedAt: new Date(Date.now() - 50 * 60_000), contextSnapshot: { issueId: f.shared },
+      resultJson: { apiToolReceipts: { [randomUUID()]: { state: "completed", operationId: "updateIssue",
+        result: { operationId: "updateIssue", ok: true, status: 200, data: { id: privateId, companyId: f.companyId, status: "in_progress" } } } } } });
+    const observed = await promptedRun(f, { issueId: f.shared, taskId: f.shared, wakeReason: "issue_assigned" });
+    console.log("OBS continuation-action", JSON.stringify({ promptNamesPrivate: observed.prompt.includes(privateId), daveContinues: observed.daveContinues }));
+    expect({ promptNamesPrivate: observed.prompt.includes(privateId), daveContinues: observed.daveContinues }).toEqual({ promptNamesPrivate: true, daveContinues: false });
+  }, 60_000);
+
+  // GUARD: a wake pointed at another task's comment never reaches a prompt. Assembly fails the wake closed (execution-continuation.ts:443-444:
+  // missing source rows cannot become a claim of complete context), so no allowed field ever carries that comment.
+  it("GUARD: a wake pointed at a comment of carol's private task is refused at assembly; no prompt holds it", async () => {
+    const f = await company();
+    const marker = `comment-marker-${randomUUID().slice(0, 8)}`;
+    const privateId = await f.privateTask(marker);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: privateId, authorType: "user", authorUserId: f.carol,
+      body: `Private comment ${marker}` }).returning();
+    await expect(promptedRun(f, { issueId: f.shared, taskId: f.shared, wakeReason: "issue_commented", wakeCommentId: comment!.id,
+      wakeCommentIds: [comment!.id] })).rejects.toThrow("continuation_source_context_missing");
   }, 60_000);
 });
