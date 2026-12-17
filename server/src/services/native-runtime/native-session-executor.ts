@@ -330,6 +330,7 @@ import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
 import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
+import { checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -14126,6 +14127,8 @@ async function executePaperclipNativeSessionAttempt(
       );
   };
   let nativeSessionExecuteStartedAtMs = Date.now();
+  // Set when this run completed a held result of the stopped box's run without a turn; recorded in its result record.
+  let lostBoxRecoveredFrom: { recoveredFromRunId: string; custodyDirectory: string; proposalSha256: string; replySha256: string } | undefined;
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
@@ -14907,6 +14910,8 @@ async function executePaperclipNativeSessionAttempt(
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
     let exitedIdlePredecessorRelaunched = false;
     let lostBoxCustody: LostBoxCustodyCapture | undefined;
+    // A held result proven on the kept original (see the lost-box branch of the warm-recovery proof): this run then completes it without a turn.
+    let lostBoxHeld: { proof: Extract<HeldResultProof, { ok: true }>; ownerRunId: string; eventsFile: string } | undefined;
     let retainedPiTurn: SavedPiTurn | undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
@@ -14957,6 +14962,8 @@ async function executePaperclipNativeSessionAttempt(
           exitedIdlePredecessorRelaunched = true;
         },
         onLostBoxCustody: capture => { lostBoxCustody = capture; },
+        onLostBoxHeldResult: proof => { lostBoxHeld = { proof, ownerRunId: recovery.identity.runId,
+          eventsFile: resolve(scopedRunnerdStateRoot(input.execution), LOST_BOX_CUSTODY_ENTRY, `events-${recovery.identity.runId}.jsonl`) }; },
       }))(remoteWarmRecovery) : undefined,
       trace,
       toolTrace,
@@ -15176,7 +15183,39 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (!existingWarmSession) assertNoStopBeforeProviderSession(input.execution.binding.runId);
     nativeSessionExecuteStartedAtMs = Date.now();
-    native = await trace.measure(
+    // A held result (the cut turn had filed its result): the settle ran, the filed proposal and reply were proven on the kept original, the Runner's own recovered terminal was kept. This run
+    // attaches to the settled session, suspends it WITHOUT a turn, completes that proposal under its own completion contract, and posts the filed reply once. Any refusal before the
+    // attach (no recovered terminal, no binding, a contract that does not fit) falls back to the ordinary path below; nothing is half done.
+    const heldNative = lostBoxHeld && exitedIdlePredecessorRelaunched && runnerdBackend && persistedWarmSession ? await (async () => {
+      const held = lostBoxHeld!;
+      const refuseHeld = async (reason: string) => {
+        await input.onLog?.("stderr", `[paperclip-runner] The filed result of the stopped box's run was not delivered, the ordinary recovery runs: ${reason}\n`);
+        return null;
+      };
+      const terminal = recoveredTerminalFromEventsLog(held.eventsFile, held.ownerRunId);
+      if (!terminal) return refuseHeld("recovered_terminal_missing");
+      const binding = await continuationStoreBinding(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, runId: input.execution.binding.runId,
+        agentId: input.execution.binding.agentId, normalizedSessionId: nativeSessionKey(input.execution), runnerSourceInstanceId: effectiveRunnerInstanceId });
+      if (!binding) return refuseHeld("continuation_binding_unavailable");
+      const mismatch = checkRecoveredCompletion(binding, held.proof.proposal, terminal);
+      if (mismatch) return refuseHeld(mismatch);
+      if (!lostBoxCustody) return refuseHeld("custody_unavailable");
+      const signal = executionContext?.signal ?? new AbortController().signal;
+      const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });
+      if (!attached.recovered || !attached.session) throw new Error("runner_state_identity_mismatch: lost_box_held_result_attach_unproven");
+      await attached.session.close({ reason: "the filed result of the stopped box's run was delivered; this run runs no turn" });
+      const completed = await completeRecoveredHeldResult(input.db, { binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposal: held.proof.proposal,
+        proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256 });
+      if (!completed.ok) throw new Error(`lost_box_held_result_not_completed: ${completed.reason}`);
+      await postRecoveredReply(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId,
+        runId: input.execution.binding.runId, ownerRunId: held.ownerRunId, text: held.proof.reply.text });
+      lostBoxRecoveredFrom = { recoveredFromRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposalSha256: held.proof.proposalSha256, replySha256: held.proof.reply.sha256 };
+      const [counts] = await input.db.select({ count: sql<number>`count(*)::int`, highest: sql<number>`coalesce(max(${heartbeatRunEvents.sourceSeq}), 0)::int` }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRunEvents.runId, input.execution.binding.runId)));
+      return { result: held.proof.proposal as never, terminal, turnId: null, normalizedSessionId: nativeSessionKey(input.execution), providerSessionId: lostBoxCustody.piHeaderId,
+        driverKind: input.execution.session.driverKind, driverVersion: "lost-box-recovered-result", nativeEventCount: counts?.count ?? 0, highestContiguousSourceSeq: counts?.highest ?? 0, usage: null } as Awaited<ReturnType<typeof executeNativeSession>>;
+    })() : null;
+    native = heldNative ?? await trace.measure(
       "native.session.execute",
       async () => {
         runnerSessionStartupScope = trace.start("runner.session.startup", {
@@ -17146,6 +17185,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(acceptedOutcome ? { providerFailureAfterAcceptedResult: {
         provider: acceptedOutcome.providerFailure.provider, category: acceptedOutcome.providerFailure.category } } : {}),
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
+      ...(lostBoxRecoveredFrom ? { lostBoxRecoveredFrom } : {}),
       planSynchronizations,
     },
     summary: redactNativeResultText(native.result.summary),
