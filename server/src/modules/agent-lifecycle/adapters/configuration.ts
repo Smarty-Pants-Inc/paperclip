@@ -109,6 +109,8 @@ function assertConfigurationFields(data: AgentConfigurationPatch) {
 async function assertPrimaryNameKept(tx: Db, current: typeof agents.$inferSelect, nextName: string | undefined) {
   if (typeof nextName !== "string" || nextName === current.name) return;
   if (current.status === "pending_approval" || current.lifecycleHolds.includes("setup")) return;
-  if (currentNameAuthority()) return;
-  if (await agentHasActivePrimaryOwner(tx, current.companyId, current.id)) throw forbidden("This Smarty's name is fixed.");
+  const authority = currentNameAuthority();
+  if (authority.anyPrimary) return;
+  // A person who named the agent may do so only while nobody else holds it as their primary (checked under this lock).
+  if (await agentHasActivePrimaryOwner(tx, current.companyId, current.id, authority.ownerUserId ?? undefined)) throw forbidden("This Smarty's name is fixed.");
 }

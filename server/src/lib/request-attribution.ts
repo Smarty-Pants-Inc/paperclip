@@ -9,7 +9,7 @@ import type { NextFunction, Request, Response } from "express";
  *   they make never becomes anyone's primary agent.
  * - `instanceAdmin`: the actor is an instance admin (or the local board), who may rename a primary agent.
  */
-export type RequestAttribution = { personUserId: string | null; instanceAdmin: boolean; nameAuthorized?: boolean };
+export type RequestAttribution = { personUserId: string | null; instanceAdmin: boolean; nameAuthorizedFor?: string };
 
 const store = new AsyncLocalStorage<RequestAttribution>();
 const SIGNED_IN_SOURCES = new Set(["session", "cloud_tenant", "local_implicit"]);
@@ -20,8 +20,7 @@ const SIGNED_IN_SOURCES = new Set(["session", "cloud_tenant", "local_implicit"])
  * (a direct service call, a script) there is no actor to doubt and nothing to attribute: the caller decides.
  */
 export function hireMaySetPrimary(createdByUserId: string): boolean {
-  const attribution = store.getStore();
-  return !attribution || attribution.personUserId === createdByUserId;
+  return requestIsPerson(createdByUserId);
 }
 
 export function currentActorIsInstanceAdmin(): boolean {
@@ -29,17 +28,26 @@ export function currentActorIsInstanceAdmin(): boolean {
 }
 
 /**
- * May the current write rename a live primary agent? An instance admin may. So may a server flow that has itself
- * verified the right to name the agent (see `runWithNameAuthority`).
+ * May the current request act as this signed-in person? Inside an HTTP request only when the request's own actor is
+ * that person (never a board API key, an OAuth grant or an agent). Outside any request there is no actor to doubt.
  */
-export function currentNameAuthority(): boolean {
+export function requestIsPerson(userId: string): boolean {
   const attribution = store.getStore();
-  return attribution?.instanceAdmin === true || attribution?.nameAuthorized === true;
+  return !attribution || attribution.personUserId === userId;
+}
+
+/**
+ * What the current write may do about a primary agent's fixed name: an instance admin may rename any; a server flow
+ * that has verified a person's right to name the agent (`runWithNameAuthority`) may rename one that nobody else holds.
+ */
+export function currentNameAuthority(): { anyPrimary: boolean; ownerUserId: string | null } {
+  const attribution = store.getStore();
+  return { anyPrimary: attribution?.instanceAdmin === true, ownerUserId: attribution?.nameAuthorizedFor ?? null };
 }
 
 /** Run one write with a rename authority the caller has just verified on the server (never from a request body). */
-export function runWithNameAuthority<T>(work: () => T): T {
-  return store.run({ ...(store.getStore() ?? { personUserId: null, instanceAdmin: false }), nameAuthorized: true }, work);
+export function runWithNameAuthority<T>(userId: string, work: () => T): T {
+  return store.run({ ...(store.getStore() ?? { personUserId: null, instanceAdmin: false }), nameAuthorizedFor: userId }, work);
 }
 
 /** Run work whose hires never become anyone's automatic primary agent (a hire made by an approval decision). */

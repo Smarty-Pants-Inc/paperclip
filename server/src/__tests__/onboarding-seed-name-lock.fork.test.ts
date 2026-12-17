@@ -1,7 +1,10 @@
+import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it } from "vitest";
-import { activityLog, agents, companyOnboardingSeeds, goals, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, companyMemberships, goals, issues, projects, companyOnboardingSeeds, userCompanyPreferences } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { requestAttribution } from "../lib/request-attribution.js";
 import { onboardingSeedRoutes } from "../routes/onboarding-seed.js";
 import {
   describeEmbeddedPostgres,
@@ -62,5 +65,53 @@ describeEmbeddedPostgres("onboarding seed and the fixed name of a main agent", (
     const other = routeApp(ctx.db, { ...actor, userId: "someone-else" }, onboardingSeedRoutes);
     expect((await post(other, companyId, REVISED)).status).toBe(403);
     expect((await agentOf(companyId)).name).toBe("Ada");
+  });
+
+  // The real request path: the attribution middleware tells a signed-in person from a board key.
+  const attributedApp = (db: typeof ctx.db, actor: Record<string, unknown>) => {
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
+    app.use(requestAttribution());
+    app.use("/api", onboardingSeedRoutes(db));
+    app.use(errorHandler);
+    return app;
+  };
+  const makePrimaryOf = async (companyId: string, userId: string, agentId: string) => {
+    await ctx.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    await ctx.db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
+  };
+
+  it("does not let the seed rename an agent that another person holds as their primary", async () => {
+    const { companyId, actor } = await seeded();
+    const app = attributedApp(ctx.db, actor);
+    await makePrimaryOf(companyId, "colleague-b", (await agentOf(companyId)).id);
+    const refused = await post(app, companyId, REVISED);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect((await agentOf(companyId)).name).toBe("Ada");
+    expect((await ctx.db.select().from(goals).where(eq(goals.companyId, companyId)))[0]?.title).toBe(SEED.mission);
+  });
+
+  it("does not let the seed rename a lead the person did not create through the seed once someone else chose it", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Seed pre-existing lead");
+    const { companyId, actor } = company;
+    const app = attributedApp(ctx.db, actor);
+    // A lead the person created earlier, that nobody holds as primary yet.
+    const [lead] = await ctx.db.insert(agents).values({ companyId, name: "Existing lead", role: "ceo", adapterType: "process", status: "idle", createdByUserId: actor.userId }).returning();
+    expect((await post(app, companyId, SEED)).status).toBe(200); // the seed adopts the lead the person already had
+    await makePrimaryOf(companyId, "colleague-b", lead!.id);
+    const refused = await post(app, companyId, REVISED);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect((await agentOf(companyId)).name).toBe("Ada");
+  });
+
+  it("does not take a board key's seed as the person's own naming of the first agent", async () => {
+    const { companyId, actor } = await seeded();
+    const keyed = attributedApp(ctx.db, { ...actor, source: "board_key" });
+    const refused = await post(keyed, companyId, REVISED);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect((await agentOf(companyId)).name).toBe("Ada");
+    // The same person signed in still may, while onboarding is unfinished.
+    expect((await post(attributedApp(ctx.db, actor), companyId, REVISED)).status).toBe(200);
+    expect((await agentOf(companyId)).name).toBe("Grace");
   });
 });
