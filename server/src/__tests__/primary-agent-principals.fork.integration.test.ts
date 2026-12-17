@@ -346,4 +346,37 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     expect(rows.find(row => row.id === first.id)).toMatchObject({ name: "Twin A renamed", lifecycleHolds: ["import"] });
     expect(rows.find(row => row.id === second.id)).toMatchObject({ name: "Twin B renamed", lifecycleHolds: ["import"] });
   });
+
+  it("leaves every name unchanged when the import is refused for a bad blob after a valid rename", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const target = await plainAgent(c, "Imported twin");
+    const input = importInput(c, "imported-twin", "Imported twin", { collisionStrategy: "replace", nameOverrides: { "imported-twin": "Renamed by import" } });
+    const withBadBlob = { ...input, source: { ...input.source, files: { ...input.source.files, [`blobs/${"a".repeat(64)}`]: "not the content this name declares" } } };
+    await expect(asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(withBadBlob, "owner-o", { pauseAutomations: true })))
+      .rejects.toMatchObject({ status: 422 });
+    expect(await nameOf(target.id)).toBe("Imported twin");
+  });
+
+  it("keeps a subordinate's manager link when the manager is renamed by the same import", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const lead = await plainAgent(c, "Lead");
+    const files = {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+      "agents/lead/AGENTS.md": '---\nname: "Lead"\nrole: engineer\n---\nLead.',
+      "agents/helper/AGENTS.md": '---\nname: "Helper"\nrole: engineer\n---\nHelper.',
+      ".paperclip.yaml": 'schemaVersion: 7\nagents:\n  lead:\n    adapterType: claude_local\n  helper:\n    adapterType: claude_local\n    reportsToExistingAgentSlug: "lead"\n',
+    };
+    const input = {
+      source: { type: "inline" as const, files }, include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: c }, collisionStrategy: "replace" as const,
+      adapterOverrides: { lead: { adapterType: "claude_local" }, helper: { adapterType: "claude_local" } },
+      nameOverrides: { lead: "Director" },
+    };
+    await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(input, "owner-o"));
+    const rows = await db.select().from(agents).where(eq(agents.companyId, c));
+    expect(rows.find(row => row.id === lead.id)?.name).toBe("Director");
+    expect(rows.find(row => row.name === "Helper")?.reportsTo).toBe(lead.id);
+  });
 });

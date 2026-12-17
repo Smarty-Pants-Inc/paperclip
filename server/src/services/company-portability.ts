@@ -3718,6 +3718,21 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
   }
 
+  /** Pure: refuse an import whose required environment values were not given. Writes nothing. */
+  function assertRequiredEnvValues(
+    envInputs: CompanyPortabilityEnvInput[],
+    secretValues: Record<string, string> | null | undefined,
+  ) {
+    const missingRequired = envInputs.filter((input) => {
+      if (input.requirement !== "required") return false;
+      const value = envInputValue(input, secretValues);
+      return value === null || value.trim().length === 0;
+    });
+    if (missingRequired.length > 0) {
+      throw unprocessable(`Required environment values are missing: ${missingRequired.map(envInputScopedKey).join(", ")}`);
+    }
+  }
+
   async function materializeImportEnvInputValues(
     companyId: string,
     manifest: CompanyPortabilityManifest,
@@ -3727,14 +3742,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     createdSecretIds: string[] = [],
   ) {
     if (envInputs.length === 0) return;
-    const missingRequired = envInputs.filter((input) => {
-      if (input.requirement !== "required") return false;
-      const value = envInputValue(input, secretValues);
-      return value === null || value.trim().length === 0;
-    });
-    if (missingRequired.length > 0) {
-      throw unprocessable(`Required environment values are missing: ${missingRequired.map(envInputScopedKey).join(", ")}`);
-    }
+    assertRequiredEnvValues(envInputs, secretValues);
 
     for (const input of envInputs) {
       const value = envInputValue(input, secretValues);
@@ -5340,27 +5348,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);
-    // A person's primary agent keeps its name. Every rename of this import is applied FIRST, in one transaction under the
-    // agents' row locks taken in a stable order, before anything else is written: if the name lock refuses any of them,
-    // nothing at all has changed (no company, skill or agent write, no pause). The later per-agent update carries the
-    // same name, so it is no longer a rename and a primary chosen meanwhile cannot refuse it half-way.
-    if (input.target.mode === "existing_company") {
-      const renames: Array<{ id: string; data: { name: string } }> = [];
-      for (const entry of plan.preview.plan.agentPlans) {
-        if (entry.action !== "update" || !entry.existingAgentId) continue;
-        const current = await agents.getById(entry.existingAgentId);
-        if (!current || current.name === entry.plannedName) continue;
-        renames.push({ id: current.id, data: { name: entry.plannedName } });
-      }
-      if (renames.length > 0) {
-        if (options?.interactionTransaction) {
-          // The whole import already is one transaction of the caller: a refusal rolls all of it back.
-          for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
-        } else {
-          await agentsLifecycle().updateConfigurations(renames);
-        }
-      }
-    }
     const sourceManifest = plan.source.manifest;
     if (actorAgentId && actorAgentCompanyId) {
       const texts: string[] = [];
@@ -5433,6 +5420,31 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
+    // The environment inputs this import takes (pure: depends on the plan only).
+    const selectImportEnvInputs = () => {
+      const importedAgentEnvSlugs = new Set(
+        plan.preview.plan.agentPlans
+          .filter((entry) => entry.action !== "skip")
+          .map((entry) => entry.slug),
+      );
+      const importedProjectEnvSlugs = new Set(
+        plan.preview.plan.projectPlans
+          .filter((entry) => entry.action !== "skip")
+          .map((entry) => entry.slug),
+      );
+      const importEnvInputs = (sourceManifest.envInputs ?? []).filter((inputValue) => {
+        if (inputValue.agentSlug) {
+          return include.agents && importedAgentEnvSlugs.has(inputValue.agentSlug);
+        }
+        if (inputValue.projectSlug) {
+          return include.projects && importedProjectEnvSlugs.has(inputValue.projectSlug);
+        }
+        return true;
+      });
+      return importEnvInputs;
+    };
+    // The agents of the target company as they were BEFORE this import renamed any (the slug -> id links are built from it).
+    let preRenameAgents: Awaited<ReturnType<typeof agents.list>> | null = null;
     let targetCompany: {
       id: string;
       name: string;
@@ -5501,6 +5513,29 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     } else {
       targetCompany = await companies.getById(input.target.companyId);
       if (!targetCompany) throw notFound("Target company not found");
+      // Every gate that can refuse the import without a write has passed (blobs, runners, required values), so a
+      // refused import leaves every name as it was.
+      assertRequiredEnvValues(selectImportEnvInputs(), input.secretValues);
+      preRenameAgents = await agents.list(targetCompany.id);
+      // A person's primary agent keeps its name. Every rename of this import is applied together, in one transaction
+      // under the agents' row locks taken in a stable order, before the import's other writes: if the name lock
+      // refuses any of them nothing has changed (no company, skill or agent write, no pause). The later per-agent
+      // update leaves the name alone, so a primary chosen meanwhile cannot refuse it half-way.
+      const renames: Array<{ id: string; data: { name: string } }> = [];
+      for (const entry of plan.preview.plan.agentPlans) {
+        if (entry.action !== "update" || !entry.existingAgentId) continue;
+        const current = await agents.getById(entry.existingAgentId);
+        if (!current || current.name === entry.plannedName) continue;
+        renames.push({ id: current.id, data: { name: entry.plannedName } });
+      }
+      if (renames.length > 0) {
+        if (options?.interactionTransaction) {
+          // The whole import already is one transaction of the caller: a refusal rolls all of it back.
+          for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
+        } else {
+          await agentsLifecycle().updateConfigurations(renames);
+        }
+      }
       if (include.company && sourceManifest.company && mode === "board_full") {
         const updated = await companies.update(targetCompany.id, {
           name: sourceManifest.company.name,
@@ -5520,25 +5555,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
     if (!targetCompany) throw notFound("Target company not found");
 
-    const importedAgentEnvSlugs = new Set(
-      plan.preview.plan.agentPlans
-        .filter((entry) => entry.action !== "skip")
-        .map((entry) => entry.slug),
-    );
-    const importedProjectEnvSlugs = new Set(
-      plan.preview.plan.projectPlans
-        .filter((entry) => entry.action !== "skip")
-        .map((entry) => entry.slug),
-    );
-    const importEnvInputs = (sourceManifest.envInputs ?? []).filter((inputValue) => {
-      if (inputValue.agentSlug) {
-        return include.agents && importedAgentEnvSlugs.has(inputValue.agentSlug);
-      }
-      if (inputValue.projectSlug) {
-        return include.projects && importedProjectEnvSlugs.has(inputValue.projectSlug);
-      }
-      return true;
-    });
+    const importEnvInputs = selectImportEnvInputs();
     const createdImportSecretIds: string[] = [];
     try {
       await materializeImportEnvInputValues(
@@ -5655,7 +5672,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const preImportExistingSlugToAgentId = new Map<string, string>();
       const preImportExistingAgentIds = new Set<string>();
       const agentStatusById = new Map<string, string | null | undefined>();
-      const existingAgents = await agents.list(targetCompany.id);
+      const existingAgents = preRenameAgents ?? await agents.list(targetCompany.id);
       for (const existing of existingAgents) {
         const slug = normalizeAgentUrlKey(existing.name) ?? existing.id;
         existingSlugToAgentId.set(slug, existing.id);
@@ -5804,12 +5821,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           if (planAgent.action === "update" && planAgent.existingAgentId) {
             // The write and the pause are one transaction: a write the name rule refuses (a primary chosen after the
             // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
+            // The name was applied with the other renames before any write: leave it out of this patch.
+            const { name: _renamedBefore, ...updatePatch } = patch;
             let updated: Awaited<ReturnType<typeof updateImportedAgent>>;
             if (pauseAutomations && !options?.interactionTransaction) {
-              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...patch }, undefined, undefined, "import");
+              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, undefined, undefined, "import");
             } else {
               if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
-              updated = await updateImportedAgent(planAgent.existingAgentId, { ...patch });
+              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch });
             }
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
