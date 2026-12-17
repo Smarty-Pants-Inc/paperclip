@@ -1,5 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
-import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
 import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
@@ -1052,6 +1052,11 @@ export function buildHostServices(
     const actors: AuthorizationActor[] = [];
     // A write the plugin makes as a named person (actorUserId) is decided as that person's.
     if (actorUserId) actors.push({ type: "board", userId: actorUserId, companyIds: [companyId], source: "session" });
+    // So is any call made while performing a signed-in person's action (performAction from the board).
+    const actingUser = currentPluginActingUser();
+    if (actingUser && actingUser.companyId === companyId && actingUser.userId !== actorUserId) {
+      actors.push({ type: "board", userId: actingUser.userId, companyIds: [companyId], source: "session" });
+    }
     const origin = currentPluginInteractionOrigin();
     if (origin?.agentId) {
       const person = origin.runId

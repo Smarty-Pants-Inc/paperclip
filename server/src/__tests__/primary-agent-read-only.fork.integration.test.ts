@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
+import { createPluginWorkerHandle } from "../services/plugin-worker-manager.js";
 import { decisionService } from "../services/decisions.js";
 import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
@@ -515,6 +518,42 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     // control: the owner's post is delivered
     expect((await row(ownScheduleId)).status).toBe("completed");
     expect(await commentsIn(ownerChat, "The owner's reminder")).toBe(1);
+  });
+
+  it("(2n) decides a board user's plugin action as that user; the owner's action goes through", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const services = buildHostServices(server.db, "read-only-test", "read-only-test",
+      { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+    // A real plugin worker process (the repository's invocation-scope fixture) performs a board user's action and,
+    // within it, calls the host's issues.createComment. The fixture sends only the company, so this host handler adds
+    // the chat and the text, as a plugin's own comment carries them; the real host services write to the real database.
+    const handle = createPluginWorkerHandle("read-only-test", {
+      entrypointPath: path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "plugin-worker-invocation-scope.cjs"),
+      manifest: { id: "read-only-test", apiVersion: 1, version: "1.0.0", displayName: "Read-only test", description: "Test plugin",
+        author: "Paperclip", categories: ["automation"], capabilities: [], entrypoints: { worker: "dist/worker.js" } },
+      config: {}, instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: {
+        "issues.createComment": (async (params: { companyId: string }) =>
+          services.issues.createComment({ companyId: params.companyId, issueId: chatId, body: "From a plugin action" })) as never,
+      },
+    } as never);
+    const actionBy = (userId: string) => handle.call("performAction", {
+      key: "comment", params: { mode: "echo", requestedCompanyId: companyId, hostMethod: "issues.createComment" },
+      actorContext: { type: "user", userId, agentId: null, runId: null, companyId }, renderEnvironment: null,
+    } as never);
+    const comments = () => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, "From a plugin action"))).then(rows => rows.length);
+    try {
+      await handle.start();
+      await expect.soft(actionBy(member), "the member's action writes in the owner's chat").rejects.toThrow(/primary agent/);
+      expect(await comments(), "nothing written").toBe(0);
+      await actionBy(owner);
+      expect(await comments(), "control: the owner's action").toBe(1);
+    } finally {
+      await handle.stop().catch(() => undefined);
+      services.dispose();
+    }
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
