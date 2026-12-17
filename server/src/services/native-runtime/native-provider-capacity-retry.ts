@@ -11,6 +11,8 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_HINT, NATIV
   NATIVE_ENVIRONMENT_BLOCKER_RETRY_DELAY_MS } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATION_DELAY_MS, NATIVE_AGENT_BLOCKER_HINT,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
+import { NATIVE_RECOVERY_CONTINUATION_CODE, NATIVE_RECOVERY_CONTINUATION_DELAY_MS, NATIVE_RECOVERY_CONTINUATION_MESSAGE,
+  NATIVE_RECOVERY_MAX_CONTINUATIONS } from "./native-recovery-continuation.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { NATIVE_RESUME_REFUSAL_REASONS, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
@@ -102,6 +104,25 @@ export async function materializeNativeAgentBlockerContinuation(input: NativeRet
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_AGENT_BLOCKER_CONTINUATION_CODE,
       livenessContinuationInstruction: NATIVE_AGENT_BLOCKER_HINT,
+    }),
+  });
+}
+
+/** The one continuation that delivers a status decision's recovery to its agent (native-recovery-continuation.ts). */
+export async function materializeNativeRecoveryContinuation(input: NativeRetryTarget, instruction: string) {
+  return materializeNativeFreshSessionRetry(input, {
+    reason: NATIVE_RECOVERY_CONTINUATION_CODE,
+    maxRetries: NATIVE_RECOVERY_MAX_CONTINUATIONS,
+    delayMs: () => NATIVE_RECOVERY_CONTINUATION_DELAY_MS,
+    message: NATIVE_RECOVERY_CONTINUATION_MESSAGE,
+    idempotencyPrefix: "native-recovery-continuation",
+    exhaustedError: "native_recovery_continuation_exhausted",
+    refuseStopped: true,
+    keepTaskSession: true,
+    context: run => ({
+      livenessContinuationSourceRunId: run.id,
+      livenessContinuationReason: NATIVE_RECOVERY_CONTINUATION_CODE,
+      livenessContinuationInstruction: instruction,
     }),
   });
 }
