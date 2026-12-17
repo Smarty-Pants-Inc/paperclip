@@ -1,5 +1,14 @@
 import { z } from "zod";
 
+/**
+ * Fork: how a network repository is cloned into a remote workspace. Unset is the blobless full-depth clone
+ * (--filter=blob:none). `shallow` clones only the tip of each branch (--depth=1 --no-single-branch); `treeless`
+ * keeps every commit but fetches trees and files on demand (--filter=tree:0). Set per project folder in its
+ * metadata as `remoteCloneMode`.
+ */
+export const remoteWorkspaceCloneModeSchema = z.enum(["shallow", "treeless"]);
+export type RemoteWorkspaceCloneMode = z.infer<typeof remoteWorkspaceCloneModeSchema>;
+
 const repository = z.object({
   id: z.string().min(1),
   relativePath: z.string().min(1),
@@ -9,6 +18,7 @@ const repository = z.object({
   readOnly: z.boolean().optional(),
   projectId: z.string().uuid().nullable().optional(),
   projectWorkspaceId: z.string().uuid().nullable().optional(),
+  cloneMode: remoteWorkspaceCloneModeSchema.optional(),
 }).strict();
 
 export const remoteWorkspaceSourceSchema = z.discriminatedUnion("kind", [
@@ -18,6 +28,7 @@ export const remoteWorkspaceSourceSchema = z.discriminatedUnion("kind", [
     branchName: z.string().nullable().optional(),
     // Older recipes create a task branch from ref when branchName is present.
     branchMode: z.enum(["create", "existing"]).optional(),
+    cloneMode: remoteWorkspaceCloneModeSchema.optional(),
     repositories: z.array(repository).optional(),
   }).strict(),
 ]);

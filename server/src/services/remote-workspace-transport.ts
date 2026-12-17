@@ -5,7 +5,7 @@ import path from "node:path";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
-import type { RemoteWorkspaceSource } from "@paperclipai/shared";
+import type { RemoteWorkspaceCloneMode, RemoteWorkspaceSource } from "@paperclipai/shared";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -30,9 +30,18 @@ async function transferArchive(target: RemoteWorkspaceTarget, direction: "syncIn
   return target.runner![direction]!(operations, { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
 }
 
+// Fork: the clone's arguments by its mode. Only a network source is filtered or shallow (see bloblessCloneSource);
+// unset keeps the blobless full-depth clone. A shallow clone has each branch's tip; a ref or pinned commit below
+// it is fetched at depth 1 from origin.
+const cloneArgumentsScript = String.raw`const cloneArguments=input=>!input.blobless?[]:input.cloneMode==='shallow'?['--depth=1','--no-single-branch']
+ :input.cloneMode==='treeless'?['--filter=tree:0']:['--filter=blob:none'];
+const fetchShallowCommit=async(git,ref,error)=>{if(!input.blobless||input.cloneMode!=='shallow'||typeof ref!=='string'||!ref||ref.startsWith('-'))throw error;
+ await git(['fetch','--depth=1','origin',ref]);return git(['rev-parse','--verify','FETCH_HEAD^{commit}']);};`;
+
 const checkoutConfiguredRefScript = String.raw`if(input.ref){const remoteRef=input.ref.replace(/^refs\/heads\//,'');
  const selected=await git(['rev-parse','--verify','--end-of-options',input.ref+'^{commit}'])
-   .catch(()=>git(['rev-parse','--verify','--end-of-options','refs/remotes/origin/'+remoteRef+'^{commit}']));
+   .catch(()=>git(['rev-parse','--verify','--end-of-options','refs/remotes/origin/'+remoteRef+'^{commit}']))
+   .catch(error=>fetchShallowCommit(git,input.ref,error));
  await git(['checkout','--detach',selected.stdout.trim()]);}`;
 
 export function requireRemoteWorkspaceTarget(target: AdapterExecutionTarget | null): RemoteWorkspaceTarget {
@@ -525,7 +534,7 @@ const fs = require('node:fs/promises'), path = require('node:path'), cp = requir
 const {promisify}=require('node:util'); const exec=promisify(cp.execFile);
 ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
 (async()=>{
- const [root,raw]=process.argv.slice(1), input=JSON.parse(raw);
+ const [root,raw]=process.argv.slice(1), input=JSON.parse(raw);${cloneArgumentsScript}
  if (!path.isAbsolute(root)||!/^[a-f0-9]{64}$/.test(input.preparationIdentity)) throw Error('invalid_root');
  const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
  const isolated={...process.env,...noConfig};for(const key of Object.keys(isolated))if(/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))delete isolated[key];
@@ -547,7 +556,7 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');let published=false;
  try{
  if(input.kind==='git'){
-  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...cloneArguments(input),'--',input.repoUrl,staged],{env:cloneEnv});
   const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
   if(input.branchMode==='existing'){
    stage='checkout_branch';if(!input.branchName)throw Error('existing_branch_required');
@@ -710,12 +719,12 @@ export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
 }
 
 export async function prepareRemoteRepository(input: {
-  target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null;
+  target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null; cloneMode?: RemoteWorkspaceCloneMode;
   pinnedCommit?: string; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
 }) {
   const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
-  (async()=>{const [root,raw]=process.argv.slice(1),input=JSON.parse(raw);const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
+  (async()=>{const [root,raw]=process.argv.slice(1),input=JSON.parse(raw);${cloneArgumentsScript}const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
   const env={...process.env,...noConfig};for(const key of Object.keys(env))if(/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))delete env[key];
   const cloneEnv={...env};for(const key of input.authEnvKeys)if(/^GIT_CONFIG_(COUNT|(KEY|VALUE)_\d+)$/.test(key)&&process.env[key]!==undefined)cloneEnv[key]=process.env[key];
   const localEnv={...env};for(const key of input.authEnvKeys)delete localEnv[key];Object.assign(localEnv,noConfig);const opts={env:localEnv};
@@ -726,10 +735,11 @@ export async function prepareRemoteRepository(input: {
   if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
   else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
    stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
-    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...cloneArguments(input),'--',input.repoUrl,staged],{env:cloneEnv});
     const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
     stage='checkout_ref';
     ${checkoutConfiguredRefScript}
+    if(input.pinnedCommit&&input.blobless&&input.cloneMode==='shallow'){stage='fetch_pinned_commit';await git(['cat-file','-e',input.pinnedCommit+'^{commit}']).catch(error=>fetchShallowCommit(git,input.pinnedCommit,error));}
     stage='publish';await fs.rename(staged,root);
    }finally{await fs.rm(staged,{recursive:true,force:true});}}
   const git=async args=>(await exec('git',['-c','core.hooksPath=/dev/null','-C',root,...args],opts)).stdout.trim();
