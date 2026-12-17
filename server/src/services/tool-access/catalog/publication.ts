@@ -301,8 +301,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           ? status === "quarantined" ? shouldQuarantine ? refreshedAt : existing.quarantinedAt : null
           : shouldQuarantine ? refreshedAt : null,
         quarantineReason: existing
-          ? status === "quarantined" ? shouldQuarantine ? "pending_review" : existing.quarantineReason : null
-          : shouldQuarantine ? (ordinaryQuarantine ? "pending_review" : NEW_WRITE_TOOL_REASON) : null,
+          // Fork: a new write tool keeps its reason when an ordinary rule holds it too (a managed reconnect's draft quarantine, or changed metadata at
+          // a later refresh): the bulk activation of a setup hold must never reach it.
+          ? status === "quarantined" ? shouldQuarantine ? (existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined ? NEW_WRITE_TOOL_REASON : "pending_review") : existing.quarantineReason : null
+          : shouldQuarantine ? (newRiskyTool ? NEW_WRITE_TOOL_REASON : "pending_review") : null,
         updatedAt: existing ? refreshedAt : new Date(),
       });
     }
