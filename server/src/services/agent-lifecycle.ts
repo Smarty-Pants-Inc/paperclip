@@ -22,6 +22,7 @@ import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } fro
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
+import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
 import { resolveApprovedHireRunner } from "./hire-proposal.js";
@@ -110,6 +111,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     initializeHire: initializeAgentHire,
     prepareHireApproval: prepareAgentHireApproval,
     completeHireApproval: completeAgentHireApproval,
+    afterHirePermissionsChange: async (tx, change) => { await retireInboxReadWhenRestrictionLifted(tx, change); },
   };
 }
 
