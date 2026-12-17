@@ -13,6 +13,7 @@ import {
   agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues, projects, routines, toolPolicies,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { RUNNER_ACTION_TOOL_CLASSES } from "../services/low-trust-mcp-connections.js";
@@ -498,6 +499,32 @@ const support = await getEmbeddedPostgresTestSupport();
         expect(error?.message, path).not.toContain("cannot be evaluated");
         expect(await cardsOn(issueId), path).toEqual([]);
       } finally { await removePolicy(absent.id); }
+    }
+  });
+
+  it("RED 20: two low-trust boundaries, one that omits the tool classes and one that names runner.human_input, allow no card", async () => {
+    const { issueId, runId, authority } = await startTask({ projectId: mailProjectId });
+    const lowTrustPolicy = (classes?: string[]) => ({
+      authorizationPolicy: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId, issueIds: [issueId], ...(classes ? { allowedToolClasses: classes } : {}) },
+      },
+    });
+    // The run was admitted under a low-trust project whose boundary names no tool class at all.
+    await db.update(projects).set({ executionWorkspacePolicy: lowTrustPolicy() }).where(eq(projects.id, mailProjectId));
+    await db.update(projects).set({ executionWorkspacePolicy: lowTrustPolicy(["runner.human_input"]) }).where(eq(projects.id, otherProjectId));
+    try {
+      await resolveAndRetainRunTrustPreset(db, {
+        companyId, agentId, runId, agent: { companyId, permissions: {} },
+        project: { companyId, executionWorkspacePolicy: lowTrustPolicy() }, issue: { companyId, executionPolicy: null },
+      });
+      // The task moves to a low-trust project that names the card class: the run keeps both boundaries, so it names nothing.
+      await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, issueId));
+      await expect(authority.execute(card("two-low"))).rejects.toMatchObject({ status: 403, details: { reason: "deny_low_trust_boundary" } });
+      expect(await cardsOn(issueId)).toEqual([]);
+    } finally {
+      await db.update(projects).set({ executionWorkspacePolicy: null }).where(eq(projects.id, mailProjectId));
+      await db.update(projects).set({ executionWorkspacePolicy: null }).where(eq(projects.id, otherProjectId));
     }
   });
 
