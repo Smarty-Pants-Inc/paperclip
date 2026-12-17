@@ -897,6 +897,8 @@ type WarmNativeSession = {
   ownerToken: symbol;
   configDigest: string;
   processConfigDigest?: string;
+  /** The parts the two digests hash, each as 12 hex, so a later run can name which part differs. */
+  reuseParts?: { config: Record<string, string>; process: Record<string, string> | null };
   ownerScope: string;
   normalizedSessionId: string;
   companyId: string;
@@ -10321,6 +10323,19 @@ function nativeProcessReuseParts(input: Parameters<typeof executePaperclipNative
   };
 }
 
+/** One short hash per named part of a digest input, so two runs' parts can be compared without keeping their content. */
+function hashedParts(parts: Record<string, unknown> | undefined): Record<string, string> | null {
+  return parts ? Object.fromEntries(Object.entries(parts).filter(([key]) => key !== "schema")
+    .map(([key, value]) => [key, nativeSha256(value).slice(-12)])) : null;
+}
+
+/** `name:part,part` for the parts whose hash differs, or `name` alone when the earlier parts are unknown. */
+function changedPartsTerm(name: string, before: Record<string, string> | null | undefined, after: Record<string, string> | null): string {
+  if (!before || !after) return `${name}:unknown_parts`;
+  const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(key => before[key] !== after[key]).sort();
+  return `${name}:${changed.join(",") || "unknown_parts"}`.slice(0, 120);
+}
+
 /** The terms of the warm Runner reuse decision that fail, by name (empty: the process is reusable). Exported for the tests. */
 export function nativeWarmReuseBlockers(
   input: Parameters<typeof executePaperclipNativeSession>[0],
@@ -13039,14 +13054,14 @@ async function executePaperclipNativeSessionAttempt(
     timeControllerPhase(phase, work).finally(flushControllerTimings);
   // The predecessor's retirement is awaited on this run's path. Its two long steps are named controller steps; this one run event
   // says which road led here and what the Runner reported for its close (whole ms by step name, nothing else).
-  const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed") => ({
+  const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed", blockedBy?: readonly string[]) => ({
     time: timeController as PredecessorStepTimer,
     onClosed: (timings: Readonly<Record<string, number>> | undefined) => {
       void appendHeartbeatRunEvent(input.db, {
         companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
         eventType: "native.warm_predecessor_closed", stream: "system", level: "info",
         message: "The conversation's previous warm Runner was closed before this run started.",
-        payload: { road, closeTimingsMs: timings ?? null },
+        payload: { road, closeTimingsMs: timings ?? null, ...(blockedBy?.length ? { blockedBy: blockedBy.slice(0, 12) } : {}) },
       }).catch(() => undefined);
     },
     // The retirement waits, up to 5 minutes, while another operation holds the predecessor's agent directory: say how long it did.
@@ -13969,7 +13984,7 @@ async function executePaperclipNativeSessionAttempt(
         );
     }
   };
-  const retireWarmEntry = async (scope: string, entry: WarmNativeSession) => {
+  const retireWarmEntry = async (scope: string, entry: WarmNativeSession, blockedBy?: readonly string[]) => {
     if (entry.preparingRunId && entry.preparingRunId !== input.execution.binding.runId) {
       throw new Error("native_session_supervisor_busy");
     }
@@ -13986,7 +14001,7 @@ async function executePaperclipNativeSessionAttempt(
       retirementOutcome = await timeController("warm_predecessor_retire", () => retireWarmPredecessor(entry, entry.closeOnReleaseReason!, {
         preserveInstructionsForRunId: input.execution.binding.runId,
         otherSandboxTarget: input.runnerExecutionTarget,
-        ...retirementOptions("configuration_changed"),
+        ...retirementOptions("configuration_changed", blockedBy),
       }));
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
@@ -14024,7 +14039,7 @@ async function executePaperclipNativeSessionAttempt(
       if (forgetUnretiredOwnerOnOtherSandbox(warmSessionId, registered, input.runnerExecutionTarget)) {
         await retireUnretainedRemoteControllerState();
       } else {
-        await retireWarmEntry(warmSessionId, registered);
+        await retireWarmEntry(warmSessionId, registered, ["other_sandbox"]);
       }
     }
   }
@@ -14673,21 +14688,26 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
     if (entry) {
-      if (
-        (entry.providerLeaseId !== undefined && entry.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) ||
-        (entry.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
-          entry.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) ||
-        entry.closeOnReleaseReason !== undefined ||
-        entry.configDigest !== warmConfigDigest ||
-        !canReuseNativeProcess(input, entry.processConfigDigest) ||
-        (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
+      // The terms of the reuse test, by name: the same tests as before, one entry per failed term, so the retirement can say which.
+      const reuseBlockers: string[] = [];
+      if (entry.providerLeaseId !== undefined && entry.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) reuseBlockers.push("box");
+      if (entry.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
+          entry.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) reuseBlockers.push("plugin_task");
+      if (entry.closeOnReleaseReason !== undefined) reuseBlockers.push(`close_on_release:${entry.closeOnReleaseReason.replace(/[^\x20-\x7e]/g, "").slice(0, 60)}`);
+      if (entry.configDigest !== warmConfigDigest) reuseBlockers.push(changedPartsTerm("config_digest", entry.reuseParts?.config,
+        hashedParts(nativeSessionConfigParts(input.execution, input.runnerExecutionTarget?.kind ?? "local"))));
+      if (!canReuseNativeProcess(input, entry.processConfigDigest)) {
+        if (input.refreshTools === true) reuseBlockers.push("refresh_tools");
+        else reuseBlockers.push(changedPartsTerm("process_key", entry.reuseParts?.process, hashedParts(nativeProcessReuseParts(input))));
+      }
+      if (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
           && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
-          && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0) ||
-        Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input) ||
-        entry.githubAccess?.ready === false ||
-        (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget))
-      ) {
-        await retireWarmEntry(warmSessionId, entry);
+          && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0) reuseBlockers.push("configured_environment_undelivered");
+      if (Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input)) reuseBlockers.push("github_presence");
+      if (entry.githubAccess?.ready === false) reuseBlockers.push("github_not_ready");
+      if (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget)) reuseBlockers.push("github_duplex");
+      if (reuseBlockers.length > 0) {
+        await retireWarmEntry(warmSessionId, entry, reuseBlockers);
       } else {
         if (entry.busy && entry.instructionPreparationRunId !== input.execution.binding.runId) throw new Error("native_session_supervisor_busy");
         if (entry.instructionWorkingCopy?.runId && entry.instructionPreparationRunId !== input.execution.binding.runId) {
@@ -15519,6 +15539,8 @@ async function executePaperclipNativeSessionAttempt(
                     ownerToken: warmSessionOwnerToken,
                     configDigest: warmConfigDigest,
                     processConfigDigest: controllerCompatibility.processConfigDigest ?? undefined,
+                    reuseParts: { config: hashedParts(nativeSessionConfigParts(input.execution, input.runnerExecutionTarget?.kind ?? "local"))!,
+                      process: hashedParts(nativeProcessReuseParts(input)) },
                     observabilityCompatibilityKey: input.observability?.compatibilityKey,
                     ownerScope: nativeSessionOwnerScope(
                       input.execution, input.runnerExecutionTarget?.environmentId ?? null,
@@ -22161,6 +22183,8 @@ async function createRunnerdBackendWithinSessionClaim(
       providerStateUnsavedMarked = false;
     }
   };
+  // The bytes the last checkpoint copied out of the box: the close timings say it, so a slow close names its size.
+  let lastCheckpointBytes: number | undefined;
   const persistRemoteRunnerCheckpoint = async (
     settlement: "settled" | "unsettled",
     // custody: only the flag-gated warm release capture saves custody. The exited-predecessor proof never does:
@@ -22325,6 +22349,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     (total, directory) => total + directory.bytes,
                     0,
                   );
+                lastCheckpointBytes = backupSpanAttributes.bytesTransferred;
                 const temporaryManifest = resolve(
                   pendingRoot,
                   "manifest.json.tmp",
@@ -23046,7 +23071,7 @@ async function createRunnerdBackendWithinSessionClaim(
           `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
         ),
         onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
-        onCloseTimings: timings => diagnostics.closeTimings(timings),
+        onCloseTimings: timings => diagnostics.closeTimings(lastCheckpointBytes === undefined ? timings : { ...timings, checkpointBytes: lastCheckpointBytes }),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution
