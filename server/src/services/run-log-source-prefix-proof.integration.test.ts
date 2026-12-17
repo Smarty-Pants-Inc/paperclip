@@ -293,6 +293,41 @@ describe.skipIf(!endpoint)("the server's run log store and the proof a re-attach
     expect(observed).toEqual({ firstExporter: "built", nextExporter: "built", inheritedPrefixVerified: false, native: [1, 2, 3] });
   }, 120_000);
 
+  // An older server's writer left native records with no source cursor: the log's watermark is 0, below what it holds. The
+  // next writer checks the whole log, moves the head's cursor up to it (a conditional head write), then writes the proof.
+  it("RED: a refused proof write after the head's cursor moved costs the proof, never the lines queued or written after it", async () => {
+    const run = await nativeRun();
+    const older = await begin(run.ids, true);
+    const olderRecords = createNativeRunLogExporter({ db, companyId: run.ids.companyId, runId: run.ids.runId, afterCursor: 0,
+      enqueue: async (_cursor, chunk) => { await older.append(chunk, undefined, true); }, flush: () => store.flush!(older.handle) });
+    const cursors: number[] = [];
+    for (const seq of [1, 2]) cursors.push((await run.port.appendEvent(run.event(seq))).cursor);
+    await olderRecords.recover();
+    await store.flush!(older.handle);
+    let observed: Record<string, unknown>;
+    hop.faults.refuseProofWrites = true;
+    try {
+      const next = await begin(run.ids, false);
+      const watermark = next.handle.initialSourceCursor ?? 0;
+      const building = exporter(run.ids, next);
+      const queued = await next.append("[paperclip] a plain line queued while the proof is recorded\n", undefined, true);
+      const nextExport = await building;
+      const later = await next.append("[paperclip] a plain line written after it\n", undefined, true);
+      await run.port.appendEvent(run.event(3));
+      const native = await nextExport.records.recover().then(() => "exported", (error: Error) => `failed: ${error.message}`);
+      const summary = await store.finalize(next.handle).catch(() => null);
+      const content = (await store.read(next.handle)).content;
+      observed = { watermark, afterCursor: nextExport.afterCursor, queued: await queued.receipt, later: await later.receipt, native,
+        sealedBytes: typeof summary?.bytes === "number",
+        lines: ["queued while", "written after"].filter(line => content.includes(line)), seqs: nativeSeqs(content) };
+    } finally {
+      hop.faults.refuseProofWrites = false;
+    }
+    process.stdout.write(`PROOF_REFUSED_AFTER_CURSOR ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ watermark: 0, afterCursor: cursors[1], queued: "saved", later: "saved", native: "exported",
+      sealedBytes: true, lines: ["queued while", "written after"], seqs: [1, 2, 3] });
+  }, 120_000);
+
   it("RED: a re-attached run whose inherited log does not match its events is reported and left unsealed for repair", async () => {
     const run = await nativeRun();
     const first = await begin(run.ids, true);
