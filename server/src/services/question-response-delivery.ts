@@ -439,7 +439,9 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
  * cannot be read), the answer was never sent. Every wake-fallback delivery that targets that run is then failed, bounded
  * as a failed native delivery is, and the person is told once that the answer was not sent. Returns how many it failed.
  */
-export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; issueId: string; runId: string; errorCode: string }) {
+export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; issueId: string; runId: string; errorCode: string;
+  /** Only the answers to these cards (a continuation that left them out, withheld-answers.ts); otherwise all it carried. */
+  interactionIds?: string[] }) {
   const publications: ActivityPublication[] = [];
   const at = new Date();
   const failed = await db.transaction(async (tx) => {
@@ -450,7 +452,8 @@ export async function failRefusedWakeAnswers(db: Db, input: { companyId: string;
       acknowledgedAt: null, errorCount: sql`${issueQuestionResponseDeliveries.errorCount} + 1`, updatedAt: at })
       .where(and(eq(issueQuestionResponseDeliveries.companyId, input.companyId), eq(issueQuestionResponseDeliveries.issueId, input.issueId),
         eq(issueQuestionResponseDeliveries.targetRunId, input.runId), eq(issueQuestionResponseDeliveries.status, "fallback_queued"),
-        eq(issueQuestionResponseDeliveries.deliveryMode, "wake_fallback")))
+        eq(issueQuestionResponseDeliveries.deliveryMode, "wake_fallback"),
+        input.interactionIds ? inArray(issueQuestionResponseDeliveries.interactionId, input.interactionIds) : undefined))
       .returning();
     for (const row of rows) {
       await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "question-response-delivery",
