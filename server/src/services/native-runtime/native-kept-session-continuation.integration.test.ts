@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
@@ -37,7 +38,8 @@ describe("the opening of a kept native session's next turn", () => {
 
   /** The native input of the kept session's next turn, from the wake the server builds for this context. */
   async function nextTurn(issue: Awaited<ReturnType<typeof task>>, contextSnapshot: Record<string, unknown>,
-    newMessages: Array<{ id: string; body: string }>, extraWake: Record<string, unknown> = {}) {
+    newMessages: Array<{ id: string; body: string }>, extraWake: Record<string, unknown> = {},
+    cases: { previous: CaseExecutionContext; current: CaseExecutionContext } | null = null) {
     const messages = newMessages.map(message => ({ id: message.id, body: message.body, authorType: "user", authorId: owner,
       createdByRunId: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deleted: false }));
     // On this line the wake input takes the continuation run preparation built from the run's context snapshot.
@@ -45,17 +47,21 @@ describe("the opening of a kept native session's next turn", () => {
       executionContinuation: { version: 1, objective: "Keep the bridge running.", messages,
         resumeDelta: { baseRunId: previousRunId, messages } } } });
     const taskShape = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
-    const input = buildNativeExecutionInput({
-      companyId, runId, agentId, issue: taskShape,
-      taskPrompt: FULL_HISTORY,
-      resumedSession: true,
-      previousTurn: { runId: previousRunId, task: taskShape },
-      wakePayload: { ...(wake as Record<string, unknown>), ...extraWake },
+    const shared = {
+      companyId, agentId, issue: taskShape, taskPrompt: FULL_HISTORY,
       workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId,
-      provider: "codex",
+      provider: "codex" as const,
       completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
         contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
       runtimeContext: nativeRuntimeContextFixture(),
+    };
+    // A workflow case's kept session: the previous run's opening carried the case it was handed.
+    const previousInput = cases ? buildNativeExecutionInput({ ...shared, runId: previousRunId, caseContext: cases.previous }) : null;
+    const input = buildNativeExecutionInput({
+      ...shared, runId, resumedSession: true,
+      ...(cases ? { caseContext: cases.current } : {}),
+      previousTurn: { runId: previousRunId, task: taskShape, ...(previousInput ? { nativeExecutionInput: previousInput } : {}) },
+      wakePayload: { ...(wake as Record<string, unknown>), ...extraWake },
     });
     return { wake: wake as Record<string, unknown>, input };
   }
@@ -80,6 +86,28 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt).toContain("END_OF_LONG_COMMENT");
     expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
     recordOpening("long comment", input);
+  }, 60_000);
+
+  it("opens a workflow case's hand-over with the compact continuation when the wake input cut its comment", async () => {
+    const issue = await task();
+    const caseContext = (handoffId: string, instructions: string, phase: string): CaseExecutionContext => {
+      const facts = { summary: "Bridge case", fields: {}, documents: [], relatedTasks: [], workProducts: [] };
+      return { id: "case", identifier: "KPT-C1", title: issue.title, phase, handoffVersion: phase === "triage" ? 1 : 2,
+        taskId: issue.id, issueStatusVersion: 1, factsSha256: caseFactsFingerprint(facts), data: JSON.stringify(facts),
+        incomingHandoff: { id: handoffId, commentId: handoffId, fromAgentId: "sender", fromAgentName: "Sender", instructions },
+        omitted: false, readPath: "/api/cases/case" };
+    };
+    const body = `Hand-over: ${"x".repeat(5_000)} END_OF_HANDOVER_COMMENT`;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner, body }).returning();
+    const { wake, input } = await nextTurn(issue, { wakeReason: "case_handoff", wakeCommentIds: [comment!.id] },
+      [{ id: comment!.id, body }], {},
+      { previous: caseContext("handoff-1", "TRIAGE_INSTRUCTIONS", "triage"), current: caseContext(comment!.id, "VERIFY_INSTRUCTIONS", "verification") });
+    expect(wake.fallbackFetchNeeded).toBe(true);
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(input.continuationPrompt).toContain("END_OF_HANDOVER_COMMENT");
+    expect(input.continuationPrompt).toContain("VERIFY_INSTRUCTIONS");
+    expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
+    recordOpening("case hand-over, long comment", input);
   }, 60_000);
 
   it("opens with the compact continuation carrying a monitor-due wake's own framing", async () => {
