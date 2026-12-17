@@ -590,7 +590,8 @@ export async function chatSteerBlock(
     // opening): a new message queues behind it (markAutomaticHolds' behind_held). Parked input keeps its steer.
     const parkedIds = new Set(wakes.filter(wake => wake.payload?.preDispatchInputOnly === true)
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
-    if (queued.some(comment => !parkedIds.has(comment.id) && isAutomaticSteeringComment(comment, issue.assigneeAgentId)
+    const assigneeAgentId = issue.assigneeAgentId;
+    if (queued.some(comment => !parkedIds.has(comment.id) && isAutomaticSteeringComment(comment, assigneeAgentId)
       && comment.createdAt.getTime() < boundary)) return "behind_held";
     if (queued.some(({ chatDeliveryIntent: intent }) => intent?.state === "pending" && intent.mode === "interrupt"
       && intent.runId === run.id)) return "interrupt_pending";

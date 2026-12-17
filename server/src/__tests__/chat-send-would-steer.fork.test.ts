@@ -31,6 +31,12 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
   });
   afterEach(() => { steer.mockReset(); steeringState.mockReset(); });
 
+  /** A minute ago, but never before today (UTC): the daily run limit counts today's runs. */
+  const startedAt = () => {
+    const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+    return new Date(Math.max(Date.now() - 60_000, today.getTime() + 1));
+  };
+
   /** A chat with a running native reply. By default no message woke it (so a later message is steerable). */
   async function seed(input: { runtimeConfig?: Record<string, unknown>; context?: Record<string, unknown> } = {}) {
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Send would steer");
@@ -40,7 +46,7 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     await ctx.db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agent!.id,
       conversationAgentId: agent!.id, conversationUserId: userId, conversationState: "active" });
     await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, status: "running", runtimeMode: "native",
-      invocationSource: "on_demand", createdAt: new Date(Date.now() - 60_000), startedAt: new Date(Date.now() - 60_000),
+      invocationSource: "on_demand", createdAt: startedAt(), startedAt: startedAt(),
       contextSnapshot: { issueId, taskId: issueId, ...input.context } });
     await ctx.db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     // The reply's runner announced its turn (a steer names the turn it goes into).
