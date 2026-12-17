@@ -107,22 +107,25 @@ export async function parseQuestionInteractionAnswers(
   return parsed;
 }
 
-/** The provider's limit on one answer text, in bytes (the Runner's Codex provider refuses a longer one). */
-export const PROVIDER_ANSWER_TEXT_MAX_BYTES = 4_000;
+/** The Codex provider's limit on one answer text, in bytes (the Runner's Codex question response refuses a longer one). OpenCode
+ * answers are bound by the portable contract only (the parser below). */
+export const CODEX_ANSWER_TEXT_MAX_BYTES = 4_000;
 
 /**
- * Whether a response, as it will be SENT (after masking, which can make a text longer), is still within the
+ * Whether a response, as it will be SENT (after masking, which can make a text longer), is still within the bound
  * provider's limits: the portable parser's checks without the person's patterns (they were checked on what the
- * person wrote), and the provider's byte limit on each text.
+ * person wrote), and, for every provider but OpenCode, the Codex byte limit on each text (the Runner applies it to
+ * every question response that is not OpenCode's).
  */
 export function deliveredQuestionResponseFits(questionSet: PaperclipQuestionSetPayload, storageQuestions: AskUserQuestionsPayload["questions"],
-  response: PaperclipQuestionResponse): boolean {
+  response: PaperclipQuestionResponse, options: { codexTextLimit: boolean }): boolean {
   const { withoutPatterns } = parserQuestionSets(questionSet, storageQuestions);
   try {
     const parsed = parsePaperclipQuestionResponse(withoutPatterns, response);
+    if (!options.codexTextLimit) return true;
     return Object.values(parsed.answers).every((answer) => {
       const texts = [(answer as { text?: unknown }).text, (answer as { customText?: unknown }).customText];
-      return texts.every((text) => typeof text !== "string" || Buffer.byteLength(text, "utf8") <= PROVIDER_ANSWER_TEXT_MAX_BYTES);
+      return texts.every((text) => typeof text !== "string" || Buffer.byteLength(text, "utf8") <= CODEX_ANSWER_TEXT_MAX_BYTES);
     });
   } catch {
     return false;
