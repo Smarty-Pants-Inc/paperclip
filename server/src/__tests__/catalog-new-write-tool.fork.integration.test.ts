@@ -5,6 +5,7 @@ import { agents, companies, createDb, toolApplications, toolCatalogEntries, tool
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { createOAuthCatalogCompletion } from "../services/tool-access/oauth/catalog-completion.js";
 
 // A catalog refresh that adds a NEW tool whose risk is write or destructive must not admit it active by itself. Discovery used to store
 // a new upstream tool active whenever the connection's template did not quarantine new entries, so a tool the upstream server published
@@ -95,6 +96,44 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
 
     await serviceWithTools([read("get_issue"), changed, write("reopen_issue")]).refreshCatalog(connectionId);
     expect(await entries()).toMatchObject({ close_issue: { status: "active" }, reopen_issue: { status: "quarantined", reason: "new_write_tool" } });
+  });
+
+  // A managed reconnect (the Paperclip Cloud OAuth callback on a connection that went back to draft) quarantines the first discovery and
+  // then activates every quarantined action as reviewed (activateQuarantined), because no person reviews a managed setup one tool at a
+  // time. A new write tool that a refresh found on a RETAINED catalog is not part of that setup: no person has seen it, so the completion
+  // must leave it quarantined, and must not fail because it was left out of the review.
+  it("a managed reconnect's completion activates the held setup entries but never a new write tool found on the retained catalog", async () => {
+    const service = serviceWithTools([read("get_issue"), write("close_issue")]);
+    await service.refreshCatalog(connectionId);
+    // The managed draft setup held every entry for the completion to activate.
+    await db.update(toolCatalogEntries).set({ status: "quarantined", quarantineReason: "pending_review", quarantinedAt: new Date() })
+      .where(eq(toolCatalogEntries.connectionId, connectionId));
+    // The reconnect's refresh finds a new write tool on the retained catalog.
+    const refreshed = await serviceWithTools([read("get_issue"), write("close_issue"), write("update_issue_status")]).refreshCatalog(connectionId);
+    expect(await entries()).toMatchObject({ update_issue_status: { status: "quarantined", reason: "new_write_tool" } });
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    const finishOAuthCatalog = createOAuthCatalogCompletion(db, (...args) => service.finishGalleryAppConnection(...args));
+
+    await finishOAuthCatalog({ connection: connection!, catalog: refreshed.catalog, activateQuarantined: true,
+      suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] } as never });
+
+    expect(await entries()).toMatchObject({
+      get_issue: { status: "active" }, close_issue: { status: "active", reason: null },
+      update_issue_status: { status: "quarantined", reason: "new_write_tool" },
+    });
+  });
+
+  it("a person's own review of the new write tool releases it", async () => {
+    const service = serviceWithTools([read("get_issue")]);
+    await service.refreshCatalog(connectionId);
+    const refreshed = await serviceWithTools([read("get_issue"), write("update_issue_status")]).refreshCatalog(connectionId);
+    const held = refreshed.catalog.find(entry => entry.toolName === "update_issue_status")!;
+    expect(held.status).toBe("quarantined");
+
+    await service.finishGalleryAppConnection(companyId, connectionId, { enabledCatalogEntryIds: [held.id], askFirstCatalogEntryIds: [held.id],
+      reviewedCatalogEntryIds: [held.id], access: "all_agents" }, { actorType: "user", actorId: "board" });
+
+    expect(await entries()).toMatchObject({ update_issue_status: { status: "active", reason: null } });
   });
 
   it("control: a connection whose template quarantines new entries still quarantines a new read tool, as before", async () => {
