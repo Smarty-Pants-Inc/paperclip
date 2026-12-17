@@ -513,3 +513,127 @@ describe("control plane outputs", () => {
     }
   });
 });
+
+// ---- Completed tool results ---------------------------------------------------------------------------------------------------------
+// A tool's answer (up to ~510 KB) is journaled in its semantic_tool.result command and kept, in the journal, in its published copy and in
+// its checkpoint record, long after the runner acknowledged it. Nothing reads an acknowledged answer's body again except the retained-session
+// check of a finished run's paperclip_finish / paperclip_block result, so only the other answers are compacted to a marker with their digest.
+describe("completed tool results", () => {
+  const sha = (value: unknown) => createHash("sha256").update(durableRecoveryInternals.canonicalJson(value)).digest("hex");
+  const BIG = 300_000;
+
+  /** One live call: the runner sends the input, the plane's handler answers, the runner receives the result command and (if `acknowledge`) answers it. */
+  async function answeredCall(core: DurablePrpControlPlane, runner: Runner, call: { callId: string; operationId: string; sourceSeq: number; result: unknown }, acknowledge: boolean) {
+    const input = { args: { id: call.callId } };
+    runner.send(eventFrame(call.sourceSeq, "semantic_tool.input", { semantic_tool: {
+      schema: "paperclip.prp.semantic_tool.v1", schemaVersion: 1, phase: "input", callId: call.callId, operationId: call.operationId,
+      correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId },
+      idempotencyKey: null, content: { digest: `sha256:${sha(input)}`, redactionDisposition: "digest_only", references: [] }, input } }));
+    expect(await runner.next()).toMatchObject({ kind: "ack" });
+    const delivered = await runner.nextCommand(10_000);
+    expect(delivered).toMatchObject({ kind: "command", payload: { type: "semantic_tool.result" } });
+    const command = core.store.state.commands.find(entry => entry.payload.callId === call.callId)!;
+    if (acknowledge) {
+      runner.send(commandResult(command));
+      await vi.waitFor(() => expect(core.commandOutcome(command.commandId)?.status).toBe("completed"), { timeout: 10_000, interval: 10 });
+    }
+    return { command, input };
+  }
+
+  async function withPlane<T>(answers: Record<string, unknown>, body: (core: DurablePrpControlPlane, runner: Runner, records: Map<string, string>, root: string) => Promise<T>) {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-compaction-"));
+    const records = new Map<string, string>();
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onSemanticToolInput: async call => ({ result: answers[call.callId] }) });
+    core.setCheckpointPersistence(async saved => {
+      if (saved.reset) records.clear();
+      for (const [key, text] of saved.changedRecords) records.set(key, text);
+      for (const key of saved.removedRecords) records.delete(key);
+    });
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket());
+      const out = await body(core, runner, records, root);
+      runner.close();
+      return out;
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("retains a completed, acknowledged 300 KB tool result as its digest only, in the journal view and its checkpoint record", async () => {
+    const result = { text: "r".repeat(BIG), rows: [1, 2, 3] };
+    await withPlane({ "call-big": result }, async (core, runner, records) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-big", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      await core.flushCheckpoint();
+      const journaled = core.store.state.commands.find(entry => entry.commandId === command.commandId)!;
+      expect(JSON.stringify(journaled).length).toBeLessThan(4_096);
+      expect(JSON.stringify(journaled.payload.result)).toContain(sha(result));
+      // The checkpoint record (what the database holds) and every other field of the command are as they were.
+      const record = [...records].find(([key]) => key.startsWith("command:"))![1];
+      expect(record.length).toBeLessThan(4_096);
+      expect(journaled.payload).toMatchObject({ callId: "call-big", operationId: "get_task_context", isError: false, inputDigest: sha({ args: { id: "call-big" } }) });
+      expect(journaled.status).toBe("completed");
+    });
+  }, 60_000);
+
+  it("never compacts a result the runner has not acknowledged, or a terminal paperclip_finish / paperclip_block result", async () => {
+    const finish = { success: true, summary: "s".repeat(BIG) };
+    const pending = { text: "p".repeat(BIG) };
+    await withPlane({ "call-finish": finish, "call-block": finish, "call-pending": pending }, async (core, runner) => {
+      const done = await answeredCall(core, runner, { callId: "call-finish", operationId: "paperclip_finish", sourceSeq: 1, result: finish }, true);
+      const blocked = await answeredCall(core, runner, { callId: "call-block", operationId: "paperclip_block", sourceSeq: 2, result: finish }, true);
+      const waiting = await answeredCall(core, runner, { callId: "call-pending", operationId: "get_task_context", sourceSeq: 3, result: pending }, false);
+      await core.flushCheckpoint();
+      const byId = (id: string) => core.store.state.commands.find(entry => entry.commandId === id)!;
+      expect(byId(done.command.commandId).payload.result).toEqual(finish);
+      expect(byId(blocked.command.commandId).payload.result).toEqual(finish);
+      expect(byId(waiting.command.commandId).status).toBe("pending");
+      expect(byId(waiting.command.commandId).payload.result).toEqual(pending);
+    });
+  }, 60_000);
+
+  it("keeps the call settled and answers a replay of the same call and result, while a different result still conflicts, after compaction", async () => {
+    const result = { text: "r".repeat(BIG) };
+    await withPlane({ "call-replay": result }, async (core, runner) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-replay", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      const { result: _body, ...metadata } = command.payload;
+      const again = core.queueCommand("semantic_tool.result", { ...metadata, result }, command.commandId, true);
+      expect(again.commandId).toBe(command.commandId);
+      expect(core.store.state.commands.filter(entry => entry.commandId === command.commandId)).toHaveLength(1);
+      expect(() => core.queueCommand("semantic_tool.result", { ...metadata, result: { text: "different" } }, command.commandId, true))
+        .toThrow(/replay conflicts/);
+      expect(core.semanticToolResultsSettled()).toBe(true);
+    });
+  }, 60_000);
+
+  it("is settled and takes the next event after a restart from the compacted journal", async () => {
+    const result = { text: "r".repeat(BIG) };
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-compaction-restart-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest, onSemanticToolInput: async () => ({ result }) };
+    const core = new DurablePrpControlPlane(options);
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket());
+      await answeredCall(core, runner, { callId: "call-restart", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      await core.flushCheckpoint();
+      runner.close();
+    } finally {
+      await core.stop();
+    }
+    const reopened = new DurablePrpControlPlane(options);
+    try {
+      await reopened.start();
+      expect(reopened.semanticToolResultsSettled()).toBe(true);
+      const runner = await connectRunner(reopened, reopened.issueBootstrapTicket(), 1);
+      runner.send(eventFrame(2, "harness.diagnostic", { text: "after restart" }));
+      expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 2 } });
+      runner.close();
+    } finally {
+      await reopened.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
