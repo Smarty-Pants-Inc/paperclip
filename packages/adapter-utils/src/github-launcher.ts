@@ -237,6 +237,49 @@ ${options.brokerFile ? String.raw`
         }
         if (urlRepository) return urlRepository;
         const contextRepository = () => env.GH_REPO ? normalizeRepo(env.GH_REPO) || refuseTarget() : remoteRepository();
+        const ownerName = value => /^[a-z0-9][a-z0-9-]*$/i.test(value) ? value.toLowerCase() : refuseTarget();
+        // gh search filters by owner (--owner, or org:, user: and repo: in the query), not by
+        // repository. Each owner can be served by a different GitHub account, so the owner it
+        // names is the target, before GH_REPO or the checkout. One search cannot use two accounts.
+        if (args[0] === 'search') {
+          const owners = new Set(), repositories = new Set();
+          let ownerNamed = false;
+          for (let index = 2; index < args.length; index++) {
+            const arg = args[index];
+            if (arg === '--owner' || arg.startsWith('--owner=')) {
+              const value = arg === '--owner' ? args[++index] || '' : arg.slice(8);
+              for (const owner of value.split(',').map(owner => owner.trim()).filter(Boolean)) { owners.add(ownerName(owner)); ownerNamed = true; }
+              continue;
+            }
+            if (arg.startsWith('-')) continue;
+            for (const term of arg.split(/\s+/)) {
+              const qualifier = /^(org|user|repo):"?([^"\s]+?)"?$/i.exec(term);
+              if (!qualifier) continue;
+              if (qualifier[1].toLowerCase() !== 'repo') { owners.add(ownerName(qualifier[2])); ownerNamed = true; continue; }
+              const repository = normalizeRepo(qualifier[2]) || refuseTarget();
+              repositories.add(repository);
+              owners.add(repository.split('/')[0]);
+            }
+          }
+          if (owners.size > 1) {
+            process.stderr.write('Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (' + [...owners].join(', ') +
+              '), and each owner can need a different GitHub account. Run one search per owner.\n');
+            process.exit(1);
+          }
+          if (owners.size === 1) return repositories.size === 1 && !ownerNamed ? [...repositories][0] : [...owners][0];
+          const context = contextRepository();
+          if (!context && !args.includes('--help') && !args.includes('-h')) process.stderr.write("Paperclip: this gh search names no owner or repository, so it runs on the default GitHub account and can miss another owner's private results. Name --owner, --repo or GH_REPO to choose.\n");
+          return context;
+        }
+        // gh repo list <owner> lists that owner's repositories.
+        if (args[0] === 'repo' && args[1] === 'list') {
+          for (let index = 2; index < args.length; index++) {
+            const arg = args[index];
+            if (['-L', '--limit', '-l', '--language', '--topic', '--visibility', '--json', '-q', '--jq', '-t', '--template'].includes(arg)) { index++; continue; }
+            if (arg.startsWith('-')) continue;
+            return ownerName(arg);
+          }
+        }
         if (args[0] === 'api') {
           const endpoints = args.slice(1).map(value => {
             try { return decodeURIComponent((/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? new URL(value).pathname : value.split(/[?#]/)[0])).replace(/\/+/g, '/'); }

@@ -1,0 +1,110 @@
+// Black box: the generated gh launcher runs as its own process, as a runtime installs it,
+// and asks a real HTTP broker for a credential. The test reads only what crosses those
+// boundaries: the repository hint the broker receives, the token the next gh receives,
+// the exit code and stderr. When a run can use two GitHub accounts, a gh search that
+// names an owner must ask for that owner's account.
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { githubBrokerEnvironment, githubLauncherSource } from "./github-launcher.js";
+
+const exec = promisify(execFile);
+
+describe("gh launcher: the owner a search or repo list names chooses the account", () => {
+  let root = "", checkout = "", empty = "", bin = "", real = "", port = 0;
+  const hints: Array<string | undefined> = [];
+  let close: () => Promise<void> = async () => {};
+
+  beforeAll(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "paperclip-gh-search-owner-"));
+    bin = path.join(root, "managed"); real = path.join(root, "real");
+    checkout = path.join(root, "checkout"); empty = path.join(root, "no-checkout");
+    for (const directory of [bin, real, checkout, empty]) await mkdir(directory);
+    await exec("git", ["init", "-q", checkout]);
+    await exec("git", ["-C", checkout, "remote", "add", "origin", "https://github.com/example-org/fetch.git"]);
+    await writeFile(path.join(bin, "gh"), githubLauncherSource(), { mode: 0o700 });
+    // The next gh in PATH prints the token it was given, so the test sees which account ran.
+    await writeFile(path.join(real, "gh"), `#!${process.execPath}\nprocess.stdout.write(process.env.GH_TOKEN || '');\n`, { mode: 0o700 });
+    const server = createServer((req, res) => {
+      const header = req.headers["x-paperclip-github-repository"];
+      const repository = typeof header === "string" ? header : undefined;
+      hints.push(repository);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "available", env: { GH_TOKEN: `token-${repository ?? "default"}` } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as { port: number }).port;
+    close = () => new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  afterAll(async () => {
+    await close();
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  const run = async (args: string[], options: { cwd?: string; ghRepo?: string } = {}) => {
+    hints.length = 0;
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      PATH: `${bin}:${real}:${process.env.PATH}`,
+    };
+    delete env.GH_REPO;
+    if (options.ghRepo) env.GH_REPO = options.ghRepo;
+    try {
+      const { stdout, stderr } = await exec(path.join(bin, "gh"), args, { cwd: options.cwd ?? empty, env });
+      return { code: 0, stdout, stderr, hints: [...hints] };
+    } catch (error) {
+      const failed = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: failed.code ?? -1, stdout: failed.stdout ?? "", stderr: failed.stderr ?? "", hints: [...hints] };
+    }
+  };
+
+  it.each<[string, string[], { cwd?: "checkout"; ghRepo?: string }, string]>([
+    ["--owner, no checkout (the reported command)", ["search", "repos", "app", "--owner", "Example-Org", "--json", "fullName"], {}, "example-org"],
+    ["--owner=", ["search", "prs", "shell credential test", "--owner=Example-Org"], {}, "example-org"],
+    ["--owner before GH_REPO and the checkout", ["search", "prs", "x", "--owner", "second-org"], { cwd: "checkout", ghRepo: "example-org/env" }, "second-org"],
+    ["the same owner named twice", ["search", "issues", "x", "--owner", "Example-Org,example-org"], {}, "example-org"],
+    ["org: in the query", ["search", "issues", "org:Example-Org label:bug"], {}, "example-org"],
+    ["user: as its own word", ["search", "commits", "fix", "user:second-org"], {}, "second-org"],
+    ["one repo: in the query", ["search", "code", "repo:Example-Org/App launcher"], {}, "example-org/app"],
+    ["repo: and its own owner", ["search", "prs", "repo:example-org/app", "--owner", "example-org"], {}, "example-org"],
+    ["gh repo list <owner>", ["repo", "list", "Example-Org", "--json", "name", "-L", "5"], { cwd: "checkout" }, "example-org"],
+    ["gh repo list with flags first", ["repo", "list", "--limit", "5", "second-org"], {}, "second-org"],
+  ])("routes %s to the owner it names", async (_name, args, options, expected) => {
+    const result = await run(args, { ...options, cwd: options.cwd === "checkout" ? checkout : empty });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected] });
+    expect(result.stderr).toBe("");
+  });
+
+  it.each([
+    [["search", "repos", "x", "--owner", "example-org", "--owner", "second-org"]],
+    [["search", "repos", "x", "--owner", "example-org,second-org"]],
+    [["search", "issues", "org:example-org", "--owner", "second-org"]],
+    [["search", "code", "repo:example-org/app repo:second-org/app"]],
+  ])("refuses a search across two owners before any credential is asked: %j", async args => {
+    const result = await run(args);
+    expect(result).toMatchObject({ code: 1, stdout: "", hints: [] });
+    expect(result.stderr).toContain("owner_target_ambiguous");
+    expect(result.stderr).toContain("example-org, second-org");
+  });
+
+  it("says on stderr that a search naming no owner ran on the default account", async () => {
+    const result = await run(["search", "repos", "app", "--json", "fullName"]);
+    expect(result).toMatchObject({ code: 0, stdout: "token-default", hints: [undefined] });
+    expect(result.stderr).toContain("names no owner or repository");
+  });
+
+  it("keeps the checkout as the target of a search naming no owner, without the note", async () => {
+    const result = await run(["search", "prs", "x"], { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: "token-example-org/fetch", hints: ["example-org/fetch"], stderr: "" });
+  });
+
+  it("keeps --repo ahead of the owner", async () => {
+    const result = await run(["search", "prs", "x", "--repo", "example-org/app", "--owner", "second-org"]);
+    expect(result).toMatchObject({ code: 0, stdout: "token-example-org/app", hints: ["example-org/app"], stderr: "" });
+  });
+});
