@@ -592,7 +592,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
-import { maskProviderContext } from "./provider-input-redaction.js";
+import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3241,9 +3241,8 @@ export function heartbeatService(
         persistLedgerScope,
         selectWorkspace,
       });
-      const {
-        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-      } = preparedTaskAndEnvironment.taskContext;
+      const { continuationSummary, executionContinuation, pinnedSkillTest } = preparedTaskAndEnvironment.taskContext;
+      let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskAndEnvironment.taskContext;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
       let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
       // Fork: plugin-worker readiness gate and deferred run-start event, after upstream's parallel preparation.
@@ -3289,12 +3288,15 @@ export function heartbeatService(
       }));
       if (!executionConfiguration.prepared) return;
       // Ours: the task's text was masked before this run's environment resolved. Register the values it resolved to
-      // (as runtime-execution.ts does again before dispatch) and mask the provider-bound context once more, so a value
-      // new to this run is masked in the wake, the full wake comment and the task markdown too.
+      // (as runtime-execution.ts does again before dispatch) and mask the provider-bound context and the wake copies
+      // once more, so a value new to this run is masked in the wake, the full wake comment, the task markdown and the
+      // completion contract built from the wake's comments.
       if (issueRef) {
         await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
           identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
-        await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
+        ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
+          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));
       }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
