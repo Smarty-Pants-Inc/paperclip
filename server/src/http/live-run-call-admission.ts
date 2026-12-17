@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { adapterExecutionControls } from "../services/adapter-execution-control.js";
 import { nativeExecutionOwnedHere } from "../services/native-runtime/native-active-runs.js";
+import { isRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
 
 /**
  * Between a controller's shutdown signal and the end of its run drain, its listener serves only the server calls of
@@ -59,9 +60,27 @@ function verifiedRunId(request: IncomingMessage): string | null {
   return claims.run_id;
 }
 
-/** A run whose execution this process still owns. */
-function ownedInThisProcess(runId: string): boolean {
-  return nativeExecutionOwnedHere(runId) || adapterExecutionControls.has(runId);
+/**
+ * The durable half of ownership: whether this controller still holds the run's execution lease (its own boot, a live
+ * lease). Every release, loss, detachment and shutdown hand-over of a native run changes that lease, so a call is
+ * admitted only while it holds. Registered by the server with its database; without it, only the in-process proof
+ * below decides.
+ */
+let durableOwnership: ((runId: string) => Promise<boolean>) | null = null;
+export function setLiveRunDurableOwnership(check: ((runId: string) => Promise<boolean>) | null): void {
+  durableOwnership = check;
+}
+
+/**
+ * A run whose execution this process still owns: executing here, not handed to the next server, and (for a native run)
+ * still holding its execution lease under this controller's boot. A failed proof refuses.
+ */
+export async function runOwnedForDrain(runId: string): Promise<boolean> {
+  if (isRunHandedOffForShutdown(runId)) return false;
+  if (adapterExecutionControls.has(runId)) return true;
+  if (!nativeExecutionOwnedHere(runId)) return false;
+  if (!durableOwnership) return true;
+  return durableOwnership(runId).catch(() => false);
 }
 
 function trackAdmitted(server: object, response: ServerResponse): void {
@@ -80,13 +99,18 @@ export function withLiveRunCallAdmission(server: object, listener: (request: Inc
   return (request: IncomingMessage, response: ServerResponse) => {
     if (!draining.has(server)) return listener(request, response);
     const runId = verifiedRunId(request);
-    if (runId && ownedInThisProcess(runId)) {
+    const refuse = () => {
+      response.shouldKeepAlive = false;
+      response.writeHead(503, { "content-type": "application/json", connection: "close", "retry-after": "1" });
+      response.end(JSON.stringify({ error: "server_draining" }));
+    };
+    if (!runId) return refuse();
+    // Track before the ownership read, so the final close waits for a call whose proof is still being read.
+    trackAdmitted(server, response);
+    void runOwnedForDrain(runId).then(owned => {
+      if (!owned) return refuse();
       (request as unknown as Record<symbol, unknown>)[LIVE_RUN_CALL] = true;
-      trackAdmitted(server, response);
-      return listener(request, response);
-    }
-    response.shouldKeepAlive = false;
-    response.writeHead(503, { "content-type": "application/json", connection: "close", "retry-after": "1" });
-    response.end(JSON.stringify({ error: "server_draining" }));
+      listener(request, response);
+    }, refuse);
   };
 }
