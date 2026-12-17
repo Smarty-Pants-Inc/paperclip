@@ -613,6 +613,42 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(own?.target, "not the private chat").not.toContain(chatId);
   });
 
+  it("(3l) shows an author's receipt only to that author as they scheduled it, and only within their channel scope", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const shared = await agent(admin);
+    const other = `member-${randomUUID()}`;
+    await server.db.insert(authUsers).values({ id: other, name: "other person", email: `${other}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await server.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other, status: "active", membershipRole: "member" });
+    const keyFor = async (userId: string) => {
+      const token = `pcp_${randomUUID()}`;
+      await server.db.insert(agentApiKeys).values({ companyId, agentId: shared, name: "Schedule receipts", responsibleUserId: userId,
+        scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(token).digest("hex") });
+      return token;
+    };
+    // Posts made before the rule into the owner's chat: one by the shared agent acting for the member, one by the member.
+    const [byAgent] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
+      message: "From the shared agent, for the member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorAgentId: shared }).returning();
+    await server.db.insert(activityLog).values({ companyId, actorType: "agent", actorId: shared, agentId: shared, responsibleUserId: member,
+      action: "schedule.created", entityType: "scheduled_board_post", entityId: byAgent!.id, details: { target: chatId } });
+    const [byMember] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
+      message: "From the member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+    const listIds = async (headers: Record<string, string>) => {
+      const response = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { headers: { Origin: server.apiUrl, ...headers } });
+      expect(response.status, await response.clone().text()).toBe(200);
+      return ((await response.json()) as { items: Array<{ id: string }> }).items.map(item => item.id);
+    };
+    // The shared agent acting for someone else does not see the member's receipt; acting for the member, it does.
+    expect.soft(await listIds({ Authorization: `Bearer ${await keyFor(other)}` }), "the shared agent, for another person").not.toContain(byAgent!.id);
+    expect.soft(await listIds({ Authorization: `Bearer ${await keyFor(member)}` }), "the shared agent, for the member").toContain(byAgent!.id);
+    // A key or session restricted to a channel does not see a receipt for a post into an issue outside it.
+    expect.soft(await listIds({ Cookie: cookies.get(member)!, "X-Paperclip-Actor-Scopes": JSON.stringify({ channels: ["general"] }) }),
+      "the member, restricted to a channel").not.toContain(byMember!.id);
+    expect(await listIds({ Cookie: cookies.get(member)! }), "control: the member").toContain(byMember!.id);
+  });
+
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);

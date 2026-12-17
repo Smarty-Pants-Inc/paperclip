@@ -1322,11 +1322,20 @@ export async function listSchedules(
           )
       : [];
   const readableIssueMap = new Map(readableIssueRows.map((i) => [i.id, i]));
+  // Every target's channel, readable or not: the actor's channel scope is checked whatever they can read.
+  const targetIssueRows =
+    issueIds.length > 0
+      ? await db
+          .select({ id: issues.id, channelId: issues.channelId })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
+      : [];
+  const targetIssueMap = new Map(targetIssueRows.map((i) => [i.id, i]));
 
   const channelIds = Array.from(
     new Set([
       ...rows.map((r) => r.channelId).filter((id): id is string => Boolean(id)),
-      ...readableIssueRows
+      ...targetIssueRows
         .map((i) => i.channelId)
         .filter((id): id is string => Boolean(id)),
     ]),
@@ -1365,21 +1374,26 @@ export async function listSchedules(
       if (!(await canAccessChannel(db, ch, actor))) continue;
     }
     if (row.issueId) {
-      const targetIssue = readableIssueMap.get(row.issueId);
-      if (!targetIssue) {
-        // Its author still sees their own schedule, so a post that can no longer reach its target is not lost
-        // silently; the target, which they can no longer read, is not shown.
-        const ownSchedule = row.authorAgentId ? actor.agentId === row.authorAgentId
-          : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
-        if (ownSchedule) visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
-        continue;
-      }
+      const targetIssue = targetIssueMap.get(row.issueId);
+      if (!targetIssue) continue;
+      // The actor's channel scope first, whether or not they can still read the target.
       if (targetIssue.channelId) {
         const issueChannel = channelMap.get(targetIssue.channelId);
         if (!issueChannel) continue;
         if (!isChannelAllowedByScopes(actor, issueChannel.path)) continue;
         if (!(await canAccessChannel(db, issueChannel, actor))) continue;
       } else if (!allowsUnchanneledScope(actor)) {
+        continue;
+      }
+      if (!readableIssueMap.has(row.issueId)) {
+        // Its author still sees their own schedule, so a post that can no longer reach its target is not lost
+        // silently; the target, which they can no longer read, is not shown. An agent author sees it only when acting
+        // for the person it acted for when it scheduled the post (a shared agent acts for many people).
+        const ownSchedule = row.authorAgentId
+          ? actor.agentId === row.authorAgentId
+            && (actor.responsibleUserId ?? null) === (await scheduleCreatedFor(db, row.companyId, row.id))
+          : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
+        if (ownSchedule) visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
         continue;
       }
     }
@@ -1519,6 +1533,17 @@ export interface ScheduledPostWakeup {
   authorUserId: string | null;
 }
 
+/** The person a schedule's author agent acted for when it created the schedule, from its creation record. */
+async function scheduleCreatedFor(dbOrTx: DbOrTx, companyId: string, scheduleId: string): Promise<string | null> {
+  const [created] = await dbOrTx
+    .select({ responsibleUserId: activityLog.responsibleUserId })
+    .from(activityLog)
+    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "scheduled_board_post"),
+      eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.created")))
+    .limit(1);
+  return created?.responsibleUserId ?? null;
+}
+
 /**
  * The denial, if any, for delivering a scheduled post into a person's chat with their primary agent, decided as the
  * person who scheduled it: its author, or the person its author agent acted for when it was scheduled.
@@ -1531,13 +1556,8 @@ async function scheduledPostConversationRefusal(
   if (!issue.conversationAgentId) return null;
   let actor: AuthorizationActor;
   if (row.authorAgentId) {
-    const [created] = await tx
-      .select({ responsibleUserId: activityLog.responsibleUserId })
-      .from(activityLog)
-      .where(and(eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "scheduled_board_post"),
-        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created")))
-      .limit(1);
-    actor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: created?.responsibleUserId ?? null };
+    actor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId,
+      onBehalfOfUserId: await scheduleCreatedFor(tx, row.companyId, row.id) };
   } else if (row.authorUserId) {
     actor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
   } else {
