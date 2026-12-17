@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { runSharedStorageWork, sendThroughStorageOutage } from "../storage/storage-unavailable.js";
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
@@ -584,7 +585,8 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
         onHeadPublished?.({ ...writer, pendingHead: intended });
         const observed = await head(AbortSignal.timeout(15_000)).catch(() => undefined);
         if (observed === undefined || observed?.etag === writer.etag) throw error;
-        if (!observed || JSON.stringify(observed.head) !== JSON.stringify(intended)) throw new ObjectJournalConflictError();
+        // By the head's fields, not its serialized key order.
+        if (!observed || !isDeepStrictEqual(observed.head, intended)) throw new ObjectJournalConflictError();
         onHeadPublished?.(observed);
         throw new ObjectJournalSourcePrefixProofUnavailableError(observed);
       }
@@ -916,7 +918,8 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     } catch (error) {
       if (!(error instanceof ObjectJournalConflictError) || !writer.pendingHead) throw error;
       const observed = await head(signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000));
-      if (!observed || JSON.stringify(observed.head) !== JSON.stringify(writer.pendingHead)) throw error;
+      // By the head's fields, not its serialized key order; any other head is still a conflict.
+      if (!observed || !isDeepStrictEqual(observed.head, writer.pendingHead)) throw error;
       return publish(next(observed.head), observed.etag, signal);
     }
   }
