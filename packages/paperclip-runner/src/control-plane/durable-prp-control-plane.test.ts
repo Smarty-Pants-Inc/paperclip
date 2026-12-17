@@ -7143,6 +7143,7 @@ async function allocationScenario(events: number, commands: number, bucket: (com
       const event = envelope.payload as Record<string, unknown>;
       event.eventType = "harness.diagnostic";
       event.payload = { text: "e".repeat(400) };
+      workBucket = "event";
       sendSecure(client, envelope);
       frames.push(normalized(JSON.stringify(await receiveSecure(client))));
     }
@@ -7164,34 +7165,56 @@ describe("control plane allocation", () => {
   const EVENTS = 100, COMMANDS = 80;
   it("does no canonicalJson work for an inbound event", async () => {
     const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
-    expect(chars(rows, name => name.includes("canonicalJson"))).toBe(0);
+    expect(chars(rows, (name, at) => at === "event" && name.includes("canonicalJson"))).toBe(0);
   }, 60_000);
   it("sends the frames it builds without cloning them first", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, COMMANDS));
-    expect(chars(rows, name => name.startsWith("clone ") && name.includes("#sendJson"))).toBe(0);
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, COMMANDS, () => "command"));
+    expect(chars(rows, (name, at) => at !== "" && name.startsWith("clone ") && name.includes("#sendJson"))).toBe(0);
   }, 60_000);
   it("serializes a queued command once for its size check and its checkpoint record", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS));
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
     // Each command is about 2,400 characters; the size check and the checkpoint record are the same text.
-    const serialized = chars(rows, name => name.startsWith("stringify ") && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
+    const serialized = chars(rows, (name, at) => at === "command" && name.startsWith("stringify ") && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
     expect(serialized / COMMANDS).toBeLessThanOrEqual(1.2 * 2_400);
   }, 60_000);
   it("re-serializes only the part of the header that changed for each command it sends", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS));
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
     // The header (identity, tickets, leases, history, counters) is about 2,600 characters and only a counter in it moves per command.
-    const header = chars(rows, name => name.startsWith("stringify ") && name.includes("serializeCheckpointHeader")) / COMMANDS;
+    const header = chars(rows, (name, at) => at === "command" && name.startsWith("stringify ") && name.includes("serializeCheckpointHeader")) / COMMANDS;
     expect(header).toBeLessThanOrEqual(800);
   }, 60_000);
   it("stays within half of the characters it cloned and serialized per event and per command", async () => {
     const events = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
-    const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS));
-    // Before: 5,798 characters per event (a 1.1 KB event) and 21,201 per command (a 2.4 KB command), measured on this scenario.
-    expect(chars(events.rows, () => true) / EVENTS).toBeLessThanOrEqual(2_900);
-    expect(chars(commands.rows, () => true) / COMMANDS).toBeLessThanOrEqual(10_600);
+    const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
+    // Before, counting only the work of each event or command (not the handshake): about 5,740 characters per event (a 1.1 KB
+    // event) and 21,150 per command (a 2.4 KB command), measured on this scenario.
+    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(2_870);
+    expect(chars(commands.rows, (_, at) => at === "command") / COMMANDS).toBeLessThanOrEqual(10_570);
   }, 120_000);
 });
 
 describe("control plane outputs", () => {
+  it("compares values as canonicalJson does, without building it", () => {
+    const { canonicalJson, canonicalJsonEqual } = durableRecoveryInternals;
+    const values: unknown[] = [null, true, false, 0, -0, 1, 1.5, "", "a", [], {}, [1, 2], [2, 1], { a: 1, b: 2 }, { b: 2, a: 1 }, { a: 1 }, { a: 1, b: [1, { c: null }] },
+      { b: [1, { c: null }], a: 1 }, { a: 1, b: [1, { c: 0 }] }, [{ a: 1 }], { 0: "x" }, ["x"], { a: { b: { c: { d: 1 } } } }, { a: { b: { c: { d: 2 } } } }];
+    for (const left of values) for (const right of values)
+      expect(canonicalJsonEqual(left, right), `${JSON.stringify(left)} ${JSON.stringify(right)}`).toBe(canonicalJson(left) === canonicalJson(right));
+    // What canonicalJson refuses it is refused here too, whatever the other side is.
+    const refused: unknown[] = [undefined, Number.NaN, Number.POSITIVE_INFINITY, new Date(0), { a: undefined }, [undefined], Object.assign([1], { length: 2 }), new Map()];
+    for (const bad of refused) for (const other of [bad, {}, "a", 1, null]) {
+      const direct = () => canonicalJson(bad) === canonicalJson(other);
+      const compared = () => canonicalJsonEqual(bad, other);
+      let expected: boolean | string, actual: boolean | string;
+      try { expected = direct(); } catch (error) { expected = (error as Error).message; }
+      try { actual = compared(); } catch (error) { actual = (error as Error).message; }
+      expect(actual, String(bad)).toEqual(expected);
+    }
+    const cyclic: Record<string, unknown> = {}; cyclic.self = cyclic;
+    expect(() => canonicalJsonEqual(cyclic, cyclic)).toThrow(/durable_prp_canonical_json/);
+    let deep: unknown = 1; for (let level = 0; level < 70; level += 1) deep = [deep];
+    expect(() => canonicalJsonEqual(deep, deep)).toThrow(/durable_prp_canonical_json_too_large/);
+  });
   it("writes the same checkpoint records and sends the same frames as before for a fixed run", async () => {
     const run = await allocationScenario(30, 12);
     const golden = new URL("../../test/fixtures/control-plane-allocation-golden.json", import.meta.url);

@@ -1311,10 +1311,49 @@ function canonicalJson(
 export const durableRecoveryInternals = Object.freeze({
   canonicalJson,
   controllerJson: (value: unknown) => controllerJson(value),
+  canonicalJsonEqual,
   captureCheckpoint: (state: DurablePrpControlPlaneStore["state"], runnerVersion: string, runnerDigest: string,
     cache?: CheckpointRecordCache) => captureCheckpoint(state, runnerVersion, runnerDigest, cache),
   createCheckpointRecordCache: () => new CheckpointRecordCache(),
 });
+
+/**
+ * `canonicalJson(left) === canonicalJson(right)` without building either string: the same key-order-insensitive deep
+ * comparison, for the checks that run on every frame. Anything canonicalJson would refuse (undefined, a class instance, a hole in
+ * an array, a cycle) goes through canonicalJson itself, so it refuses it the same way; so does a value deeper than its limit or
+ * larger than its node limit. (A pair of values that differ early and are also over the node limit answers false here where
+ * canonicalJson would throw: the values compared are leases and identities, a few dozen nodes.)
+ */
+function canonicalJsonEqual(left: unknown, right: unknown, state = { nodes: 0 }, depth = 0): boolean {
+  state.nodes += 1;
+  if (depth > MAX_CANONICAL_JSON_DEPTH) throw new Error("durable_prp_canonical_json_too_large");
+  if (state.nodes > MAX_RUNNER_INPUT_JSON_NODES) return canonicalJson(left) === canonicalJson(right);
+  if (typeof left === "string" || typeof left === "boolean" || left === null) return left === right;
+  if (typeof left === "number" && Number.isFinite(left)) {
+    return typeof right === "number" && !Number.isFinite(right) ? canonicalJson(left) === canonicalJson(right) : left === right;
+  }
+  if (typeof left === "object" && typeof right === "object" && right !== null) {
+    const plain = (value: object) => { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null; };
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (left.length !== right.length) return canonicalJson(left) === canonicalJson(right);
+      for (let index = 0; index < left.length; index += 1) {
+        if (!Object.hasOwn(left, index) || !Object.hasOwn(right, index)) return canonicalJson(left) === canonicalJson(right);
+        if (!canonicalJsonEqual(left[index], right[index], state, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (!Array.isArray(left) && !Array.isArray(right) && plain(left) && plain(right)) {
+      const leftKeys = Object.keys(left), rightKeys = Object.keys(right);
+      if (leftKeys.length !== rightKeys.length) return canonicalJson(left) === canonicalJson(right);
+      for (const key of leftKeys) {
+        if (!Object.hasOwn(right, key)) return canonicalJson(left) === canonicalJson(right);
+        if (!canonicalJsonEqual((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key], state, depth + 1)) return false;
+      }
+      return true;
+    }
+  }
+  return canonicalJson(left) === canonicalJson(right);
+}
 
 function canonicalDigest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -3607,7 +3646,7 @@ export class DurablePrpControlPlane {
     if (cached?.working === working && cached.published === published && cached.revision === this.#store.revision) {
       return cached.state;
     }
-    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
+    if (!canonicalJsonEqual(working.identity, published.identity)) return published;
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
     const state = { ...published,
@@ -3692,14 +3731,16 @@ export class DurablePrpControlPlane {
     return pending;
   }
 
-  #sendJson(connection: AuthorityConnection, value: unknown): void {
+  /** `owned`: the caller built `value` for this send and shares nothing the plane changes later (the journal's command payload is
+   * immutable once queued), so it is not cloned before the checkpoint wait. */
+  #sendJson(connection: AuthorityConnection, value: unknown, owned = false): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
       this.#noteCommandSent(value);
       return;
     }
     const checkpoint = this.flushCheckpoint();
-    const frame = structuredClone(value);
+    const frame = owned ? value : structuredClone(value);
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
@@ -4822,8 +4863,7 @@ export class DurablePrpControlPlane {
     if (
       connection.secureChannel === null ||
       connection.lease === null ||
-      canonicalJson(this.#store.state.leases[connection.lease.credentialId]) !==
-        canonicalJson(connection.lease) ||
+      !canonicalJsonEqual(this.#store.state.leases[connection.lease.credentialId], connection.lease) ||
       connection.lease.revokedAt !== null ||
       connection.lease.expiresAtUnixMs <= Date.now()
     ) {
@@ -5695,6 +5735,7 @@ export class DurablePrpControlPlane {
         "command",
         this.#wireCommand(command),
       ),
+      true,
     );
     return true;
   }
@@ -5938,7 +5979,7 @@ export class DurablePrpControlPlane {
     }
     if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null) return;
     this.#sendJson(connection, this.#controlEnvelope(connection, `ack_${this.#store.state.ackedSourceSeq}`, "ack",
-      { ackedSourceSeq: this.#store.state.ackedSourceSeq }));
+      { ackedSourceSeq: this.#store.state.ackedSourceSeq }), true);
   }
 
   #eventCommitFailed(connection: AuthorityConnection, cause: string, sourceSeq?: number, now = Date.now()): void {
@@ -6301,6 +6342,7 @@ export class DurablePrpControlPlane {
             ackedSourceSeq: this.#store.state.ackedSourceSeq,
           },
         ),
+        true,
       );
     } finally {
       if (ownsLiveDispatch && !dispatched) this.#pendingSemanticCalls.delete(liveCommandId!);
