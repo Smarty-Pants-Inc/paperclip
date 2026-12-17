@@ -75,7 +75,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
       ...(responsibilitiesHome
         ? [{ type: "link", to: homePath, label: "Home", icon: House } as MobileNavItem]
         : []),
-      chatTab(unreadChats),
+      // No Chat tab: chats open from the Smarties section; /chats stays reachable by URL.
       { type: "link", to: "/issues", label: "Tasks", icon: CircleCheck },
       { type: "link", to: "/decisions", label: "Inbox", icon: Inbox, badge: attentionCount },
       { type: "action", label: "New task", icon: SquarePen, onClick: () => openNewIssue() },
