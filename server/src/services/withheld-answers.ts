@@ -2,7 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
+import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
 
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
@@ -111,7 +111,8 @@ export async function failRefusedCarriedAnswers(db: Db, input: { companyId: stri
 /**
  * The person is told once about each card whose answer is left out, whatever carried it: a delivery this run failed has
  * its notice already, and one that no delivery of this run accounts for (an answer queued to another run, or one sent
- * before its value was registered) gets it here. The notice is keyed by the card, so it is written once.
+ * before its value was registered) gets it here, in neutral words, since it may have been sent before. The notice is
+ * keyed by the card, so it is written once.
  */
 async function tellWithheld(db: Db, input: { companyId: string; issueId: string; interactionIds: string[] }) {
   if (input.interactionIds.length === 0) return;
@@ -121,7 +122,7 @@ async function tellWithheld(db: Db, input: { companyId: string; issueId: string;
       .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
     for (const interactionId of input.interactionIds) {
       await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, interactionId,
-        reason: PROVIDER_INPUT_ID_HOLDS_VALUE }, publications);
+        reason: PROVIDER_INPUT_ANSWER_WITHHELD }, publications);
     }
   });
   for (const publication of publications) publishActivity(publication);
