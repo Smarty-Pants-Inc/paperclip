@@ -45,7 +45,7 @@ import { withRunExecutionTiming } from "../execution-preparation-timing.js";
 import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 
 // These cases hand in a stand-in database, so each run's trust is handed in: every run here is a trusted one.
-// The trust read from real rows is covered in __tests__/low-trust-mcp-connections.test.ts.
+// The trust read from real rows is covered in __tests__/low-trust-mcp-connections.integration.test.ts.
 const trust = { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} } as const;
 
 const temporaryRoots: string[] = [];
