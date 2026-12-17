@@ -9,7 +9,7 @@ import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-wor
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { randomUUID } from "node:crypto";
 import { logger } from "../../middleware/logger.js";
-import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
+import { recordSteeredWakeReleaseFailure, steeredWakeReleaseFailureCode, releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
 import { notifySteeredWakeRelease } from "../steered-wake-release-notifications.js";
 import { and, eq, exists, inArray, isNotNull, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
@@ -53,9 +53,9 @@ export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbea
   if (run.runtimeMode === "native" && (run.status === "failed" || run.status === "cancelled")) {
     try { await releaseUncoveredSteeredWakes(tx, { companyId: run.companyId, runId: run.id }); }
     catch (error) {
-      logger.error({ error, runId: run.id }, "could not release uncovered steered wakes at a native run's end");
+      logger.error({ code: steeredWakeReleaseFailureCode(error), runId: run.id }, "could not release uncovered steered wakes at a native run's end");
       await recordSteeredWakeReleaseFailure(tx, { companyId: run.companyId, runId: run.id, error })
-        .catch(markError => logger.error({ error: markError, runId: run.id }, "could not record a steered wake release failure"));
+        .catch(markError => logger.error({ code: steeredWakeReleaseFailureCode(markError), runId: run.id }, "could not record a steered wake release failure"));
     }
   }
   // A native run that ends with acknowledged steered messages nobody has decided yet is the steered-wake release work's to decide (after its presentation, or after the grace): tell the work now,
