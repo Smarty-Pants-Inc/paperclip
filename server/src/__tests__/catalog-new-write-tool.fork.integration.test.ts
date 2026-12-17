@@ -9,7 +9,7 @@ import { toolAccessService } from "../services/tool-access.js";
 // A catalog refresh that adds a NEW tool whose risk is write or destructive must not admit it active by itself. Discovery used to store
 // a new upstream tool active whenever the connection's template did not quarantine new entries, so a tool the upstream server published
 // later (a write tool on a connection approved for reading) arrived allowed to every agent holding the connection. A new write or
-// destructive entry on a catalog that already exists is now stored quarantined with a reason, whatever quarantineNewEntries says; a new
+// destructive entry on a catalog that already exists is now stored quarantined with the reason new_write_tool, whatever quarantineNewEntries says; a new
 // read tool, an existing entry (changed or not), and a connection's first discovery keep today's rule.
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -62,7 +62,7 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
 
     expect(await entries()).toEqual({
       get_issue: { status: "active", risk: "read", reason: null, quarantined: false },
-      update_issue_status: { status: "quarantined", risk: "write", reason: "pending_review", quarantined: true },
+      update_issue_status: { status: "quarantined", risk: "write", reason: "new_write_tool", quarantined: true },
     });
     await expect(decide("update_issue_status", seat.id)).resolves.toMatchObject({ decision: "deny" });
     await expect(decide("get_issue", seat.id)).resolves.toMatchObject({ decision: "allow", reasonCode: "allow_profile" });
@@ -77,7 +77,7 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
     expect(await entries()).toEqual({
       get_issue: { status: "active", risk: "read", reason: null, quarantined: false },
       list_issues: { status: "active", risk: "read", reason: null, quarantined: false },
-      delete_issue: { status: "quarantined", risk: "destructive", reason: "pending_review", quarantined: true },
+      delete_issue: { status: "quarantined", risk: "destructive", reason: "new_write_tool", quarantined: true },
     });
     await expect(decide("list_issues", seat.id)).resolves.toMatchObject({ decision: "allow", reasonCode: "allow_profile" });
     await expect(decide("delete_issue", seat.id)).resolves.toMatchObject({ decision: "deny" });
@@ -94,7 +94,7 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
     expect(await entries()).toMatchObject({ close_issue: { status: "active", risk: "write" }, reopen_issue: { status: "quarantined", risk: "write" } });
 
     await serviceWithTools([read("get_issue"), changed, write("reopen_issue")]).refreshCatalog(connectionId);
-    expect(await entries()).toMatchObject({ close_issue: { status: "active" }, reopen_issue: { status: "quarantined", reason: "pending_review" } });
+    expect(await entries()).toMatchObject({ close_issue: { status: "active" }, reopen_issue: { status: "quarantined", reason: "new_write_tool" } });
   });
 
   it("control: a connection whose template quarantines new entries still quarantines a new read tool, as before", async () => {
