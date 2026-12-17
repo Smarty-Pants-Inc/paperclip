@@ -127,6 +127,17 @@ export function nativeToolContractFingerprintForTarget(
     .digest("hex")}`;
 }
 
+/**
+ * A kept Pi session survives a change of Paperclip's tool contract, so its checkpoint is not refused for it. Pi's saved session holds no
+ * tool definitions (only messages, which may name tools used earlier). The Pi proxy builds its MCP bridge from the Runner's authorized
+ * tool set of the run being started, resume included, and Pi lists those tools when it launches; a new run attaching to a kept session
+ * replaces the Runner's tool catalog, and a call to a tool outside the current catalog is refused. Providers that keep their tool
+ * declarations in the thread (the contract above) keep the strict rule.
+ */
+export function piToleratesToolContractChange(previousProvider: unknown, currentProvider: { kind: string }): boolean {
+  return currentProvider.kind === "pi_rpc" && record(previousProvider).kind === "pi_rpc";
+}
+
 /** Default local-target fingerprint retained for callers and test fixtures. */
 export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
   nativeToolContractFingerprintForTarget("local");
@@ -988,7 +999,8 @@ export function rebindNativeSessionCheckpoint(input: {
   }
   if (
     previousProfile.nativeToolContractFingerprint !==
-    nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
+      nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind) &&
+    !piToleratesToolContractChange(record(previousProfile.nativeExecutionInput).provider, input.currentExecution.provider)
   ) {
     // TEST build only (smarty-dev#4605).
     try {
