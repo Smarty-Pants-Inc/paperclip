@@ -75,10 +75,17 @@ describeEmbeddedPostgres("a person's explicit Steer against the agent's default"
     });
     const sent = await send(f, { chatDelivery: { mode: "steer", runId: f.runId } });
     await steerCommittedQueuedComment(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId }).catch(() => undefined);
-    const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    const acknowledgements = ((run!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements as Record<string, { status?: string; turnId?: string }> | undefined;
+    // The Send's own delivery also starts the worker in the background; whichever run of it steers records the
+    // acknowledgement, so it is awaited (bounded), not read at once.
+    const acknowledgement = async () => {
+      const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const receipts = ((run!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements as Record<string, { status?: string; turnId?: string }> | undefined;
+      return sent.id ? receipts?.[sent.id] ?? null : null;
+    };
+    await vi.waitFor(async () => { if (!await acknowledgement()) throw new Error("not acknowledged yet"); },
+      { timeout: 10_000, interval: 50 }).catch(() => undefined);
     const observed = { status: sent.status, rows: sent.rows, intent: sent.intent,
-      acknowledged: sent.id ? acknowledgements?.[sent.id] ?? null : null,
+      acknowledged: await acknowledgement(),
       steeredInto: steer.mock.calls.filter(([input]) => (input as { correlationId?: string }).correlationId === sent.id)
         .map(([input]) => (input as { runId?: string; expectedTurnId?: string })).map(input => ({ runId: input.runId, expectedTurnId: input.expectedTurnId })) };
     process.stdout.write(`EXPLICIT_STEER_ACK ${JSON.stringify(observed)}\n`);
