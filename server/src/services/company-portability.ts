@@ -5582,9 +5582,19 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       // Every imported agent's adapter is checked the way its own preparation will check it (the refusals that write
       // nothing), so a refusal there cannot come after the renames.
       if (include.agents) {
+        // The values supplied through the import's inputs are bound into the agents' configs before their runners are
+        // chosen, so choose on a DETACHED copy that carries the same bindings (a secret as a reference, as it will be).
+        const projected = { agents: plan.selectedAgents.map((agent) => ({ ...agent })), projects: [] } as unknown as CompanyPortabilityManifest;
+        for (const envInput of selectImportEnvInputs()) {
+          const value = envInputValue(envInput, input.secretValues);
+          if (value === null || value.trim().length === 0) continue;
+          writeManifestEnvBinding(projected, envInput, envInput.kind === "plain"
+            ? { type: "plain", value }
+            : { type: "secret_ref", secretId: randomUUID(), version: "latest" });
+        }
         for (const planAgent of plan.preview.plan.agentPlans) {
           if (planAgent.action === "skip") continue;
-          const manifestAgent = plan.selectedAgents.find((agent) => agent.slug === planAgent.slug);
+          const manifestAgent = projected.agents.find((agent) => agent.slug === planAgent.slug);
           if (!manifestAgent) continue;
           const chosen = await selectImportedAgentAdapter(planAgent, manifestAgent);
           await assertImportedAgentAdapterAcceptable(

@@ -403,4 +403,45 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     const rows = await db.select().from(agents).where(eq(agents.companyId, c));
     expect(rows.map(row => row.name)).toEqual(["Imported twin"]);
   });
+
+  // A value supplied through the import's inputs is bound into the agent's config before its runner is chosen, so the
+  // checks made before the renames must decide on that same config.
+  const inputsBundle = (adapterType: string, config: string, key: string, value: string) => ({
+    files: {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+      "agents/imported-twin/AGENTS.md": '---\nname: "Imported twin"\nrole: engineer\n---\nTwin.',
+      ".paperclip.yaml": ["schema: paperclip/v1", "agents:", "  imported-twin:", "    adapter:", `      type: ${adapterType}`, "      config:", config,
+        "    inputs:", "      env:", `        ${key}:`, "          kind: plain", "          requirement: required", ""].join("\n"),
+    },
+    secretValues: { [`agent:imported-twin:${key}`]: value },
+  });
+  const inputsImport = (companyId: string, bundle: ReturnType<typeof inputsBundle>, adapterType: string, runner?: "paperclip" | "legacy") => ({
+    source: { type: "inline" as const, files: bundle.files }, include: { company: false, agents: true, projects: false, issues: false },
+    target: { mode: "existing_company" as const, companyId }, collisionStrategy: "replace" as const,
+    adapterOverrides: { "imported-twin": { adapterType, ...(runner ? { runner } : {}) } },
+    nameOverrides: { "imported-twin": "Renamed by import" }, secretValues: bundle.secretValues,
+  });
+
+  it("accepts an import whose model comes from a plain input bound into a Bedrock-routed Claude config", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const target = await plainAgent(c, "Imported twin");
+    const bundle = inputsBundle("claude_local", "        env:\n          CLAUDE_CODE_USE_BEDROCK:\n            type: plain\n            value: \"1\"", "ANTHROPIC_MODEL", "claude-sonnet-5-5");
+    await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(inputsImport(c, bundle, "claude_local", "paperclip"), "owner-o"));
+    expect(await nameOf(target.id)).toBe("Renamed by import");
+  });
+
+  it("refuses, with every name unchanged, an import whose supplied input makes the runner choice fail, and a corrected retry makes no duplicate", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const target = await plainAgent(c, "Imported twin");
+    const refusing = inputsBundle("codex_local", "        {}", "PAPERCLIP_CODEX_ACP_NETWORK_ACCESS", "false");
+    await expect(asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(inputsImport(c, refusing, "codex_local", "paperclip"), "owner-o")))
+      .rejects.toMatchObject({ status: 422 });
+    expect(await nameOf(target.id)).toBe("Imported twin");
+    const corrected = inputsBundle("codex_local", "        {}", "PAPERCLIP_CODEX_ACP_NETWORK_ACCESS", "true");
+    await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(inputsImport(c, corrected, "codex_local", "paperclip"), "owner-o"));
+    const rows = await db.select().from(agents).where(eq(agents.companyId, c));
+    expect(rows.map(row => row.name)).toEqual(["Renamed by import"]);
+  });
 });
