@@ -358,6 +358,26 @@ const OWNER_CHAIN_REFUSED_ACTION = "issue.blocker_stalled_owner_chain_wake_refus
  * the normal read check decides. It has no responsible person, so its runs act as
  * the agent alone, which is the actor the read check uses.
  */
+/**
+ * Whether the stalled task and every ancestor are open to the whole company. Issue writes mark a
+ * private task, a task in a private subtree, project or channel as visibility "private"
+ * (services/issues.ts create and update). A recovery task is an open row that points at its source,
+ * so it is opened only for a source that is not private along its whole ancestry.
+ */
+async function stallIsOpenToCompany(db: Db, stall: StallRow) {
+  const seen = new Set<string>();
+  let issueId: string | null = stall.issueId;
+  while (issueId) {
+    if (seen.has(issueId) || seen.size > BLOCKER_STALL_MAX_ANCESTORS) return false;
+    seen.add(issueId);
+    const [row] = await db.select({ parentId: issues.parentId, visibility: issues.visibility }).from(issues)
+      .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, issueId)));
+    if (!row || row.visibility === "private") return false;
+    issueId = row.parentId;
+  }
+  return true;
+}
+
 async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, stall: StallRow,
   acceptsWakes: (agentId: string) => Promise<boolean>,
   canRead: (agentId: string, onBehalfOfUserId: string | null) => Promise<boolean>) {
@@ -366,6 +386,7 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
     .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
   if (!stalledIssue || RECOVERY_TASK_ORIGIN_KINDS.includes(stalledIssue.originKind)) return "skipped" as const;
   if (await stallHasAgentWaiter(db, stall)) return "skipped" as const;
+  if (!(await stallIsOpenToCompany(db, stall))) return "skipped" as const;
   const fingerprint = `${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:${stall.actionId}`;
   // One open recovery task per stalled task (issues_active_stranded_issue_recovery_uq). An open
   // one, from an earlier stall or the issue monitor, already holds it; only this stall's own

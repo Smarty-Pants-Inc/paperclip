@@ -244,7 +244,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     await sweep(companyId);
     expect((await wakesFor(ids.lead!)).length, "no wake for an agent that may not read it").toBe(before);
   }, 60_000);
-  it("keeps a private task's text from an agent whose access was withdrawn after the hand-off", async () => {
+  it("keeps a task's text from the agent once the person makes it private after the hand-off", async () => {
     const { companyId, ids } = await company(["lead"]);
     const app = (actor: Record<string, unknown>) => {
       const instance = express();
@@ -254,26 +254,20 @@ suite("a spent saved-work recovery that nobody waits on", () => {
       instance.use(errorHandler);
       return instance;
     };
-    const person = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
     const lead = { type: "agent", source: "agent_jwt", companyId, agentId: ids.lead!, onBehalfOfUserId: null,
       onBehalfOfMemberships: [] };
-    // A person's private task, worked by the worker and shared with its lead.
+    // A person's ordinary task, worked by the worker.
     const sourceId = randomUUID();
     const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, identifier: "PRV-7", title: "Merger plan ALPHA",
-      description: "Board-only numbers", visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON });
-    const share = await request(app(person)).post(`/api/issues/${spent.issueId}/access-grants`)
-      .send({ subjectType: "agent", subjectId: ids.lead! });
-    expect(share.status, JSON.stringify(share.body)).toBeLessThan(300);
+      description: "Board-only numbers" });
     await sweep(companyId);
     const [task] = (await db.select().from(issues).where(eq(issues.assigneeAgentId, ids.lead!)))
       .filter((issue) => issue.originId === spent.issueId);
     expect(task, "the lead, who may read the task, is handed its recovery").toBeTruthy();
 
-    // The person withdraws the lead's access and rewrites the task.
-    const revoke = await request(app(person)).post(`/api/issues/${spent.issueId}/access-grants/${share.body.id}/revoke`).send({});
-    expect(revoke.status, JSON.stringify(revoke.body)).toBeLessThan(300);
-    await db.update(issues).set({ title: "Merger plan BRAVO", description: "New board-only numbers" })
-      .where(eq(issues.id, spent.issueId));
+    // The person makes the task private, which the lead may not read, and rewrites it.
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON,
+      title: "Merger plan BRAVO", description: "New board-only numbers" }).where(eq(issues.id, spent.issueId));
 
     const secrets = ["PRV-7", "Merger plan", "board-only numbers", "Board-only numbers"];
     const leaks = (text: string) => secrets.filter((secret) => text.includes(secret));
@@ -319,11 +313,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const lead = { type: "agent", source: "agent_jwt", companyId, agentId: ids.lead!, onBehalfOfUserId: null,
       onBehalfOfMemberships: [] };
     const sourceId = randomUUID();
-    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, identifier: "PRV-8", title: "Acquisition target",
-      visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON });
-    const share = await request(app(person)).post(`/api/issues/${spent.issueId}/access-grants`)
-      .send({ subjectType: "agent", subjectId: ids.lead! });
-    expect(share.status, JSON.stringify(share.body)).toBeLessThan(300);
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, identifier: "PRV-8", title: "Acquisition target" });
     const ownerView = async () => ((await request(app(person)).get(`/api/companies/${companyId}/issues?includeBlockedInboxAttention=true`))
       .body as Array<{ id: string; blockedInboxAttention?: Record<string, unknown> }>).find((issue) => issue.id === spent.issueId);
     const before = await ownerView();
@@ -331,6 +321,9 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     await sweep(companyId);
     const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
     expect(task, "handed to the lead").toBeTruthy();
+    // The person then makes the stalled task private.
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON })
+      .where(eq(issues.id, sourceId));
 
     // (d) Detached, neutral, ordinary visibility, and no responsible person: its runs act as the agent alone.
     expect(task).toMatchObject({ parentId: null, visibility: "open", responsibleUserId: null,
