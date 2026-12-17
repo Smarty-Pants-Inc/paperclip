@@ -74,6 +74,8 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       finalAssistantReply: REPLY });
     process.stdout.write(`RUNNERD_UNDER_TEST sha256=${box.runnerdSha256} path=${box.runnerBinary}\n`);
     const logs: string[] = [];
+    // Every runner line carries the time since this case began, so a failure dump shows which step ran for how long (a close that ran its whole budget, or one that began with none).
+    const logsT0 = Date.now();
     try {
       const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
       const criterionIds = (contract.contractJson as { criteria: Array<{ id: string }> }).criteria.map(criterion => criterion.id);
@@ -108,7 +110,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
         runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath,
         runnerExecutionTarget: box.target({ environmentId, leaseId: ownerLeaseId, providerLeaseId, outcome: "created" }),
         controllerPersistence: { bootId: controller.bootId, onOwnerLost: async () => undefined },
-        onLog: async (_stream: string, line: string) => { logs.push(line); } } as never);
+        onLog: async (_stream: string, line: string) => { logs.push(`+${Date.now() - logsT0}ms ${line}`); } } as never);
       await box.phase("B-turn");
       const bSession = await bBackend.openSession({ identity, workingDirectory: box.remoteCwd });
       await bSession.startTurn({ message: { role: "user", text: "First" } });
@@ -185,11 +187,12 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       const events: string[] = [];
       let ended: { error?: Error; result?: { exitCode?: number } } | undefined;
       transportOptions.built.length = 0;
+      logs.push(`+${Date.now() - logsT0}ms H executor call starts\n`);
       void executePaperclipNativeSession({ db, execution: h.execution, runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true, leaseOwner, outputSecrets: [SECRET],
         runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
         runnerEnvironment: { PATH: "/usr/local/bin:/usr/bin:/bin" },
         onEvent: async (event: { eventType?: string }) => { events.push(String(event.eventType)); },
-        onLog: async (_stream: string, line: string) => { logs.push(line); } } as never)
+        onLog: async (_stream: string, line: string) => { logs.push(`+${Date.now() - logsT0}ms ${line}`); } } as never)
         .then(result => { ended = { result: result as { exitCode?: number } }; }, (error: Error) => { ended = { error }; });
       for (let i = 0; i < 1_800 && !ended; i++) await new Promise(done => setTimeout(done, 100));
       process.stdout.write(`CASE5 H ended=${ended ? (ended.error ? `ERROR ${ended.error.message.slice(0, 400)}` : `returned ${JSON.stringify(ended.result).slice(0, 200)}`) : "STILL RUNNING after 180 s"}\n`);
@@ -289,7 +292,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
         runnerExecutionTarget: box.target({ environmentId, leaseId: thirdLeaseId, providerLeaseId, outcome: "resumed" }),
         runnerEnvironment: { PATH: "/usr/local/bin:/usr/bin:/bin" },
         onEvent: async (event: { eventType?: string }) => { tEvents.push(String(event.eventType)); },
-        onLog: async (_stream: string, line: string) => { logs.push(line); } } as never)
+        onLog: async (_stream: string, line: string) => { logs.push(`+${Date.now() - logsT0}ms ${line}`); } } as never)
         .then(result => { tEnded = { result: result as { exitCode?: number } }; }, (error: Error) => { tEnded = { error }; });
       for (let i = 0; i < 1_800 && !tEnded; i++) await new Promise(done => setTimeout(done, 100));
       process.stdout.write(`CASE5 T ended=${tEnded ? (tEnded.error ? `ERROR ${tEnded.error.message.slice(0, 400)}` : `returned exit ${tEnded.result?.exitCode}`) : "STILL RUNNING after 180 s"}\n`);
@@ -308,7 +311,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       const finalState = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
       expect(finalState.runId, "the Runner is now the third run's").toBe(thirdId);
     } catch (error) {
-      process.stdout.write(`CASE5_FAILED ${(error as Error).message.slice(0, 1500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nlogs=${logs.join("").slice(-3000)}\n`);
+      process.stdout.write(`CASE5_FAILED ${(error as Error).message.slice(0, 1500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nlogs=${logs.join("").slice(-9000)}\n`);
       try { process.stdout.write(`CASE5_CALLLOG ${(await box.callLog()).join(" | ").slice(-1500)}\n`); } catch { /* box closed */ }
       throw error;
     } finally { await box.close(); }
