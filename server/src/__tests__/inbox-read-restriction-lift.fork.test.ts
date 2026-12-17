@@ -10,6 +10,8 @@ import { activityLog, agents, authUsers, companyMemberships, principalPermission
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { accessService } from "../services/access.js";
 import { agentService } from "../services/agents.js";
+import { createAgentLifecycle, createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
+import { agentRecords } from "../modules/agent-lifecycle/adapters/records.js";
 import { companyPortabilityService } from "../services/company-portability.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -134,5 +136,70 @@ describeEmbeddedPostgres("inbox:read grant and a lifted restriction (fork)", () 
     await svc.updatePermissions(open!.id, { ...lowTrust() });
     expect(await grants(open!.id), "restricting it does not retire").toHaveLength(1);
     expect(await retiredRows(f.companyId)).toEqual([]);
+  });
+  // ---- hire completion: finishing a setup draft, and approving a pending hire ----
+
+  /** A setup draft saved with a low-trust policy, then pre-granted inbox:read the way the grant route allows
+   * (a paused agent with an active membership). */
+  async function lowTrustDraftWithGrant(f: Fixture) {
+    const id = randomUUID();
+    const lifecycle = createAgentLifecycle(ctx.db);
+    await lifecycle.requestHire(f.companyId, { id, name: `Draft ${id}`, adapterType: "process", permissions: lowTrust() },
+      { setupOnly: true, runnerResolved: true, createdByUserId: f.userId });
+    await ctx.db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "agent", principalId: id, status: "active", membershipRole: "member",
+    });
+    await ctx.db.insert(principalPermissionGrants).values({
+      companyId: f.companyId, principalType: "agent", principalId: id, permissionKey: "inbox:read", scope: null,
+    });
+    const [draft] = await ctx.db.select().from(agents).where(eq(agents.id, id));
+    expect(JSON.stringify(draft!.permissions)).toContain(LOW_TRUST_REVIEW_PRESET);
+    return { id, lifecycle };
+  }
+  const ready = (id: string) => ctx.db.update(agents).set({ status: "idle" }).where(eq(agents.id, id));
+
+  it("Finish setup with no permissions keeps the draft's low-trust policy, so the pre-granted read stays refused", async () => {
+    const f = await seed();
+    const { id, lifecycle } = await lowTrustDraftWithGrant(f);
+
+    await lifecycle.requestHire(f.companyId, { id, name: "Finished", adapterType: "process", status: "idle" },
+      { setupAgentId: id, runnerResolved: true, createdByUserId: f.userId });
+    await ready(id);
+
+    const [after] = await ctx.db.select().from(agents).where(eq(agents.id, id));
+    expect(JSON.stringify(after!.permissions)).toContain(LOW_TRUST_REVIEW_PRESET); // not normalised to standard
+    expect(await canRead(f, id)).toBe(false);
+  });
+
+  it("Finish setup that names standard permissions lifts the restriction and retires the pre-granted read", async () => {
+    const f = await seed();
+    const { id, lifecycle } = await lowTrustDraftWithGrant(f);
+
+    await lifecycle.requestHire(f.companyId, { id, name: "Finished", adapterType: "process", status: "idle", permissions: { canCreateAgents: false } },
+      { setupAgentId: id, runnerResolved: true, createdByUserId: f.userId });
+    await ready(id);
+
+    const [after] = await ctx.db.select().from(agents).where(eq(agents.id, id));
+    expect(JSON.stringify(after!.permissions)).not.toContain(LOW_TRUST_REVIEW_PRESET);
+    expect(await grants(id)).toEqual([]);
+    expect(await canRead(f, id)).toBe(false);
+    expect(await retiredRows(f.companyId)).toEqual([expect.objectContaining({
+      entityId: id, details: expect.objectContaining({ source: "hire_completion" }) })]);
+  });
+
+  it("approving a pending hire whose approved permissions are standard retires a grant the row held under a restriction", async () => {
+    const f = await seed();
+    const agent = await restrictedReader(f);
+    await ctx.db.update(agents).set({ status: "pending_approval", lifecycleState: "pending_approval" }).where(eq(agents.id, agent.id));
+
+    const activated = await agentRecords(ctx.db, createAgentLifecycleEffects()).activatePendingApproval(
+      agent.id, { permissions: { canCreateAgents: false } }, f.userId);
+
+    expect(activated?.activated).toBe(true);
+    await ready(agent.id);
+    expect(await grants(agent.id)).toEqual([]);
+    expect(await canRead(f, agent.id)).toBe(false);
+    expect(await retiredRows(f.companyId)).toEqual([expect.objectContaining({
+      entityId: agent.id, details: expect.objectContaining({ source: "hire_approval" }) })]);
   });
 });
