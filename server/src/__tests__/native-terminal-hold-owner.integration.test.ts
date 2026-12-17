@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -24,6 +24,7 @@ import { attentionRoutes } from "../routes/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { executionControlSchedule } from "../services/execution-control-work.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/continuation-ledger.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
@@ -312,5 +313,37 @@ suite("a native run's terminal hold while the system can still recover it", () =
     expect(await openHolds(run.issueId)).toEqual([]);
     const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
     expect(task?.status).toBe("blocked");
+  }, 60_000);
+
+  it("wakes the waiting parent at the age hand-off with no sweep of its own, as on a quiet server", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const cut = await cutOffRun(companyId, workerId, { parentId: parent.id }, "process_lost");
+    await db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId, actorType: "system",
+      actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: cut.issueId,
+      details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
+    await settleUnrecoverableExecutions(db, new Date());
+    const held = await holdOf(cut.issueId);
+    expect(held).toMatchObject({ status: "active", ownerType: "system" });
+
+    // The server's own recovery work, driven only by work signals: its backstop never comes in this test.
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: () => undefined });
+    const recovery = heartbeatService(db).registerIssueStateRecoveryWork(coordinator, () => true,
+      { backstopMs: 24 * 3_600_000, fullBackstopMs: 24 * 3_600_000 });
+    try {
+      await recovery.ready;
+      const parentWakes = () => db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, leadId),
+        eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
+      expect(await parentWakes(), "nobody is woken while the system holds the task").toEqual([]);
+
+      await settleUnrecoverableExecutions(db, new Date(held.createdAt.getTime() + 30 * 60_000));
+
+      expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "board" });
+      await vi.waitFor(async () => expect(await parentWakes()).toHaveLength(1), { timeout: 15_000, interval: 100 });
+    } finally {
+      await recovery.stop();
+      await coordinator.stop();
+    }
   }, 60_000);
 });
