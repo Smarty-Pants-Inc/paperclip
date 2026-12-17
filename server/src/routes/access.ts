@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
@@ -4374,6 +4374,19 @@ export function accessRoutes(
       const companyId = req.params.companyId as string;
       const requestId = req.params.requestId as string;
       await assertCompanyPermission(req, companyId, "joins:approve");
+      // Fork: approvals of one request run one at a time. The hire, its link and the approval are separate
+      // commits, so two approvers at once would each hire and the second link would
+      // overwrite the first. The lock is held by a transaction that writes nothing; every read and write below
+      // still runs on its own connection, and the request is read again after the lock is taken.
+      await db.transaction(async (lockTx) => {
+        await lockTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`join-request-approval:${requestId}`}, 0))`);
+        await approveJoinRequestLocked(req, res, companyId, requestId);
+      });
+    }
+  );
+
+  async function approveJoinRequestLocked(req: Request, res: Response, companyId: string, requestId: string) {
+    {
 
       const existing = await db
         .select()
@@ -4550,7 +4563,7 @@ export function accessRoutes(
         ...(inviteStripped.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {})
       });
     }
-  );
+  }
 
   router.post(
     "/companies/:companyId/join-requests/:requestId/reject",
