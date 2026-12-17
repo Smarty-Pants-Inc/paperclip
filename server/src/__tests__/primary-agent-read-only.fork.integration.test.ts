@@ -3,8 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
-import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPluginWorkerHandle } from "../services/plugin-worker-manager.js";
@@ -630,7 +631,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const [byAgent] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
       message: "From the shared agent, for the member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorAgentId: shared }).returning();
     await server.db.insert(activityLog).values({ companyId, actorType: "agent", actorId: shared, agentId: shared, responsibleUserId: member,
-      action: "schedule.created", entityType: "scheduled_board_post", entityId: byAgent!.id, details: { target: chatId } });
+      action: "schedule.created", entityType: "scheduled_board_post", entityId: byAgent!.id, details: { actingUserId: member, target: chatId } });
     const [byMember] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
       message: "From the member", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
@@ -647,6 +648,52 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await listIds({ Cookie: cookies.get(member)!, "X-Paperclip-Actor-Scopes": JSON.stringify({ channels: ["general"] }) }),
       "the member, restricted to a channel").not.toContain(byMember!.id);
     expect(await listIds({ Cookie: cookies.get(member)! }), "control: the member").toContain(byMember!.id);
+  });
+
+  it("(3m) an agent acting for nobody sees no receipt by the company's default person, nor one with no record of whom it was for", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const shared = await agent(admin);
+    const [company] = await server.db.select({ defaultResponsibleUserId: companies.defaultResponsibleUserId }).from(companies).where(eq(companies.id, companyId));
+    const setDefault = (userId: string | null) => server.db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+    const ownerKey = `pcp_${randomUUID()}`;
+    await server.db.insert(agentApiKeys).values({ companyId, agentId: shared, name: "For the owner", responsibleUserId: owner,
+      scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(ownerKey).digest("hex") });
+    // A run of the shared agent that acts for nobody.
+    const runId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: shared, status: "running", responsibleUserId: null,
+      invocationSource: "on_demand", triggerDetail: "system", contextSnapshot: {} });
+    const forNobody = createLocalAgentJwt(shared, companyId, "paperclip_runner", runId, null)!;
+    const listIds = async (token: string) => {
+      const response = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { headers: { Authorization: `Bearer ${token}` } });
+      expect(response.status, await response.clone().text()).toBe(200);
+      return ((await response.json()) as { items: Array<{ id: string }> }).items.map(item => item.id);
+    };
+    try {
+      await setDefault(owner);
+      // The shared agent, acting for the owner, schedules a private note into the owner's chat, which the owner then
+      // makes private.
+      const made = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerKey}` },
+        body: JSON.stringify({ target: chatId, message: "The owner's private note", in: "1h" }) });
+      expect(made.status, await made.clone().text()).toBe(201);
+      const scheduleId = ((await made.json()) as { id: string }).id;
+      expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
+      expect.soft(await listIds(forNobody), "acting for nobody, the default person being the owner").not.toContain(scheduleId);
+      expect(await listIds(ownerKey), "control: acting for the owner").toContain(scheduleId);
+      // A schedule by the shared agent whose creation record is missing, in a company with no default person.
+      await setDefault(null);
+      const [unrecorded] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
+        message: "Whose is this", nextRunAt: new Date(Date.now() + 3_600_000), status: "scheduled", authorAgentId: shared }).returning();
+      expect.soft(await listIds(forNobody), "no record of whom it was for").not.toContain(unrecorded!.id);
+      // Nor is it delivered into the owner's chat when due.
+      await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) }).where(eq(scheduledBoardPosts.id, unrecorded!.id));
+      await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+      expect.soft(await server.db.select({ id: issueComments.id }).from(issueComments)
+        .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, "Whose is this"))), "not delivered").toHaveLength(0);
+    } finally {
+      await setDefault(company?.defaultResponsibleUserId ?? null);
+    }
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

@@ -38,7 +38,13 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { authorizationDeniedDetails, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import {
+  authorizationDeniedDetails,
+  authorizationService,
+  issueReadSqlCondition,
+  type AuthorizationActor,
+  type AuthorizationDecision,
+} from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -1239,6 +1245,9 @@ export async function createSchedule(
       entityType: "scheduled_board_post",
       entityId: inserted!.id,
       details: {
+        // The person the actor acted for (null for nobody). responsibleUserId above is attribution: for an agent acting
+        // for nobody it is the company's default responsible person, so it never says who the schedule was made for.
+        actingUserId: actor.userId ?? null,
         target: normalizedTarget,
         nextRunAt: nextRunAt.toISOString(),
         intervalMs,
@@ -1389,9 +1398,11 @@ export async function listSchedules(
         // Its author still sees their own schedule, so a post that can no longer reach its target is not lost
         // silently; the target, which they can no longer read, is not shown. An agent author sees it only when acting
         // for the person it acted for when it scheduled the post (a shared agent acts for many people).
+        // Only a person the agent positively acts for matches; an inferred one (the company's default responsible
+        // person) or a schedule whose creation record does not say never does.
         const ownSchedule = row.authorAgentId
-          ? actor.agentId === row.authorAgentId
-            && (actor.responsibleUserId ?? null) === (await scheduleCreatedFor(db, row.companyId, row.id))
+          ? actor.agentId === row.authorAgentId && !!actor.userId
+            && actor.userId === (await scheduleCreatedFor(db, row.companyId, row.id))
           : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
         if (ownSchedule) visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
         continue;
@@ -1533,15 +1544,22 @@ export interface ScheduledPostWakeup {
   authorUserId: string | null;
 }
 
-/** The person a schedule's author agent acted for when it created the schedule, from its creation record. */
-async function scheduleCreatedFor(dbOrTx: DbOrTx, companyId: string, scheduleId: string): Promise<string | null> {
+/**
+ * The person a schedule's author agent acted for when it created the schedule, from its creation record: their id,
+ * null when it acted for nobody, or undefined when no record says (none, or one written before it was recorded). The
+ * record's responsibleUserId is attribution, which may be the company's default responsible person, so it is not read.
+ */
+async function scheduleCreatedFor(dbOrTx: DbOrTx, companyId: string, scheduleId: string): Promise<string | null | undefined> {
   const [created] = await dbOrTx
-    .select({ responsibleUserId: activityLog.responsibleUserId })
+    .select({ details: activityLog.details })
     .from(activityLog)
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "scheduled_board_post"),
       eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.created")))
     .limit(1);
-  return created?.responsibleUserId ?? null;
+  const details = created?.details;
+  if (!details || typeof details !== "object" || !Object.hasOwn(details, "actingUserId")) return undefined;
+  const actingUserId = (details as { actingUserId?: unknown }).actingUserId;
+  return typeof actingUserId === "string" && actingUserId ? actingUserId : null;
 }
 
 /**
@@ -1552,12 +1570,17 @@ async function scheduledPostConversationRefusal(
   tx: DbOrTx,
   row: typeof scheduledBoardPosts.$inferSelect,
   issue: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
-) {
+): Promise<AuthorizationDecision | null> {
   if (!issue.conversationAgentId) return null;
   let actor: AuthorizationActor;
   if (row.authorAgentId) {
-    actor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId,
-      onBehalfOfUserId: await scheduleCreatedFor(tx, row.companyId, row.id) };
+    const createdFor = await scheduleCreatedFor(tx, row.companyId, row.id);
+    // Not knowing whom the agent scheduled it for, it is not delivered into a person's chat with their primary agent.
+    if (createdFor === undefined) {
+      return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner", code: "RESPONSIBLE_USER_UNAVAILABLE",
+        explanation: "Whom this post was scheduled for is not recorded, so it is not delivered into a person's chat with their primary agent." };
+    }
+    actor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: createdFor };
   } else if (row.authorUserId) {
     actor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
   } else {
