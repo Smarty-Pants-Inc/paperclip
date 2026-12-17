@@ -139,15 +139,16 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       scheduleAgentLifecycle(db, id);
       return agent;
     },
-    /** `beforeLock` runs first in the transaction, before any agent row lock; it may throw to refuse. */
+    /** `beforeLock` runs first in the transaction, before any agent row lock; it may throw to refuse. `reason` names the
+     * hold a pause adds (default "manual"): a refused write leaves no hold behind. */
     async updateAndTransition(id: string, command: "pause" | "resume" | "terminate", data: AgentConfigurationPatch, options?: UpdateAgentOptions,
-      beforeLock?: (tx: Db) => Promise<void>) {
+      beforeLock?: (tx: Db) => Promise<void>, reason?: string) {
       const existing = await records.getById(id);
       if (!existing) return null;
       const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
         await beforeLock?.(tx);
         await updateAgentConfiguration(tx, effects, id, data, options, publications);
-        await createLifecycleStore(tx, effects).change(id, command, { reason: command === "resume" ? "user" : "manual" });
+        await createLifecycleStore(tx, effects).change(id, command, { reason: reason ?? (command === "resume" ? "user" : "manual") });
         return agentRecords(tx, effects).getById(id);
       });
       scheduleAgentLifecycle(db, id);

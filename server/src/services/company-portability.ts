@@ -5794,10 +5794,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : {};
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
-            if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
-            let updated = await updateImportedAgent(planAgent.existingAgentId, {
-              ...patch,
-            });
+            // The write and the pause are one transaction: a write the name rule refuses (a primary chosen after the
+            // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
+            let updated: Awaited<ReturnType<typeof updateImportedAgent>>;
+            if (pauseAutomations && !options?.interactionTransaction) {
+              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...patch }, undefined, undefined, "import");
+            } else {
+              if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
+              updated = await updateImportedAgent(planAgent.existingAgentId, { ...patch });
+            }
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
               warnings.push(`Skipped update for missing agent ${planAgent.existingAgentId}.`);

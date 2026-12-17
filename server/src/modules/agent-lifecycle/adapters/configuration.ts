@@ -4,7 +4,8 @@ import { currentNameAuthority } from "../../../lib/request-attribution.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agents, type Db } from "@paperclipai/db";
+import { agentHasActivePrimaryOwner } from "../../../lib/primary-owner.js";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
@@ -109,7 +110,5 @@ async function assertPrimaryNameKept(tx: Db, current: typeof agents.$inferSelect
   if (typeof nextName !== "string" || nextName === current.name) return;
   if (current.status === "pending_approval" || current.lifecycleHolds.includes("setup")) return;
   if (currentNameAuthority()) return;
-  const [row] = await tx.select({ id: userCompanyPreferences.id }).from(userCompanyPreferences)
-    .where(and(eq(userCompanyPreferences.companyId, current.companyId), eq(userCompanyPreferences.primaryAgentId, current.id))).limit(1);
-  if (row) throw forbidden("This Smarty's name is fixed.");
+  if (await agentHasActivePrimaryOwner(tx, current.companyId, current.id)) throw forbidden("This Smarty's name is fixed.");
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentConfigRevisions, authUsers, companies, companyMemberships, createDb, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -164,12 +164,12 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     const c = await company(["owner-o"]);
     await person("owner-o", "Olive Owner");
     const primary = await asActor(actor(c, "owner-o"), () => hire(c, "Imported twin", "owner-o"));
-    const input = importInput(c, "imported-twin", "Imported twin", { collisionStrategy: "replace", nameOverrides: { "imported-twin": "Renamed by import" }, pauseAutomations: true });
+    const input = importInput(c, "imported-twin", "Imported twin", { collisionStrategy: "replace", nameOverrides: { "imported-twin": "Renamed by import" } });
     const portability = companyPortabilityService(db);
-    await expect(asActor(actor(c, "owner-o"), () => portability.importBundle(input, "owner-o"))).rejects.toMatchObject({ status: 403 });
+    await expect(asActor(actor(c, "owner-o"), () => portability.importBundle(input, "owner-o", { pauseAutomations: true }))).rejects.toMatchObject({ status: 403 });
     const after = (await db.select().from(agents).where(eq(agents.id, primary.id)))[0]!;
     expect(after.name).toBe("Imported twin");
-    expect(after.pauseReason).not.toBe("import");
+    expect(after.lifecycleHolds).not.toContain("import");
     await asActor(actor(c, "root-r", { isInstanceAdmin: true, memberships: [] }), () => portability.importBundle(input, "root-r"));
     expect(await nameOf(primary.id)).toBe("Renamed by import");
   });
@@ -185,5 +185,61 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     const pending = await asActor(actor(c, "owner-o"), () => lifecycle.requestHire(c, { name: "Waiting", adapterType: "process", status: "pending_approval" }, { createdByUserId: "owner-o" }));
     const renamed = await lifecycle.updateConfiguration(pending.id, { name: "Named at approval" }, { allowPendingApprovalConfigUpdate: true });
     expect(renamed?.name).toBe("Named at approval");
+  });
+
+  it("counts a primary agent only while its person is an active member: an archived member leaves the name free", async () => {
+    const c = await company(["owner-o", "member-m"]);
+    await person("owner-o", "Olive Owner"); await person("member-m", "Max Member");
+    const primary = await asActor(actor(c, "owner-o"), () => hire(c, "Departed main", "owner-o"));
+    const rename = (name: string) => request(app(actor(c, "member-m"))).patch(`/api/agents/${primary.id}`).send({ name });
+    const setMembership = (status: string) => db.update(companyMemberships).set({ status })
+      .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "owner-o")));
+    expect((await rename("While active")).status).toBe(403);
+    await setMembership("archived");
+    const freed = await rename("After archive");
+    expect(freed.status, JSON.stringify(freed.body)).toBe(200);
+    expect(await nameOf(primary.id)).toBe("After archive");
+    // The retained preference counts again if the person is restored.
+    await setMembership("active");
+    expect((await rename("After restore")).status).toBe(403);
+    expect(await nameOf(primary.id)).toBe("After archive");
+  });
+
+  it("lets an import rename an agent whose only owner is an archived member", async () => {
+    const c = await company(["owner-o", "member-m"]);
+    await person("owner-o", "Olive Owner"); await person("member-m", "Max Member");
+    await asActor(actor(c, "owner-o"), () => hire(c, "Archived twin", "owner-o"));
+    await db.update(companyMemberships).set({ status: "archived" })
+      .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "owner-o")));
+    const input = importInput(c, "archived-twin", "Archived twin", { collisionStrategy: "replace", nameOverrides: { "archived-twin": "Renamed by import" } });
+    await asActor(actor(c, "member-m"), () => companyPortabilityService(db).importBundle(input, "member-m"));
+    expect((await db.select({ name: agents.name }).from(agents).where(and(eq(agents.companyId, c), eq(agents.name, "Renamed by import"))))).toHaveLength(1);
+  });
+
+  it("never leaves an agent paused by an import that was refused because a primary was chosen meanwhile", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const target = await plainAgent(c, "Race twin");
+    // The owner's choice commits in the same instant the import's pause does (a real database trigger stands in for the
+    // concurrent request, so the interleaving is exact): the import's first look found nobody's primary.
+    const fn = `race_choose_${target.id.replaceAll("-", "")}`;
+    await db.execute(sql.raw(`create function ${fn}() returns trigger language plpgsql as $$ begin
+      insert into user_company_preferences (company_id, user_id, primary_agent_id, primary_agent_initialized)
+        values (new.company_id, 'owner-o', new.id, true) on conflict do nothing; return new; end $$`));
+    await db.execute(sql.raw(`create trigger ${fn} after update on agents for each row
+      when (new.id = '${target.id}' and jsonb_array_length(new.lifecycle_holds) > jsonb_array_length(old.lifecycle_holds)) execute function ${fn}()`));
+    const input = importInput(c, "race-twin", "Race twin", { collisionStrategy: "replace", nameOverrides: { "race-twin": "Renamed in the race" } });
+    const outcome = await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(input, "owner-o", { pauseAutomations: true }))
+      .then(() => ({ status: 200 }), (error: { status?: number }) => ({ status: error.status ?? 500 }));
+    const after = (await db.select().from(agents).where(eq(agents.id, target.id)))[0]!;
+    // Either the import renamed it (the choice came after) or it was refused and changed nothing, pause included.
+    if (outcome.status === 403) {
+      expect(after.name).toBe("Race twin");
+      expect(after.lifecycleHolds).not.toContain("import");
+      expect(after.status).not.toBe("paused");
+    } else {
+      expect(outcome.status).toBe(200);
+      expect(after.name).toBe("Renamed in the race");
+    }
   });
 });

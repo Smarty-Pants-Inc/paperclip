@@ -1,6 +1,6 @@
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { activityLog, agents, companyOnboardingSeeds, goals, issues, projects } from "@paperclipai/db";
 import { onboardingSeedRoutes } from "../routes/onboarding-seed.js";
 import {
@@ -23,15 +23,8 @@ const REVISED = { ...SEED, revision: "b".repeat(32), mission: "Make robotics dep
  */
 describeEmbeddedPostgres("onboarding seed and the fixed name of a main agent", () => {
   const ctx = useEmbeddedPostgres("onboarding-seed-name-lock");
-  let runnerSelectionSpy: { mockRestore(): void } | undefined;
 
-  beforeEach(async () => {
-    const selection = await import("../services/agent-runner-selection.js");
-    runnerSelectionSpy = vi.spyOn(selection, "resolveNewAgentRunnerForCompany").mockImplementation(async (_db, _companyId, input) =>
-      selection.resolveNewAgentRunner({ ...input, target: { driver: "local", platform: "linux", architecture: "x64" } }));
-  });
   afterEach(async () => {
-    runnerSelectionSpy?.mockRestore();
     await ctx.db.delete(activityLog); await ctx.db.delete(companyOnboardingSeeds); await ctx.db.delete(issues);
     await ctx.db.delete(projects); await ctx.db.delete(agents); await ctx.db.delete(goals);
     await resetCompanyIssueFixtures(ctx.db);
