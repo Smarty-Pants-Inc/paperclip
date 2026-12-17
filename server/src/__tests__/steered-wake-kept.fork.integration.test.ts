@@ -158,7 +158,73 @@ const support = await getEmbeddedPostgresTestSupport();
   const work = () => steeredWakeReleaseWork(db);
   const entryFor = async (runId: string) => { const { rows } = await work().load(); return rows.find(row => row.id === runId); };
 
-  it("a release that failed is retried by the scheduler's work, with no age limit, and its failure mark is dropped once it succeeds", async () => {
+  // The failure record is a fixed code, never an error's text (it can quote a connection string or a value).
+  it("a release failure is recorded as a fixed code, never the error's text", async () => {
+    const f = await ended({ status: "failed", reply: "none" });
+    await recordSteeredWakeReleaseFailure(db, { companyId: f.companyId, runId: f.runId, notify: false,
+      error: new Error("connect ECONNREFUSED postgres://admin:hunter2-SECRET@db.internal:5432/app") });
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const text = JSON.stringify(run!.resultJson);
+    expect({ leaked: text.includes("hunter2-SECRET") || text.includes("db.internal"),
+      code: (run!.resultJson as { steeredWakeReleaseFailure?: { lastCode?: string } }).steeredWakeReleaseFailure?.lastCode })
+      .toEqual({ leaked: false, code: "steered_wake_release_failed" });
+  }, 60_000);
+
+  // Every failure is kept: the first one, the last one and how many, not only the newest.
+  it("a second release failure keeps the first one and counts both; a later success keeps the record as settled", async () => {
+    const f = await ended({ status: "failed", reply: "none" });
+    await recordSteeredWakeReleaseFailure(db, { companyId: f.companyId, runId: f.runId, notify: false, error: new Error("lock_timeout"), now: new Date(Date.now() - 60_000) });
+    await recordSteeredWakeReleaseFailure(db, { companyId: f.companyId, runId: f.runId, notify: false, error: new Error("connection_reset") });
+    const read = async () => ((await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!
+      .resultJson as { steeredWakeReleaseFailure?: Record<string, unknown> }).steeredWakeReleaseFailure;
+    expect(await read()).toMatchObject({ firstCode: "lock_timeout", lastCode: "connection_reset", count: 2 });
+    const entry = await entryFor(f.runId);
+    expect(await work().check(entry!)).toBeNull();
+    expect(owners(await f.deliveries())).toBe(1);
+    expect(await read()).toMatchObject({ firstCode: "lock_timeout", count: 2, settledAt: expect.any(String) });
+  }, 60_000);
+
+  // The scheduler's work retries a failing release a bounded number of times, then records that it gave up (no endless storage retries).
+  it("a release that keeps failing is given up after a bounded number of tries, recorded, and leaves the work's load", async () => {
+    const f = await ended({ status: "failed", reply: "none" });
+    let failNext = false;
+    const failing = new Proxy(db, { get(target, property, receiver) {
+      if (property !== "transaction") return Reflect.get(target, property, receiver);
+      return (...args: Parameters<typeof db.transaction>) => {
+        if (failNext) { failNext = false; return Promise.reject(new Error("connection_reset")); }
+        return target.transaction(...args);
+      };
+    } });
+    const outcomes: string[] = [];
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const entry = await entryFor(f.runId);
+      if (!entry) { outcomes.push("gone"); continue; }
+      failNext = true;
+      outcomes.push(await steeredWakeReleaseWork(failing as typeof db).check(entry).then(next => (next ? "kept" : "dropped"), () => "threw"));
+    }
+    const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const failure = (run!.resultJson as { steeredWakeReleaseFailure?: Record<string, unknown> }).steeredWakeReleaseFailure;
+    expect({ outcomes, count: failure?.count, gaveUp: typeof failure?.gaveUpAt === "string", delivered: owners(await f.deliveries()) })
+      .toEqual({ outcomes: ["threw", "threw", "threw", "threw", "dropped", "gone", "gone", "gone"], count: 5, gaveUp: true, delivered: 0 });
+  }, 60_000);
+
+  // The work's unscoped reload reads one company at a time: no query of it returns two companies' runs.
+  it("the work's unscoped load returns one company's runs per page, and every page together covers each company", async () => {
+    const a = await ended({ status: "failed", reply: "none" });
+    const b = await ended({ status: "failed", reply: "none" });
+    const pages: string[][] = [];
+    const loader = work();
+    for (let page = 0; page < 1000; page += 1) {
+      const { rows, complete } = await loader.load();
+      pages.push([...new Set(rows.map(row => row.companyId))]);
+      if (complete) break;
+    }
+    const seen = new Set(pages.flat());
+    expect({ mixed: pages.filter(companies => companies.length > 1).length, a: seen.has(a.companyId), b: seen.has(b.companyId) })
+      .toEqual({ mixed: 0, a: true, b: true });
+  }, 60_000);
+
+  it("a release that failed is retried by the scheduler's work, with no age limit, and its failure mark is settled once it succeeds", async () => {
     const f = await ended({ status: "failed", reply: "none" });
     // The release at the run's end failed three days ago, and kept failing: only the failure mark was written, the wake is still cancelled.
     await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 3 * 86_400_000), updatedAt: new Date(Date.now() - 3 * 86_400_000),
@@ -169,7 +235,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await work().check(entry!)).toBeNull();
     expect(owners(await f.deliveries())).toBe(1);
     const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    expect(run!.resultJson).not.toHaveProperty("steeredWakeReleaseFailure");
+    expect(run!.resultJson).toHaveProperty(["steeredWakeReleaseFailure", "settledAt"]);
     expect(run!.resultJson).toHaveProperty("steeredWakeReviewed");
     expect(await entryFor(f.runId)).toBeUndefined();
   }, 60_000);
