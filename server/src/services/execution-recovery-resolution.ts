@@ -58,6 +58,8 @@ import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldNativeTerminalHoldCondition }
+  from "./native-runtime/native-terminal-hold.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -820,6 +822,29 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .limit(limit);
 }
 
+/**
+ * A native terminal hold the system has kept past its bound goes to the board, whatever the fresh continuation is
+ * still waiting for, so a stopped task is never held without anyone told.
+ */
+export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
+  await db.transaction(async tx => {
+    const handedOff = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+      .where(and(systemHeldNativeTerminalHoldCondition(),
+        // Milliseconds, as the pass's deadline reads the creation time.
+        sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+          <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`))
+      .returning({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+        sourceIssueId: issueRecoveryActions.sourceIssueId });
+    for (const action of handedOff) {
+      await persistActivity(tx as unknown as Db, {
+        companyId: action.companyId, actorType: "system", actorId: "execution-recovery",
+        action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: action.sourceIssueId,
+        details: { recoveryActionId: action.id, ownerType: "board", reason: "recovery_time_bound" },
+      });
+    }
+  });
+}
+
 export function obsoleteExecutionConversationHold() {
   return and(
     conversationRecoveryActionPredicate(),
@@ -878,6 +903,7 @@ export async function settleUnrecoverableExecutions(
       });
     }
   });
+  await handOffAgedNativeTerminalHolds(db, now);
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await unresolvedExecutionDispositions(db, 25);
@@ -1054,9 +1080,12 @@ export async function settleUnrecoverableExecutions(
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
         }
+        // The system gave up on its own native terminal hold: the stopped task is the board's now.
+        const handOff = action.ownerType === "system" && action.cause === NATIVE_TERMINAL_HOLD_CAUSE;
         await tx
           .update(issueRecoveryActions)
           .set({
+            ...(handOff ? { ownerType: "board" as const } : {}),
             status: "resolved",
             outcome: current ? "blocked" : "cancelled",
             resolvedAt: now,
