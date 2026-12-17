@@ -1276,6 +1276,7 @@ export const issueCommentMetadataSchema = z
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
     onboardingWelcomeAgentId: z.uuid().optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
+    chatExplicitSteer: z.object({ runId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),
     successorRunId: z.string().guid().nullable().optional(),

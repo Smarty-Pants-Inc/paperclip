@@ -1344,6 +1344,8 @@ export interface IssueCommentMetadata {
   recoveryResponsibility?: "system" | "user";
   /** Generated file-preparation receipt; presentation only, never authorization. */
   attachmentPreparation?: { attachmentId: string };
+  /** Ours: a person's explicit Steer of this chat message, saved when a delivery hold deferred it (the run it names). */
+  chatExplicitSteer?: { runId: string };
   /** Inbound channel attribution; never an authorization input. */
   sourceChannel?: ChatProvider;
   /** Semantic classification, independent of the generic system-notice presentation. */
