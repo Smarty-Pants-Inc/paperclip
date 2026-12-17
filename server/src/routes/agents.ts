@@ -6816,6 +6816,13 @@ export function agentRoutes(
     }
     // Ours: only an instance admin or an owner of the agent's company asks for a workspace base preparation
     // (heartbeat/workspace-base-preparation.ts): its saved version can become the starting folder of the project's new tasks.
+    // It is asked for from a signed-in session (a browser login, or Cloud's), never with an API key, whose holder's role
+    // would otherwise pass.
+    if (req.body.workspaceBasePreparation === true && req.actor.type === "board"
+      && !["local_implicit", "session", "cloud_tenant"].includes(req.actor.source ?? "")) {
+      res.status(403).json({ error: "A workspace base preparation is asked for from a signed-in session, not an API key" });
+      return;
+    }
     if (req.body.workspaceBasePreparation === true && (req.actor.type !== "board" || req.body.failedRunId
       || !(req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true || (req.actor.memberships ?? []).some(membership =>
         membership.companyId === agent.companyId && membership.status === "active" && membership.membershipRole === "owner")))) {
