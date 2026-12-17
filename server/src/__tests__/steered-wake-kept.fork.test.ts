@@ -9,6 +9,9 @@ import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { steeredInputDeliveryRecords } from "../services/queued-comment-delivery.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerSteeredWakeReleaseWork, steeredWakeReleaseWork, PRESENTATION_GRACE_MS } from "../services/steered-wake-release-work.js";
+import { recordSteeredWakeReleaseFailure } from "../services/steered-wake-release.js";
+import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
+import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
@@ -98,6 +101,19 @@ const support = await getEmbeddedPostgresTestSupport();
       recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
     } as never).releaseIssueExecution;
     const end = () => release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+    /** A succeeded run whose reply was presented elsewhere (its own card): the presentation decision is recorded (none, if the run recorded no other), then the run's end. */
+    const endDecided = async () => {
+      await db.update(heartbeatRuns).set({ resultJson: sql`'{"presentationDecision":{"chosenSource":"none","commentAction":"none"}}'::jsonb || ${heartbeatRuns.resultJson}` }).where(eq(heartbeatRuns.id, runId));
+      await end();
+    };
+    /** A succeeded run with NO presentation decision: the run's own end releases nothing (its reply may still be written); the scheduler's work decides it once the grace has passed. */
+    const endAfterGrace = async () => {
+      await end();
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - PRESENTATION_GRACE_MS - 60_000) }).where(eq(heartbeatRuns.id, runId));
+      const { rows } = await steeredWakeReleaseWork(db).load();
+      const entry = rows.find(row => row.id === runId);
+      if (entry) await steeredWakeReleaseWork(db).check(entry);
+    };
     /** Another run of the same company ends (its own release is what retries a failed one). */
     const endOther = async () => {
       const otherId = randomUUID();
@@ -122,7 +138,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const [state] = await db.select({ status: issues.status, conversationState: issues.conversationState }).from(issues).where(eq(issues.id, issue!.id));
       return state!;
     };
-    return { end, endOther, deliveries, settle, kiwiId, plumId, runId, agentId, userId, at, companyId, issueId: issue!.id };
+    return { end, endDecided, endAfterGrace, endOther, deliveries, wakeId: wake!.id, settle, kiwiId, plumId, runId, agentId, userId, at, companyId, issueId: issue!.id };
   }
 
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
@@ -130,7 +146,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("two messages steered in under ONE merged wake, the run ending succeeded without a reply: each message keeps exactly one delivery", async () => {
     const f = await ended({ status: "succeeded", reply: "none", second: true });
-    await f.end();
+    await f.endDecided();
     expect({ kiwi: owners(await f.deliveries(f.kiwiId)), plum: owners(await f.deliveries(f.plumId)) }).toEqual({ kiwi: 1, plum: 1 });
   }, 60_000);
 
@@ -208,19 +224,19 @@ const support = await getEmbeddedPostgresTestSupport();
     // The first message's exact reply receipt covers it; the second has none.
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: { r1: { commentId: randomUUID(), questionCommentIds: [f.kiwiId] } } })}::jsonb` })
       .where(eq(heartbeatRuns.id, f.runId));
-    await f.end();
+    await f.endDecided();
     expect(owners(await f.deliveries(f.plumId))).toBe(1);
   }, 60_000);
 
   it.each(["succeeded", "failed", "cancelled"] as const)("a %s run with the message acknowledged and no reply leaves exactly one delivery for it", async status => {
     const f = await ended({ status, reply: "none" });
-    await f.end();
+    if (status === "succeeded") await f.endDecided(); else await f.end();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
   it("a run that ends waiting on its own card, with the message acknowledged and no reply, still leaves exactly one delivery for it", async () => {
     const f = await ended({ status: "succeeded", reply: "none", waiting: true });
-    await f.end();
+    await f.endDecided();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
@@ -261,12 +277,12 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   /** Rows added to a run whose message KIWI entered the turn (seq 2, turn-1): a reply the run saved after the ACK, a final event, and the presentation decision. */
-  async function withReply(f: Awaited<ReturnType<typeof ended>>, shape: { body: string; savedAt: number; final?: { seq: number; turnId: string; itemSuffix: string; at: number }; decision: Record<string, unknown> }) {
+  async function withReply(f: Awaited<ReturnType<typeof ended>>, shape: { body: string; savedAt: number; final?: { seq: number; turnId: string; itemSuffix: string; at: number; answers?: string[] }; decision: Record<string, unknown> }) {
     const [saved] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId,
       body: shape.body, createdAt: f.at(shape.savedAt) }).returning();
     if (shape.final) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: shape.final.seq, eventType: "item.completed",
       sourceEventId: `${f.runId}:${shape.final.seq}`, createdAt: f.at(shape.final.at),
-      payload: { prpEvent: { turnId: shape.final.turnId, itemId: `${shape.final.turnId}:${shape.final.itemSuffix}`, payload: { kind: "agentMessage", channel: "final" } } } });
+      payload: { prpEvent: { turnId: shape.final.turnId, itemId: `${shape.final.turnId}:${shape.final.itemSuffix}`, payload: { kind: "agentMessage", channel: "final", ...(shape.final.answers ? { answers: shape.final.answers } : {}) } } } });
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ presentationDecision: { schema: "paperclip.run_presentation_decision.v1", commentAction: "create",
       commentId: saved!.id, ...(shape.final ? { sourceEventId: `${f.runId}:${shape.final.seq}` } : {}), ...shape.decision } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
   }
@@ -318,14 +334,17 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId, body: "an unattributed reply", createdAt: f.at(90) });
     await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 7, eventType: "item.completed", sourceEventId: `${f.runId}:7`, createdAt: f.at(70),
       payload: { prpEvent: { turnId: "turn-1", itemId: "turn-1:m3", payload: { kind: "agentMessage", channel: "final" } } } });
+    // No decision: the run's own end releases nothing (a late presentation could still answer it); the work decides it after the grace.
     await f.end();
+    expect(owners(await f.deliveries())).toBe(0);
+    await f.endAfterGrace();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
   it("a progress note saved after the acknowledgement is not an answer: the message keeps one delivery, with or without an entry event", async () => {
     for (const noEntryEvent of [false, true]) {
       const f = await ended({ status: "succeeded", reply: "progress_note", noEntryEvent });
-      await f.end();
+      await f.endAfterGrace();
       expect(owners(await f.deliveries()), `noEntryEvent=${noEntryEvent}`).toBe(1);
     }
   }, 60_000);
@@ -343,8 +362,8 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("the run's end releases the message ONCE: ending it again adds no delivery", async () => {
     const f = await ended({ status: "succeeded", reply: "none" });
-    await f.end();
-    await f.end();
+    await f.endDecided();
+    await f.endDecided();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
@@ -358,5 +377,112 @@ const support = await getEmbeddedPostgresTestSupport();
   it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
     const f = await ended({ status: "succeeded", reply: "before_ack" });
     expect(await f.settle()).toMatchObject({ status: "in_progress", conversationState: "active" });
+  }, 60_000);
+
+  // The work is told of a run when the run becomes eligible AFTER the work was registered (a release that threw; a terminal status committed by a repair that does not release), not only
+  // at startup. The registration here is on an EMPTY database scope: the run is created afterwards, as a run that ends while the server is up.
+  async function withRegisteredWork(expectation: () => Promise<void>, extra?: (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) => Promise<void>) {
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true, onError: error => { errors.push(error); } });
+    const registered = registerSteeredWakeReleaseWork(db, coordinator, () => true);
+    try {
+      await registered.ready;
+      await extra?.(coordinator);
+      await expectation();
+    } finally { await registered.stop?.(); await coordinator.stop(); }
+    expect(errors).toEqual([]);
+  }
+  const eventually = async (check: () => Promise<boolean>, ms = 12_000) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline && !(await check())) await new Promise(resolve => setTimeout(resolve, 200));
+    return check();
+  };
+
+  it("a run whose release FAILED after the work was registered is released by the work, without a restart", async () => {
+    await withRegisteredWork(async () => {
+      const f = await ended({ status: "failed", reply: "none" });
+      // The release at the run's end threw: only the failure mark is written (it tells the work about the run).
+      await recordSteeredWakeReleaseFailure(db, { companyId: f.companyId, runId: f.runId, error: new Error("connection reset") });
+      expect(await eventually(async () => owners(await f.deliveries()) === 1)).toBe(true);
+      const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(run!.resultJson).toHaveProperty("steeredWakeReviewed");
+    });
+  }, 60_000);
+
+  it("a succeeded run projected by a repair (no release call) after the work was registered is released by the work", async () => {
+    await withRegisteredWork(async () => {
+      const f = await ended({ status: "succeeded", reply: "none" });
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"presentationDecision":{"chosenSource":"none","commentAction":"none"}}'::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+      const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      // The terminal projection every writer goes through (it settles the run's wake and tells the work).
+      await db.transaction(async tx => { await settleNativeTerminalWake(tx as never, row!); });
+      expect(await eventually(async () => owners(await f.deliveries()) === 1)).toBe(true);
+    });
+  }, 60_000);
+
+  it("a release flips the cancelled wake to a saved one and tells the deferred-wake worker about it, so an idle chat is not left waiting for unrelated activity", async () => {
+    const f = await ended({ status: "failed", reply: "none" });
+    const resumed: Array<{ companyId?: string; requestId?: string }> = [];
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true, onError: error => { errors.push(error); } });
+    // The production deferred-wake worker, registered over a database where the message's wake is still cancelled (nothing to find), with the promotion recorded.
+    const deferred = registerDeferredReceiptWork(db, coordinator, {
+      resume: async scope => { resumed.push({ companyId: scope.companyId, requestId: scope.requestId }); },
+      settleTaskChat: async () => undefined, createNativeBatch: () => async () => undefined, schedulingSuppressed: async () => false,
+    }, () => true);
+    try {
+      await deferred.ready;
+      const entry = await entryFor(f.runId);
+      expect(entry).toBeDefined();
+      // The work's release (this check) is what changes the wake: the worker must hear of it from the release itself.
+      await work().check(entry!);
+      expect(await eventually(async () => resumed.some(scope => scope.requestId === f.wakeId))).toBe(true);
+    } finally { await deferred.stop(); await coordinator.stop(); }
+    expect(errors).toEqual([]);
+  }, 60_000);
+
+  it("a succeeded run released before its reply was presented releases nothing, and the late presentation is never answered twice", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack" });
+    const [before] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const decision = (before!.resultJson as Record<string, unknown>).presentationDecision;
+    // The reply is saved but its decision write failed: the run's own end finds no decision.
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'presentationDecision'` }).where(eq(heartbeatRuns.id, f.runId));
+    await f.end();
+    expect(owners(await f.deliveries()), "nothing released while the decision is missing").toBe(0);
+    // The late presentation lands: the reply covers the message, so the work decides it as covered.
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ presentationDecision: decision })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    const entry = await entryFor(f.runId);
+    expect(entry).toBeDefined();
+    await work().check(entry!);
+    expect(owners(await f.deliveries()), "answered once, not twice").toBe(0);
+    expect(await entryFor(f.runId)).toBeUndefined();
+  }, 60_000);
+
+  // Exact attribution: a reply covers a message only through a final that names it.
+  it("an agent comment the decision reused, saved after the message entered, still does not answer it (no final names the message)", async () => {
+    const f = await ended({ status: "succeeded", reply: "none" });
+    await withReply(f, { body: "a note about the earlier question", savedAt: 90, decision: { chosenSource: "existing_issue_comment" } });
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(1);
+  }, 60_000);
+
+  it("a final that lists the messages it answers covers only a listed one", async () => {
+    const other = randomUUID();
+    const notListed = await ended({ status: "succeeded", reply: "none" });
+    await withReply(notListed, { body: "an answer to another message", savedAt: 90, final: { seq: 3, turnId: "turn-1", itemSuffix: "final", at: 62, answers: [other] }, decision: { chosenSource: "final_agent_message" } });
+    await notListed.end();
+    expect(owners(await notListed.deliveries()), "the final answers another message").toBe(1);
+    const listed = await ended({ status: "succeeded", reply: "none" });
+    await withReply(listed, { body: "the answer", savedAt: 90, final: { seq: 3, turnId: "turn-1", itemSuffix: "final", at: 62, answers: [listed.kiwiId] }, decision: { chosenSource: "final_agent_message" } });
+    await listed.end();
+    expect(owners(await listed.deliveries()), "the final names the message").toBe(0);
+  }, 60_000);
+
+  it("partial prose cut short by a person's Stop, ending in the marker under the original item, does not answer the message", async () => {
+    const f = await ended({ status: "cancelled", reply: "none" });
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"personStop":{"requestedAt":"2026-01-01T00:00:00Z"}}'::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    await withReply(f, { body: "I had started to look at the logs and\n\nStopped.", savedAt: 90, final: { seq: 3, turnId: "turn-1", itemSuffix: "final", at: 62 }, decision: { chosenSource: "final_agent_message" } });
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 });
