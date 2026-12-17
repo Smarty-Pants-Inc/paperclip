@@ -30,7 +30,8 @@
  * its run could only fail the same way. It is woken once the hold settles.
  */
 import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
-import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues,
+  userCompanyPreferences, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
@@ -38,6 +39,7 @@ import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { RECOVERY_ORIGIN_KINDS } from "./origins.js";
+import { PERSONAL_DASHBOARD_CONVERSATION_KINDS } from "../responsibility-privacy.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 
@@ -292,19 +294,25 @@ async function stallHasAgentWaiter(db: Db, stall: StallRow) {
  * The agent a stall nobody waits on goes to, in the company's own recovery-owner
  * order: the stuck assignee's managers (nearest first), then the managers of the
  * agent that created the task, then the company's top agents. Never the stuck
- * assignee, never an agent that takes no wakes, and never a person's own chat
- * assistant (the agent of an open chat owned by a person), so background
- * recovery does not land in that person's conversation.
+ * assignee, never an agent that takes no wakes, and never a person's own
+ * assistant: a person's primary agent, or the agent of an open personal
+ * dashboard conversation. Background recovery stays out of those conversations.
+ * An agent that merely has a chat with a person is not skipped.
  */
 async function stallOwnerChainAgent(db: Db, stall: StallRow, createdByAgentId: string | null,
   acceptsWakes: (agentId: string) => Promise<boolean>) {
   const companyAgents = await db.select({ id: agents.id, reportsTo: agents.reportsTo, createdAt: agents.createdAt })
     .from(agents).where(eq(agents.companyId, stall.companyId));
   const byId = new Map(companyAgents.map((agent) => [agent.id, agent]));
-  const personChatAgents = new Set((await db.selectDistinct({ agentId: issues.conversationAgentId }).from(issues).where(and(
-    eq(issues.companyId, stall.companyId), sql`${issues.conversationAgentId} is not null`,
-    sql`${issues.conversationUserId} is not null`, notInArray(issues.status, TERMINAL_ISSUE_STATUSES), isNull(issues.hiddenAt),
-  ))).map((row) => row.agentId));
+  const primaryAgents = await db.select({ agentId: userCompanyPreferences.primaryAgentId }).from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, stall.companyId), sql`${userCompanyPreferences.primaryAgentId} is not null`));
+  const dashboardAgents = await db.selectDistinct({ agentId: issues.assigneeAgentId }).from(issues).where(and(
+    eq(issues.companyId, stall.companyId), inArray(issues.originKind, [...PERSONAL_DASHBOARD_CONVERSATION_KINDS]),
+    sql`${issues.assigneeAgentId} is not null`, notInArray(issues.status, TERMINAL_ISSUE_STATUSES), isNull(issues.hiddenAt),
+    // The conversation belongs to a person (responsibility-privacy.ts dashboardConversationReadable).
+    sql`(case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end) is not null`,
+  ));
+  const personalAssistants = new Set([...primaryAgents, ...dashboardAgents].map((row) => row.agentId));
   const order: string[] = [];
   const chainOf = (startAgentId: string | null) => {
     const seen = new Set<string>();
@@ -324,7 +332,7 @@ async function stallOwnerChainAgent(db: Db, stall: StallRow, createdByAgentId: s
     order.push(root.id);
   }
   for (const agentId of new Set(order)) {
-    if (agentId === stall.assigneeAgentId || personChatAgents.has(agentId)) continue;
+    if (agentId === stall.assigneeAgentId || personalAssistants.has(agentId)) continue;
     if (await acceptsWakes(agentId)) return agentId;
   }
   return null;
