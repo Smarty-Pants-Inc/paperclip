@@ -253,6 +253,12 @@ export function drainRunPreparationPhases(runId: string): RecordedPreparationPha
   return phases;
 }
 
+/** Records a controller step the caller timed itself, for a stretch that no single call wraps. Same shape and floor as a timed step. */
+export function recordControllerStep(runId: string, phase: string, startedAtMs: number, endedAtMs: number): void {
+  recordPreparationPhase(runId, { name: `native.controller.${phase}`, startedAtMs, endedAtMs, outcome: "ok" },
+    recordedControllerPhases, MAX_RECORDED_CONTROLLER_PHASES_PER_RUN);
+}
+
 /** Returns and forgets the recorded controller steps of a run. */
 export function drainRunControllerPhases(runId: string): RecordedPreparationPhase[] {
   const phases = recordedControllerPhases.get(runId) ?? [];

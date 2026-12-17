@@ -121,7 +121,7 @@ import {
   NATIVE_SESSION_ROOT_RETIRED_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
-import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase, recordControllerStep } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
@@ -14755,7 +14755,10 @@ async function executePaperclipNativeSessionAttempt(
   }
   // Everything from the end of task.prepare to here (the other-sandbox settle wait, the plugin describe, the warm owner's
   // retirement or reuse checks) ran after the run's preparation scope closed: this is the one step that names the stretch.
-  if (preBackendStartedAtMs !== undefined) recordControllerSpan("pre_backend", "task.prepare", preBackendStartedAtMs, Date.now(), "ok");
+  if (preBackendStartedAtMs !== undefined) {
+    recordControllerStep(input.execution.binding.runId, "pre_backend", preBackendStartedAtMs, Date.now());
+    await flushControllerTimings();
+  }
   async function resolvePendingGovernedWait(options: { midTurn?: boolean } = {}) {
     const handoff = await nativeCaseHandoffResult(input.db, { ...input.execution.binding,
       completionContract: input.execution.completionContract.contract });
