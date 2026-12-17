@@ -5,7 +5,7 @@ import { setup, json } from "./agent-chat.shared";
 
 /**
  * Run: PAPERCLIP_PLAYWRIGHT_CHANNEL=chrome pnpm exec playwright test
- *   --config tests/e2e/playwright.config.ts tests/e2e/phone-chat-input.spec.ts
+ *   --config tests/e2e/playwright.config.ts tests/e2e/phone-chat-input.fork.spec.ts
  * Measurements deliberately do not assert the proposed layout. --grep measurements
  * collects a before/after table even when the separately named contracts are red.
  * CSS pixels are logical points here: touch Chromium, deviceScaleFactor=3.
