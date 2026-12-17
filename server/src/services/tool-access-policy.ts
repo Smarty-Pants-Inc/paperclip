@@ -1192,7 +1192,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       projectId = runProjectId ?? projectId;
       if (runIssueId && runProjectId) {
         const savedIssueId = runIssueId;
-        const [savedIssue] = await cachedRead(cache, `issue:${savedIssueId}`, async () =>
+        const [savedIssue] = await cachedRead(cache, `run-saved-issue:${savedIssueId}`, async () =>
           db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
         if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId !== runProjectId) {
           movedAfterAdmission = { issueId: savedIssueId, admittedProjectId: runProjectId };
