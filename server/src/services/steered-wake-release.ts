@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -8,10 +8,12 @@ const record = (value: unknown): Record<string, unknown> => (value && typeof val
 
 /**
  * A message the run's Stop path already owns: it went back to the stopper's input box (personStop.returned / returnedProvider), was admitted again as its own wake (personStopReadmitted,
- * pauseReturnedReadmitted), or is held for a Resume (treeHoldReturned). The release never reopens it.
+ * pauseReturnedReadmitted), or is held for a Resume (treeHoldReturned). And every message a run with a person's Stop (pending or confirmed) had already taken: it stays in the thread and
+ * is not run again (the Stop's product rule), whatever status the run ends with (a confirmed Pi Stop can end it succeeded). The release never reopens it.
  */
 function stopOwns(result: Record<string, unknown>, commentId: string): boolean {
   const stop = record(result.personStop);
+  if (typeof stop.requestedAt === "string") return true;
   const lists = [stop.returned, stop.returnedProvider, result.treeHoldReturned];
   return lists.some(list => Array.isArray(list) && list.some(id => typeof id === "string" && id.toLowerCase() === commentId.toLowerCase()))
     || Boolean(record(result.personStopReadmitted)[commentId]) || Boolean(record(result.pauseReturnedReadmitted)[commentId]);
@@ -70,7 +72,11 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       if (released[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
       if (stopOwns(result, ack.commentId)) continue;
-      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments).where(and(
+      // Only a bound chat's message gets its wake back: an ordinary task's run can answer its input without a prose final (an accepted semantic summary), so a restored wake there
+      // could deliver answered input again.
+      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
+        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
+        .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
       if (!message) continue;
