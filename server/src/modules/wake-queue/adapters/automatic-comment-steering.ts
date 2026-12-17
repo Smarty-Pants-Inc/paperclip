@@ -37,6 +37,8 @@ function steeringSqlState(error: unknown): string | undefined {
  * as before: nothing behind it is sent past an unknown.
  */
 function refusesOneMessage(error: unknown): boolean {
+  // Only a failure the send path marked as BEFORE the provider took the message: after it, the message may have been delivered and the pass ends.
+  if (!(error instanceof Error) || (error as { steeringPreSend?: unknown }).steeringPreSend !== true) return false;
   if (error instanceof NativeSessionSteeringError) return error.code === "steering_temporarily_unavailable" || error.code === "steering_unsupported";
   if (error instanceof QueuedCommentMutationError) return error.code === "queued_comment_stale_target" || error.code === "queued_comment_already_dispatching";
   return false;
@@ -99,7 +101,7 @@ export async function steerCommittedQueuedComment(
     const manual = await resumePendingManualSteer(db, row.issue, row.run);
     if (manual) return manual;
   }
-  const head = await findAutomaticSteeringHead(db, row.issue, row.run, true, "automatic", undefined, scope.refused);
+  const head = await findAutomaticSteeringHead(db, row.issue, row.run, !split, "automatic", undefined, scope.refused);
   if (!head) return;
   if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
@@ -126,7 +128,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   ));
   if (!wake || wake.payload?.issueId !== scope.issueId ||
       !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (isAnswer && (!answeredByUserId || queuedInteractionId(wake.payload) !== head.commentId ||
+  if (isAnswer && (!answeredByUserId || split || queuedInteractionId(wake.payload) !== head.commentId ||
       wake.payload?.interactionStatus !== "answered")) return;
   if (!isAnswer && wake.payload?.mutation === "interaction") return;
   const comment = isAnswer ? undefined : (await db.select().from(issueComments).where(and(
@@ -171,7 +173,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
     targetRunId: row.run.id, commentId: head.commentId, ...(scope.refused ? { skipCommentIds: scope.refused } : {}) });
   const accepted = split
-    ? await createAutomaticQueuedCommentSteering(db, isAnswer ? { automaticAnswer: true } : {})(input)
+    ? await createAutomaticQueuedCommentSteering(db)(input)
     : await createBoardQueuedCommentSteering(db, {
       requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
       ...(isAnswer ? { automaticAnswer: true as const } : {}),

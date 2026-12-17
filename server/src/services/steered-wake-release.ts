@@ -1,5 +1,6 @@
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
@@ -44,10 +45,18 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       if (reply) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
-      if (!wake || wake.status !== "cancelled") continue;
+      if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) continue;
+      // A wake that still waits (a merged wake that kept an older message when this one was steered out of it) takes the message back, in order, so the next run holds both.
+      let payload: Record<string, unknown> = { ...record(wake.payload), steeredWakeReleasedFromRun: run.id };
+      if (wake.status === "deferred_issue_execution") {
+        const wanted = [...new Set([...queuedCommentIdsFromWakePayload(wake.payload), ack.commentId])];
+        const saved = wanted.length > 1 ? await tx.select({ id: issueComments.id }).from(issueComments)
+          .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, wanted))).orderBy(issueComments.createdAt, issueComments.id) : [];
+        const ordered = wanted.length > 1 ? [...saved.map(row => row.id), ...wanted.filter(id => !saved.some(row => row.id === id))] : wanted;
+        payload = withQueuedCommentIdsInWakePayload(payload, ordered);
+      }
       await tx.update(agentWakeupRequests).set({
-        status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
-        payload: { ...record(wake.payload), steeredWakeReleasedFromRun: run.id },
+        status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now, payload,
       }).where(eq(agentWakeupRequests.id, wake.id));
       released[ack.commentId] = { wakeId: wake.id, at: now.toISOString() };
       done.push(ack.commentId);

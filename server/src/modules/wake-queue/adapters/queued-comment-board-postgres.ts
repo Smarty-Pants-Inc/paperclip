@@ -290,7 +290,8 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   const context = parseObject(run.contextSnapshot);
   const wakeContext = parseObject(wake.payload?._paperclipWakeContext);
   const result = parseObject(run.resultJson);
-  if (!chatMessageSteers({ agent: receiver, inChat: Boolean(issue.conversationAgentId), source: "person" }) ||
+  if (crossProcessWorkEnabled() ||
+      !chatMessageSteers({ agent: receiver, inChat: Boolean(issue.conversationAgentId), source: "person" }) ||
       run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || issue.executionRunId !== run.id ||
       issue.status === "done" || issue.status === "cancelled" || agentRunWritesRevoked(run) || result.personStop ||
       parseObject(parseObject(result.queuedSteeringAcknowledgements)[id]).status === "acknowledged" ||
@@ -467,7 +468,7 @@ export async function findAutomaticSteeringHead(
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   let chatBoundary: number | undefined;
-  const steerAnswers = includeAnswers;
+  const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
     if (steerAnswers && isInteractionWake(wake)) {
@@ -1061,7 +1062,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
 
             const now = new Date();
             const wakeScope = and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, companyId));
-            const spentQuestionResponse = remainingIds.length > 0 &&
+            const spentQuestionResponse = !crossProcessWorkEnabled() && remainingIds.length > 0 &&
               await readStandaloneQuestionResponse(tx, issue, wake, commentId);
             let nextWake: IssueQueueWake | null = null;
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
@@ -1124,14 +1125,14 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
  * pending: it is never sent again, by either sender; the receiver's stored acknowledgement or the end of
  * the run settles it. This process is the only sender of such a record (the owner's steering worker reads
  * only the routed commands). */
-export function createAutomaticQueuedCommentSteering(db: Db, options: { automaticAnswer?: true } = {}) {
+export function createAutomaticQueuedCommentSteering(db: Db) {
   if (!crossProcessWorkEnabled()) return createSteerQueuedComment(createQueuedCommentSteeringAdapter(db, { requireQueueHead: true }));
   return async (input: SteerQueuedCommentInput): Promise<SteerQueuedCommentResult> => {
     const { companyId } = input.issue;
     const runScope = and(eq(heartbeatRuns.id, input.targetRunId), eq(heartbeatRuns.companyId, companyId));
     const owner = await readNativeSteeringOwner(db, input);
     if (!owner) throw new NativeSessionSteeringError("steering_temporarily_unavailable", "The active native session is not attached.");
-    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true, owner, ...(options.automaticAnswer ? { automaticAnswer: true as const } : {}) });
+    const adapter = createQueuedCommentSteeringAdapter(db, { requireQueueHead: true, noSessionRead: true, owner });
     const replay = async (locked: LockedSteeringTarget) => {
       const prior = locked.previousAcknowledgement;
       return prior.status === "acknowledged" && prior.queueId === input.queueId ? { queue: await locked.readReplayQueue(),
@@ -1142,6 +1143,8 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
       .from(heartbeatRuns).where(runScope).for("no key update").then(rows => rows[0]);
     await recheckSteeringDelivery(db, input, await findSteeringWake(db, input));
     let claimed: { send: AutomaticSteeringSend; identity: RunIdentityContext | null } | undefined;
+    // Where a failure happened: before the provider was asked (a refusal that belongs to this one message), or after it took the message.
+    let preSend = false, delivered = false;
     try {
       const selected = await adapter.withLockedTarget(input, async (locked, tx, wake): Promise<SteerQueuedCommentResult
         | { settle: AutomaticSteeringSend } | { send: AutomaticSteeringSend; message: string; identity: RunIdentityContext | null }> => {
@@ -1182,8 +1185,21 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
       if ("queue" in selected) return selected;
       const send = "settle" in selected ? selected.settle : selected.send;
       if ("send" in selected) claimed = selected;
-      const { turnId } = "settle" in selected ? send : await deliverSteeredMessage(db, { companyId, runId: input.targetRunId,
-        messageId: input.commentId, message: selected.message, identity: selected.identity, expectedTurnId: send.turnId });
+      let delivery: { turnId: string };
+      if ("settle" in selected) delivery = send;
+      else {
+        try {
+          delivery = await deliverSteeredMessage(db, { companyId, runId: input.targetRunId,
+            messageId: input.commentId, message: selected.message, identity: selected.identity, expectedTurnId: send.turnId });
+        } catch (error) {
+          // A refusal the provider side states for certain (nothing was sent) is a pre-send refusal; a timeout or an unknown failure may have delivered the message.
+          if (!adapter.isDeliveryUncertain(error, true)) preSend = true;
+          throw error;
+        }
+      }
+      const { turnId } = delivery;
+      // From here on the provider has the message: any failure of the receipt below is NOT a refusal of it.
+      delivered = true;
       const receipt = createQueuedCommentSteeringAdapter(db, { noSessionRead: true, owner, automaticSend: send });
       return await receipt.withLockedTarget(input, async (locked, tx, wake) => {
         // Whoever wrote this entry's acknowledgement settled its pending automatic sends in that write.
@@ -1197,6 +1213,8 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
         return { queue, turnId, duplicate: false };
       });
     } catch (error) {
+      // Only a failure before the provider took the message may let the drain go on to the next one.
+      if (error instanceof Error && !delivered && (preSend || !claimed)) Object.assign(error, { steeringPreSend: true });
       const refused = claimed;
       const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
       if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
