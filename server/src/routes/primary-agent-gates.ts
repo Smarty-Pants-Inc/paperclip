@@ -48,6 +48,24 @@ export async function gatedIssueById(db: Db, issueId: string): Promise<GatedConv
 }
 
 /**
+ * Another person's primary agent: only its owner and instance admins change, pause, wake or assign work to
+ * it. For routes whose own checks do not reach access.decide's agent actions (routines, budgets, plugins...).
+ * `action` names what is asked, for the denial record. A missing agent passes: the route answers for it.
+ */
+export async function assertMayControlPrimaryAgent(
+  db: Db,
+  req: Request,
+  target: { companyId: string; agentId: string | null | undefined },
+  action: "agent_config:update" | "agent:wake" | "tasks:assign" = "agent_config:update",
+) {
+  if (!target.agentId) return;
+  const denial = await authorizationService(db).decidePrimaryAgentControl({
+    actor: req.actor, action, companyId: target.companyId, agentId: target.agentId,
+  });
+  if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+}
+
+/**
  * A person's conversation with their own primary agent is readable by the company (subject to the ordinary
  * read and privacy checks) and writable only by that person and instance admins. A chat with another person's
  * primary agent is not writable either: a message there would wake that agent. Every route that writes to a

@@ -132,6 +132,37 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await wakeRequests(agentId), "no wake request from the mention").toBe(before);
   });
 
+  it("(2b) refuses a non-owner creating, changing or running a routine for it; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const routine = { title: "Weekly digest", assigneeAgentId: agentId, status: "paused" };
+    expect.soft(await status(member, "POST", `/companies/${companyId}/routines`, routine), "create a routine for it").toBe(403);
+    const created = await call(owner, "POST", `/companies/${companyId}/routines`, routine);
+    expect(created.status, "control: the owner creates one").toBe(201);
+    const routineId = ((await created.json()) as { id: string }).id;
+    expect.soft(await status(member, "PATCH", `/routines/${routineId}`, { title: "Changed by someone else" }), "change it").toBe(403);
+    expect.soft(await status(member, "POST", `/routines/${routineId}/run`, {}), "run it").toBe(403);
+    // a shared routine cannot be pointed at it either
+    const shared = await call(member, "POST", `/companies/${companyId}/routines`, { title: "Shared digest", assigneeAgentId: await agent(admin), status: "paused" });
+    expect(shared.status, "control: a routine for a shared agent").toBe(201);
+    const sharedId = ((await shared.json()) as { id: string }).id;
+    expect.soft(await status(member, "POST", `/routines/${sharedId}/run`, { assigneeAgentId: agentId }), "run a shared routine as it").toBe(403);
+    expect.soft(await status(member, "PATCH", `/routines/${sharedId}`, { assigneeAgentId: agentId }), "hand a shared routine to it").toBe(403);
+    expect.soft(await server.db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))), "no work assigned to it").toHaveLength(0);
+    // control: the owner runs their routine
+    expect(await status(owner, "POST", `/routines/${routineId}/run`, {})).not.toBe(403);
+    // turning a task into a routine (Responsibilities) cannot assign it either
+    await instanceSettingsService(server.db).updateExperimental({ enableResponsibilities: true });
+    try {
+      const task = await call(member, "POST", `/companies/${companyId}/issues`, { title: "A task to repeat" });
+      const taskId = ((await task.json()) as { id: string }).id;
+      const repeat = (assigneeAgentId: string) => ({ title: "Repeat it", cadence: { frequency: "daily", time: "09:00" }, assigneeAgentId, timezone: "UTC" });
+      expect.soft(await status(member, "POST", `/issues/${taskId}/repeat-as-routine`, repeat(agentId)), "repeat a task as its routine").toBe(403);
+      expect(await status(member, "POST", `/issues/${taskId}/repeat-as-routine`, repeat(await agent(admin))), "control: for a shared agent").toBeLessThan(300);
+    } finally {
+      await instanceSettingsService(server.db).updateExperimental({ enableResponsibilities: false });
+    }
+  });
+
   it("(3) lets a member read the owner's conversation with it, and refuses every write; the owner and an instance admin may write", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
