@@ -295,6 +295,11 @@ async function stallHasAgentWaiter(db: Db, stall: StallRow) {
   return Boolean(waiter);
 }
 
+/** The task the owner-chain walk picks an agent for. */
+export type OwnerChainIssue = {
+  companyId: string; issueId: string; parentId: string | null; assigneeAgentId: string | null; createdByAgentId: string | null;
+};
+
 /**
  * The agent a stall nobody waits on goes to, in the company's own recovery-owner
  * order: the stuck assignee's managers (nearest first), then the managers of the
@@ -305,10 +310,18 @@ async function stallHasAgentWaiter(db: Db, stall: StallRow) {
  * An agent that merely has a chat with a person is not skipped. Only an agent
  * that may read the stalled task is chosen; when none may, nobody is.
  */
-async function stallOwnerChainAgent(db: Db, stall: StallRow, createdByAgentId: string | null,
+export async function ownerChainAgent(db: Db, stall: OwnerChainIssue,
   acceptsWakes: (agentId: string) => Promise<boolean>, canRead: (agentId: string) => Promise<boolean>) {
-  const companyAgents = await db.select({ id: agents.id, reportsTo: agents.reportsTo, createdAt: agents.createdAt })
-    .from(agents).where(eq(agents.companyId, stall.companyId));
+  const createdByAgentId = stall.createdByAgentId;
+  const companyAgents = await db.select({ id: agents.id, reportsTo: agents.reportsTo, createdAt: agents.createdAt,
+    permissions: agents.permissions }).from(agents).where(eq(agents.companyId, stall.companyId));
+  // An agent whose interaction policy refuses assignments from agents (agent-interaction-policy.ts) is never chosen,
+  // so an agent's create of the task cannot be refused.
+  const refusesAssignments = new Set(companyAgents.filter((agent) => {
+    const interactions = (agent.permissions as Record<string, unknown> | null)?.interactions;
+    return Boolean(interactions) && typeof interactions === "object"
+      && (interactions as Record<string, unknown>).canReceiveAssignmentsFromAgents === false;
+  }).map((agent) => agent.id));
   const byId = new Map(companyAgents.map((agent) => [agent.id, agent]));
   const primaryAgents = await db.select({ agentId: userCompanyPreferences.primaryAgentId }).from(userCompanyPreferences)
     .where(and(eq(userCompanyPreferences.companyId, stall.companyId), sql`${userCompanyPreferences.primaryAgentId} is not null`));
@@ -338,7 +351,7 @@ async function stallOwnerChainAgent(db: Db, stall: StallRow, createdByAgentId: s
     order.push(root.id);
   }
   for (const agentId of new Set(order)) {
-    if (agentId === stall.assigneeAgentId || personalAssistants.has(agentId)) continue;
+    if (agentId === stall.assigneeAgentId || personalAssistants.has(agentId) || refusesAssignments.has(agentId)) continue;
     // A private task (or a person's conversation) never reaches an agent that may not read it.
     if (await acceptsWakes(agentId) && await canRead(agentId)) return agentId;
   }
@@ -403,8 +416,9 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
       eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
       eq(issues.originFingerprint, fingerprint))).limit(1);
     if (handed) return "already" as const;
-    const ownerAgentId = await stallOwnerChainAgent(db, stall, stalledIssue.createdByAgentId, acceptsWakes,
-      (agentId) => canRead(agentId, null));
+    const ownerAgentId = await ownerChainAgent(db, { companyId: stall.companyId, issueId: stall.issueId,
+      parentId: stall.parentId, assigneeAgentId: stall.assigneeAgentId, createdByAgentId: stalledIssue.createdByAgentId },
+      acceptsWakes, (agentId) => canRead(agentId, null));
     if (!ownerAgentId) return "no_owner" as const;
     const { issueService } = await import("../issues.js");
     try {
@@ -492,6 +506,36 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
   return wake ? "woken" as const : { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
 }
 
+/**
+ * Whether the agent (acting for onBehalfOfUserId, if set) may read the issue and every ancestor, by the same
+ * issue:read decision. An agent that holds a task about this issue may see any of them, so it must be allowed all.
+ * A missing ancestor, a cycle or more than BLOCKER_STALL_MAX_ANCESTORS levels fail closed.
+ */
+export async function agentMayReadIssueAndAncestors(db: Db, agentId: string, onBehalfOfUserId: string | null,
+  issue: { companyId: string; id: string; projectId: string | null; parentId: string | null;
+    assigneeAgentId: string | null; assigneeUserId: string | null; status: string }) {
+  const access = authorizationService(db);
+  const decide = async (row: typeof issue) => (await access.decide({
+    actor: { type: "agent", agentId, companyId: issue.companyId, onBehalfOfUserId },
+    action: "issue:read",
+    resource: { type: "issue", companyId: issue.companyId, issueId: row.id, projectId: row.projectId,
+      parentIssueId: row.parentId, assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+      status: row.status },
+  })).allowed;
+  if (!(await decide(issue))) return false;
+  const seen = new Set<string>([issue.id]);
+  let parentId = issue.parentId;
+  while (parentId && !seen.has(parentId) && seen.size <= BLOCKER_STALL_MAX_ANCESTORS) {
+    seen.add(parentId);
+    const [ancestor] = await db.select({ id: issues.id, projectId: issues.projectId, parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, status: issues.status })
+      .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, parentId)));
+    if (!ancestor || !(await decide({ ...ancestor, companyId: issue.companyId }))) return false;
+    parentId = ancestor.parentId;
+  }
+  return !parentId;
+}
+
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
   opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, ownerChain: 0,
@@ -526,31 +570,10 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
       parentIssueId: stall.parentId, assigneeAgentId: stall.assigneeAgentId, assigneeUserId: stall.assigneeUserId,
       status: stall.issueStatus },
   })).allowed;
-  // The recovery task sits under the stalled issue, so its agent sees the stalled issue and
-  // every ancestor (the task prompt prints the parent; the task read returns ancestors). It
-  // may hold that task only if the same issue:read decision allows all of them.
-  const agentCanReadStallAndAncestors = async (agentId: string, onBehalfOfUserId: string | null, stall: StallRow) => {
-    if (!(await agentCanRead(agentId, onBehalfOfUserId, stall))) return false;
-    const seen = new Set<string>([stall.issueId]);
-    let parentId = stall.parentId;
-    while (parentId && !seen.has(parentId) && seen.size <= BLOCKER_STALL_MAX_ANCESTORS) {
-      seen.add(parentId);
-      const [ancestor] = await db.select({ id: issues.id, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, status: issues.status })
-        .from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, parentId)));
-      if (!ancestor) return false;
-      const allowed = (await access.decide({
-        actor: { type: "agent", agentId, companyId: stall.companyId, onBehalfOfUserId },
-        action: "issue:read",
-        resource: { type: "issue", companyId: stall.companyId, issueId: ancestor.id, projectId: ancestor.projectId,
-          parentIssueId: ancestor.parentId, assigneeAgentId: ancestor.assigneeAgentId,
-          assigneeUserId: ancestor.assigneeUserId, status: ancestor.status },
-      })).allowed;
-      if (!allowed) return false;
-      parentId = ancestor.parentId;
-    }
-    return !parentId;
-  };
+  const agentCanReadStallAndAncestors = (agentId: string, onBehalfOfUserId: string | null, stall: StallRow) =>
+    agentMayReadIssueAndAncestors(db, agentId, onBehalfOfUserId, { companyId: stall.companyId, id: stall.issueId,
+      projectId: stall.projectId, parentId: stall.parentId, assigneeAgentId: stall.assigneeAgentId,
+      assigneeUserId: stall.assigneeUserId, status: stall.issueStatus });
   const agentAcceptsWakes = new Map<string, boolean>();
   const acceptsWakes = async (agentId: string) => {
     if (!agentAcceptsWakes.has(agentId)) {
