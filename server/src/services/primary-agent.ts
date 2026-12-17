@@ -3,6 +3,7 @@ import { agents, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
+import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
@@ -24,6 +25,9 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
     entityType: "user_preference", entityId: userId,
   });
 }
+
+/** True when an active member of the company has this agent as their primary. Used to keep its name fixed. */
+export const isSomeonesPrimaryAgent = agentHasActivePrimaryOwner;
 
 /** Keep initialization sticky when the primary leaves or is terminated. */
 export async function clearPrimaryAgent(db: Db, companyId: string, agentId: string, userId?: string) {
@@ -55,7 +59,7 @@ export function primaryAgentService(db: Db) {
         const [agent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
         if (!agent) throw notFound("Agent not found");
-        if (agent.status === "terminated" || agent.status === "pending_approval") {
+        if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent as your primary.");
         }
         await resourceMembershipService(txDb).updateAgent({ companyId, userId, agentId, state: "joined", actor });
