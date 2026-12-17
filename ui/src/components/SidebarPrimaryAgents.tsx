@@ -89,8 +89,10 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
  * agents as read-only rows that open an information card. A person with no main
  * agent gets no bold row: none is invented.
  */
-export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string> }) {
-  const [open, setOpen] = useState(true);
+export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+  const [openState, setOpenState] = useState(true);
+  const open = openProp ?? openState;
+  const setOpen = onOpenChange ?? setOpenState;
   const [expanded, setExpanded] = useState(false);
   const primary = usePrimaryAgentPresentation(companyId);
   const others = useOtherPrimaryAgents(companyId, userId);
