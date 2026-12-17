@@ -329,6 +329,7 @@ import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "
 import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
+import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -19717,11 +19718,15 @@ export async function createRunnerdBackend(input: {
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
     onExitedIdlePredecessor?: (saved?: SavedPiTurn) => void;
     /** The custody copy of a lost-box owner was taken (and published) before the relaunch that settles it. */
-    onLostBoxCustody?: (capture: LostBoxCustodyCapture) => void };
+    onLostBoxCustody?: (capture: LostBoxCustodyCapture) => void;
+    /** The held result proven on the kept original, before the relaunch that settles the owner. */
+    onLostBoxHeldResult?: (proof: Extract<HeldResultProof, { ok: true }>) => void };
   /** This backend only settles a product-stopped box's owner: a suspend-only relaunch under the owner's identity whose events never reach accounting (the transport diverts them). */
   lostBoxSettle?: { ownerRunId: string; eventsFile: string;
     /** The provider turn the owner's cut left open, read from the box before the relaunch: the settle sets aside the owner's closure only for it. */
-    vanishedTurnId?: string };
+    vanishedTurnId?: string;
+    /** Set only after a held result (the cut turn had filed its result) was proven on the kept original: the settle then admits the Runner's own recovered terminal. */
+    heldResult?: { proposalDisposition: string } };
   /** The answering backend after a lost-box settle: the owner's run and the provider turn its cut left open. Its transport fails closed on any
    * event of that run, naming that turn, or ending a turn or the run before this run's own first turn (never charged or filed as this run's). */
   lostBoxPredecessor?: { runId: string; providerTurnId: string | null };
@@ -20245,6 +20250,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let lostBoxVanishedTurnId: string | undefined;
   const lostBoxEventHandler = input.lostBoxSettle && input.remoteWarmRecovery ? createLostBoxEventSink({ ownerRunId: input.lostBoxSettle.ownerRunId, file: input.lostBoxSettle.eventsFile,
     vanishedTurnId: () => lostBoxVanishedTurnId,
+    heldResult: () => input.lostBoxSettle?.heldResult,
     onRecorded: (event, count) => logger.warn({ ownerRunId: event.runId, eventType: event.eventType, count }, "an event of a product-stopped box's owner was kept in its custody log, not delivered"),
     beforeRecord: async event => {
       if (!isNativeUsageAccountingEvent(event) && !isNativeUsageDeliveryEvent(event)) return;
@@ -20466,7 +20472,8 @@ async function createRunnerdBackendWithinSessionClaim(
         ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
-          lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
+          lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId,
+          ...(input.lostBoxSettle.heldResult ? { lostBoxHeldResult: input.lostBoxSettle.heldResult } : {}) } : {}),
         ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
@@ -22809,7 +22816,9 @@ async function createRunnerdBackendWithinSessionClaim(
         try { provider = record(JSON.parse(state.providerBytes ?? "null")); } catch { /* refused below */ }
         if (!state.complete || provider.lifecycle !== "turn_active") return await refuse("lost_box_state_unsettled");
         // The debt check comes BEFORE the copy, the reap and the relaunch: a cut that still owes work is not settled around.
-        const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider);
+        // A held result (the cut turn filed its result) is let through here and proven on the kept original below; anything else owed refuses first.
+        const heldResult = lostBoxHoldsResult(provider);
+        const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider, { allowHeldResult: heldResult });
         if (debt !== null) return await refuse(`lost_box_work_debt_${debt}`);
         // One id for both sides: the sink judges the owner's closure against it and the settle transport sets the closure aside only for it.
         lostBoxVanishedTurnId = String(provider.activeProviderTurnId);
@@ -22856,6 +22865,16 @@ async function createRunnerdBackendWithinSessionClaim(
         // Added metadata only on the owner's ended lease row: where the original is kept. No existing field is overwritten.
         if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "claimed", to: "copied",
           extra: { directory: basename(capture.directory), objectStore: objectStore !== null, capturedAt: new Date().toISOString() } })) return await refuse("lost_box_custody_claim_lost");
+        // A held result: proven on the kept original BEFORE anything is relaunched (the same proposal in the kept journal and the database, the reply in the kept Pi file). Anything less
+        // refuses here, with the original kept, and the ordinary recovery runs: never a guess.
+        if (heldResult) {
+          const proof = await proveHeldResult(input.db, { companyId: input.execution.binding.companyId, ownerRunId: identity.runId, custodyDirectory: capture.directory,
+            expectedProviderSessionId: capture.piHeaderId });
+          if (!proof.ok) return await refuse(`lost_box_held_result_${proof.reason}`);
+          if (!input.lostBoxSettle) return await refuse("lost_box_held_result_without_a_settle_backend");
+          input.lostBoxSettle.heldResult = { proposalDisposition: String(proof.proposal.reportedWorkDisposition ?? "") };
+          recovery.onLostBoxHeldResult?.(proof);
+        }
         lostBoxCutDigest = capture.cutDigest;
         // The exited-idle machinery's own proof, for a result-less owner: the dispatch fence holds this run's claim through the Runner spawn and re-reads the exact cut; the child
         // checks the four cut digests on the box before it starts the Runner (idleTurnFence); verifySuspension proves the suspended box and that the kept Pi bytes are still its prefix;
@@ -23091,7 +23110,8 @@ async function createRunnerdBackendWithinSessionClaim(
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
-          authorityRunId: input.execution.binding.runId, lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
+          authorityRunId: input.execution.binding.runId, lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId,
+          ...(input.lostBoxSettle.heldResult ? { lostBoxHeldResult: input.lostBoxSettle.heldResult } : {}) } : {}),
         ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
