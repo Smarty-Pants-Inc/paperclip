@@ -132,7 +132,7 @@ const contractShape = (contractJson: unknown) => JSON.stringify({ objective: rec
 
 /**
  * A held result answers the messages and the requirements the cut run had, and nothing else. The filed reply was written for the cut run's inputs: a continuation that carries a message the
- * cut run never received would have it answered by an older reply, and a continuation whose contract has other requirements under the same criterion ids would accept a result written
+ * cut run never received would have it answered by an older reply (and one that carries fewer is not the same inputs), and a continuation whose contract has other requirements under the same criterion ids would accept a result written
  * for different ones (the ids are not what binds; the requirements are). Either way the held path is refused (null = it binds) and the ordinary recovery runs; the newer message stays queued.
  */
 export async function heldResultAnswersOwnerInputs(db: Db, input: { companyId: string; ownerRunId: string; runId: string }): Promise<"held_result_inputs_differ" | "held_result_contract_differs" | null> {
@@ -141,8 +141,10 @@ export async function heldResultAnswersOwnerInputs(db: Db, input: { companyId: s
     .where(and(eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id} in (${input.ownerRunId}, ${input.runId})`));
   const owner = runs.find(row => row.run.id === input.ownerRunId), kept = runs.find(row => row.run.id === input.runId);
   if (!owner || !kept) return "held_result_inputs_differ";
-  const ownerInputs = runInputCommentIds(owner.run);
-  if ([...runInputCommentIds(kept.run)].some(id => !ownerInputs.has(id))) return "held_result_inputs_differ";
+  // EQUAL sets, not a subset: the filed reply answers exactly the messages the cut run took in. A continuation with fewer would leave an input of the cut run answered but not accounted for here,
+  // one with more would have a message answered by a reply written before it existed; either way the ordinary recovery runs and every owed message is delivered by it.
+  const ownerInputs = runInputCommentIds(owner.run), keptInputs = runInputCommentIds(kept.run);
+  if (ownerInputs.size !== keptInputs.size || [...keptInputs].some(id => !ownerInputs.has(id))) return "held_result_inputs_differ";
   if (!owner.contract || !kept.contract || contractShape(owner.contract.contractJson) !== contractShape(kept.contract.contractJson)) return "held_result_contract_differs";
   return null;
 }

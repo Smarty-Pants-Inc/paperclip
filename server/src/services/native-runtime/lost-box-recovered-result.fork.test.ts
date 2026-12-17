@@ -169,9 +169,23 @@ describe("a held result completed under the continuation", () => {
   });
 
   describe("the held result answers exactly the owner's inputs", () => {
-    it("binds when the continuation carries only inputs the cut run had and the same contract", async () => {
+    it("binds when the continuation carries exactly the inputs the cut run had and the same contract", async () => {
       const a = randomUUID();
-      const w = await world({ ownerWakeCommentIds: [a, randomUUID()], keptWakeCommentIds: [a] });
+      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a] });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBeNull();
+    }, 90_000);
+    it("refuses when the continuation carries FEWER inputs than the cut run had (a subset is not the same inputs): the held path answers exactly what it was given", async () => {
+      const a = randomUUID(), b = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a, b], keptWakeCommentIds: [a] });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_inputs_differ");
+    }, 90_000);
+    it("refuses when the continuation carries NONE of the cut run's inputs", async () => {
+      const w = await world({ ownerWakeCommentIds: [randomUUID()] });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_inputs_differ");
+    }, 90_000);
+    it("binds when both carry the same inputs, in any order", async () => {
+      const a = randomUUID(), b = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a, b], keptWakeCommentIds: [b, a] });
       expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBeNull();
     }, 90_000);
     it("refuses when the continuation carries a message the cut run never received (a newer one is answered by the older reply): it stays queued for the ordinary run", async () => {
