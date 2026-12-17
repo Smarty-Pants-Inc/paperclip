@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
-import { fileContinuesInstruction, skillPageEnd, type SkillPage } from "./skill-file-pages.fork.js";
+import { fileContinuesInstruction, skillPageEnd, textFieldReserve, type SkillPage } from "./skill-file-pages.fork.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
@@ -122,7 +122,7 @@ export async function openWorkspaceUploadFile(root: string, name: string, maxByt
 }
 // Upstream's page size, kept as the tools' own default: workspace_read uses it, and the Runner's authority passes a larger one for skills.
 const WORKSPACE_PAGE_CHARS = 6000;
-async function readFilePage(file: string, offset: number, page: number | SkillPage = WORKSPACE_PAGE_CHARS) {
+async function readFilePage(file: string, offset: number, page: number | { page: SkillPage; reserved: number } = WORKSPACE_PAGE_CHARS) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
@@ -135,7 +135,7 @@ async function readFilePage(file: string, offset: number, page: number | SkillPa
       return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
     };
     if (splitsCharacter(offset)) throw new Error("runner_bridge_offset_splits_character");
-    let end = typeof page === "number" ? Math.min(offset + page, text.length) : skillPageEnd(text, offset, page);
+    let end = typeof page === "number" ? Math.min(offset + page, text.length) : skillPageEnd(text, offset, page.page, page.reserved);
     if (splitsCharacter(end)) end--;
     const pageText = text.slice(offset, end);
     return { text: pageText, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
@@ -152,7 +152,10 @@ export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, r
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, page);
+  // The fields before the text, longest case: nextOffset is at most the 16 MiB file cap, and the page may continue.
+  const reserved = typeof page === "number" ? 0 : textFieldReserve({ skill: skill.key, versionId: skill.versionId, path: args.path,
+    nextOffset: 16 * 1024 * 1024, instruction: fileContinuesInstruction(16 * 1024 * 1024, { versionId: false }) });
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, typeof page === "number" ? page : { page, reserved });
   if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
   // nextOffset and the continue line come before the text: a harness that cuts a long result loses the fields after it.
   const { text, nextOffset, ...rest } = result;
