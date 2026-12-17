@@ -2,7 +2,7 @@
 // Fork-only: on a resumed box, a Runner left by an earlier run still holds the box's Runner port. Which holders a new run
 // may stop is decided by retireSandboxRunnerPortHolders from the holder run's rows; the stop is recorded in the activity log.
 // A run that ended failed or timed out is stopped only when its finalization is settled (a phase restart recovery never
-// claims, no controller lease) AND its Runner holds nothing undelivered or the run never started provider work.
+// claims, no controller lease) AND its Runner, read again under the lock, holds nothing undelivered.
 // The run rows and the activity log are real (a test database); the box is a real session tree on disk listed by the real
 // holder-list script; only the process check and its signals are simulated.
 import { spawnSync } from "node:child_process";
@@ -19,15 +19,16 @@ import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js
 const sessionDirectory = (key: string) => createHash("sha256").update(key).digest("hex");
 
 // A box with one holder: the Runner of `holderRunId`, in another session's directory.
-async function boxWithHolder(root: string, holderRunId: string, idle: boolean) {
+async function boxWithHolder(root: string, holderRunId: string, idle: boolean, options: { busyAfterFirstProbe?: boolean } = {}) {
   const runtimeRoot = join(root, ".paperclip-runtime", "paperclip-runner");
   const holderDirectory = join(runtimeRoot, "sessions", sessionDirectory(`session-of-${holderRunId}`), "runner");
   await mkdir(holderDirectory, { recursive: true });
   await writeFile(join(holderDirectory, "runner-process.identity"), "holdernonce\n4711\n2026-12-17T05:40:00.000Z\nrunner-holder\nlinux:abcd-1234:100\n");
-  await writeFile(join(holderDirectory, "runner-state.json"), JSON.stringify({ runnerInstanceId: "runner-holder", runId: holderRunId,
-    normalizedSessionId: `session-of-${holderRunId}`, lifecycle: "ready", outbox: idle ? [] : [{ seq: 1 }],
-    pendingTerminalDelivery: idle ? null : { status: "failed" }, pendingProviderCleanup: null, warmTransition: null }));
-  const box = { alive: true, signals: [] as string[] };
+  const writeState = (idleNow: boolean) => writeFile(join(holderDirectory, "runner-state.json"), JSON.stringify({ runnerInstanceId: "runner-holder",
+    runId: holderRunId, normalizedSessionId: `session-of-${holderRunId}`, lifecycle: "ready", outbox: idleNow ? [] : [{ seq: 1 }],
+    pendingTerminalDelivery: idleNow ? null : { status: "failed" }, pendingProviderCleanup: null, warmTransition: null }));
+  await writeState(idle);
+  const box = { alive: true, signals: [] as string[], probes: 0 };
   const runner = { execute: async (request: { command: string; args?: string[] }) => {
     const args = request.args ?? [];
     if (args[2] === "paperclip-runner-port-holders") {
@@ -37,6 +38,8 @@ async function boxWithHolder(root: string, holderRunId: string, idle: boolean) {
     expect(args[2]).toBe("paperclip-runner-port-holder-check");
     expect(args[6]).toBe("4711");
     const signal = args.length === 9 ? args[8]! : null;
+    // The Runner takes new work after the first look: its next state is not idle.
+    if (!signal && (box.probes += 1) === 1 && options.busyAfterFirstProbe) await writeState(false);
     if (signal) { box.signals.push(signal); box.alive = false; return { exitCode: 0, timedOut: false, stdout: "", stderr: "" }; }
     return { exitCode: box.alive ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
   } };
@@ -77,31 +80,27 @@ const support = await getEmbeddedPostgresTestSupport();
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId), eq(activityLog.action, "native.runner_port_holder_retired")));
 
   for (const status of ["failed", "timed_out"]) {
-    it(`stops the Runner of a settled run that ended ${status} and never started provider work, with work undelivered`, async () => {
-      const holderRunId = await run(status, agentId, { ...settled, providerWorkStarted: false }), runId = await run("running");
-      const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, false);
+    it(`stops the idle Runner of a settled run that ended ${status}, and records it`, async () => {
+      const holderRunId = await run(status, agentId, settled), runId = await run("running");
+      const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, true);
       await expect(retire(box, runId, `fresh-${runId}`)).resolves.toEqual([holderRunId]);
       expect(box.signals).toEqual(["TERM"]);
       expect(await retiredRows(runId)).toEqual([{ details: expect.objectContaining({ holderRunId, holderStatus: status, outcome: "stopped" }) }]);
     });
   }
 
-  it("stops the Runner of a settled failed run whose turn was delivered (nothing undelivered)", async () => {
-    const holderRunId = await run("failed", agentId, settled), runId = await run("running");
-    const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, true);
-    await expect(retire(box, runId, `fresh-${runId}`)).resolves.toEqual([holderRunId]);
-    expect(box.signals).toEqual(["TERM"]);
-  });
-
   // Status failed does not prove the Runner is done: restart recovery still claims a failed run in observed or
-  // retryable_failure, a controller lease may hold it, and a settled run's Runner may hold a turn it never delivered.
+  // retryable_failure, a controller lease may hold it, and a settled run's Runner may hold work it never delivered. The
+  // preparation's providerWorkStarted=false stamp says only that THAT preparation did not dispatch: a re-attached run whose
+  // re-preparation failed carries it although its earlier process started the Runner's work.
   it("refuses a failed run's Runner that recovery may still claim, that a controller holds, or that holds undelivered work", async () => {
     for (const [label, finalization, idle] of [
       ["restart recovery will still recover it (retryable_failure)", { phase: "retryable_failure" }, true],
       ["restart recovery will still recover it (observed)", { phase: "observed" }, true],
       ["a controller still leases it", { phase: "terminal_failure", leaseOwner: "native-finalizer:other" }, true],
       ["it has no finalization", undefined, true],
-      ["its turn settled but was not delivered, after provider work started", settled, false],
+      ["its Runner holds undelivered work", settled, false],
+      ["its Runner holds undelivered work, though its last preparation recorded no provider work", { ...settled, providerWorkStarted: false }, false],
     ] as const) {
       const holderRunId = await run("failed", agentId, finalization), runId = await run("running");
       const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, idle);
@@ -110,6 +109,15 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(box.signals, label).toEqual([]);
       expect(await retiredRows(runId), label).toEqual([]);
     }
+  });
+
+  it("refuses a settled run's Runner that took new work after the first look (its state is read again under the lock)", async () => {
+    const holderRunId = await run("failed", agentId, settled), runId = await run("running");
+    const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, true, { busyAfterFirstProbe: true });
+    await expect(retire(box, runId, `fresh-${runId}`))
+      .rejects.toMatchObject({ cause: expect.objectContaining({ message: "runner_port_holder_owner_not_settled" }) });
+    expect(box.signals).toEqual([]);
+    expect(await retiredRows(runId)).toEqual([]);
   });
 
   it("refuses a holder whose run may be re-attached, belongs to another agent, or finished with work undelivered", async () => {
@@ -126,19 +134,20 @@ const support = await getEmbeddedPostgresTestSupport();
   // A run failed in setup after a server restart, and its Runner stayed alive holding the box's Runner port; recovery then
   // continued FRESH six times on the same, resumed, box. Each fresh hop has a new session directory, so the failed run's
   // Runner is another session's holder.
-  it("lets the first of six fresh hops stop a settled failed run's Runner that never started provider work", async () => {
-    const holderRunId = await run("failed", agentId, { ...settled, providerWorkStarted: false });
-    const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, false);
+  it("lets the first of six fresh hops stop a settled failed run's idle Runner", async () => {
+    const holderRunId = await run("failed", agentId, settled);
+    const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, true);
     const outcomes: string[][] = [];
     for (let hop = 1; hop <= 6; hop += 1) outcomes.push(await retire(box, await run("running"), `fresh-hop-${hop}`));
     expect(outcomes).toEqual([[holderRunId], [], [], [], [], []]);
     expect(box.signals).toEqual(["TERM"]);
   });
 
-  // The same chain when the failed run's turn was still running at the restart: its Runner may hold that turn's output, so
-  // no hop stops it. Recovery must move to another box instead.
-  it("refuses every fresh hop when the settled failed run's Runner holds a turn it never delivered", async () => {
-    const holderRunId = await run("failed", agentId, settled);
+  // The same chain as production records it: the re-attached run's failed re-preparation stamps providerWorkStarted=false
+  // (run-completion failRunSetup), while the Runner its earlier process started still holds an undelivered turn. No hop
+  // stops it; recovery must move to another box instead.
+  it("refuses every fresh hop when the settled failed run's Runner holds undelivered work, stamped as production writes it", async () => {
+    const holderRunId = await run("failed", agentId, { ...settled, providerWorkStarted: false });
     const box = await boxWithHolder(await mkdtemp(join(root, "box-")), holderRunId, false);
     for (let hop = 1; hop <= 6; hop += 1) {
       await expect(retire(box, await run("running"), `stuck-hop-${hop}`))
