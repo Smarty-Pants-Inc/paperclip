@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
@@ -42,10 +42,12 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
 // Fork: a run that ended failed or timed out may still hold the sandbox's Runner port. Its status alone does not prove its
-// Runner is done: restart recovery may still claim a failed run, and its Runner may hold a turn not yet delivered. Its
-// Runner is stopped only when, read under a lock in the transaction that records the stop, its finalization is settled
-// (a phase restart recovery never claims, and no controller lease), AND its Runner holds nothing undelivered or the run
-// never started provider work. Any other such holder is refused as before (runner_port_holder_owner_not_settled).
+// Runner is done: restart recovery may still claim a failed run, and its Runner may hold work not yet delivered. Its
+// Runner is stopped only when, under a lock in the transaction that records the stop, its finalization is settled (a
+// phase restart recovery never claims, and no controller lease) AND its Runner, read again there, holds nothing
+// undelivered. A run's providerWorkStarted=false stamp is not used: it says only that its LAST preparation did not
+// dispatch, which a re-attached run's failed re-preparation also records. Any other such holder is refused as before
+// (runner_port_holder_owner_not_settled).
 const ENDED_HOLDER_RUN_STATUSES = new Set(["failed", "timed_out"]);
 const SETTLED_FINALIZATION_PHASES = new Set(["committed", "terminal_failure", "applied"]);
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -310,14 +312,22 @@ export async function retireSandboxRunnerPortHolders(input: {
       const holderRunId = holder.runId;
       outcome = await input.db.transaction(async tx => {
         const [fence] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
-          status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
-          providerWorkNotStarted: sql<boolean>`coalesce(${heartbeatRuns.resultJson}#>>'{executionRecovery,providerWorkStarted}' = 'false', false)` })
+          status: heartbeatRuns.status, agentId: heartbeatRuns.agentId })
           .from(nativeRunFinalizations)
           .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId), eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
           .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, holderRunId)))
           .limit(1).for("update");
         if (!fence || !SETTLED_FINALIZATION_PHASES.has(fence.phase) || fence.leaseOwner !== null || fence.agentId !== input.agentId
-          || !ENDED_HOLDER_RUN_STATUSES.has(fence.status) || !(holder.idle || fence.providerWorkNotStarted)) {
+          || !ENDED_HOLDER_RUN_STATUSES.has(fence.status) || !holder.idle) {
+          throw unproven("owner_not_settled");
+        }
+        // The Runner may have taken work since the first look: read its state again, now, and stop it only if the same
+        // Runner incarnation is still idle.
+        const again = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot);
+        if (!again.holders) throw unproven("unverifiable");
+        const current = again.holders.find(candidate => candidate.identityPath === holder.identityPath);
+        if (!current || current.nonce !== holder.nonce || current.runnerInstanceId !== holder.runnerInstanceId
+          || current.pid !== holder.pid || current.runId !== holder.runId || !current.idle) {
           throw unproven("owner_not_settled");
         }
         const stopped = await stop();
