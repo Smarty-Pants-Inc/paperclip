@@ -78,6 +78,28 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await decide(s, { heartbeatRunId: run!.id })).toMatchObject({ allowed: false, reasonCode: "deny_policy_block" });
   });
 
+  it("on a move, a block of EITHER project (the admitted one, both, or the moved-to one) refuses before any grant, at any priority", async () => {
+    const cases: Array<{ name: string; block: (s: Seed) => Record<string, unknown>; blockPriority: number; allowPriority: number }> = [
+      { name: "a block of the admitted project only, an older allow", block: (s) => ({ toolName: "send_email", projectIds: [s.admittedId] }), blockPriority: 100, allowPriority: 100 },
+      { name: "a block of both projects (no project selector), an older allow", block: () => ({ toolName: "send_email" }), blockPriority: 100, allowPriority: 100 },
+      { name: "a block of the moved-to project, an allow of a lower number", block: (s) => ({ toolName: "send_email", projectIds: [s.movedId] }), blockPriority: 100, allowPriority: 10 },
+      { name: "a block of the admitted project, an allow of a lower number", block: (s) => ({ toolName: "send_email", projectIds: [s.admittedId] }), blockPriority: 100, allowPriority: 10 },
+    ];
+    for (const entry of cases) {
+      const s = await seed();
+      await profileFor(s, { targetType: "agent", targetId: s.agentId });
+      const [task] = await db.insert(issues).values({ companyId: s.companyId, projectId: s.admittedId, title: "Task", status: "in_progress", assigneeAgentId: s.agentId }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: s.companyId, agentId: s.agentId, invocationSource: "assignment", status: "running",
+        contextSnapshot: { issueId: task!.id, projectId: s.admittedId },
+      }).returning();
+      await db.insert(toolPolicies).values({ companyId: s.companyId, name: "Allow send", policyType: "allow", priority: entry.allowPriority, selectors: { toolName: "send_email" } });
+      await db.insert(toolPolicies).values({ companyId: s.companyId, name: entry.name, policyType: "block", priority: entry.blockPriority, selectors: entry.block(s) });
+      await db.update(issues).set({ projectId: s.movedId }).where(eq(issues.id, task!.id));
+      expect(await decide(s, { heartbeatRunId: run!.id }), entry.name).toMatchObject({ allowed: false, reasonCode: "deny_policy_block" });
+    }
+  });
+
   it("a routine's profile is granted only through a task the server bound to the run", async () => {
     const s = await seed();
     const [routine] = await db.insert(routines).values({ companyId: s.companyId, projectId: s.admittedId, title: "Routine", assigneeAgentId: s.agentId }).returning();
