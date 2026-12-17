@@ -85,6 +85,12 @@ export interface RunLogBeginInput {
   assertWriterAuthority?: () => Promise<void>;
   previousStore?: RunLogStoreType;
   signal?: AbortSignal;
+  /**
+   * Set by the execution that owns the handle, never by a repair or a reader. The signal then only refuses NEW writes (Stop, a shutdown
+   * that drains runs first): bytes already admitted are still published. Left off, the signal also cancels publication, so a cancelled
+   * repair gives its queued upload back and cannot leave a prefix behind.
+   */
+  publishAdmittedBytesPastAbort?: boolean;
   onSpanBatchesPublished?: (batches: readonly RunLogPublishedSpanBatch[]) => Promise<void>;
 }
 
@@ -624,6 +630,10 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
     },
     flush: async handle => { await writable(handle).flush?.(handle); },
+    // The object store keeps the proof a re-attached writer needs to take an inherited log without re-reading it.
+    recordVerifiedSourcePrefix: async (handle, sourceCursor) => {
+      await writable(handle).recordVerifiedSourcePrefix?.(handle, sourceCursor);
+    },
     finalize: (handle, options) => writable(handle).finalize(handle, options),
     read: (handle, opts) => {
       if (handle.store === "s3_segments" || handle.store === "s3_archive") {

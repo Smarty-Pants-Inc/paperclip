@@ -150,9 +150,19 @@ interface RunCompletionOutput {
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
+  /** The run's own native records stopped reaching its log; read after settleDeferredLogRecovery. */
+  readonly nativeLogIncomplete?: boolean;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
+}
+
+/**
+ * A native run whose own records stopped reaching its log holds a short log. Record no size and no digest for it, as for a
+ * stalled final write, so the settled-run repair can still replay the missing records instead of the log reading as complete.
+ */
+function unsealIncompleteNativeLog<T extends { bytes: number | null; sha256?: string | null }>(output: RunCompletionOutput, summary: T): T {
+  return output.nativeLogIncomplete ? { ...summary, bytes: null, sha256: null } : summary;
 }
 
 interface RunCompletionSession {
@@ -736,9 +746,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         sealedExcerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
       }
       const excerpts = sealedExcerpts;
-      logSummary = await measureRunPhase("completion.output", () => excerpts
+      logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => excerpts
         ? runLogStore.finalize(handle, { excerpts })
-        : runLogStore.finalize(handle));
+        : runLogStore.finalize(handle)));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -1745,7 +1755,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+        logSummary = unsealIncompleteNativeLog(output, await measureRunPhase("completion.output", () => runLogStore.finalize(handle)));
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
