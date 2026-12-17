@@ -2044,6 +2044,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
   const drawnByRunRef = useRef(new Map<string, TranscriptEntry[]>());
+  // Live runs whose native events have been drawn: the log must not take them back on a tie.
+  const liveNativeDrawnRef = useRef(new Set<string>());
   const selectedTranscriptByRun = useMemo(() => {
     const next = new Map(logTranscriptByRun);
     for (const run of nativeRuns) {
@@ -2070,7 +2072,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const canReturnToNative = !hasReadLayout || !drawn?.length ||
         steeringDeliveryPoints(drawn).byQuestion.size > 0 || containsPickerContent(nativeTranscript, drawn);
       const ownsReadLayout = hasReadLayout && !nativeTranscriptErrorsByRun.has(run.id);
-      if (canReturnToNative && nativeTranscript.length > 0 && (ownsReadLayout || !logTranscript.length || freshness > 0 ||
+      // While a run is live, the two sources are read at different moments and alternate on equal content. Once
+      // the native events were drawn they stay, until the log is strictly newer: switching back and forth changes
+      // the drawn items (and their ids) under the reader.
+      const stayNative = !isTerminalRunStatus(run.status) && liveNativeDrawnRef.current.has(run.id) &&
+        !nativeTranscriptErrorsByRun.has(run.id) && freshness >= 0;
+      if (canReturnToNative && nativeTranscript.length > 0 && (stayNative || ownsReadLayout || !logTranscript.length || freshness > 0 ||
         (freshness === 0 && (containsTranscriptWords(nativeTranscript, logTranscript) ||
           // A bounded log can serialize the same tool result differently. At
           // the same content watermark, complete native history keeps its
@@ -2108,6 +2115,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeEventsAreInitiallyHydrating,
     logsAreInitiallyHydrating,
   ]);
+  useLayoutEffect(() => {
+    for (const run of nativeRuns) {
+      if (!isTerminalRunStatus(run.status) && selectedTranscriptByRun.get(run.id) === nativeTranscriptByRun.get(run.id)
+        && nativeTranscriptByRun.get(run.id)?.length) liveNativeDrawnRef.current.add(run.id);
+      else liveNativeDrawnRef.current.delete(run.id);
+    }
+  }, [nativeRuns, selectedTranscriptByRun, nativeTranscriptByRun]);
   // Read provenance from the selector's exact array, not from retained paint.
   const selectedNativeRunIds = new Set(nativeRuns.filter(run => {
     const selected = selectedTranscriptByRun.get(run.id);
