@@ -478,4 +478,22 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: ids.includes(refused.id), safe: ids.includes(safe.id) })
       .toEqual({ status: 200, raw: false, refused: false, safe: true });
   }, 60_000);
+
+  it("(A) an answer coalesced into this run whose own wake was bound to another run since is that run's: this run leaves it alone", async () => {
+    const f = await task();
+    const card = await answeredCard(f, REGISTERED);
+    const [delivery] = await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId,
+      interactionId: card.id, sourceRunId: f.runId, targetRunId: f.runId, correlationId: randomUUID(), payloadSha256: "0".repeat(64),
+      attemptCount: 1, acknowledgedAt: new Date(), status: "delivered", deliveryMode: "coalesced" }).returning();
+    // The answer's own wake, started later by another run of the task.
+    const otherRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: otherRunId, companyId: f.companyId, agentId: f.agentId, status: "queued",
+      invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId } });
+    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      reason: "issue_commented", status: "queued", idempotencyKey: `question-response:${card.id}`, runId: otherRunId });
+    const run = await plainMessage(f);
+    const [after] = await ctx.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
+    expect({ started: run.started, delivery: after!.status, notices: (await notices(f.issueId)).length })
+      .toEqual({ started: true, delivery: "delivered", notices: 0 });
+  }, 60_000);
 });
