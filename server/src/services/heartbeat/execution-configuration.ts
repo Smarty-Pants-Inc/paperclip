@@ -5,8 +5,8 @@ import { agentObservabilityService, unavailableAgentObservability, type Resolved
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
-import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, configurationChangedBeforeLaunch,
-  executionEnvironmentConfigurationFingerprint, type PlainLaunchSources } from "./execution-configuration-fence.js";
+import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, assertRuntimeSecretManifestCurrent, configurationChangedBeforeLaunch,
+  executionEnvironmentConfigurationFingerprint, runtimeSecretManifestIsCurrent, type PlainLaunchSources } from "./execution-configuration-fence.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, projects, type Db, type agents } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
@@ -64,7 +64,9 @@ import {
   getWarmTurnPrepareCacheIneligibilityReason,
   readWarmTurnPrepareRevisionFingerprintDetailed,
   recordWarmPrepareCacheLookupTelemetry,
+  recordWarmPrepareCacheStoreTelemetry,
   resolveWarmPrepareCacheStoreSkipReason,
+  type WarmTurnObservabilityCacheMode,
   type WarmTurnPrepareCache,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
@@ -103,6 +105,16 @@ export interface HeartbeatExecutionConfigurationInput {
     pinnedSkillTest?: { key: string; versionId: string } | null;
     /** Restart recovery is reconnecting to this run's live remote Runner. */
     adoptingLiveRunner?: boolean;
+    /** Restart recovery adopts this run's still-running Runner, local or remote (including its Stop).
+     * No new environment reaches a Runner, so the dispatch fence has no consumed manifest to check.
+     * A function is evaluated by the fence itself, once the execution target is known: a claim whose
+     * Runner is already known to be gone (retired, or its box restarted) is not an adoption. */
+    liveRunnerAdoption?: boolean | (() => boolean);
+    /** Read under the fence's transaction: a claimed Stop of a reattach claim launches no Runner. */
+    claimedStopCleanup?: (transaction: Db) => Promise<boolean>;
+    /** Restart recovery owns this run (native lease owner). Its dispatch must not take a NEW lock on the
+     * issue row, which a chat-control gate may hold: the fence compares issue content without locking it. */
+    protectedRecovery?: boolean;
   };
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
@@ -187,11 +199,32 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       .where(eq(heartbeatRuns.id, run.id));
   };
   // The dispatch fence compares the rows read above with the rows at dispatch, and the secret manifest the run uses.
-  const configurationFence = (secretManifest: Parameters<typeof assertExecutionConfigurationCurrent>[2], onChanged?: () => void) =>
+  // replacementLaunch: a guarded admission for a Runner launch that replaces a claimed adoption after the
+  // gate (its liveness check failed). It always checks the newly consumed manifest.
+  const configurationFence = (secretManifest: Parameters<typeof assertExecutionConfigurationCurrent>[2], onChanged?: () => void,
+    replacementLaunch = false) =>
     async (transaction: unknown, ownershipIssueId: string | null, lockIssue: () => Promise<void>) => {
-      if (!configurationRows) return lockIssue(); // Recovery owns its saved execution contract.
+      if (!configurationRows) {
+        // Recovery keeps its immutable saved input. Adopting a still-running Runner (or its Stop) consumes
+        // no new environment, so there is nothing to check. Any other recovery launch starts a fresh
+        // Runner with the environment resolved above: check that manifest under these locks too.
+        const adoption = input.task.liveRunnerAdoption;
+        const adopts = !replacementLaunch && (typeof adoption === "function" ? adoption() : adoption === true);
+        const claimedStop = !replacementLaunch && !adopts && input.task.claimedStopCleanup !== undefined
+          && await input.task.claimedStopCleanup(transaction as Db);
+        if (!adopts && !claimedStop) {
+          try {
+            await assertRuntimeSecretManifestCurrent(transaction as Db, agent.companyId, secretManifest, supersessions);
+          } catch (error) {
+            onChanged?.();
+            throw error;
+          }
+        }
+        return lockIssue();
+      }
       try {
-        return await assertExecutionConfigurationCurrent(transaction as Db, configurationRows, secretManifest, supersessions, ownershipIssueId, lockIssue);
+        return await assertExecutionConfigurationCurrent(transaction as Db, configurationRows, secretManifest, supersessions, ownershipIssueId, lockIssue,
+          { issueRowLock: !input.task.protectedRecovery });
       } catch (error) {
         onChanged?.();
         throw error;
@@ -342,12 +375,23 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }));
   } else if (warmCacheKey) {
     const lookupStartedAtMs = Date.now();
-    const lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
+    let lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
       wakeCommentIds,
       selectedEnvironmentId,
       storedSkillVersions: normalizedStoredSkillVersions,
       savedShadowedSkills,
     });
+    // The revision fingerprint does not see a new or revoked secret version under the same AI session
+    // epoch; the cached resolved values are reused only while their consumed versions and bindings stand.
+    // A change landing after this check: the use below reads only this in-memory snapshot (resolvedConfig,
+    // secretKeys, manifest), never the secret rows again, so the turn launches with exactly the values certified
+    // here, never a mixture. That is the window a cold preparation has between resolving and launching; the next
+    // turn's check sees the change. assertConfigurationCurrent re-runs the same predicate under SHARE locks for a
+    // dispatch caller that passes it as the configuration fence.
+    if (lookup.hit && !await runtimeSecretManifestIsCurrent(db, agent.companyId, lookup.snapshot.secretManifest)) {
+      warmCache.invalidate(warmCacheKey);
+      lookup = { hit: false, reason: "secret_manifest_changed" };
+    }
     const lookupEndedAtMs = Date.now();
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
@@ -368,7 +412,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       onIdentityRedactorPrepared(identityRedactor);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
-      const observabilityPromise = cached.observabilityEnabled
+      const cachedObs = cached.observabilityCache;
+      const observabilityPromise = cachedObs.mode === "enabled"
         ? agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
             .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"))
         : Promise.resolve(null);
@@ -444,12 +489,16 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       });
       const resolvedObsSnapshot = await observabilityPromise;
       const harness = agentHarnessType(agent.adapterType, cached.runtimeConfig);
-      let observability = cached.observability;
-      if (cached.observabilityEnabled && resolvedObsSnapshot) {
+      let observability = cachedObs.mode === "disabled" ? cachedObs.observability : undefined;
+      if (cachedObs.mode === "enabled" && resolvedObsSnapshot) {
         observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
           ? agentObservabilityLaunch(resolvedObsSnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id })
           : undefined;
         await reportUnavailableObservability(resolvedObsSnapshot);
+      } else if (cachedObs.mode === "unavailable_deterministic") {
+        await reportUnavailableObservability(
+          unavailableAgentObservability(agent.companyId, cachedObs.reason, cachedObs.revision),
+        );
       }
       if (observability) {
         identityRedactor.values.push(...observabilitySecretValues(observability));
@@ -484,6 +533,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         secretManifest: cached.secretManifest,
         // A changed configuration also drops this cached preparation, so the next attempt resolves afresh.
         assertConfigurationCurrent: configurationFence(cached.secretManifest, () => warmCache.invalidate(warmCacheKey)),
+        assertReplacementLaunchCurrent: configurationFence(cached.secretManifest, () => warmCache.invalidate(warmCacheKey), true),
         runtimeSkillEntries: cached.runtimeSkillEntries,
         nativeRunnerPreparationSpans: warmCacheSpans,
         runtimeConfig: cached.runtimeConfig,
@@ -573,6 +623,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       trustPreset,
     }));
   const assertConfigurationCurrent = configurationFence(secretManifest);
+  const assertReplacementLaunchCurrent = configurationFence(secretManifest, undefined, true);
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
   identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
   if (secretManifest.length > 0) {
@@ -908,6 +959,25 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
   };
+  const canStoreWarmCache = Boolean(
+    warmEligible &&
+    !hasStoredVersions &&
+    warmCacheKey &&
+    preAiResolvedConfig &&
+    preAiSecretKeys &&
+    preAiIdentityRedactorValues,
+  );
+  const storeStartedAtMs = Date.now();
+  const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
+  const afterFpPromise = canStoreWarmCache && warmCacheKey && beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
+    ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        ...warmCacheKey,
+        selectedEnvironmentId,
+        wakeCommentIds,
+        prior: beforeFp?.ok ? { fingerprint: beforeFp.fingerprint, watermarks: beforeFp.watermarks } : undefined,
+      })
+    : Promise.resolve(null);
+  afterFpPromise.catch(() => null);
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
@@ -923,24 +993,26 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   await reportUnavailableObservability(observabilitySnapshot);
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
-  const observabilityCacheable = observabilitySnapshot.state === "disabled" || observabilitySnapshot.state === "enabled";
+  const observabilityCache =
+    observabilitySnapshot.state === "disabled"
+      ? ({ mode: "disabled", observability } as const)
+      : observabilitySnapshot.state === "unavailable" &&
+          (observabilitySnapshot.reason === "unsupported_harness" || observabilitySnapshot.reason === "unsupported_home_mode")
+        ? ({
+            mode: "unavailable_deterministic",
+            reason: observabilitySnapshot.reason,
+            revision: observabilitySnapshot.revision,
+          } as const)
+        : ({ mode: "enabled" } as const);
+  const observabilityMode: WarmTurnObservabilityCacheMode = observabilityCache.mode;
   if (
-    warmEligible &&
-    !hasStoredVersions &&
+    canStoreWarmCache &&
     warmCacheKey &&
-    observabilityCacheable &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
     preAiIdentityRedactorValues
   ) {
-    const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
-    const afterFp = beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
-      ? await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
-          ...warmCacheKey,
-          selectedEnvironmentId,
-          wakeCommentIds,
-        })
-      : null;
+    const afterFp = await afterFpPromise;
     const changedFields = beforeFp?.ok && afterFp?.ok
       ? diffFingerprints(beforeFp.fingerprint, afterFp.fingerprint)
       : undefined;
@@ -992,8 +1064,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeSkillEntries,
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
-        observability: observabilitySnapshot.state === "disabled" ? observability : undefined,
-        observabilityEnabled: observabilitySnapshot.state === "enabled",
+        observabilityCache,
+        // Fork (eb8f5b54): instructions are read with connection health; only the snapshot is cached.
         connectionInstructions: preparedInstructions.value.snapshot,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
@@ -1002,33 +1074,37 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         shadowedSkills: resolvedShadowedSkills,
         identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
-      });
-      logger.info(
-        { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "stored", observabilityEnabled: observabilitySnapshot.state === "enabled" },
-        "WarmTurnPrepareCache stored",
-      );
-    } else {
-      logger.info(
-        {
-          runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-          outcome: "skipped", reason: resolveWarmPrepareCacheStoreSkipReason(beforeFp, afterFp), changedFields,
-        },
-        "WarmTurnPrepareCache store skipped",
-      );
-    }
-  } else if (warmEligible && warmCacheKey) {
-    logger.info(
-      {
+      }, fp.watermarks);
+      nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
         runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-        outcome: "skipped", reason: !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : hasStoredVersions ? "stored_skill_versions" : "missing_pre_ai_snapshot",
-      },
-      "WarmTurnPrepareCache store skipped",
-    );
+        startedAtMs: storeStartedAtMs, endedAtMs: Date.now(),
+        stored: true, reason: "stored", observabilityMode,
+      }));
+    } else {
+      const skip = resolveWarmPrepareCacheStoreSkipReason(beforeFp, afterFp);
+      nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
+        runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+        startedAtMs: storeStartedAtMs, endedAtMs: Date.now(),
+        stored: false, reason: skip.reason, changedFields, detail: skip.detail, observabilityMode,
+      }));
+    }
+  } else {
+    const nowMs = Date.now();
+    const skipReason = !warmEligible
+      ? `ineligible:${warmIneligibilityReason ?? "unknown"}`
+      : hasStoredVersions
+        ? "stored_skill_versions"
+        : "missing_pre_ai_snapshot";
+    nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
+      runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+      startedAtMs: nowMs, endedAtMs: nowMs,
+      stored: false, reason: skipReason, observabilityMode,
+    }));
   }
   return {
     prepared: true as const,
     mergedConfig, configSnapshot, runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-    resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, assertConfigurationCurrent,
+    resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, assertConfigurationCurrent, assertReplacementLaunchCurrent,
     runtimeSkillEntries, nativeRunnerPreparationSpans, runtimeConfig, agentIdentity, observability,
   };
 }

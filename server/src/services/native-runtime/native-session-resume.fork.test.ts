@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
-import { NATIVE_TOOL_CONTRACT_FINGERPRINT, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
+import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // Fork-only cases moved out of native-session-resume.test.ts, which stays byte-equal to upstream
@@ -67,7 +67,9 @@ function previousRun(overrides: Record<string, unknown> = {}) {
     agentId,
     nativeSessionId: normalizedSessionId,
     runnerProfileJson: {
-      nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT,
+      // Read when the fixture is built, after the served-mode switch is set;
+      // the exported constant was computed at import, before beforeAll.
+      nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local"),
       nativeExecutionInput: execution(previousRunId),
       sessionCheckpoint: {
         backendKind: "runner",
@@ -102,6 +104,10 @@ function previousRun(overrides: Record<string, unknown> = {}) {
     },
   };
 }
+
+// Production serves the run_paperclip_script tool switched off; run this suite in that mode.
+beforeAll(() => vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "false"));
+afterAll(() => vi.unstubAllEnvs());
 
 describe("rebindNativeSessionCheckpoint", () => {
   it.each([false, true])("continuous Pi MCP remains a capability-gated refresh (%s)", toolRefreshOnResume => {

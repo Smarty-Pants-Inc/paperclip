@@ -226,6 +226,8 @@ export interface FailHeartbeatRunSetupInput {
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
   readFailureReportSecrets: () => string[];
+  /** Fail only while no controller holds an unexpired native claim: a run another controller took over is left to it. */
+  onlyWhileNativeLeaseLapsed?: true;
 }
 
 /**
@@ -2374,7 +2376,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
       ...(projectAuthCheckRetry ? { projectAuthCheckRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
-    }, { setupFailure: true, deferLiveStatusBroadcast: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true, deferLiveStatusBroadcast: true,
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {

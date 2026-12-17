@@ -245,6 +245,8 @@ type CreateInteractionOptions = {
   supersedePendingSiblingInteractions?: boolean;
   /** Supersede only the pending sibling cards with these idempotency keys: the card replaces exactly those, and the agent's other cards stay actionable. */
   supersedePendingSiblingIdempotencyKeys?: readonly string[];
+  /** Allow internal server-owned bridges (e.g. provider-native question bridge, MCP elicitation) to create human_only ask_user_questions attributed to an agent. */
+  allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
@@ -5602,6 +5604,18 @@ export function issueThreadInteractionService(
             return interaction;
           }
         }
+      }
+
+      if (
+        data.kind === "ask_user_questions" &&
+        actor.agentId &&
+        !options.allowAgentHumanOnlyQuestion &&
+        (data.resolverPolicy === "human_only" || data.resolverPolicy === "board_only")
+      ) {
+        throw unprocessable(
+          'Agents cannot set resolverPolicy to "human_only" on ask_user_questions; omit resolverPolicy.',
+          { code: "interaction_agent_human_only_disallowed" },
+        );
       }
 
       if (data.sourceCommentId) {
