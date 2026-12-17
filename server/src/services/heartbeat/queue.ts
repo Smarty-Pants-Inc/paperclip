@@ -267,6 +267,8 @@ type QueuedDispatchRequest = {
   continuesChain: boolean;
   triedRunIds: ReadonlySet<string>;
   directHint?: DirectClaimHint;
+  // Claim only the agent's reserved runs (reservedRunSql): the drain's first pass.
+  reservedOnly: boolean;
 };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -3006,8 +3008,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .$dynamic();
     const queuedRuns = await (limited ? query.orderBy(heartbeatRuns.createdAt, heartbeatRuns.id) : query);
 
-    const agentIds = [...new Set([...queuedRuns.filter(run => run.reserved), ...queuedRuns].map((r) => r.agentId))];
-    for (const agentId of agentIds) {
+    // The reserved runs first, and only those: an agent's other runs do not come ahead with its reserved run. Then the
+    // other runs, each agent in the order of its oldest such run. An agent with only reserved runs needs no second pass.
+    const agentsOf = (runs: typeof queuedRuns) => new Set(runs.map(run => run.agentId));
+    for (const agentId of agentsOf(queuedRuns.filter(run => run.reserved))) {
+      await startNextQueuedRunForAgent(agentId, true, true, undefined, { reservedOnly: true });
+    }
+    for (const agentId of agentsOf(queuedRuns.filter(run => !run.reserved))) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }
   }
@@ -3177,6 +3184,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     attachSetupRequest = false,
     retryRefused = false,
     directHint?: DirectClaimHint,
+    { reservedOnly = false }: { reservedOnly?: boolean } = {},
   ) {
     return requestQueuedDispatch(agentId, {
       attachSetupRequest,
@@ -3184,6 +3192,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       continuesChain: false,
       triedRunIds: new Set(),
       directHint,
+      reservedOnly,
     });
   }
 
@@ -3198,6 +3207,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         triedRunIds: current.continuesChain && next.continuesChain
           ? new Set([...current.triedRunIds, ...next.triedRunIds]) : new Set<string>(),
         directHint: undefined,
+        reservedOnly: current.reservedOnly && next.reservedOnly,
       }),
       run: (request, signal) => runQueuedDispatchPass(agentId, request, signal),
       track: (pass) => {
@@ -3210,7 +3220,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function runQueuedDispatchPass(
     agentId: string,
-    { attachSetupRequest, retryRefused, triedRunIds, directHint }: QueuedDispatchRequest,
+    { attachSetupRequest, retryRefused, triedRunIds, directHint, reservedOnly }: QueuedDispatchRequest,
     signal: AbortSignal,
   ) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -3320,7 +3330,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const readPassReservedRunIds = () => readReservedRunIds(db, queuedRuns.map(run => run.id));
       let reservedRunIds: Set<string> | null = null;
-      if (await serverRunAtCapacity(db)) {
+      if (reservedOnly || await serverRunAtCapacity(db)) {
         const reservedIds = reservedRunIds = await readPassReservedRunIds();
         queuedRuns = queuedRuns.filter(run => reservedIds.has(run.id));
         if (queuedRuns.length === 0) return [];
@@ -3398,7 +3408,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
-          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused,
+          void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused, reservedOnly,
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
