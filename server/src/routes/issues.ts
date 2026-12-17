@@ -19261,6 +19261,8 @@ export function issueRoutes(
       // The outbox owns delivery; there is no queue to edit, send or discard.
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
+    // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
+    if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
     );

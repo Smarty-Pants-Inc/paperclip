@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
-import { currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
+import { conversationDeliveryBlock, currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
+import { issueTreeControlService } from "../../../services/issue-tree-control.js";
 import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
@@ -523,6 +524,51 @@ export async function findAutomaticSteeringHead(
     }
   }
   return null;
+}
+
+/**
+ * Ours: whether a person's text-only chat Send, with Steer chosen now, would be sent into the live reply. The page offers
+ * Steer only when this is true. It takes the Send's own checks, from the same functions: the delivery hold the Send's
+ * delivery applies (conversationDeliveryBlock: a paused agent, a broken reporting chain, a reached daily limit), a paused
+ * chat, and, from the queue's selection (findAutomaticSteeringHead), the carried several-message opening
+ * (waitsForCarriedOpening), the first reply the run owes (chatSteeringBoundary), a queued /new and a pending Interrupt;
+ * then the live session's steering capability, as the queue read probes it. A Send with files is never steered
+ * (steering carries text only), and a transient refusal at the send (no active turn yet, a registry read) leaves the
+ * message queued: neither is part of this answer.
+ */
+export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRow, "id" | "companyId">): Promise<boolean> {
+  const [current] = await executor.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
+    assigneeAgentId: issues.assigneeAgentId, conversationAgentId: issues.conversationAgentId, executionRunId: issues.executionRunId })
+    .from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).limit(1);
+  if (!current?.conversationAgentId || !current.assigneeAgentId || !current.executionRunId) return false;
+  const [run] = await executor.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, current.executionRunId),
+    eq(heartbeatRuns.companyId, current.companyId))).limit(1);
+  if (!run || run.status !== "running" || run.runtimeMode !== "native" || !runTargetsIssue(run, current.id)) return false;
+  if (!chatManualSteeringAllowed({ agent: await readChatDeliveryAgent(executor, current.companyId, current.assigneeAgentId), inChat: true })) {
+    return false;
+  }
+  if (await issueTreeControlService(executor as Db).getActivePauseHoldGate(current.companyId, current.id)) return false;
+  if (await conversationDeliveryBlock(executor as Db, current)) return false;
+  // The new message's own wake would be an ordinary comment wake.
+  if (waitsForCarriedOpening(run, { payload: {} })) return false;
+  if (await chatSteeringBoundary(executor, current, run) > Date.now()) return false;
+  const wakes = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.agentId, current.assigneeAgentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${current.id}`));
+  if (wakes.some(wake => wake.payload?.queuedCommentInterrupt)) return false;
+  const queuedIds = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
+  if (queuedIds.length) {
+    const queued = await executor.select({ body: issueComments.body, intent: issueComments.chatDeliveryIntent }).from(issueComments)
+      .where(and(eq(issueComments.companyId, current.companyId), eq(issueComments.issueId, current.id),
+        inArray(issueComments.id, queuedIds), isNull(issueComments.deletedAt)));
+    if (queued.some(comment => isConversationReset(comment.body) || (comment.intent?.state === "pending"
+      && comment.intent.mode === "interrupt" && comment.intent.runId === run.id))) return false;
+  }
+  const disposition = await getNativeSessionSteeringState(run.id)
+    .then(({ disposition }) => disposition === "temporarily_unavailable" && crossProcessWorkEnabled()
+      ? readRemoteSteeringDisposition(executor, current.companyId, run.id) : disposition)
+    .catch(() => "temporarily_unavailable" as const);
+  return disposition !== "unsupported";
 }
 
 async function queueCommentsForWake(
