@@ -122,6 +122,27 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       "control: the owner decides it").not.toBe(403);
   });
 
+  it("(1d) refuses a permission manager changing its grants or interaction permissions; the owner's manager rights stand", async () => {
+    const agentId = await mainAgent(owner);
+    // A member who may manage permissions (company admins hold this): still not theirs to change.
+    const managers = [member, owner];
+    await server.db.insert(principalPermissionGrants).values(managers.map(principalId =>
+      ({ companyId, principalType: "user", principalId, permissionKey: "users:manage_permissions" })));
+    try {
+      expect.soft(await status(member, "PATCH", `/agents/${agentId}/permission-grants`, { permissionKey: "tasks:assign", enabled: false }),
+        "change its grants").toBe(403);
+      expect.soft(await status(member, "PATCH", `/agents/${agentId}/interaction-permissions`, { canReceiveAssignmentsFromAgents: false }),
+        "change its interaction permissions").toBe(403);
+      expect(await status(owner, "PATCH", `/agents/${agentId}/permission-grants`, { permissionKey: "tasks:assign", enabled: false }),
+        "control: the owner, a permission manager too").toBe(200);
+      expect(await status(owner, "PATCH", `/agents/${agentId}/interaction-permissions`, { canReceiveAssignmentsFromAgents: false }),
+        "control: the owner").toBe(200);
+    } finally {
+      for (const principalId of managers) await server.db.delete(principalPermissionGrants).where(and(eq(principalPermissionGrants.companyId, companyId),
+        eq(principalPermissionGrants.principalId, principalId), eq(principalPermissionGrants.permissionKey, "users:manage_permissions")));
+    }
+  });
+
   it("(1b) refuses a non-owner stopping its run; the owner may", async () => {
     const agentId = await mainAgent(owner);
     const [run] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand" }).returning();
