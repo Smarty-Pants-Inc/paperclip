@@ -169,6 +169,36 @@ describe.skipIf(!support.supported)("a full server and the runs of a member's ow
         expect(f.deps.executeRun.mock.calls.map(([id]) => id)).toContain(runId);
       }, 120_000);
 
+      // A run whose agent's configuration changed before launch is parked and re-queued as the same run, keeping its
+      // task (configuration-supersession.ts): a member's own agent's such run still passes each limit.
+      const superseded = async (f: Server, state = "ready") => {
+        const task = await f.task(f.own);
+        const run = await f.queued(f.own.id, { contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "issue_assigned" },
+          resultJson: { configurationSupersession: { attempt: 1, state, reservationId: null, originalProfile: null,
+            recordedAt: new Date().toISOString() } } });
+        await db.update(issues).set({ executionRunId: run.id, status: "in_progress" }).where(eq(issues.id, task.id));
+        return run;
+      };
+      it("starts the member's agent's run re-queued after a configuration change, with the server full", async () => {
+        const f = await server(arm);
+        const run = await superseded(f);
+        // A receipt whose cleanup has not finished is not a run ready to start again: it stays held.
+        const pending = await superseded(f, "cleanup_pending");
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(await f.status(run.id)).toBe("running");
+        expect(await f.status(pending.id)).toBe("queued");
+      }, 120_000);
+      // This process's own limit exists only under cross-process work.
+      (arm === "ON" ? it : it.skip)("starts the member's agent's run re-queued after a configuration change, with only this process full", async () => {
+        const f = await server(arm);
+        vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "10");
+        const run = await superseded(f);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(await f.status(run.id)).toBe("running");
+      }, 120_000);
+
       it("still holds other agents' runs (no member picked them as their own), and the agent of a member who left, while the server is full", async () => {
         const f = await server(arm);
         const otherTask = await f.task(f.others[2]!);
