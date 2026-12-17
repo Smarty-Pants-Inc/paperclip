@@ -1,4 +1,4 @@
-// Fork-only suite (Smarty-Pants-Inc/paperclip): an agent holding the inbox:read permission reads
+// Fork-only suite: an agent holding the inbox:read permission reads
 // any active member's inbox, read only. Upstream has no such route, so these cases live here and
 // upstream's inbox test files stay untouched.
 //
