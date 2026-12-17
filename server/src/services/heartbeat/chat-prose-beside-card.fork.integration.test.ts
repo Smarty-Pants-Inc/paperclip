@@ -156,7 +156,8 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
     const settled = await liveRun({ setting: true, ownCard: true, withProse: false, commentary: answer });
     process.stdout.write(`LIVE pi parked, commentary: posted=${JSON.stringify(settled.posted)} decision=${JSON.stringify(settled.decision)} state=${settled.state}\n`);
     expect(settled.posted).toEqual([answer]);
-    expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
+    // Settled, owing no comment: a "create" with no comment would keep the presentation drain (and so the agent's sleep) waiting for ever.
+    expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "none", commentId: null });
     expect(settled.state).toBe("waiting");
     // The prose is the run's reply, so the fixed card-wait line stays silent beside it.
     expect(settled.notices).toEqual([]);

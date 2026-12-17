@@ -126,10 +126,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     if (input.replay) await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(asc(issueComments.createdAt));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const decision = (run!.resultJson as Record<string, unknown> | null)?.presentationDecision as { reasonCodes?: string[]; chosenSource?: string } | undefined;
+    const decision = (run!.resultJson as Record<string, unknown> | null)?.presentationDecision as { reasonCodes?: string[]; chosenSource?: string; commentAction?: string; commentId?: string | null } | undefined;
     // Whether the person's last message is still owed an answer (a reply of the run's agent that answers it retires it).
     const owed = (await conversationOwedInputs(db, companyId, [issueId])).has(issueId);
-    return { owed, deliveryStatus: deliveryId ? (await db.select({ status: chatCompletionDeliveries.status }).from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))[0]?.status : undefined, steerId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
+    return { decisionAction: decision?.commentAction, decisionCommentId: decision?.commentId, owed, deliveryStatus: deliveryId ? (await db.select({ status: chatCompletionDeliveries.status }).from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))[0]?.status : undefined, steerId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
       chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
   }
 
@@ -174,6 +174,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     process.stdout.write(`CHAT parked at own card: bodies=${JSON.stringify(settled.bodies)} reasons=${settled.reasons} source=${settled.chosenSource}\n`);
     expect(settled.bodies).toEqual([COMMENTARY]);
     expect(settled.chat).toMatchObject({ state: "waiting" });
+    // The run's response is settled: its decision owes no comment (a "create" with no comment would keep the agent awake for the presentation drain, and so never let it sleep).
+    expect(settled.decisionAction).toBe("none");
+    expect(settled.decisionCommentId).toBeNull();
   }, 60_000);
 
   it("the prose beside the card is display only: it does not retire the question the turn was asked, as a card-only turn does not", async () => {
