@@ -276,6 +276,7 @@ import {
 } from "./remote-url-credentials.js";
 import {
   createToolAccessDecisionCache,
+  runAdmittedNoProjectSql,
   runAdmittedProjectIdSql,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
@@ -2475,6 +2476,7 @@ export function createToolGatewayService(
         status: heartbeatRuns.status,
         issueId: boundRunIssueIdSql(),
         projectId: runAdmittedProjectIdSql(),
+        admittedNoProject: runAdmittedNoProjectSql(),
       })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, input.runId))
@@ -2504,7 +2506,9 @@ export function createToolGatewayService(
       (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
       (input.projectId &&
         snapshotProjectId &&
-        input.projectId !== snapshotProjectId)
+        input.projectId !== snapshotProjectId) ||
+      // A run admitted under no project names no project.
+      (input.projectId && run.admittedNoProject)
     ) {
       throw new ToolGatewayHttpError(
         403,
@@ -2548,7 +2552,8 @@ export function createToolGatewayService(
           "task moved project after admission",
         );
       }
-      projectId = projectId ?? issue.projectId;
+      // A run admitted under no project stays in no project (the project its task has now only adds restrictions).
+      if (!run.admittedNoProject) projectId = projectId ?? issue.projectId;
     }
     if (projectId) {
       const [project] = await db

@@ -18,13 +18,22 @@ import { isUuidLike } from "@paperclipai/shared";
 
 export const ADMITTED_PROJECT_ID_KEY = "admittedProjectId";
 
-/** The admitted project of a saved run context, else its saved project (a run that predates the key). */
+/**
+ * The project a saved run context was admitted under: a project id; `null` when the task had NO project at admission
+ * (the key is saved as null, which is not the same as the key being absent); `undefined` for a run that predates the key.
+ */
+export function admittedProjectOf(context: Record<string, unknown> | null | undefined): string | null | undefined {
+  if (!context || !Object.hasOwn(context, ADMITTED_PROJECT_ID_KEY)) return undefined;
+  const value = context[ADMITTED_PROJECT_ID_KEY];
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+/** The admitted project of a saved run context, else (a run that predates the key) its saved project. */
 export function admittedProjectIdOf(context: Record<string, unknown> | null | undefined): string | null {
-  for (const key of [ADMITTED_PROJECT_ID_KEY, "projectId"]) {
-    const value = context?.[key];
-    if (typeof value === "string" && value.trim()) return value;
-  }
-  return null;
+  const admitted = admittedProjectOf(context);
+  if (admitted !== undefined) return admitted;
+  const legacy = context?.projectId;
+  return typeof legacy === "string" && legacy.trim() ? legacy : null;
 }
 
 type RunInsert = typeof heartbeatRuns.$inferInsert;
@@ -39,11 +48,16 @@ type RunWriter = Pick<Db, "select" | "insert">;
 export async function withMintedAdmittedProject(db: Pick<Db, "select">, companyId: string, issueId: string | null | undefined,
   snapshot: Record<string, unknown> | null | undefined): Promise<Record<string, unknown> | null | undefined> {
   if (!snapshot) return snapshot;
-  const { [ADMITTED_PROJECT_ID_KEY]: _previous, ...rest } = snapshot;
+  // Neither the copied admission project nor the copied project names the new run's project: both come from the task now.
+  const { [ADMITTED_PROJECT_ID_KEY]: _previous, projectId: copiedProjectId, ...rest } = snapshot;
+  const withoutTask = copiedProjectId === undefined ? rest : { ...rest, projectId: copiedProjectId };
   const id = issueId ?? (typeof snapshot.issueId === "string" ? snapshot.issueId : typeof snapshot.taskId === "string" ? snapshot.taskId : null);
-  if (!id || !isUuidLike(id)) return rest;
+  if (!id || !isUuidLike(id)) return withoutTask;
   const [issue] = await db.select({ projectId: issues.projectId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, id)));
-  return issue?.projectId ? { ...rest, [ADMITTED_PROJECT_ID_KEY]: issue.projectId } : rest;
+  if (!issue) return withoutTask;
+  // A task with no project is admitted under NO project (an explicit null), and the stale project name is dropped: a
+  // run must not fall back to the project the task has left.
+  return issue.projectId ? { ...rest, projectId: issue.projectId, [ADMITTED_PROJECT_ID_KEY]: issue.projectId } : { ...rest, [ADMITTED_PROJECT_ID_KEY]: null };
 }
 
 /**

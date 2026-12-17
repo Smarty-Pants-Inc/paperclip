@@ -3913,7 +3913,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Minted below from the stored task and nowhere else (admitted-project.ts); nothing a caller sent is trusted.
     delete enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY];
     let projectId = readNonEmptyString(enrichedContextSnapshot.projectId);
-    const callerProjectId = projectId;
     if (!projectId && issueId) {
       // Look up by either UUID or identifier (e.g. "ENV-13"), but always scope
       // by companyId so a row from another tenant can never be returned even
@@ -3969,16 +3968,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.projectId = projectId;
     }
     // The admission project. A task's own project is what its run is admitted under, even when the caller sent a
-    // different projectId in the wake context; a run with no task has only what its caller sent.
+    // different projectId in the wake context, and a task with no project is admitted under NO project (an explicit
+    // null, with the caller's project name dropped); a run with no task has only what its caller sent.
     let admittedProjectId = projectId;
-    if (callerProjectId && issueId && isUuidLike(issueId)) {
+    let storedTask = false;
+    if (issueId && isUuidLike(issueId)) {
       const [stored] = await db
         .select({ projectId: issues.projectId })
         .from(issues)
         .where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId)));
-      if (stored) admittedProjectId = stored.projectId ?? null;
+      if (stored) { admittedProjectId = stored.projectId ?? null; storedTask = true; }
     }
-    if (admittedProjectId) enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
+    if (storedTask) {
+      enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
+      if (admittedProjectId) enrichedContextSnapshot.projectId = admittedProjectId;
+      else delete enrichedContextSnapshot.projectId;
+    } else if (admittedProjectId) enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
     const experimentalSettings = issueId
       ? await instanceSettings.getExperimental()
       : null;
