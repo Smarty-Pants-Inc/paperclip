@@ -467,4 +467,15 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       notices: (await notices(f.issueId)).length })
       .toEqual({ started: true, delivery: { status: "failed", code: "provider_input_id_holds_registered_value", run: f.runId }, notices: 1 });
   }, 60_000);
+
+  it("(B) an agent reading the task's cards never reads back an id that holds a registered value; its other cards stay", async () => {
+    const f = await task();
+    const refused = await answeredCard(f, REGISTERED);
+    const safe = await answeredCard(f, "plain-choice");
+    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
+    const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/interactions`);
+    const ids = (res.body as Array<{ id: string }>).map(card => card.id);
+    expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: ids.includes(refused.id), safe: ids.includes(safe.id) })
+      .toEqual({ status: 200, raw: false, refused: false, safe: true });
+  }, 60_000);
 });
