@@ -398,9 +398,11 @@ async function isUnstartedInheritedFollowUp(
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
-  // a run with no process identity, its own session identity and no cursor; any of those may mean a turn started.
+  // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
+  // mean a turn started.
   if (run.status === "failed" && checkpoint.terminal == null && run.processPid === null && run.processGroupId === null
     && run.processStartedAt === null && identity.runId === run.id && checkpoint.cursor === null
+    && run.runnerProfileJson.nativeControllerRecovery == null
     && await nativeRunNeverOpened(db, { ...input, runId: run.id })) return true;
   return nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true });
 }
