@@ -580,6 +580,9 @@ export async function chatSteerBlock(
     eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
   if (wakes.some(wake => wake.payload?.queuedCommentInterrupt)) return "interrupt_pending";
+  // A chat's card answer goes as the next turn, and later input waits behind it (findAutomaticSteeringHead). A Stop's
+  // held answer never steers by itself.
+  if (wakes.some(wake => isInteractionWake(wake) && !isPersonStopHeldAnswer(wake.payload))) return "answer_queued";
   const queuedIds = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
   if (queuedIds.length) {
     const queued = await executor.select().from(issueComments)
