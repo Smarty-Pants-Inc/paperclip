@@ -478,4 +478,22 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: ids.includes(refused.id), safe: ids.includes(safe.id) })
       .toEqual({ status: 200, raw: false, refused: false, safe: true });
   }, 60_000);
+
+  it("(B) an agent's chat bootstrap never carries back an id that holds a registered value; its other cards stay", async () => {
+    const f = await task();
+    const refused = await answeredCard(f, REGISTERED);
+    // A value only the run's environment resolved to (its output registry).
+    const outputOnly = await answeredCard(f, OUTPUT_ONLY);
+    const safe = await answeredCard(f, "plain-choice");
+    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
+    const app = routeApp(ctx.db, agent as never, issueRoutes);
+    const one = await request(app).get(`/api/issues/${f.issueId}/chat-bootstrap`);
+    const many = await request(app).get(`/api/companies/${f.companyId}/issues/chat-bootstrap`).query({ ids: f.issueId });
+    const cards = (payload: { interactions?: Array<{ id: string }> } | undefined) => (payload?.interactions ?? []).map(card => card.id);
+    const seen = [cards(one.body), cards((many.body as { items?: Array<{ interactions?: Array<{ id: string }> }> }).items?.[0])];
+    const sent = JSON.stringify([one.body, many.body]);
+    expect({ status: [one.status, many.status], raw: sent.includes(REGISTERED) || sent.includes(OUTPUT_ONLY),
+      refused: seen.map(ids => ids.includes(refused.id) || ids.includes(outputOnly.id)), safe: seen.map(ids => ids.includes(safe.id)) })
+      .toEqual({ status: [200, 200], raw: false, refused: [false, false], safe: [true, true] });
+  }, 60_000);
 });
