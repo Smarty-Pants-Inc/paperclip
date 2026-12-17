@@ -451,6 +451,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       process.stdout.write(`CASE3 H accounting during the settle: [${accounting.join(",")}]\n`);
       expect(accounting.filter(type => ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"].includes(type)), "none of the owner's closure is charged to H's accounting").toEqual([]);
       expect(recovered.recovered, "the settle's recovery recovered the cut session").toBe(true);
+      if (!recovered.recovered) throw new Error("unreachable: asserted above");
       await recovered.session.close({ reason: "settle the stopped box's owner" });
       const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
       // The custody log of the owner's events: kept, never delivered. It holds the owner's closure (the settle's reconcile of the vanished turn) and none of it is H's.
