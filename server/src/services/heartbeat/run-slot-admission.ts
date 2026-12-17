@@ -1,4 +1,4 @@
-import { agents, agentWakeupRequests, companies, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
@@ -67,30 +67,21 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
   return { atCapacity: row.at_capacity, contended: row.contended };
 }
 
-// Correlated to heartbeatRuns. A saved owner message must be proven by this run's own primary receipt.
+// Correlated to heartbeatRuns: a queued run that passes the server run limit. A person's chat runs one run at a time,
+// so any run of it holds the person's next message: every queued run of a person's own conversation passes (the
+// report of a task the chat started, a card answer, a retry, a continuation, and the run of the person's message).
+// A conversation is one person's chat with one agent (issues_conversation_identity_idx), assigned to that agent, so
+// this lets through at most that agent's own concurrency per live conversation, never any other issue's run.
 export function ownerChatRunSql() {
-  const r = heartbeatRuns, w = agentWakeupRequests, i = issues, c = issueComments;
-  const origin = sql`(${w.payload} -> '_paperclipWakeContext')`;
-  return sql<boolean>`(${r.status} = 'queued' and ${r.startedAt} is null and ${r.retryOfRunId} is null
-    and ${r.processLossRetryCount} = 0 and ${r.continuationAttempt} = 0
-    and ${r.scheduledRetryAttempt} = 0 and ${r.scheduledRetryAt} is null
+  const r = heartbeatRuns, i = issues;
+  return sql<boolean>`(${r.status} = 'queued'
     and coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)
-    and exists (select 1 from ${w}
-      join ${i} on ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId}
-        and ${i.conversationUserId} = ${w.requestedByActorId} and ${i.assigneeAgentId} = ${r.agentId}
-      join ${c} on ${c.companyId} = ${i.companyId} and ${c.issueId} = ${i.id}
-        and ${c.authorUserId} = ${i.conversationUserId} and ${c.authorType} = 'user'
-      where ${w.id} = ${r.wakeupRequestId} and ${w.runId} = ${r.id}
-        and ${w.companyId} = ${r.companyId} and ${w.agentId} = ${r.agentId}
-        and ${w.status} = 'queued' and ${w.claimedAt} is null and ${w.requestedByActorType} = 'user'
-        and ${w.source} = 'on_demand' and ${w.triggerDetail} = 'manual'
-        and ${origin} ->> 'source' = 'issue.comment' and ${origin} ->> 'wakeReason' = 'issue_commented'
-        and (${origin} -> 'wakeCommentIds') @> jsonb_build_array(${c.id}::text)
-        and ${w.payload} ->> 'issueId' = ${i.id}::text and ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text
-        and (${r.issueId} is null or ${r.issueId} = ${i.id})
-        and ${c.deletedAt} is null and ${c.authorAgentId} is null and ${c.createdByRunId} is null
-        and ${c.origin} = 'comment' and btrim(${c.clientRequestId}) <> ''
-        and ${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text))`;
+    and exists (select 1 from ${i}
+      where ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId} and ${i.assigneeAgentId} = ${r.agentId}
+        and ${i.conversationUserId} is not null
+        and ${i.id}::text = coalesce(${r.issueId}::text, ${r.nativeIssueId}::text, ${r.contextSnapshot} ->> 'issueId')
+        and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
+        and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))`;
 }
 
 export async function readOwnerChatRunIds(db: Pick<Db, "select">, runIds: string[]) {
