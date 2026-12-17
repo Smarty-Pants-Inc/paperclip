@@ -1,20 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, authUsers, companyMemberships, instanceUserRoles, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { agentApiKeys, agentWakeupRequests, agents, authUsers, companyMemberships, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
 /**
- * Another person's main agent is read-only for a company member. These are real
- * routes on a real database, signed in as real sessions. They state the wanted
- * behavior, so each "refused" assertion FAILS today: that is the point of this file.
- * The owner and an instance admin stay allowed (the controls below pass today and
- * must keep passing, so a fix cannot get there by refusing everyone).
+ * Another person's primary agent is theirs to control. These are real routes on a real
+ * database, signed in as real sessions. A company member may read the owner's conversation
+ * with it, but may not change, pause, end, wake or assign work to the agent, and may not write
+ * in that conversation. The owner and an instance admin stay allowed (the controls), so a fix
+ * cannot get there by refusing everyone, and an agent that is nobody's primary agent keeps
+ * today's behavior.
  */
 if (!support.supported) console.warn(`Skipping primary agent read-only tests: ${support.reason}`);
-describe.skipIf(!support.supported)("another person's main agent is read-only", () => {
+describe.skipIf(!support.supported)("another person's primary agent is read-only", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
   let companyId: string;
   const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
@@ -47,77 +48,151 @@ describe.skipIf(!support.supported)("another person's main agent is read-only", 
     cookies.set(id, await server.humanSession(id));
     return id;
   }
-  /** A person's main agent: created by them and set as their primary. */
-  async function mainAgent(ownerId: string) {
+  async function agent(createdByUserId: string) {
     const id = randomUUID();
     await server.db.insert(agents).values({
-      id, companyId, name: `Main ${id.slice(0, 6)}`, adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, status: "idle", createdByUserId: ownerId,
+      id, companyId, name: `Agent ${id.slice(0, 6)}`, adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, status: "idle", createdByUserId,
     });
+    return id;
+  }
+  /** A person's primary agent: created by them and set as their primary. */
+  async function mainAgent(ownerId: string) {
+    const id = await agent(ownerId);
     await server.db.insert(userCompanyPreferences).values({ companyId, userId: ownerId, primaryAgentId: id, primaryAgentInitialized: true })
       .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: id } });
     return id;
   }
   const call = (userId: string, method: string, path: string, body?: unknown) => fetch(`${server.apiUrl}/api${path}`, {
-    method, headers: { "Content-Type": "application/json", Cookie: cookies.get(userId)!, Origin: server.apiUrl },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    method, headers: { ...(body instanceof FormData ? {} : { "Content-Type": "application/json" }), Cookie: cookies.get(userId)!, Origin: server.apiUrl },
+    ...(body === undefined ? {} : { body: body instanceof FormData ? body : JSON.stringify(body) }),
   });
   const status = async (userId: string, method: string, path: string, body?: unknown) => {
     const response = await call(userId, method, path, body);
-    if (process.env.DEBUG_RO) console.log(method, path.replace(/[0-9a-f-]{36}/g, ":id"), response.status, (await response.clone().text()).slice(0, 160));
+    if (process.env.DEBUG_RO) console.log(method, path.replace(/[0-9a-f-]{36}/g, ":id"), response.status, (await response.clone().text()).slice(0, 200));
     return response.status;
   };
-  async function chatWith(ownerId: string, agentId: string) {
-    const response = await call(ownerId, "POST", `/companies/${companyId}/chats/${agentId}`, {});
-    expect(response.status, "the owner can open their own chat").toBe(200);
+  async function chatWith(userId: string, agentId: string) {
+    const response = await call(userId, "POST", `/companies/${companyId}/chats/${agentId}`, {});
+    expect(response.status, "a person can open their own chat").toBe(200);
     return (await response.json()).id as string;
   }
+  const wakeRequests = (agentId: string) => server.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+    .where(eq(agentWakeupRequests.agentId, agentId)).then(rows => rows.length);
 
-  it("(1) refuses a non-owner editing, pausing or terminating it; the owner and an instance admin may", async () => {
+  it("(1) refuses a non-owner editing, pausing, ending or keying it; the owner and an instance admin may", async () => {
     const agentId = await mainAgent(owner);
-    // controls: these pass today and must keep passing
+    // controls
     expect(await status(owner, "PATCH", `/agents/${agentId}`, { title: "Set by the owner" })).toBe(200);
     expect(await status(admin, "PATCH", `/agents/${agentId}`, { title: "Set by an instance admin" })).toBe(200);
     // wanted: refused
     expect.soft(await status(member, "PATCH", `/agents/${agentId}`, { title: "Hijacked" }), "edit").toBe(403);
     expect.soft(await status(member, "POST", `/agents/${agentId}/pause`, {}), "pause").toBe(403);
+    expect.soft(await status(member, "POST", `/agents/${agentId}/resume`, {}), "resume").toBe(403);
     expect.soft(await status(member, "POST", `/agents/${agentId}/terminate`, {}), "terminate").toBe(403);
+    expect.soft(await status(member, "PATCH", `/agents/${agentId}/permissions`, { canCreateAgents: true, canAssignTasks: true }), "permissions").toBe(403);
+    expect.soft(await status(member, "POST", `/agents/${agentId}/keys`, { name: "someone else's key" }), "create a key").toBe(403);
     const [row] = await server.db.select().from(agents).where(eq(agents.id, agentId));
     expect(row.title).not.toBe("Hijacked");
     expect(row.status).toBe("idle");
+    expect(await server.db.select({ id: agentApiKeys.id }).from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId))).toHaveLength(0);
+    // controls: the owner can still pause and resume it
+    expect(await status(owner, "POST", `/agents/${agentId}/pause`, {})).toBe(200);
+    expect(await status(owner, "POST", `/agents/${agentId}/resume`, {})).toBe(200);
   });
 
-  it("(2) refuses a non-owner waking, invoking or assigning work to it; the owner may", async () => {
+  it("(1b) refuses a non-owner stopping its run; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const [run] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand" }).returning();
+    expect.soft(await status(member, "POST", `/heartbeat-runs/${run.id}/cancel`, {}), "stop its run").toBe(403);
+    expect((await server.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status).toBe("queued");
+    // control
+    expect(await status(owner, "POST", `/heartbeat-runs/${run.id}/cancel`, {})).not.toBe(403);
+  });
+
+  it("(2) refuses a non-owner waking, invoking, chatting with or assigning work to it; the owner may wake it", async () => {
     const agentId = await mainAgent(owner);
     // control: the owner is not refused (the route may still answer that nothing can run)
     expect(await status(owner, "POST", `/agents/${agentId}/wakeup`, { source: "on_demand", reason: "owner" })).not.toBe(403);
     // wanted: refused
     expect.soft(await status(member, "POST", `/agents/${agentId}/wakeup`, { source: "on_demand", reason: "other person" }), "wakeup").toBe(403);
     expect.soft(await status(member, "POST", `/agents/${agentId}/heartbeat/invoke`, {}), "invoke").toBe(403);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/chats/${agentId}`, {}), "open a chat with it").toBe(403);
     const assigned = await call(member, "POST", `/companies/${companyId}/issues`, { title: "Work for someone else's agent", assigneeAgentId: agentId });
-    expect.soft(assigned.status, "assign").toBe(403);
+    expect.soft(assigned.status, "assign on create").toBe(403);
+    const own = await call(member, "POST", `/companies/${companyId}/issues`, { title: "A member's own task" });
+    expect(own.status).toBe(201);
+    const ownId = (await own.json()).id as string;
+    expect.soft(await status(member, "PATCH", `/issues/${ownId}`, { assigneeAgentId: agentId }), "reassign").toBe(403);
     expect(await server.db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)))).toHaveLength(0);
+    // guard: an @mention by another person does not wake it
+    const before = await wakeRequests(agentId);
+    const [agentRow] = await server.db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
+    expect(await status(member, "POST", `/issues/${ownId}/comments`, { body: `Ping [@${agentRow.name}](agent://${agentId})` })).toBe(201);
+    expect(await wakeRequests(agentId), "no wake request from the mention").toBe(before);
   });
 
-  it("(3) refuses a non-owner reading, commenting on or renaming another person's chat with it; the owner may read", async () => {
+  it("(3) lets a member read the owner's conversation with it, and refuses every write; the owner and an instance admin may write", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
-    // control
+    expect(await chatWith(owner, agentId), "one conversation per person and agent").toBe(chatId);
+    // controls
     expect(await status(owner, "GET", `/issues/${chatId}`)).toBe(200);
-    // wanted: refused (not found would also hide it; the point is that it is not served or changed).
-    // Commenting is already refused here ("Only the conversation owner can send messages"); it stays as a guard.
-    expect.soft([403, 404], "read").toContain(await status(member, "GET", `/issues/${chatId}`));
-    expect.soft([403, 404], "comment").toContain(await status(member, "POST", `/issues/${chatId}/comments`, { body: "Hello from someone else", clientRequestId: randomUUID() }));
-    expect.soft([403, 404], "rename").toContain(await status(member, "PATCH", `/issues/${chatId}`, { title: "Renamed by someone else" }));
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { title: "Renamed by the owner" })).toBe(200);
+    expect(await status(admin, "PATCH", `/issues/${chatId}`, { title: "Renamed by an instance admin" })).toBe(200);
+    // wanted: readable
+    expect.soft(await status(member, "GET", `/issues/${chatId}`), "read").toBe(200);
+    expect.soft(await status(member, "GET", `/issues/${chatId}/comments`), "read messages").toBe(200);
+    // wanted: every write refused
+    const attachment = new FormData();
+    attachment.append("file", new Blob(["hello"], { type: "text/plain" }), "note.txt");
+    const writes: Array<[string, string, string, unknown?]> = [
+      ["comment", "POST", `/issues/${chatId}/comments`, { body: "Hello from someone else", clientRequestId: randomUUID() }],
+      ["rename", "PATCH", `/issues/${chatId}`, { title: "Renamed by someone else" }],
+      ["set the title", "PUT", `/issues/${chatId}/title`, { title: "Titled by someone else" }],
+      ["run settings", "PATCH", `/issues/${chatId}`, { assigneeAdapterOverrides: { adapterConfig: { model: "someone-elses-pick" } } }],
+      ["attach a file", "POST", `/companies/${companyId}/issues/${chatId}/attachments`, attachment],
+      ["interrupt", "POST", `/issues/${chatId}/queued-comments/interrupt`, {}],
+      ["compact", "POST", `/issues/${chatId}/context/compact`, {}],
+      ["retry", "POST", `/issues/${chatId}/retry`, { idempotencyKey: randomUUID(), observedRunId: null }],
+      ["delete", "DELETE", `/issues/${chatId}`],
+    ];
+    for (const [label, method, path, body] of writes) expect.soft(await status(member, method, path, body), label).toBe(403);
     const [row] = await server.db.select().from(issues).where(eq(issues.id, chatId));
-    expect(row.title).not.toBe("Renamed by someone else");
+    expect(row?.title, "the conversation is still there, as its owner left it").toBe("Renamed by an instance admin");
   });
 
-  it("(4) keeps other people's chats out of the scope=chat list", async () => {
+  it("(3b) keeps a conversation its owner made private closed to other members", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
-    const ids = async (userId: string) => ((await (await call(userId, "GET", `/companies/${companyId}/issues?scope=chat&limit=100`)).json()) as Array<{ id: string }>).map(item => item.id);
-    expect(await ids(owner), "control: the owner sees their own chat").toContain(chatId);
-    expect.soft(await ids(member), "another person does not").not.toContain(chatId);
+    expect(await status(member, "GET", `/issues/${chatId}`), "control: open conversation").toBe(200);
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
+    expect(await status(owner, "GET", `/issues/${chatId}`)).toBe(200);
+    expect([403, 404]).toContain(await status(member, "GET", `/issues/${chatId}`));
+  });
+
+  it("(4) leaves an agent that is nobody's primary agent as it is today", async () => {
+    const shared = await agent(admin);
+    expect(await status(member, "PATCH", `/agents/${shared}`, { title: "Set by a member" })).toBe(200);
+    expect(await status(member, "POST", `/agents/${shared}/wakeup`, { source: "on_demand", reason: "member" })).not.toBe(403);
+    const assigned = await call(member, "POST", `/companies/${companyId}/issues`, { title: "Work for a shared agent", assigneeAgentId: shared });
+    expect(assigned.status).toBe(201);
+    // another person's chat with a shared agent keeps today's rules
+    const chatId = await chatWith(owner, shared);
+    expect(await status(member, "GET", `/issues/${chatId}`)).toBe(200);
+    expect(await status(member, "PATCH", `/issues/${chatId}`, { title: "Renamed by a member" })).toBe(200);
+    expect(await status(member, "POST", `/agents/${shared}/pause`, {})).toBe(200);
+  });
+
+  it("(5) refuses choosing another person's primary agent as your own", async () => {
+    const agentId = await mainAgent(owner);
+    expect.soft(await status(member, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: agentId }), "take over").toBe(403);
+    const [mine] = await server.db.select().from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, member)));
+    expect(mine?.primaryAgentId ?? null).not.toBe(agentId);
+    // controls: the owner may choose it again, an instance admin may choose it, a member may choose a free agent
+    expect(await status(owner, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: agentId })).toBe(200);
+    expect(await status(admin, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: agentId })).toBe(200);
+    expect(await status(member, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: await agent(member) })).toBe(200);
   });
 });
