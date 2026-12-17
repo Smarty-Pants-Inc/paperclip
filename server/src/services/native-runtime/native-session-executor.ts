@@ -9085,7 +9085,12 @@ const LOST_BOX_OUTBOX_EVENT_TYPES: ReadonlySet<string> = new Set(["runner.reconc
  * queued event or request of any kind, no Paperclip tool call pending, no active goal, and NO HELD RESULT (a Pi turn that filed its result while turn_active restores as a completed
  * turn: that is not a cut, it is a finished run, and it is refused). The pending Paperclip tool call and the held result are refused, never settled around.
  */
-export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Record<string, unknown>): string | null {
+export function lostBoxHoldsResult(provider: Record<string, unknown>): boolean {
+  return provider.activeProviderResultFingerprint != null || provider.completedTurnAuthoritative === true;
+}
+
+/** `allowHeldResult`: a held result is not a debt when the caller will deliver it (the filed reply, proven and kept, is handed over and no turn runs again); every other debt still refuses. */
+export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Record<string, unknown>, options: { allowHeldResult?: boolean } = {}): string | null {
   if (runner.schema !== RUNNERD_STATE_SCHEMA) return "runner_schema";
   if (!["ready", "recoverable_failure"].includes(String(runner.lifecycle))) return "runner_lifecycle";
   if (!Number.isSafeInteger(runner.nextSourceSeq) || !Number.isSafeInteger(runner.ackedSourceSeq)
@@ -9104,7 +9109,7 @@ export function lostBoxWorkDebt(runner: Record<string, unknown>, provider: Recor
   const toolBridge = record(provider.toolBridge).pending;
   if (Array.isArray(toolBridge) ? toolBridge.length > 0 : Object.keys(record(toolBridge)).length > 0) return "tool_call_pending";
   if (record(provider.goal).status === "active") return "active_goal";
-  if (provider.activeProviderResultFingerprint != null || provider.completedTurnAuthoritative === true) return "result_held";
+  if (lostBoxHoldsResult(provider) && options.allowHeldResult !== true) return "result_held";
   return null;
 }
 
