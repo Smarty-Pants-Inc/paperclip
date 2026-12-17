@@ -973,10 +973,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // planningContext.sha256 below stays the stored plan's receipt.
       const storedPlanMarkdown = pinnedPlan?.body ?? "";
       const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
-      // The handoff re-reads earlier messages, answers and documents; the runner prepends it to the first turn. Mask it
-      // like every other provider-facing copy.
-      getNativeFreshSessionHandoff = nativeReviewRequest || !getFreshSessionHandoff ? undefined
-        : async () => maskForProvider(await getFreshSessionHandoff());
+      // The handoff masks its own text with the same strict union (native-session-handoff.ts).
+      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
