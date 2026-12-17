@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { and, desc, eq, gt, lte, ne, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { getHeartbeatRunReadDecisions } from "../heartbeat-run-privacy.js";
 import { secretOutputForms } from "../agent-identity-redaction.js";
@@ -107,12 +107,19 @@ export type PreviousSessionOnTask = { tipRunId: string; nativeSessionId: string 
 /**
  * The agent's previous session on this task: its last earlier run on the task that ended with a Pi session id
  * (session_id_after), in the task's current conversation generation and after any conversation reset boundary. None
- * for a brand-new task, or when this run keeps that run's native session (nothing started over). The start-over line
+ * for a brand-new task, or when this run's own Pi session is that one (it resumed it: nothing started over). The start-over line
  * names exactly this session and read_previous_session accepts exactly this session.
  */
 export async function previousSessionOnTask(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string;
   before?: Date }): Promise<PreviousSessionOnTask | undefined> {
-  const [current] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+  const [current] = await db.select({ createdAt: heartbeatRuns.createdAt,
+    // This run's own provider (Pi) session: its saved checkpoint, else the last session event it recorded.
+    providerSession: sql<string | null>`coalesce(nullif(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,providerSessionId}', ''),
+      (select nullif(e.payload #>> '{prpEvent,payload,providerSessionId}', '') from ${heartbeatRunEvents} e
+        where e.company_id = "heartbeat_runs"."company_id" and e.run_id = "heartbeat_runs"."id"
+          and e.event_type in ('session.started', 'session.resumed', 'session.reconciled')
+          and nullif(e.payload #>> '{prpEvent,payload,providerSessionId}', '') is not null
+        order by e.seq desc limit 1))` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId)));
   const [issue] = await db.select({ conversationAgentId: issues.conversationAgentId, generation: issues.conversationSessionGeneration,
     boundaryId: issues.conversationBoundaryCommentId }).from(issues)
@@ -130,7 +137,9 @@ export async function previousSessionOnTask(db: Db, input: { companyId: string; 
       boundary ? gt(heartbeatRuns.createdAt, boundary.createdAt) : undefined,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot} ->> 'conversationSessionGeneration' = ${String(issue.generation)}` : undefined))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (!previous?.piSession || (current.nativeSessionId && previous.nativeSessionId === current.nativeSessionId)) return undefined;
+  // Nothing started over only when this run is IN that Pi session (it resumed it). The Paperclip native session id is
+  // not the test: a run can keep it and still start a new Pi session (a fresh box without the session's backup).
+  if (!previous?.piSession || current.providerSession === previous.piSession) return undefined;
   return { tipRunId: previous.id, nativeSessionId: previous.nativeSessionId, piSession: previous.piSession };
 }
 
