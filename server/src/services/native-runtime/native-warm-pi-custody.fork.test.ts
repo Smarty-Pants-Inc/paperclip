@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PROVIDER_PACK_COMPATIBILITY, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import * as runtimeApi from "../../runtime-api.js";
@@ -33,6 +33,10 @@ vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
 });
 
 const tempDirs: string[] = [];
+
+// Production serves the run_paperclip_script tool switched off; run this suite in that mode.
+// The afterEach below unstubs every env, so the stub is set before each test.
+beforeEach(() => { vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "false"); });
 
 afterEach(async () => {
   vi.restoreAllMocks();
