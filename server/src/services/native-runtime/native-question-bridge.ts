@@ -17,7 +17,7 @@ import {
   type PaperclipQuestionSet,
 } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
-import { PROVIDER_INPUT_UNMASKABLE, providerInputRedactor } from "../provider-input-redaction.js";
+import { boundedErrorReason, PROVIDER_INPUT_UNMASKABLE, providerInputRedactor } from "../provider-input-redaction.js";
 import { unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -318,7 +318,8 @@ export async function deliverNativeQuestionResponse(
     masked = (await providerInputRedactor(db, { companyId: run.companyId, runId: run.id, issueId: run.issueId }))(
       response as unknown as Record<string, unknown>);
   } catch (error) {
-    logger.warn({ err: error, runId: run.id, interactionId: interaction.id }, "native question response not sent: its answers could not be masked");
+    logger.warn({ reason: boundedErrorReason(error), runId: run.id, interactionId: interaction.id },
+      "native question response not sent: its answers could not be masked");
     throw new Error(PROVIDER_INPUT_UNMASKABLE);
   }
   try {
