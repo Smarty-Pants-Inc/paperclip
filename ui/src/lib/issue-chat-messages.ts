@@ -55,6 +55,8 @@ export interface IssueChatLinkedRun {
   firstTurnCommentIds?: string[] | null;
   /** The comments that woke this run (the run read's own fields), so a Stop can tell whose input stayed. */
   wakeCommentIds?: string[] | null;
+  /** A /swarm run serves only this request; the other comments of its wake wait for another run. */
+  antigravitySwarmCommentId?: string | null;
   wakeCommentId?: string | null;
   contextCommentId?: string | null;
   retryOfRunId?: string | null;
