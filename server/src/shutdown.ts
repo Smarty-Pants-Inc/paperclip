@@ -1,4 +1,7 @@
-import { admitOnlyLiveRunCalls } from "./http/live-run-call-admission.js";
+import { admitOnlyLiveRunCalls, liveRunCallsSettled } from "./http/live-run-call-admission.js";
+
+/** How long the final close lets a live run's admitted call (for example a comment it posts) finish before forcing. */
+export const LIVE_RUN_CALL_SETTLE_BOUND_MS = 30_000;
 
 type HotRestartShutdownPreparation = {
   skipDrain: boolean;
@@ -241,9 +244,17 @@ export async function closeHttpListenerForShutdown(input: {
             input.servesLiveRunsUntilRunDrain ? "HTTP request drain timed out; the live runs' calls stay open until the run drain ends"
               : "HTTP listener drain timed out; closing the remaining connections",
           );
-          if (input.servesLiveRunsUntilRunDrain) input.server.closeIdleConnections?.();
-          else input.server.closeAllConnections?.();
-          resolve("timed_out");
+          if (input.servesLiveRunsUntilRunDrain) {
+            input.server.closeIdleConnections?.();
+            resolve("timed_out");
+            return;
+          }
+          // A live run's call admitted during the drain gets its answer first: a comment it posted is committed, and
+          // cutting the connection now would lose the reply.
+          void liveRunCallsSettled(input.server, LIVE_RUN_CALL_SETTLE_BOUND_MS).then(() => {
+            input.server.closeAllConnections?.();
+            resolve("timed_out");
+          });
         }, timeoutMs);
         timer.unref?.();
       }),

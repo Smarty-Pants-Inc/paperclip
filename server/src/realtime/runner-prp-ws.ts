@@ -14,7 +14,8 @@ import {
 import { logger } from "../middleware/logger.js";
 import { registerLocalRuntimeApiServer, resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../runtime-api.js";
 
-const CONNECT_PATH_PREFIX = "/api/runner/v1/connect/";
+export const RUNNER_PRP_CONNECT_PATH_PREFIX = "/api/runner/v1/connect/";
+const CONNECT_PATH_PREFIX = RUNNER_PRP_CONNECT_PATH_PREFIX;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
