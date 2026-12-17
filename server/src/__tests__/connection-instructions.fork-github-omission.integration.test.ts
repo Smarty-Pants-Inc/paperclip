@@ -1,9 +1,16 @@
+import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { companyMemberships, toolApplications, toolConnections } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { logger } from "../middleware/logger.js";
 import { prepareConnectionInstructionDelivery } from "../services/connection-instructions.js";
+import { priorConnectionInstructionComposition } from "../services/heartbeat/session-preparation.js";
+import {
+  attachPaperclipSessionMetadataToSessionParams,
+  buildEffectiveRunSessionConfigMetadata,
+  resolveTaskSessionConfigFreshness,
+} from "../services/heartbeat/workspaces.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { toolAccessService } from "../services/tool-access.js";
 import {
@@ -117,5 +124,48 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     // A real change to the usable connection's guidance still changes the standing snapshot.
     await service.updateConnection(connections[kept]!.id, { agentInstructions: { enabled: true, text: "Use the gamma release checklist." } });
     expect((await gateway.resolveConnectionInstructionsForRun(binding))?.digest).not.toBe(standing?.digest);
+  });
+
+  // At deploy, the fix must not restart the sessions saved under the previous composition.
+  it("keeps a session saved with the notice in its standing snapshot and one saved before it; a real guidance change still resets", async () => {
+    const { service, texts, names, connections, gateway, binding } = await twoGitHubConnections();
+    const unavailable: Omission[] = [];
+    const standing = await gateway.resolveConnectionInstructionsForRun(binding, unavailable);
+    const kept = texts.findIndex((text) => standing?.text.includes(text));
+    expect(kept).toBeGreaterThanOrEqual(0);
+    const dropped = 1 - kept;
+    expect(unavailable.map(({ name }) => name)).toEqual([names[dropped]]);
+    // What the previous composition saved: the notice inside the standing snapshot.
+    const previousText = `${standing!.text}\n\n## Unavailable connection instructions\n\n- ${JSON.stringify(names[dropped])}: ${OMISSION_REASON}`;
+    const previous = { text: previousText, digest: createHash("sha256").update(previousText).digest("hex") };
+    // A Pi runner task session's fingerprint inputs; only the connection instructions differ between cells.
+    const input = (instructions: unknown) => ({
+      adapterType: "paperclip_runner",
+      effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", paperclipConnectionInstructions: instructions } as Record<string, unknown>,
+      agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: {}, environment: null,
+      environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [],
+    });
+    // As session preparation decides: the current inputs, plus the previous composition with this run's notice.
+    const freshness = async (saved: unknown, current: unknown, omissions: Omission[]) => {
+      const currentInput = input(current);
+      const prior = priorConnectionInstructionComposition(currentInput, omissions);
+      return resolveTaskSessionConfigFreshness({
+        hasTaskSession: true, configuredModel: null,
+        taskSessionParams: attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session" }, null, await buildEffectiveRunSessionConfigMetadata(input(saved))),
+        configMetadata: await buildEffectiveRunSessionConfigMetadata(currentInput),
+        compatibleConfigMetadata: prior ? [await buildEffectiveRunSessionConfigMetadata(prior)] : [],
+      });
+    };
+    // (i) Saved under the previous composition, with the notice: the same session.
+    expect(await freshness(previous, standing, unavailable)).toMatchObject({ reset: false });
+    // (ii) Saved before the connection was the agent's (no notice), and this run's identity cannot use it: the same session.
+    expect(await freshness(standing, standing, unavailable)).toMatchObject({ reset: false });
+    // (iii) A real change to the usable connection's guidance: a new session, whichever way the saved one was composed.
+    await service.updateConnection(connections[kept]!.id, { agentInstructions: { enabled: true, text: "Use the gamma release checklist." } });
+    const changedUnavailable: Omission[] = [];
+    const changed = await gateway.resolveConnectionInstructionsForRun(binding, changedUnavailable);
+    expect(changedUnavailable).toEqual(unavailable);
+    expect(await freshness(previous, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+    expect(await freshness(standing, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
   });
 });
