@@ -211,8 +211,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     await base();
     const next = await task("next", { failFirstRestore: true });
     const installed = await fs.readFile(path.join(next.prepared.remoteRoot, "node_modules", "dep", "index.js"), "utf8").catch(() => null);
-    const [kept] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, next.first.id));
-    expect({ adopted: next.first.metadata?.adoptedFrom !== undefined, installed, pending: kept!.metadata?.provisionPending ?? null })
+    const [kept] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, next.workspaceId));
+    expect({ adopted: next.first.metadata?.adoptedFrom !== undefined, installed, pending: kept!.metadata?.remoteWorkspaceBaseProvisionPending ?? null })
       .toEqual({ adopted: true, installed: "module\n", pending: null });
   }, 120_000);
 
