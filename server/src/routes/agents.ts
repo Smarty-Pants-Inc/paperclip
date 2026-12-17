@@ -8170,6 +8170,8 @@ export function agentRoutes(
         }
         throw error;
       }
+      // Answering or approving what another person's primary agent asks directs it: theirs to do.
+      await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
       // Kind and turn are read only from the server-persisted PRP event. Body
       // values are deliberately ignored so a caller cannot downgrade an
       // approval into a human-only question or move a response across turns.
@@ -8351,6 +8353,8 @@ export function agentRoutes(
       res.status(400).json({ error: "snoozedUntil must be a future ISO datetime" });
       return;
     }
+    // Keeping another person's primary agent's stalled run going, or snoozing its watchdog, is theirs to decide.
+    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
 
     const row = await recovery.recordWatchdogDecision({
       runId: existing.id,

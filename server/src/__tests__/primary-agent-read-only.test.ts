@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -163,6 +163,22 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const allowed = await replace(owner);
     if (process.env.DEBUG_RO) console.log("owner import", allowed.status, (await allowed.clone().text()).slice(0, 300));
     expect(allowed.status, "control: the owner's import").toBe(200);
+  });
+
+  it("(1f) refuses a non-owner answering its run's pending request or deciding its run's watchdog; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const runId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
+      responsibleUserId: owner, invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} });
+    const pending = async (requestId: string, seq: number) => server.db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq,
+      eventType: "runtime_request.created", payload: { prpEvent: { schema: "paperclip.prp.event.v1", eventType: "runtime_request.created",
+        sourceKind: "runner", runId, turnId: "turn-1", payload: { request: { requestId, requestKind: "user_input", turnId: "turn-1", status: "pending" } } } } });
+    await pending("ask-1", 1);
+    const answer = { resolution: { action: "decline" } };
+    expect.soft(await status(member, "POST", `/heartbeat-runs/${runId}/runtime-requests/ask-1/resolve`, answer), "answer its request").toBe(403);
+    expect.soft(await status(member, "POST", `/heartbeat-runs/${runId}/watchdog-decisions`, { decision: "continue" }), "decide its watchdog").toBe(403);
+    expect(await status(owner, "POST", `/heartbeat-runs/${runId}/runtime-requests/ask-1/resolve`, answer), "control: the owner answers").not.toBe(403);
+    expect(await status(owner, "POST", `/heartbeat-runs/${runId}/watchdog-decisions`, { decision: "continue" }), "control: the owner decides").toBe(200);
   });
 
   it("(1b) refuses a non-owner stopping its run; the owner may", async () => {
