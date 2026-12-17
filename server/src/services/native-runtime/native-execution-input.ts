@@ -100,6 +100,8 @@ export interface BuildNativeExecutionInput {
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
+    /** The previous run submitted no task brief (a session control run): the session holds an older brief. */
+    deliveredNoBrief?: boolean;
     githubReviewConfigurationKeys?: string[];
     nativeExecutionInput?: {
       binding: { companyId: string; runId: string; issueId: string; agentId: string };
@@ -326,7 +328,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn ? {
       continuationPrompt: buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
-        previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true, issue: input.issue, caseContext: input.caseContext, workflowCase,
       }),
     } : {}),
