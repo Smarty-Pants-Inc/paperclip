@@ -81,10 +81,9 @@ function stoppedAcceptedCopyback(coordinator: Pick<typeof nativeRunFinalizations
   return coordinator.phase === "terminal_failure" && coordinator.failureCode === "native_retry_cancelled";
 }
 
-const FAILED_COPYBACK_CODES = ["workspace_sync_out_failed", "workspace_sync_out_unrecoverable"];
-
-/** A copy-back that really failed before the Stop: an accepted result, a recorded failed transfer of this run's
- * workspace, and the failure the finalizer kept on the coordinator. The cancellation alone proves none of it. */
+/** A copy-back that really failed before the Stop: an accepted result, a failed finalize operation of this run
+ * (whatever shape the inline save or a retry left it in: the inline save writes no typed sync code on every
+ * failure path), and the failure the finalizer kept on the coordinator. The cancellation alone proves none of it. */
 async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "completionContractId">,
   coordinator: Pick<typeof nativeRunFinalizations.$inferSelect, "resultId" | "failureDetail">) {
   const original = (coordinator.failureDetail as Record<string, unknown> | null)?.originalFailureCode;
@@ -96,8 +95,7 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
   if (!accepted) return false;
   const [failed] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
-    eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "failed"),
-    inArray(sql<string>`${workspaceOperations.metadata}#>>'{workspaceSync,code}'`, FAILED_COPYBACK_CODES))).limit(1);
+    eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "failed"))).limit(1);
   return Boolean(failed);
 }
 
