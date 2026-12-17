@@ -7,7 +7,9 @@ import { secretOutputForms } from "../agent-identity-redaction.js";
 import { companyRegisteredSecretValues, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { redactCurrentUserValue } from "../../log-redaction.js";
-import { redactEventPayload } from "../../redaction.js";
+import { redactEventPayload, redactSensitiveText } from "../../redaction.js";
+import { redactDiagnosticText } from "@paperclipai/adapter-utils/command-redaction";
+import { redactInvitationTokens } from "../../middleware/invitation-token-redaction.js";
 import { logger } from "../../middleware/logger.js";
 
 /**
@@ -27,6 +29,29 @@ const RESULT_MAX_BYTES = 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const TOKEN_TTL_SECONDS = 120;
 const METADATA_MAX_CHARS = 200;
+/** One entry's text as shown; the service sends a wider window, masked whole before this cut. */
+const DISPLAY_MAX_CHARS = 4_000;
+/** Pi's own tools (Pi docs: the default tool set); every other tool's result is withheld. */
+const PI_BUILTIN_TOOLS = new Set(["read", "bash", "edit", "write", "grep", "find", "ls"]);
+
+/**
+ * The masked text cut for display, with its marker. The whole window was masked first, so a credential crossing the
+ * cut was masked whole. One that also runs past the window's end (12,384+ characters with no break) could not be seen
+ * whole by a shape rule: when the run crossing the cut has no break up to the end of a window the service cut, the
+ * display stops at the last break before it, so no part of such a run is shown.
+ */
+function displayText(masked: string, entry: { text: string; truncated?: true; chars?: number }) {
+  const cutByService = entry.truncated === true;
+  const beyondWindow = cutByService && Number.isSafeInteger(entry.chars) ? Math.max(0, entry.chars! - entry.text.length) : 0;
+  if (masked.length <= DISPLAY_MAX_CHARS && !cutByService) return { text: masked };
+  let at = Math.min(DISPLAY_MAX_CHARS, masked.length);
+  if (cutByService && !/[\s"',;:{}\[\]()<>]/.test(masked.slice(at))) {
+    const head = masked.slice(0, at), lastBreak = Math.max(...[..."\t\n\r \"',;:{}[]()<>"].map(ch => head.lastIndexOf(ch)));
+    at = lastBreak + 1;
+  }
+  const more = masked.length - at + beyondWindow;
+  return { text: `${masked.slice(0, at)}…[cut: ${more} more characters]`, truncated: true as const };
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UUID_SQL = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
@@ -76,9 +101,11 @@ const INCOMPLETE = failed("read_previous_session_incomplete",
 const UNAVAILABLE = failed("read_previous_session_unavailable",
   "The previous session could not be read right now. Try again later, and use get_task_history for the task's record meanwhile.");
 
-type Entry = { index: number; kind: string; ts: string | null; text: string; truncated?: true; toolName?: string; toolCallId?: string; isError?: boolean };
-/** As the service sends it: a cut entry's text has no marker; cutChars is how many characters were cut after it. */
-type ServiceEntry = Entry & { cutChars?: number };
+type Entry = { index: number; kind: string; ts: string | null; text: string; truncated?: true; withheld?: true; toolName?: string;
+  toolCallId?: string; isError?: boolean };
+/** As the service sends it: up to a 16,384-character window of the entry, never cut for display and never marked;
+ * with truncated, `chars` is the entry's full length. */
+type ServiceEntry = Entry & { chars?: number };
 type Page = { sessionId: string; total: number; from: number; next: number | null; earlier: number | null;
   tip: { settled: boolean }; entries: ServiceEntry[] };
 
@@ -206,19 +233,29 @@ async function maskedResult(db: Db, binding: { companyId: string }, runIds: stri
   const company = (await companyRegisteredSecretValues(db, binding.companyId)).filter(value => secretOutputForms([value]).length > 0);
   const values = [...new Set([...[...byRun.values()].flat(), ...company])].sort((left, right) => right.length - left.length);
   const currentUser = { enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs };
-  const mask = (text: string) => redactCurrentUserValue(String(redactEventPayload({ text: redactRegisteredSecretValues(text, values) })?.text ?? ""), currentUser);
+  // The product's full credential screen, as search_traces applies it: registered values first (so a pattern never
+  // splits one), then the diagnostic, sensitive-text and invitation-token redactions, the event sanitizer's shape
+  // rules and the current-user censor.
+  const mask = (text: string) => redactCurrentUserValue(String(redactEventPayload({
+    text: redactInvitationTokens(redactSensitiveText(redactDiagnosticText(redactRegisteredSecretValues(text, values)))),
+  })?.text ?? ""), currentUser);
   // Ids, tool names and times are the provider's or Pi's: kept as they are unless masking would change them, and bounded.
   const meta = (value: unknown) => typeof value === "string" ? mask(value).slice(0, METADATA_MAX_CHARS) : undefined;
-  // Mask, THEN mark the cut: a value cut at the entry's edge is a cut edge only while it ends the text.
-  const cutMarker = (entry: ServiceEntry) => entry.truncated && Number.isSafeInteger(entry.cutChars) && entry.cutChars! > 0
-    ? `…[cut: ${entry.cutChars} more characters]` : entry.truncated ? "…[cut]" : "";
-  const entries: Entry[] = page.entries.map(entry => ({
-    index: entry.index, kind: entry.kind, ts: meta(entry.ts) ?? null, text: `${mask(entry.text)}${cutMarker(entry)}`,
-    ...(entry.truncated ? { truncated: true as const } : {}),
-    ...(typeof entry.toolName === "string" ? { toolName: meta(entry.toolName) } : {}),
-    ...(typeof entry.toolCallId === "string" ? { toolCallId: meta(entry.toolCallId) } : {}),
-    ...(typeof entry.isError === "boolean" ? { isError: entry.isError } : {}),
-  }));
+  const entries: Entry[] = page.entries.map(entry => {
+    const toolName = typeof entry.toolName === "string" ? meta(entry.toolName) : undefined;
+    const base = { index: entry.index, kind: entry.kind, ts: meta(entry.ts) ?? null,
+      ...(toolName !== undefined ? { toolName } : {}),
+      ...(typeof entry.toolCallId === "string" ? { toolCallId: meta(entry.toolCallId) } : {}),
+      ...(typeof entry.isError === "boolean" ? { isError: entry.isError } : {}) };
+    // The archive keeps no source scope for a Paperclip tool's result (a search can return another task's title and
+    // body, a read another person's document), so this read cannot recheck it now: it is withheld, and running the
+    // tool again reads it under the agent's current access. Pi's own tools work on the agent's workspace.
+    if (entry.kind === "tool_result" && !PI_BUILTIN_TOOLS.has(String(entry.toolName ?? ""))) {
+      return { ...base, withheld: true as const, text: `[withheld: this result of ${toolName ?? "a tool"} may hold text from another task `
+        + `or person that this read cannot recheck now; run ${toolName ?? "the tool"} again to read it under your current access]` };
+    }
+    return { ...base, ...displayText(mask(entry.text), entry) };
+  });
   const result = (shown: Entry[]) => {
     const first = shown.length ? shown[0]!.index : page.from, end = shown.length ? shown.at(-1)!.index + 1 : page.from;
     const limit = Math.max(1, page.entries.length);
