@@ -556,6 +556,31 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     }
   });
 
+  it("(3j) refuses a member cancelling the owner's scheduled post into the owner's chat; an admin's cancel tells the author who", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const schedule = async (message: string) => {
+      const response = await call(owner, "POST", `/companies/${companyId}/schedules`, { target: chatId, message, in: "1h" });
+      expect(response.status, "the owner schedules into their chat").toBe(201);
+      return ((await response.json()) as { id: string }).id;
+    };
+    const statusOf = (id: string) => server.db.select({ status: scheduledBoardPosts.status }).from(scheduledBoardPosts)
+      .where(eq(scheduledBoardPosts.id, id)).then(rows => rows[0]?.status);
+    const listed = async (id: string) => ((await (await call(owner, "GET", `/companies/${companyId}/schedules?target=${chatId}`)).json()) as
+      { items: Array<{ id: string; status: string; failureReason?: string | null }> }).items.find(item => item.id === id);
+    const first = await schedule("The owner's reminder");
+    expect.soft(await status(member, "DELETE", `/companies/${companyId}/schedules/${first}`), "a member cancels it").toBe(403);
+    expect(await statusOf(first), "still scheduled").toBe("scheduled");
+    // controls: an instance admin may cancel it, and the author sees who did; the author cancels their own with no reason
+    expect(await status(admin, "DELETE", `/companies/${companyId}/schedules/${first}`), "an instance admin cancels it").toBe(200);
+    const view = await listed(first);
+    expect(view?.status).toBe("cancelled");
+    expect(view?.failureReason ?? "", "the author sees who cancelled it").toMatch(/^Cancelled by /);
+    const second = await schedule("Another reminder");
+    expect(await status(owner, "DELETE", `/companies/${companyId}/schedules/${second}`), "the author cancels their own").toBe(200);
+    expect((await listed(second))?.failureReason ?? null, "no reason for the author's own cancel").toBeNull();
+  });
+
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);

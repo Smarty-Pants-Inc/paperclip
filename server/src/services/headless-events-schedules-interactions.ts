@@ -7,6 +7,7 @@ import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
   agents,
+  authUsers,
   channels,
   companies,
   issueComments,
@@ -38,7 +39,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { authorizationDeniedDetails, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -1338,7 +1339,7 @@ export async function listSchedules(
       .select({ entityId: activityLog.entityId, details: activityLog.details })
       .from(activityLog)
       .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "scheduled_board_post"),
-        eq(activityLog.action, "schedule.failed"), inArray(activityLog.entityId, failedIds)))
+        inArray(activityLog.action, ["schedule.failed", "schedule.cancelled"]), inArray(activityLog.entityId, failedIds)))
       .orderBy(asc(activityLog.createdAt));
     for (const failure of failures) {
       const message = (failure.details as { message?: unknown } | null)?.message;
@@ -1439,6 +1440,28 @@ export async function cancelSchedule(
       }
     }
 
+    // A post into a person's chat with their primary agent is cancelled only by its author, that person or an
+    // instance admin; a cancel by anyone but the author tells the author who cancelled it.
+    let cancelledByOther: string | null = null;
+    if (row.issueId) {
+      const isAuthor = row.authorAgentId
+        ? actor.agentId === row.authorAgentId
+        : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
+      const [conversation] = await tx
+        .select({ companyId: issues.companyId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
+        .from(issues)
+        .where(and(eq(issues.id, row.issueId), eq(issues.companyId, companyId)));
+      if (conversation?.conversationAgentId && !isAuthor) {
+        const denial = await authorizationService(tx as unknown as Db).decidePrimaryConversationWrite(effectiveAuthActor, conversation);
+        if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+        const [byUser] = actor.agentId || !actor.userId ? [] : await tx
+          .select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, actor.userId));
+        const [byAgent] = actor.agentId ? await tx
+          .select({ name: agents.name }).from(agents).where(eq(agents.id, actor.agentId)) : [];
+        cancelledByOther = `Cancelled by ${byUser?.name ?? byAgent?.name ?? "someone else"}`;
+      }
+    }
+
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.scheduledBoardPosts, companyId);
 
     await tx
@@ -1463,6 +1486,7 @@ export async function cancelSchedule(
       entityId: row.id,
       details: {
         target: row.target,
+        ...(cancelledByOther ? { message: cancelledByOther } : {}),
       },
     });
   });
