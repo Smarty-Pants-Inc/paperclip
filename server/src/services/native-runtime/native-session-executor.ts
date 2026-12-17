@@ -15183,6 +15183,39 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (!existingWarmSession) assertNoStopBeforeProviderSession(input.execution.binding.runId);
     nativeSessionExecuteStartedAtMs = Date.now();
+    // The first-turn admission: Stop and dispatch share issue -> run ownership. This reservation commit is the boundary after which Stop interrupts the run; a Stop that already returned the prompt, held it
+    // or began its startup cancellation refuses here. A held-result continuation runs no turn, but it asks the SAME question before it completes anything.
+    const reserveFirstTurnAdmission = async () => {
+      const reserved = await input.db.transaction(async tx => {
+        const binding = input.execution.binding;
+        await tx.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
+        const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+          eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId))).for("update");
+        const person = record(run?.resultJson?.personStop), held = record(run?.resultJson?.personStopHeld);
+        if (run && (run.resultJson?.personStopHeld || (run.resultJson?.personStop && !run.resultJson?.firstTurnDispatchCommitted))) {
+          await settleStartupStop(tx as unknown as Db, run, {
+            pressedAt: String(person.requestedAt ?? held.pressedAt),
+            userId: typeof person.userId === "string" ? person.userId : typeof held.userId === "string" ? held.userId : null,
+          });
+          return null;
+        }
+        const [reserved] = await tx.update(heartbeatRuns).set({
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+        }).where(and(
+          eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+          eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
+          sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
+          sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
+          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
+          sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
+            and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
+        )).returning({ id: heartbeatRuns.id });
+        return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
+      }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
+        error => { input.afterFirstTurnAdmitted?.(false); throw error; });
+      return reserved;
+    };
     // A held result (the cut turn had filed its result): the settle ran, the filed proposal and reply were proven on the kept original, the Runner's own recovered terminal was kept. This run
     // attaches to the settled session, suspends it WITHOUT a turn, completes that proposal under its own completion contract, and posts the filed reply once. Any refusal before the
     // attach (no recovered terminal, no binding, a contract that does not fit) falls back to the ordinary path below; nothing is half done.
@@ -15203,6 +15236,9 @@ async function executePaperclipNativeSessionAttempt(
       const unbound = await heldResultAnswersOwnerInputs(input.db, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, runId: input.execution.binding.runId });
       if (unbound) return refuseHeld(unbound);
       if (!lostBoxCustody) return refuseHeld("custody_unavailable");
+      // A Stop that already returned this run's prompt, held it or began its startup cancellation refuses here exactly as it would before a turn: nothing is attached or completed, and the ordinary path
+      // below meets the same refusal.
+      if (!await reserveFirstTurnAdmission()) return refuseHeld("run_stop_in_progress");
       const signal = executionContext?.signal ?? new AbortController().signal;
       const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });
       if (!attached.recovered || !attached.session) throw new Error("runner_state_identity_mismatch: lost_box_held_result_attach_unproven");
@@ -15256,34 +15292,7 @@ async function executePaperclipNativeSessionAttempt(
               // durable input before runtime startTurn; revoking only the fence
               // afterwards would strand that receipt. No provider I/O under locks.
               // Commit settlement before throwing so returned input survives.
-              const admitted = await input.db.transaction(async tx => {
-                const binding = input.execution.binding;
-                await tx.select({ id: issues.id }).from(issues).where(and(
-                  eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
-                const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
-                  eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId))).for("update");
-                const person = record(run?.resultJson?.personStop), held = record(run?.resultJson?.personStopHeld);
-                if (run && (run.resultJson?.personStopHeld || (run.resultJson?.personStop && !run.resultJson?.firstTurnDispatchCommitted))) {
-                  await settleStartupStop(tx as unknown as Db, run, {
-                    pressedAt: String(person.requestedAt ?? held.pressedAt),
-                    userId: typeof person.userId === "string" ? person.userId : typeof held.userId === "string" ? held.userId : null,
-                  });
-                  return null;
-                }
-                const [reserved] = await tx.update(heartbeatRuns).set({
-                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
-                }).where(and(
-                  eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
-                  eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
-                  sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
-                  sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
-                  sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
-                  sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
-                    and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
-                )).returning({ id: heartbeatRuns.id });
-                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
-              }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
-                error => { input.afterFirstTurnAdmitted?.(false); throw error; });
+              const admitted = await reserveFirstTurnAdmission();
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {

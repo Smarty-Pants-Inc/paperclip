@@ -60,7 +60,7 @@ const suite = process.platform === "linux" && !runnerdProblem && !localSandboxPi
 suite("a Pi turn cut after it filed its result: the next run delivers the filed result without a redo", () => {
   const environment = nativeRestartFixture();
 
-  const scenario = async (fault?: "other_path" | "query" | "extensions" | "newer_message") => {
+  const scenario = async (fault?: "other_path" | "query" | "extensions" | "newer_message" | "stop_pending") => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
@@ -153,10 +153,10 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       const receipt = { ...remoteTerminationReceipt(ownerLease, { providerLeaseId, state: "stopped" })!, confirmedAt: at(100).toISOString() };
       await db.update(environmentLeases).set({ status: "expired", createdAt: at(180), updatedAt: at(1), releasedAt: at(1), metadata: { remoteCwd: box.remoteCwd, remoteExecutionTermination: receipt } })
         .where(eq(environmentLeases.id, ownerLeaseId));
-      const continuation = (runId: string, leaseId: string, prompt: string, retryOf: string | null, extraContext: Record<string, unknown> = {}) => ({ execution: { ...prior, binding: { ...prior.binding, runId, executionWorkspaceId: runId }, task: { ...prior.task, prompt } },
+      const continuation = (runId: string, leaseId: string, prompt: string, retryOf: string | null, extraContext: Record<string, unknown> = {}, resultJson: Record<string, unknown> | null = null) => ({ execution: { ...prior, binding: { ...prior.binding, runId, executionWorkspaceId: runId }, task: { ...prior.task, prompt } },
         async seed(checkpoint: unknown) {
           await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native", nativeSessionId: normalizedSessionId,
-            runnerInstanceId, driverKind: "pi_rpc", createdAt: at(1), responsibleUserId: null, contextSnapshot: retryOf ? { issueId, retryOfRunId: retryOf, keptSessionContinuation: true, ...extraContext } : { issueId },
+            runnerInstanceId, driverKind: "pi_rpc", createdAt: at(1), responsibleUserId: null, ...(resultJson ? { resultJson } : {}), contextSnapshot: retryOf ? { issueId, retryOfRunId: retryOf, keptSessionContinuation: true, ...extraContext } : { issueId },
             completionContractId: contract.id, completionContractSha256: contract.canonicalSha256,
             runnerProfileJson: { nativeExecutionInput: { ...prior, binding: { ...prior.binding, runId, executionWorkspaceId: runId }, task: { ...prior.task, prompt } }, sessionCheckpoint: checkpoint,
               nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "pi_rpc") } });
@@ -168,12 +168,14 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
         } });
       // A NEWER message: a comment the cut turn never received, queued for this continuation. The filed reply was written for the inputs the cut turn had, not this one.
       const newerCommentId = randomUUID();
-      const h = continuation(keptId, keptLeaseId, "Second", ownerId, fault === "newer_message" ? { wakeCommentIds: [newerCommentId] } : {});
+      const h = continuation(keptId, keptLeaseId, "Second", ownerId, fault === "newer_message" ? { wakeCommentIds: [newerCommentId] } : {},
+        // A Stop pressed before any turn: it already returned this run's prompt and recorded the person's stop before the first-turn admission ever ran.
+        fault === "stop_pending" ? { personStop: { requestedAt: new Date(now - 30_000).toISOString(), userId: "person-a" } } : null);
       await h.seed(snapshot);
 
       // H's executor: ONE call on the restored box.
       box.restore();
-      if (fault && fault !== "newer_message") box.setIngressFault(fault);
+      if (fault && fault !== "newer_message" && fault !== "stop_pending") box.setIngressFault(fault);
       await box.phase("H");
       const hTarget = box.target({ environmentId, leaseId: keptLeaseId, providerLeaseId, outcome: "resumed" });
       const events: string[] = [];
@@ -193,6 +195,14 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       process.stdout.write(`CASE5 settle transport lostBoxHeldResult=${JSON.stringify(settleTransport?.lostBoxHeldResult)} vanished=${String(settleTransport?.lostBoxVanishedTurnId)}\n`);
       process.stdout.write(`CASE5 H result keys=${Object.keys(ended?.result ?? {}).join(",")} sessionParams=${JSON.stringify((ended?.result as Record<string, unknown> | undefined)?.sessionParams)?.slice(0, 600)} sessionDisplayId=${String((ended?.result as Record<string, unknown> | undefined)?.sessionDisplayId)}\n`);
       expect(ended, "H's executor call ended").toBeDefined();
+      if (fault === "stop_pending") {
+        // The held path refused before it attached or completed anything: no result, no recovered event, no reply for the filed result; the Stop is honoured as for any run before its first turn.
+        expect(logs.join("\n")).toContain("the ordinary recovery runs: run_stop_in_progress");
+        expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.callerDedupeKey, `lost-box-recovered:${ownerId}`))).toEqual([]);
+        expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, keptId), eq(heartbeatRunEvents.eventType, "lost_box.result_recovered")))).toEqual([]);
+        expect(await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.clientRequestId, `lost-box-recovered:${ownerId}`)))).toEqual([]);
+        return;
+      }
       if (fault === "newer_message") {
         // The held path refused BEFORE attaching (the inputs differ): the ordinary recovery ran, nothing of the filed result was completed under H, and no reply was posted for it.
         expect(logs.join("\n")).toContain("the ordinary recovery runs: held_result_inputs_differ");
@@ -303,6 +313,9 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
 
   // The same cut, but H also carries a NEWER message the cut turn never received: the filed reply must not answer it, so the held path refuses and the ordinary recovery runs.
   it("a continuation that carries a newer message than the cut turn received does not take the held path", () => scenario("newer_message"), 360_000);
+
+  // A Stop that already returned the continuation's prompt before the held path started: the filed result is neither completed nor replied under it.
+  it("a continuation whose Stop was already recorded does not take the held path", () => scenario("stop_pending"), 360_000);
 
   // The same cut, but the box's ingress alters the settle relaunch's upgrade as a faulty provider proxy would.
   it.each(["other_path", "query", "extensions"] as const)("a settle relaunch whose upgrade request is altered by the ingress (%s) is refused by the Runner with a 400 and never authenticates", fault => scenario(fault), 360_000);
