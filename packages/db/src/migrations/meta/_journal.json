@@ -3956,6 +3956,13 @@
       "when": 1797448542181,
       "tag": "0567_personal_credential_holders",
       "breakpoints": true
+    },
+    {
+      "idx": 568,
+      "version": "7",
+      "when": 1797482534446,
+      "tag": "0568_task_content_withdrawals",
+      "breakpoints": true
     }
   ]
 }

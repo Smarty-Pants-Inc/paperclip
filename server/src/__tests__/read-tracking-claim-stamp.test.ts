@@ -5,6 +5,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { READ_TRACKING_VERSION } from "../services/managed-ai-session-personal-use.js";
 
 // Ours. A run's first claim by this release stamps that its reads and prompts are counted from its start
 // (person_read_tracked_runs), which a shared-account conversation needs for every run of its session; a run that had
@@ -62,7 +63,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const claimed = await f.queue.claimQueuedRun(f.run);
     const observed = { status: claimed?.status ?? null, stamps: await stamps(f.run.id) };
     process.stdout.write(`CLAIM_STAMP ${JSON.stringify(observed)}\n`);
-    expect(observed).toEqual({ status: "running", stamps: [1] });
+    expect(observed).toEqual({ status: "running", stamps: [READ_TRACKING_VERSION] });
   }, 60_000);
 
   it("RED: a queued message's claim (its own transaction) stamps a run that never started", async () => {
@@ -70,7 +71,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const claimed = await f.queue.claimQueuedRun(f.run);
     const observed = { status: claimed?.status ?? null, stamps: await stamps(f.run.id) };
     process.stdout.write(`CLAIM_STAMP_MESSAGE ${JSON.stringify(observed)}\n`);
-    expect(observed).toEqual({ status: "running", stamps: [1] });
+    expect(observed).toEqual({ status: "running", stamps: [READ_TRACKING_VERSION] });
   }, 60_000);
 
   // What must hold: a run that started before (a retry, or a run recovered across the upgrade) is claimed as before

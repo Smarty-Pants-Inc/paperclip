@@ -23,6 +23,13 @@ import { managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSa
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { findNativeSessionResumeRun } from "../services/native-runtime/native-session-resume.js";
 import { acceptSteeredIdentity, initializeRunIdentity, prepareSteeredIdentity } from "../services/run-identity.js";
+import { boundExecutionContinuationForPrompt, continuationMessageRevisions } from "@paperclipai/adapter-utils/execution-continuation-bounds";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { stageNativeRunnerWakeAttachments } from "../services/native-runtime/native-runner-file-handoff.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
+import { documentService } from "../services/documents.js";
 
 // What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
 // newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
@@ -440,10 +447,207 @@ describe("shared AI connection: the whole native session decides, not the task r
     expect(observed).toEqual({ actsAsDave: true, steerFoundDavesTask: true, carolContinues: false });
   }, 60_000);
 
+  /** `by`'s comment on S steered into a live run and accepted (the real run-identity steps): the run now acts as `by`. */
+  async function steer(f: Awaited<ReturnType<typeof company>>, runId: string, by: string) {
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.shared, body: `Steer from ${by}`,
+      authorUserId: by }).returning();
+    await db.transaction(async tx => {
+      const pending = await prepareSteeredIdentity(tx as never, { companyId: f.companyId, runId, messageId: comment!.id, issueId: f.shared });
+      await acceptSteeredIdentity(tx as never, pending);
+    });
+  }
+  const search = async (f: Awaited<ReturnType<typeof company>>, runId: string, marker: string) =>
+    (await f.tools(runId).execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: marker } }) as { tasks: Array<{ title?: string }> })
+      .tasks.some(task => task.title?.includes(marker));
+
+  it("RED (Steer back): dave steers into carol's turn, it reads his private task, carol steers back; carol's next turn starts over", async () => {
+    const f = await company();
+    const marker = `steer-back-${randomUUID().slice(0, 8)}`;
+    await f.privateTask(marker, { responsibleUserId: f.dave });
+    const c = await f.runtime(f.carol);
+    const first = await f.runOfS(f.carol);
+    await f.finish(first.id, "succeeded");
+    const row = await f.saved(first.id, c);
+    const turn = await f.runOfS(f.carol);
+    await initializeRunIdentity(db, { companyId: f.companyId, runId: turn.id, responsibleUserId: f.carol, issueId: f.shared, cause: "wake" });
+    await steer(f, turn.id, f.dave);
+    const found = await search(f, turn.id, marker);
+    await steer(f, turn.id, f.carol);
+    const [after] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.id));
+    await f.finish(turn.id, "succeeded");
+    const published = await f.saved(turn.id, c, row);
+    const observed = { foundDavesTask: found, actsAsCarolAtEnd: after!.responsibleUserId === f.carol, carolContinues: await f.continues(published, c, f.carol) };
+    console.log("OBS steer-back", JSON.stringify(observed));
+    expect(observed).toEqual({ foundDavesTask: true, actsAsCarolAtEnd: true, carolContinues: false });
+  }, 60_000);
+
+  it("RED (joined, then Steer): dave joins carol's session and reads his private task, carol steers, the turn stops before it publishes; carol's next turn starts over", async () => {
+    const f = await company();
+    const marker = `joined-steer-${randomUUID().slice(0, 8)}`;
+    await f.privateTask(marker, { responsibleUserId: f.dave });
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const first = await f.runOfS(f.carol);
+    await f.finish(first.id, "succeeded");
+    const row = await f.saved(first.id, c);
+    const daveMayJoin = await f.continues(row, d, f.dave);
+    const joined = await f.runOfS(f.dave);
+    await initializeRunIdentity(db, { companyId: f.companyId, runId: joined.id, responsibleUserId: f.dave, issueId: f.shared, cause: "wake" });
+    const found = await search(f, joined.id, marker);
+    await steer(f, joined.id, f.carol);
+    // Stopped before it publishes: the task's row stays carol's; native resume can still select this turn's checkpoint.
+    await f.finish(joined.id, "cancelled");
+    const observed = { daveMayJoin, foundDavesTask: found, carolContinues: await f.continues(row, c, f.carol) };
+    console.log("OBS joined-steer", JSON.stringify(observed));
+    expect(observed).toEqual({ daveMayJoin: true, foundDavesTask: true, carolContinues: false });
+  }, 60_000);
+
   // What must still work: dave's Steer with no private read leaves carol her conversation.
   it("dave steers into carol's turn with no private read; carol continues", async () => {
     const observed = await steeredTurn(false);
     console.log("OBS steer-clean", JSON.stringify(observed));
     expect(observed).toEqual({ actsAsDave: true, steerFoundDavesTask: false, carolContinues: true });
   }, 60_000);
+
+  // What carol withdraws from the shared task after her clean turn took it in must leave every other person's continuation of that
+  // conversation: a task file staged into it, a long message it held clipped, a message the fresh-session handoff carried, and a message
+  // edited without a newer revision. The control: nothing withdrawn, dave continues.
+  describe("withdrawn after it reached the conversation", () => {
+    const withdraw = { actorType: "user" as const };
+    type Fixture = Awaited<ReturnType<typeof company>>;
+    /** The task's content exists first (`before`); then carol's run starts and takes it in (`during`). */
+    async function carolsCleanTurn(before: (f: Fixture) => Promise<void>, during: (f: Fixture, runId: string) => Promise<void>) {
+      const f = await company();
+      const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+      await before(f);
+      const run = await f.runOfS(f.carol);
+      await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await during(f, run.id);
+      await f.finish(run.id, "succeeded");
+      return { f, row: await f.saved(run.id, c), daveRuntime: d };
+    }
+
+    it("RED: carol's task file staged into her clean turn is removed; dave does not continue that session", async () => {
+      const storage = createStorageService(createLocalDiskStorageProvider(await realpath(await mkdtemp(path.join(home, "storage-")))));
+      const workspaceRoot = await realpath(await mkdtemp(path.join(home, "workspace-")));
+      let attachmentId = "";
+      let staged: string[] = [];
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        const stored = await storage.putFile({ companyId: f.companyId, namespace: `issues/${f.shared}`, originalFilename: "offer-letter-salary.png",
+          contentType: "image/png", body: Buffer.from("carol's offer letter") });
+        attachmentId = (await issueService(db).createAttachment({ issueId: f.shared, issueCommentId: null, issueLevel: true, provider: stored.provider,
+          objectKey: stored.objectKey, contentType: stored.contentType, byteSize: stored.byteSize, sha256: stored.sha256,
+          originalFilename: stored.originalFilename, createdByUserId: f.carol })).id;
+      }, async (f, runId) => {
+        const stage = await stageNativeRunnerWakeAttachments({ db, storage, binding: { companyId: f.companyId, agentId: f.agentId, issueId: f.shared,
+          runId, workspaceRoot, executionTargetKind: "local" } });
+        staged = stage.attachments.filter(attachment => attachment.unavailableReason === null).map(attachment => attachment.id);
+        await stage.cleanup();
+      });
+      const before = await f.continues(row, daveRuntime, f.dave);
+      await issueService(db).removeAttachment(attachmentId);
+      const observed = { staged: staged.includes(attachmentId), before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-file", JSON.stringify(observed));
+      expect(observed).toEqual({ staged: true, before: true, after: false });
+    }, 60_000);
+
+    it("RED: a long message of carol's that her clean turn held clipped is deleted; dave does not continue that session", async () => {
+      let longId = "";
+      let clipped = false, inReceipt = true;
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        // Older history first, then carol's long note, then the newest message: together beyond the history budget, so her note is clipped.
+        for (let index = 0; index < 6; index += 1)
+          await issueService(db).addComment(f.shared, `Earlier note ${index} ${"x".repeat(15_000)}`, { userId: f.dave });
+        longId = (await issueService(db).addComment(f.shared, `Carol's long note ${"salary detail ".repeat(1_500)}`, { userId: f.carol })).id;
+        await issueService(db).addComment(f.shared, "Thanks, noted", { userId: f.dave });
+      }, async (f, runId) => {
+        const continuation = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.shared, agentId: f.agentId,
+          context: { issueId: f.shared }, runId, summary: null, exposeLowTrustRaw: false });
+        const bounded = boundExecutionContinuationForPrompt(continuation);
+        clipped = (bounded.messages ?? []).some(message => message.id === longId && message.bodyTruncated === true);
+        // As runtime selection records what the turn delivered whole (runtime-selection.ts, nativeDeliveredContinuationMessages).
+        const delivered = continuationMessageRevisions(bounded.messages ?? []);
+        inReceipt = longId in delivered;
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeDeliveredContinuationMessages: delivered } }).where(eq(heartbeatRuns.id, runId));
+      });
+      const before = await f.continues(row, daveRuntime, f.dave);
+      await issueService(db).tombstoneComment(longId, { ...withdraw, userId: f.carol });
+      const observed = { clipped, inReceipt, before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-clipped", JSON.stringify(observed));
+      expect(observed).toEqual({ clipped: true, inReceipt: false, before: true, after: false });
+    }, 60_000);
+
+    it("RED: a message of carol's the fresh-session handoff carried into her clean turn is deleted; dave does not continue that session", async () => {
+      let noteId = "";
+      let carried = false;
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        noteId = (await issueService(db).addComment(f.shared, "Carol's note: my home address is 1 Private Lane", { userId: f.carol })).id;
+      }, async (f, runId) => {
+        const handoff = await buildNativeSessionHandoff({ db, companyId: f.companyId, issueId: f.shared, agentId: f.agentId, before: new Date(),
+          runId } as Parameters<typeof buildNativeSessionHandoff>[0]);
+        carried = Boolean(handoff?.includes("1 Private Lane"));
+      });
+      const before = await f.continues(row, daveRuntime, f.dave);
+      await issueService(db).tombstoneComment(noteId, { ...withdraw, userId: f.carol });
+      const observed = { carried, before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-handoff", JSON.stringify(observed));
+      expect(observed).toEqual({ carried: true, before: true, after: false });
+    }, 60_000);
+
+    it("RED: carol's wake message is edited without a newer revision; dave does not continue that session", async () => {
+      let wakeId = "";
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        wakeId = (await issueService(db).addComment(f.shared, "Carol: the code is 4417", { userId: f.carol })).id;
+      }, async (f, runId) => {
+        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.shared, wakeCommentIds: [wakeId] } }).where(eq(heartbeatRuns.id, runId));
+      });
+      const before = await f.continues(row, daveRuntime, f.dave);
+      // The body changes; its revision does not (an edit whose time is not later than the delivery).
+      const [comment] = await db.select({ updatedAt: issueComments.updatedAt }).from(issueComments).where(eq(issueComments.id, wakeId));
+      await db.update(issueComments).set({ body: "Carol: (removed)", updatedAt: comment!.updatedAt }).where(eq(issueComments.id, wakeId));
+      const observed = { before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-same-revision", JSON.stringify(observed));
+      expect(observed).toEqual({ before: true, after: false });
+    }, 60_000);
+
+    it("RED: carol's document on the task, which her clean turn could read, is removed from the task; dave does not continue that session", async () => {
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        await documentService(db).upsertIssueDocument({ issueId: f.shared, key: "notes", format: "markdown",
+          body: "Carol's notes: the budget is 90k", createdByUserId: f.carol });
+      }, async () => undefined);
+      const before = await f.continues(row, daveRuntime, f.dave);
+      await documentService(db).deleteIssueDocument(f.shared, "notes");
+      const observed = { before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-document", JSON.stringify(observed));
+      expect(observed).toEqual({ before: true, after: false });
+    }, 60_000);
+
+    it("RED: the task's description, in carol's clean turn's prompt, is changed; dave does not continue that session", async () => {
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        await issueService(db).update(f.shared, { description: "Carol: my phone is 555 0100" });
+      }, async () => undefined);
+      const before = await f.continues(row, daveRuntime, f.dave);
+      await issueService(db).update(f.shared, { description: "Shared task S" });
+      const observed = { before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-description", JSON.stringify(observed));
+      expect(observed).toEqual({ before: true, after: false });
+    }, 60_000);
+
+    // What must still work: an edit that keeps the earlier text (a document's new revision), and the system rewriting its own notice
+    // (deferred-execution-wait.ts), withdraw nothing; dave continues.
+    it("a document edited with a new revision, and a system notice rewritten, withdraw nothing; dave continues", async () => {
+      let noticeId = "";
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        await documentService(db).upsertIssueDocument({ issueId: f.shared, key: "plan", format: "markdown", body: "Plan v1", createdByUserId: f.carol });
+        noticeId = (await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.shared, authorType: "system",
+          body: "Waiting for the build" }).returning())[0]!.id;
+      }, async () => undefined);
+      const plan = await documentService(db).getIssueDocumentByKey(f.shared, "plan");
+      await documentService(db).upsertIssueDocument({ issueId: f.shared, key: "plan", format: "markdown", body: "Plan v2",
+        baseRevisionId: plan!.latestRevisionId, createdByUserId: f.carol });
+      await db.update(issueComments).set({ body: "Build finished", updatedAt: new Date() }).where(eq(issueComments.id, noticeId));
+      const observed = { daveContinues: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS kept-revision-and-notice", JSON.stringify(observed));
+      expect(observed).toEqual({ daveContinues: true });
+    }, 60_000);
+  });
 });
