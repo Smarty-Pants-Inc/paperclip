@@ -363,7 +363,9 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         record: { version: 4, runId: published.runId, persons: ["carol"], historyKnown: true, personScopedReads: false }, daveContinues: true });
     });
 
-    it("A1/B1: a published turn steered by a person who holds a personal credential never continues for anyone else; its writer keeps it", async () => {
+    // After alice's accepted Steer the turn acts as alice, so its later reads may use her personal credential: it is her turn, and not even its
+    // writer continues over it.
+    it("A1/B1: a published turn steered by a person who holds a personal credential never continues for anyone else, its writer included", async () => {
       await alicesSecret(`steer-${randomUUID().slice(0, 8)}`);
       const a = await prepare("alice");
       const published = await publishedBy({ company: companyId, agent: agentId, person: "bob", runtime: await prepare("bob"), steerBy: "alice" });
@@ -373,7 +375,7 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
         aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
       console.log("OBS published-steer", JSON.stringify(observed));
-      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: true, aliceContinues: false });
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: false });
     });
 
     it("B2: a Resume of another person's earlier run is judged on that run, never on the task session row's clean record", async () => {

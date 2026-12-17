@@ -22,6 +22,7 @@ import { issueService } from "../services/issues.js";
 import { managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave } from "../services/managed-ai-session-personal-use.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { findNativeSessionResumeRun } from "../services/native-runtime/native-session-resume.js";
+import { acceptSteeredIdentity, initializeRunIdentity, prepareSteeredIdentity } from "../services/run-identity.js";
 
 // What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
 // newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
@@ -304,8 +305,12 @@ describe("shared AI connection: the whole native session decides, not the task r
   }, 60_000);
 
   // A run's identity records as the dispatch writes them: an inherited dispatch identity first, then the person whose instruction it carries.
-  const identity = (companyId: string, runId: string, person: string, revision: number, correlationId: string) =>
-    db.insert(runIdentityContexts).values({ companyId, runId, revision, responsibleUserId: person, cause: "instruction", correlationId });
+  /** An identity of the run that becomes its active one, as run-identity.ts activate leaves the run. */
+  const identity = async (companyId: string, runId: string, person: string, revision: number, correlationId: string) => {
+    const [context] = await db.insert(runIdentityContexts).values({ companyId, runId, revision, responsibleUserId: person, cause: "instruction",
+      correlationId }).returning();
+    await db.update(heartbeatRuns).set({ responsibleUserId: person, activeIdentityContextId: context!.id }).where(eq(heartbeatRuns.id, runId));
+  };
 
   it("RED (same writer): carol writes, dave joins, searches his own private task and publishes; dave writes again and keeps his own conversation", async () => {
     const f = await company();
@@ -397,5 +402,48 @@ describe("shared AI connection: the whole native session decides, not the task r
       daveContinues: await f.continues(row, await f.runtime(f.dave), f.dave) };
     console.log("OBS shared-folder-note", JSON.stringify(observed));
     expect(observed).toEqual({ promptNamesHolder: true, daveContinues: false });
+  }, 60_000);
+
+  /**
+   * carol's turn of S, in her own conversation: dave's comment on S is steered into it and accepted (the real run-identity steps), so the run's
+   * active identity becomes his; then the turn reads, privately or not, through his permissions.
+   */
+  async function steeredTurn(daveReadsPrivately: boolean) {
+    const f = await company();
+    const marker = `steer-marker-${randomUUID().slice(0, 8)}`;
+    await f.privateTask(marker, { responsibleUserId: f.dave });
+    const c = await f.runtime(f.carol);
+    const first = await f.runOfS(f.carol);
+    await f.finish(first.id, "succeeded");
+    const row = await f.saved(first.id, c);
+    const steered = await f.runOfS(f.carol);
+    await initializeRunIdentity(db, { companyId: f.companyId, runId: steered.id, responsibleUserId: f.carol, issueId: f.shared, cause: "wake" });
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.shared, body: "Look at my task too",
+      authorUserId: f.dave }).returning();
+    await db.transaction(async tx => {
+      const pending = await prepareSteeredIdentity(tx as never, { companyId: f.companyId, runId: steered.id, messageId: comment!.id, issueId: f.shared });
+      await acceptSteeredIdentity(tx as never, pending);
+    });
+    const found = daveReadsPrivately
+      ? (await f.tools(steered.id).execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: marker } }) as { tasks: Array<{ title?: string }> })
+        .tasks.some(task => task.title?.includes(marker))
+      : false;
+    await f.finish(steered.id, "succeeded");
+    const published = await f.saved(steered.id, c, row);
+    const [after] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, steered.id));
+    return { actsAsDave: after!.responsibleUserId === f.dave, steerFoundDavesTask: found, carolContinues: await f.continues(published, c, f.carol) };
+  }
+
+  it("RED: dave steers into carol's turn and it reads his private task through his permissions; carol's next turn starts over", async () => {
+    const observed = await steeredTurn(true);
+    console.log("OBS steer-private", JSON.stringify(observed));
+    expect(observed).toEqual({ actsAsDave: true, steerFoundDavesTask: true, carolContinues: false });
+  }, 60_000);
+
+  // What must still work: dave's Steer with no private read leaves carol her conversation.
+  it("dave steers into carol's turn with no private read; carol continues", async () => {
+    const observed = await steeredTurn(false);
+    console.log("OBS steer-clean", JSON.stringify(observed));
+    expect(observed).toEqual({ actsAsDave: true, steerFoundDavesTask: false, carolContinues: true });
   }, 60_000);
 });

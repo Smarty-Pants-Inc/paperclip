@@ -354,8 +354,8 @@ function deliveredMessages(run: typeof heartbeatRuns.$inferSelect,
 /**
  * The conversation a native session holds is written by every run that ran it: all runs with its native session id,
  * stopped and unpublished ones included (native resume selects the newest checkpoint by that id, whichever run wrote
- * it). For each run: whose turn it was (its latest identity that is not a Steer: the person its turn was for, an inherited
- * dispatch identity before it notwithstanding; a run without identity records counts its responsible user), everyone it was
+ * it). For each run: whose turn it was (its active identity: after an accepted Steer the steerer's, whose permissions its later reads used; an
+ * inherited dispatch identity before its own instruction does not count; a run without one counts its responsible user), everyone it was
  * for (Steers included), whether it was stamped at its first claim and whether anything marked it, and what it delivered.
  * `clean`: every run stamped and unmarked.
  */
@@ -372,8 +372,8 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
     sql`${personReadTrackedRuns.trackingVersion} >= ${READ_TRACKING_VERSION}`))).map(row => row.runId));
   const marked = new Set((await db.select({ runId: personScopedReads.runId }).from(personScopedReads).where(and(
     eq(personScopedReads.companyId, input.companyId), inArray(personScopedReads.runId, ids)))).map(row => row.runId));
-  const contexts = await db.select({ runId: runIdentityContexts.runId, userId: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause,
-    revision: runIdentityContexts.revision }).from(runIdentityContexts)
+  const contexts = await db.select({ id: runIdentityContexts.id, runId: runIdentityContexts.runId, userId: runIdentityContexts.responsibleUserId })
+    .from(runIdentityContexts)
     .where(and(eq(runIdentityContexts.companyId, input.companyId), inArray(runIdentityContexts.runId, ids)));
   const isPerson = (person: unknown): person is string => typeof person === "string" && person.length > 0;
   // Read lazily: the first-turn receipt module sits above this one in the import graph.
@@ -381,8 +381,9 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
   const firstTurnCommentIds = (run: typeof heartbeatRuns.$inferSelect) => readFirstTurnQueuedInputReceipt(run)?.commentIds ?? [];
   const runs: LineageRun[] = rows.map(run => {
     const own = contexts.filter(context => context.runId === run.id);
-    const latest = own.filter(context => context.cause !== "steering").sort((a, b) => b.revision - a.revision)[0];
-    return { id: run.id, owner: latest ? latest.userId ?? null : run.responsibleUserId ?? null,
+    // The turn is the person's its active identity names (run-identity.ts activate: an accepted Steer makes the steerer the active identity).
+    const active = run.activeIdentityContextId ? own.find(context => context.id === run.activeIdentityContextId) : undefined;
+    return { id: run.id, owner: active ? active.userId ?? null : run.responsibleUserId ?? null,
       persons: [...new Set([run.responsibleUserId, ...own.map(context => context.userId)].filter(isPerson))],
       tracked: tracked.has(run.id), marked: marked.has(run.id), delivered: run.startedAt ? deliveredMessages(run, firstTurnCommentIds) : [], startedAt: run.startedAt };
   });
@@ -546,7 +547,8 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
  * account) does she return on that turn's conditions: the row's identity does not change when such a turn is stopped before it publishes, yet
  * native resume selects its newer checkpoint. Then every turn that is not hers must have been stamped at its first claim and never marked, no one
  * those turns were for may ever have held a personal credential, and every message they delivered must still be there, unedited. A turn is hers by
- * its latest identity that is not a Steer: a Steer into her own turn is not another person's own turn (as before, she keeps such a conversation).
+ * its active identity: after another person's accepted Steer it is that person's, since its later reads go through their permissions. A mark does
+ * not say when the run read, so such a turn that she herself read in before the Steer refuses her too.
  */
 async function writerMayResume(db: Db, input: { companyId: string; responsibleUserId: string | null;
   managedAiRuntime: { sharedIdentity?: true }; agentId?: string; nativeSessionId?: string | null }): Promise<boolean> {
