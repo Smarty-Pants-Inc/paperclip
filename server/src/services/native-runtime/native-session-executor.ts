@@ -3012,6 +3012,24 @@ export function sessionToolAuthorityCount(): number {
   return sessionToolAuthorityEpochs.size;
 }
 
+/** What the controller keeps for its sessions, by count: the sampler's view of the registries above. `warmStuck` is an idle owner
+ * (not busy, not preparing) that already has a close reason: it waits for a successor run or a restart to be forgotten. */
+export function nativeSessionRegistryCounts() {
+  let warmBusy = 0, warmStuck = 0, warmCloseRetriesExhausted = 0;
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.busy) { warmBusy += 1; continue; }
+    if (entry.preparingRunId || entry.closeOnReleaseReason === undefined) continue;
+    warmStuck += 1;
+    if ((entry.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) warmCloseRetriesExhausted += 1;
+  }
+  return {
+    warmSessions: warmNativeSessions.size, warmBusy, warmStuck, warmCloseRetriesExhausted,
+    activeSessions: activeNativeSessions.size, sessionToolAuthorities: sessionToolAuthorityEpochs.size,
+    closingWarmSessions: closingWarmNativeSessions.size, warmCheckpointsInFlight: warmNativeCheckpoints.size,
+    sessionStartups: nativeSessionStartups.size,
+  };
+}
+
 export function nativeSessionScopeDigestIsBusy(digest: string): boolean {
   const scopes = [
     ...executingRunnerdSessionScopes.keys(),

@@ -1,11 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { DurablePrpControlPlane } from "@paperclipai/paperclip-runner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals } from "../../realtime/runner-prp-ws.js";
+import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals, setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { readControllerStateSample, startControllerStateSampler } from "./controller-state-sample.js";
 
 const FIELDS = [
@@ -42,6 +43,11 @@ describe("controller state sample", () => {
 
   it("counts a registered real control plane and its committed events, and forgets it on release", async () => {
     const directory = mkdtempSync(join(tmpdir(), "controller-state-sample-"));
+    // The route registry needs the local runtime listener, as in the route's own tests.
+    const server = createServer();
+    vi.spyOn(server, "listening", "get").mockReturnValue(true);
+    vi.spyOn(server, "address").mockReturnValue({ address: "127.0.0.1", family: "IPv4", port: 3219 });
+    setupRunnerPrpWebSocketServer(server);
     try {
       const authority = new DurablePrpControlPlane({
         stateDirectory: directory,
@@ -61,6 +67,7 @@ describe("controller state sample", () => {
       await registration.release();
       expect(readControllerStateSample().prpRegistrations).toBe(before.prpRegistrations);
     } finally {
+      server.close();
       rmSync(directory, { recursive: true, force: true });
     }
   });
