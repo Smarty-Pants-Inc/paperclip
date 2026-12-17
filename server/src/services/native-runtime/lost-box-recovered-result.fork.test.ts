@@ -105,6 +105,15 @@ describe("a held result completed under the continuation", () => {
     expect(comments[0]).toMatchObject({ body: "TAG-B", authorAgentId: agentId, createdByRunId: w.keptId, clientRequestId: `lost-box-recovered:${w.ownerId}` });
   }, 90_000);
 
+  it("posts the filed reply MASKED, as every reply the server writes from a run's text is: a credential the model wrote in it never reaches a comment", async () => {
+    const w = await world();
+    const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const posted = await postRecoveredReply(db as never, { companyId, issueId: w.issueId, agentId, runId: w.keptId, ownerRunId: w.ownerId, text: `The key is ${secret} and the work is done.` });
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, posted.commentId));
+    expect(comment!.body).not.toContain(secret);
+    expect(comment!.body).toBe("The key is ***REDACTED*** and the work is done.");
+  }, 90_000);
+
   it.each([
     ["a result against another contract revision", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), contractRevision: "99" } }), "native_result_completion_contract_mismatch"],
     ["a result whose criteria are not the continuation's", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), criteria: [{ criterionId: "other", status: "satisfied", evidenceRefs: [] }] } }), "native_result_completion_contract_mismatch"],

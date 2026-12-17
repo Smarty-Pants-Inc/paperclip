@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { issueService } from "../issues.js";
+import { redactNativeReplyText } from "../../redaction.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { nativeInFlightTerminalIs } from "./native-accepted-outcome.js";
 import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
@@ -96,7 +97,8 @@ export async function postRecoveredReply(db: Db, input: { companyId: string; iss
       eq(issueComments.authorAgentId, input.agentId), eq(issueComments.clientRequestId, key))).limit(1);
     if (existing) return { commentId: existing.id, posted: false };
     const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
-    const comment = await issueService(db).addComment(input.issueId, input.text, { agentId: input.agentId, runId: input.runId },
+    // Masked as the server masks every reply it writes from a run's text (the resolver's own rule): the kept Pi text is raw.
+    const comment = await issueService(db).addComment(input.issueId, redactNativeReplyText(input.text), { agentId: input.agentId, runId: input.runId },
       { authorizationReason, completionReply: true, clientRequestId: key }, tx);
     if (comment.clientRequestId !== key || comment.authorAgentId !== input.agentId || comment.createdByRunId !== input.runId) throw new Error("lost_box_recovered_reply_not_posted_exactly");
     return { commentId: comment.id, posted: true };
