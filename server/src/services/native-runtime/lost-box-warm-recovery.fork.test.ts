@@ -8,7 +8,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
-import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
+import { abandonLostBoxSettle, advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -231,9 +231,30 @@ describe("the settle's one attempt, shared across servers", () => {
     expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(true);
     expect(await advanceLostBoxClaim(db as never, { ...claim, from: "dispatch_consumed", to: "saved" })).toBe(true);
     expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(false);
+    // a saved attempt is not a hold, so there is nothing to release
+    expect(await abandonLostBoxSettle(db as never, { companyId: w.companyId, ownerRunId: w.ownerId, releasedBy: "person" })).toBe(false);
     const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.ownerLeaseId));
     // the record added fields only: the lease's own metadata is untouched
     expect(row!.metadata).toMatchObject({ remoteCwd: CWD, lostBoxCustody: { claimedBy: w.keptId, state: "saved", directory: "d" } });
+  }, 60_000);
+});
+
+describe("the hold on a dispatched settle that never saved has one recorded way out", () => {
+  it("a person's release moves dispatch_consumed to abandoned, who and when recorded, and the hold is gone", async () => {
+    const w = await world();
+    const claim = { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId };
+    expect(await claimLostBoxCustody(db as never, claim)).toBe(true);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "claimed", to: "copied" })).toBe(true);
+    expect(await abandonLostBoxSettle(db as never, { companyId: w.companyId, ownerRunId: w.ownerId, releasedBy: "person" })).toBe(false);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "copied", to: "dispatch_consumed" })).toBe(true);
+    expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(true);
+    expect(await abandonLostBoxSettle(db as never, { companyId: w.companyId, ownerRunId: w.ownerId, releasedBy: "a-person" })).toBe(true);
+    expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(false);
+    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.ownerLeaseId));
+    expect(row!.metadata).toMatchObject({ remoteCwd: CWD, lostBoxCustody: { claimedBy: w.keptId, state: "abandoned", releasedBy: "a-person" } });
+    // it cannot be released twice, and nothing moves it on from there
+    expect(await abandonLostBoxSettle(db as never, { companyId: w.companyId, ownerRunId: w.ownerId, releasedBy: "again" })).toBe(false);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "dispatch_consumed", to: "saved" })).toBe(false);
   }, 60_000);
 });
 
