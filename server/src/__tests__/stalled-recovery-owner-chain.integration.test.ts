@@ -18,6 +18,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { attentionRoutes } from "../routes/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { issueService } from "../services/issues.js";
@@ -436,5 +437,30 @@ suite("a spent saved-work recovery that nobody waits on", () => {
 
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
     expect(await recoveryTasksFor(ids.director!, spent.issueId), "the next manager up holds it").toHaveLength(1);
+  }, 60_000);
+
+  it("drops the person's bare-block card once an agent holds the stalled task's recovery task", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const forYou = async () => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        (req as any).actor = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
+        next();
+      });
+      app.use("/api", attentionRoutes(db));
+      app.use(errorHandler);
+      const res = await request(app).get(`/api/companies/${companyId}/attention?view=mine&all=true`);
+      expect(res.status).toBe(200);
+      return (res.body.items as Array<Record<string, unknown>>)
+        .filter((item) => item.sourceKind === "blocker_attention" && JSON.stringify(item).includes(spent.issueId));
+    };
+    const spent = await spentRecovery(companyId, ids.worker!);
+    expect(await forYou(), "today the person is asked to act on the stalled task").toHaveLength(1);
+
+    await sweep(companyId);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+
+    expect(await forYou(), "an agent holds its recovery task").toEqual([]);
   }, 60_000);
 });
