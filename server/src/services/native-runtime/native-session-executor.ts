@@ -3876,6 +3876,7 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     root: input.root,
     execution: input.execution,
     runnerInstanceId: input.identity.runnerInstanceId,
+    reuseUnchanged: true,
   });
   if (!backup) return "indeterminate";
   const backupLifecycle = runnerdAuthorityLifecycle(
@@ -7803,7 +7804,7 @@ type StateMigrationDetail = {
   stepsMs: Record<string, number>;
   harness?: { path: string; bytes?: number };
   projections?: { rows: number; bytes: number };
-  backupRehash?: { bytes: number; files: number; directories: number; runs: number };
+  backupRehash?: { bytes: number; files: number; directories: number; runs: number; reusedDirectories: number };
 };
 const stateMigrationProbe = new AsyncLocalStorage<{
   time: <T>(step: StateMigrationStep, work: () => Promise<T>) => Promise<T>;
@@ -10494,28 +10495,73 @@ function nativeHarnessBackupManifest(
 }
 
 /** `verifyNativeHarnessBackup` for run paths: the same checks, streamed. */
+/** A backup tree this process hashed in full, found unchanged by its entries' stamps, is not hashed again at a run start. `settleMs` is how
+ * long every entry must have sat unchanged before a hash is trusted for that (a later write in the same clock tick would keep its stamp). */
+export const nativeHarnessBackupReuse = { settleMs: 2_000 };
+
 export async function verifyNativeHarnessBackupStreamed(input: {
   root: string;
   execution: NativeExecutionInput;
   runnerInstanceId: string;
   db?: Db;
+  /** Run-start lifecycle reads only: accept a directory this process already hashed whose entries are all unchanged. Restores never set it. */
+  reuseUnchanged?: boolean;
+  /** What this verification read: files hashed, bytes, directories hashed, and directories reused. */
+  onWork?: (work: { files: number; bytes: number; directories: number; reusedDirectories: number }) => void;
 }, candidateRoots?: string[]): Promise<VerifiedHarnessBackup | null> {
   const candidates = input.db
     ? await recordedCompatibleNativeHarnessBackupManifests({ ...input, db: input.db })
     : compatibleNativeHarnessBackupManifests(input, candidateRoots);
   // The whole backup tree is read and hashed here: a state migration says how many files and bytes that was.
-  const counter = { files: 0, bytes: 0, directories: 0 };
+  const counter = { files: 0, bytes: 0, directories: 0, reused: 0 };
   try {
-    return await stateMigrationStep("state_migration_backup_rehash", () => verifyCandidateBackupsStreamed(candidates, counter));
+    return await stateMigrationStep("state_migration_backup_rehash", () => verifyCandidateBackupsStreamed(candidates, counter, input.reuseUnchanged === true));
   } finally {
+    input.onWork?.({ files: counter.files, bytes: counter.bytes, directories: counter.directories, reusedDirectories: counter.reused });
     const detail = stateMigrationProbe.getStore()?.detail;
     if (detail) detail.backupRehash = { bytes: (detail.backupRehash?.bytes ?? 0) + counter.bytes, files: (detail.backupRehash?.files ?? 0) + counter.files,
-      directories: (detail.backupRehash?.directories ?? 0) + counter.directories, runs: (detail.backupRehash?.runs ?? 0) + 1 };
+      directories: (detail.backupRehash?.directories ?? 0) + counter.directories, runs: (detail.backupRehash?.runs ?? 0) + 1,
+      reusedDirectories: (detail.backupRehash?.reusedDirectories ?? 0) + counter.reused };
   }
 }
 
+/** One short stamp of every entry under a backup directory (its kind, mode, inode, size, and modification and change times to the
+ * nanosecond), and when the newest of those was. Entries are stat-ed together, one batch per directory, so it costs a few loop turns,
+ * not four per file. A file written in place, replaced, added or removed changes it; the change time cannot be set back. */
+async function stampBackupDirectory(directory: string): Promise<{ stamp: string; newestMs: number } | null> {
+  let newest = 0n;
+  const note = (relative: string, stats: { mode: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }) => {
+    if (stats.mtimeNs > newest) newest = stats.mtimeNs;
+    if (stats.ctimeNs > newest) newest = stats.ctimeNs;
+    return `${relative}\0${stats.mode}\0${stats.ino}\0${stats.size}\0${stats.mtimeNs}\0${stats.ctimeNs}`;
+  };
+  const visit = async (current: string, relative: string): Promise<string[]> => {
+    const entries = (await readdir(current, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name));
+    const stats = await Promise.all(entries.map(entry => lstat(resolve(current, entry.name), { bigint: true })));
+    const lines: string[] = [];
+    const nested: Array<Promise<string[]>> = [];
+    entries.forEach((entry, index) => {
+      const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      lines.push(note(entryRelative, stats[index]!));
+      if (entry.isDirectory()) nested.push(visit(resolve(current, entry.name), entryRelative));
+    });
+    return [...lines, ...(await Promise.all(nested)).flat()];
+  };
+  try {
+    const lines = [note("", await lstat(directory, { bigint: true })), ...await visit(directory, "")];
+    return { stamp: nativeSha256(lines), newestMs: Number(newest / 1_000_000n) };
+  } catch {
+    return null;
+  }
+}
+
+/** Backup directories this process hashed in full, by path: the stamp they had, and the digest that hash gave. */
+const verifiedBackupDirectories = new Map<string, { stamp: string; sha256: string; bytes: number }>();
+const VERIFIED_BACKUP_DIRECTORIES_MAX = 256;
+
 async function verifyCandidateBackupsStreamed(
-  candidates: Array<{ root: string; manifest: NativeHarnessBackupManifest }>, counter: { files: number; bytes: number; directories: number },
+  candidates: Array<{ root: string; manifest: NativeHarnessBackupManifest }>, counter: { files: number; bytes: number; directories: number; reused: number },
+  reuseUnchanged = false,
 ): Promise<VerifiedHarnessBackup | null> {
   for (const {
     root: candidateRoot,
@@ -10530,6 +10576,15 @@ async function verifyCandidateBackupsStreamed(
         break;
       }
       try {
+        // Taken before the hash: a change while it ran leaves a stamp that no longer matches, so nothing is remembered for it.
+        const stampedAtMs = Date.now();
+        const before = reuseUnchanged ? await stampBackupDirectory(directoryPath) : null;
+        const known = verifiedBackupDirectories.get(directoryPath);
+        if (before && known && known.stamp === before.stamp && known.sha256 === declared.sha256 && known.bytes === declared.bytes) {
+          counter.reused++;
+          bytes += known.bytes;
+          continue;
+        }
         counter.directories++;
         const digest = await digestBackupDirectoryStreamed(directoryPath, counter);
         counter.bytes += digest.bytes;
@@ -10541,6 +10596,12 @@ async function verifyCandidateBackupsStreamed(
           break;
         }
         bytes += digest.bytes;
+        if (before && before.newestMs + nativeHarnessBackupReuse.settleMs <= stampedAtMs
+          && (await stampBackupDirectory(directoryPath))?.stamp === before.stamp) {
+          verifiedBackupDirectories.delete(directoryPath);
+          verifiedBackupDirectories.set(directoryPath, { stamp: before.stamp, sha256: digest.sha256, bytes: digest.bytes });
+          if (verifiedBackupDirectories.size > VERIFIED_BACKUP_DIRECTORIES_MAX) verifiedBackupDirectories.delete(verifiedBackupDirectories.keys().next().value!);
+        }
       } catch {
         valid = false;
         break;
@@ -13956,7 +14017,8 @@ async function executePaperclipNativeSessionAttempt(
       }
       await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
         checkpointedAt: async () => {
-          const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
+          const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId,
+            reuseUnchanged: true });
           return backup && runnerdAuthorityLifecycle(backup.root, identity) === "suspended" ? new Date(backup.manifest.completedAt) : null;
         } });
       await logPostTerminalEvents(root, input.onLog);
