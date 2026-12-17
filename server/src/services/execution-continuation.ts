@@ -20,6 +20,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -530,11 +531,15 @@ export async function buildExecutionContinuation(input: {
   // Only revisions its opening carried WHOLE count, from its receipt: when it had a compact prompt, a revision both
   // forms carried, since nothing records whether the Runner fell back to the bootstrap. Revisions the run itself
   // already counted as delivered (its snapshot without its own delta) stay delivered.
+  // A compaction run ("Compact now") submits only the compaction, never its opening, though its receipt was recorded
+  // before dispatch and its compaction turn is accepted: its receipt proves nothing, and only what it carried forward
+  // counts.
   const readStateWitness = sameGeneration && !legacySameSession && !eventOrCoverageProviderId;
   const provenWhole = new Map<string, string>();
   if (readStateWitness) {
     const profile = object(previousRun?.profile);
-    const delivered = object(profile.nativeDeliveredContinuationMessages);
+    const submittedOpening = !isContextCompactionRun(previousRun?.context);
+    const delivered = submittedOpening ? object(profile.nativeDeliveredContinuationMessages) : {};
     const bootstrap = object(profile.nativeBootstrapDeliveredContinuationMessages);
     const compact = typeof object(profile.nativeExecutionInput).continuationPrompt === "string";
     for (const [id, revision] of Object.entries(delivered)) {
