@@ -170,6 +170,15 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
   }, 60_000);
 
+  it("a card answer queued in the chat goes as the next turn, and later input waits behind it: false, and the Send is not steered", async () => {
+    const f = await seed();
+    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_interaction_answered", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      payload: { issueId: f.issueId, mutation: "interaction", interactionId: randomUUID(), interactionStatus: "answered" } });
+    expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+  }, 60_000);
+
   it("no live reply: false", async () => {
     const f = await seed();
     await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
