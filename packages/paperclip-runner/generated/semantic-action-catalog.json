@@ -893,7 +893,7 @@
           "type": "object"
         },
         "prompt": {
-          "description": "Question or decision prompt.",
+          "description": "Question or decision prompt. On a questions card it is the note above the choices: in a few lines, why it is the person's call and your pick. Never list or restate the choices here; they go only in the options.",
           "maxLength": 1000,
           "minLength": 1,
           "type": "string"
@@ -911,7 +911,7 @@
           ]
         },
         "title": {
-          "description": "Interaction card title.",
+          "description": "Short label for the card. With one question, the question's own text is the heading, so do not repeat it here.",
           "maxLength": 240,
           "minLength": 1,
           "type": "string"

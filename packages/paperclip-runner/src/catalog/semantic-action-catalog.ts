@@ -295,8 +295,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
             "item_verdicts",
           ],
         },
-        title: text("Interaction card title.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
-        prompt: text("Question or decision prompt.", REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH),
+        title: text("Short label for the card. With one question, the question's own text is the heading, so do not repeat it here.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
+        prompt: text("Question or decision prompt. On a questions card it is the note above the choices: in a few lines, why it is the person's call and your pick. Never list or restate the choices here; they go only in the options.", REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH),
         payload: openObject,
         resolverPolicy: { const: "human_only", description: "Optionally require an authenticated human response." },
         targetRevisionId: nullableText(
