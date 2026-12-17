@@ -302,6 +302,18 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { await removePolicy(dependencies.id); }
   });
 
+  it("RED 11e: input the action would refuse is not evaluated: a conditional policy refuses it as unevaluable, and the action's own error stands without one", async () => {
+    const { issueId, authority } = await startTask({ projectId: mailProjectId });
+    const bad = { tool: "set_task_title", callId: "norm-invalid", arguments: { title: "   ", idempotencyKey: "norm-invalid" } };
+    const own = await authority.execute(bad).then(() => null, (e: { status?: number; message?: string }) => e);
+    expect(own?.status).not.toBe(403);
+    const conditional = await block("Block this title", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { title: "Renamed" } } });
+    try {
+      expect(await refusedBy(authority, bad)).toBe(true);
+      expect((await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId)))[0]!.title).toBe("Task");
+    } finally { await removePolicy(conditional.id); }
+  });
+
   it("RED 2: a trusted run elsewhere raises its card as before, with the block in force", async () => {
     const policy = await block("Block the intake project", { projectIds: [mailProjectId] });
     try {
