@@ -242,4 +242,108 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
       expect(after.name).toBe("Renamed in the race");
     }
   });
+
+  it("never leaves an earlier target changed or paused when a later target of the same import is refused", async () => {
+    const c = await company(["owner-o", "colleague-p"]);
+    await person("owner-o", "Olive Owner"); await person("colleague-p", "Pat Colleague");
+    const first = await plainAgent(c, "Twin A");
+    const second = await plainAgent(c, "Twin B");
+    // The colleague chooses the SECOND target as their primary at the instant the import pauses the first (a real
+    // database trigger stands in for the concurrent request, so the interleaving is exact).
+    const fn = `race_two_${first.id.replaceAll("-", "")}`;
+    await db.execute(sql.raw(`create function ${fn}() returns trigger language plpgsql as $$ begin
+      insert into user_company_preferences (company_id, user_id, primary_agent_id, primary_agent_initialized)
+        values (new.company_id, 'colleague-p', '${second.id}', true) on conflict do nothing; return new; end $$`));
+    await db.execute(sql.raw(`create trigger ${fn} after update on agents for each row
+      when (new.id = '${first.id}' and jsonb_array_length(new.lifecycle_holds) > jsonb_array_length(old.lifecycle_holds)) execute function ${fn}()`));
+    const files = {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+      "agents/twin-a/AGENTS.md": '---\nname: "Twin A"\nrole: engineer\n---\nA.',
+      "agents/twin-b/AGENTS.md": '---\nname: "Twin B"\nrole: engineer\n---\nB.',
+      ".paperclip.yaml": "schemaVersion: 7\nagents:\n  twin-a:\n    adapterType: claude_local\n  twin-b:\n    adapterType: claude_local\n",
+    };
+    const input = {
+      source: { type: "inline" as const, files }, include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: c }, collisionStrategy: "replace" as const,
+      adapterOverrides: { "twin-a": { adapterType: "claude_local" }, "twin-b": { adapterType: "claude_local" } },
+      nameOverrides: { "twin-a": "Twin A renamed", "twin-b": "Twin B renamed" },
+    };
+    const outcome = await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(input, "owner-o", { pauseAutomations: true }))
+      .then(() => ({ status: 200 }), (error: { status?: number }) => ({ status: error.status ?? 500 }));
+    const after = async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
+    // All or nothing: either every target was renamed (the choice came after) or none was touched.
+    if (outcome.status === 403) {
+      expect((await after(first.id)).name).toBe("Twin A");
+      expect((await after(first.id)).lifecycleHolds).not.toContain("import");
+      expect((await after(second.id)).name).toBe("Twin B");
+    } else {
+      expect(outcome.status).toBe(200);
+      expect((await after(first.id)).name).toBe("Twin A renamed");
+      expect((await after(second.id)).name).toBe("Twin B renamed");
+    }
+  });
+
+  it("does not offer an agent still being set up as a primary to choose", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const draft = (await db.insert(agents).values({ companyId: c, name: "Draft agent", adapterType: "process", lifecycleHolds: ["setup"] }).returning())[0]!;
+    const refused = await request(app(actor(c, "owner-o"))).put(`/api/companies/${c}/primary-agent/me`).send({ primaryAgentId: draft.id });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(await primaryOf(c, "owner-o")).toBeNull();
+  });
+
+  const twoTargets = (companyId: string) => ({
+    source: { type: "inline" as const, files: {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+      "agents/twin-a/AGENTS.md": '---\nname: "Twin A"\nrole: engineer\n---\nA.',
+      "agents/twin-b/AGENTS.md": '---\nname: "Twin B"\nrole: engineer\n---\nB.',
+      ".paperclip.yaml": "schemaVersion: 7\nagents:\n  twin-a:\n    adapterType: claude_local\n  twin-b:\n    adapterType: claude_local\n",
+    } },
+    include: { company: false, agents: true, projects: false, issues: false },
+    target: { mode: "existing_company" as const, companyId }, collisionStrategy: "replace" as const,
+    adapterOverrides: { "twin-a": { adapterType: "claude_local" }, "twin-b": { adapterType: "claude_local" } },
+    nameOverrides: { "twin-a": "Twin A renamed", "twin-b": "Twin B renamed" },
+  });
+
+  it("refuses a two-target import, changing and pausing neither, when a primary is chosen while its renames are being applied", async () => {
+    const c = await company(["owner-o", "colleague-p"]);
+    await person("owner-o", "Olive Owner"); await person("colleague-p", "Pat Colleague");
+    const first = await plainAgent(c, "Twin A");
+    const second = await plainAgent(c, "Twin B");
+    // The colleague's choice holds the second agent's row lock, as choosing a primary does, then commits.
+    let release!: () => void; const hold = new Promise<void>(resolve => { release = resolve; });
+    let locked!: (pid: number) => void; const gotLock = new Promise<number>(resolve => { locked = resolve; });
+    const choosing = db.transaction(async tx => {
+      await tx.select().from(agents).where(eq(agents.id, second.id)).for("update");
+      locked(Number((await tx.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>)[0]!.pid));
+      await hold;
+      await tx.insert(userCompanyPreferences).values({ companyId: c, userId: "colleague-p", primaryAgentId: second.id, primaryAgentInitialized: true });
+    });
+    const choosingPid = await gotLock;
+    const importing = asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(twoTargets(c), "owner-o", { pauseAutomations: true }))
+      .then(() => ({ status: 200 }), (error: { status?: number }) => ({ status: error.status ?? 500 }));
+    await expect.poll(async () => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity where ${choosingPid} = any(pg_blocking_pids(pid))`);
+      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    }, { timeout: 20_000 }).toBeGreaterThan(0);
+    release(); await choosing;
+    expect((await importing).status).toBe(403);
+    for (const [agent, name] of [[first, "Twin A"], [second, "Twin B"]] as const) {
+      const row = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+      expect(row.name).toBe(name);
+      expect(row.lifecycleHolds).not.toContain("import");
+      expect(row.status).not.toBe("paused");
+    }
+  });
+
+  it("still renames and pauses every target of a clean two-target import", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const first = await plainAgent(c, "Twin A");
+    const second = await plainAgent(c, "Twin B");
+    await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(twoTargets(c), "owner-o", { pauseAutomations: true }));
+    const rows = await db.select().from(agents).where(eq(agents.companyId, c));
+    expect(rows.find(row => row.id === first.id)).toMatchObject({ name: "Twin A renamed", lifecycleHolds: ["import"] });
+    expect(rows.find(row => row.id === second.id)).toMatchObject({ name: "Twin B renamed", lifecycleHolds: ["import"] });
+  });
 });

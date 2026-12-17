@@ -139,6 +139,20 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       scheduleAgentLifecycle(db, id);
       return agent;
     },
+    /** Several agents of ONE company configured in ONE transaction, in a stable order (agent id): all are written or
+     * none, and a refusal for any of them changes nothing. */
+    async updateConfigurations(items: Array<{ id: string; data: AgentConfigurationPatch }>, options?: UpdateAgentOptions) {
+      const ordered = [...items].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      const first = ordered[0] ? await records.getById(ordered[0].id) : null;
+      if (!first) return [];
+      const updated = await effects.transaction(db, first.companyId, async (tx, publications) => {
+        const done: Array<Awaited<ReturnType<typeof updateAgentConfiguration>>> = [];
+        for (const item of ordered) done.push(await updateAgentConfiguration(tx, effects, item.id, item.data, options, publications));
+        return done;
+      });
+      for (const item of ordered) scheduleAgentLifecycle(db, item.id);
+      return updated;
+    },
     /** `beforeLock` runs first in the transaction, before any agent row lock; it may throw to refuse. `reason` names the
      * hold a pause adds (default "manual"): a refused write leaves no hold behind. */
     async updateAndTransition(id: string, command: "pause" | "resume" | "terminate", data: AgentConfigurationPatch, options?: UpdateAgentOptions,

@@ -82,8 +82,6 @@ import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/serv
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
-import { currentActorIsInstanceAdmin } from "../lib/request-attribution.js";
-import { isSomeonesPrimaryAgent } from "./primary-agent.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -5339,20 +5337,30 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       throw unprocessable("Safe import routes only allow create or skip actions.");
     }
 
-    // A person's primary agent keeps its name: refuse an update plan that renames one (a name override) before
-    // anything is paused, created or updated. The write itself checks again under the agent row lock.
-    if (!currentActorIsInstanceAdmin() && input.target.mode === "existing_company") {
+    const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
+      ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
+      : agents.update(...args);
+    // A person's primary agent keeps its name. Every rename of this import is applied FIRST, in one transaction under the
+    // agents' row locks taken in a stable order, before anything else is written: if the name lock refuses any of them,
+    // nothing at all has changed (no company, skill or agent write, no pause). The later per-agent update carries the
+    // same name, so it is no longer a rename and a primary chosen meanwhile cannot refuse it half-way.
+    if (input.target.mode === "existing_company") {
+      const renames: Array<{ id: string; data: { name: string } }> = [];
       for (const entry of plan.preview.plan.agentPlans) {
         if (entry.action !== "update" || !entry.existingAgentId) continue;
         const current = await agents.getById(entry.existingAgentId);
         if (!current || current.name === entry.plannedName) continue;
-        if (current.status === "pending_approval" || current.lifecycleHolds?.includes("setup")) continue;
-        if (await isSomeonesPrimaryAgent(db, current.companyId, current.id)) throw forbidden("This Smarty's name is fixed.");
+        renames.push({ id: current.id, data: { name: entry.plannedName } });
+      }
+      if (renames.length > 0) {
+        if (options?.interactionTransaction) {
+          // The whole import already is one transaction of the caller: a refusal rolls all of it back.
+          for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
+        } else {
+          await agentsLifecycle().updateConfigurations(renames);
+        }
       }
     }
-    const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
-      ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
-      : agents.update(...args);
     const sourceManifest = plan.source.manifest;
     if (actorAgentId && actorAgentCompanyId) {
       const texts: string[] = [];
