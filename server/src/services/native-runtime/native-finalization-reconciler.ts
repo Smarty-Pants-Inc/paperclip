@@ -263,8 +263,12 @@ export async function claimNativeSessionResumptions(input: {
       // Even before restart recovery has written restartOnlyRouting, if a failed warm bootstrap_retry
       // follow-up still has a live warm predecessor controller, route it to restart recovery and defer
       // rather than letting the ordinary retry dispatcher claim it without checking A.
+      // A same-run retry handed back after a failed preparation stays with this dispatcher: restart recovery leaves
+      // that code to the same-run retry. Its attempt waits on the predecessor's live warm owner itself, as every
+      // run of the session does (hand-over requested, and ended at the hand-over bound with the session kept).
       if (
         !providerEvent
+        && row.coordinator.failureCode !== NATIVE_RESUME_PREPARATION_FAILED
         && failureDetail.recoveryMode === "bootstrap_retry"
         && failureDetail.providerSessionEstablished === false
         && checkpointHasProviderIdentity
@@ -277,22 +281,16 @@ export async function claimNativeSessionResumptions(input: {
           now,
         );
         if (warmOwnerRetryAt) {
-          // A same-run retry handed back after a failed preparation stays with this dispatcher, which checks the
-          // owner again when it is due: restart recovery leaves that code to the same-run retry, so a restart-only
-          // route would leave the run with no dispatcher at all.
-          const sameRunWait = row.coordinator.failureCode === NATIVE_RESUME_PREPARATION_FAILED;
           await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
           await tx
             .update(nativeRunFinalizations)
             .set({
               nextAttemptAt: warmOwnerRetryAt,
-              ...(sameRunWait ? {} : {
-                failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
-              }),
+              failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
               updatedAt: now,
             })
             .where(eq(nativeRunFinalizations.runId, row.run.id));
-          restartOnlyRouted = !sameRunWait;
+          restartOnlyRouted = true;
           return false;
         }
       }
