@@ -2036,7 +2036,6 @@ export function TaskChatComposer({
                 onAssigneeChange={updatePendingAssignee}
                 allowAssigneeChange={showAssignee && !conversationMode}
                 triggerLayout={phoneRow ? "stacked" : "inline"}
-                replyRunning={showStop}
                 showDeliveryDefault={conversationMode}
                 steerUnavailable={deliveryRun?.waitsForReply === true}
                 renderAssigneeIdentity={(value, label, placement) => (
