@@ -20,7 +20,7 @@ import { nativeSha256 } from "./canonical.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { createRunnerdBackend, nativeControllerMigrationDescriptor } from "./native-session-executor.js";
+import { createRunnerdBackend, executePaperclipNativeSession, nativeControllerMigrationDescriptor } from "./native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
@@ -267,7 +267,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
   const real = localSandboxPiBoxUnavailable ? it.skip : it;
   // B's server-side controller journal, as the database holds it for H's inspection: "pre-cut" = as persisted when the box was cut (the last command is the completed turn.start,
   // the shape the product's B had when its box was stopped); "post-cut" = after B's own executor, still alive in this process, reacted to the dead transport.
-  const case3 = (journalAs: "pre-cut" | "post-cut" | "post-cut-maintenance-admitted", providerSession: "as_snapshotted" | "thread_id" = "as_snapshotted") => async () => {
+  const case3 = (journalAs: "pre-cut" | "post-cut" | "post-cut-maintenance-admitted", providerSession: "as_snapshotted" | "thread_id" = "as_snapshotted", finish: "backend" | "executor" = "backend") => async () => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
@@ -350,7 +350,8 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       const execution = { ...prior, binding: { ...prior.binding, runId: keptId, executionWorkspaceId: keptId }, task: { ...prior.task, prompt: "Second" } };
       await db.insert(heartbeatRuns).values({ id: keptId, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native", nativeSessionId: normalizedSessionId,
         runnerInstanceId, driverKind: "pi_rpc", createdAt: at(1), responsibleUserId: null, contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true },
-        runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: snapshot } });
+        completionContractId: contract.id, completionContractSha256: contract.canonicalSha256,
+        runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: snapshot, nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "pi_rpc") } });
       await db.update(issues).set({ executionRunId: keptId }).where(eq(issues.id, issueId));
       await db.insert(environmentLeases).values({ id: keptLeaseId, companyId, issueId, environmentId, heartbeatRunId: keptId, status: "active", provider: "boat", providerLeaseId,
         leasePolicy: "reuse_by_environment", createdAt: at(1), metadata: { remoteCwd: box.remoteCwd } });
@@ -361,6 +362,33 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       box.restore();
       await box.phase("settle");
       const hTarget = box.target({ environmentId, leaseId: keptLeaseId, providerLeaseId, outcome: "resumed" });
+      if (finish === "executor") {
+        // H's real path: ONE executePaperclipNativeSession(H) on the restored box does the inspection, the settle, the restore of B's suspended checkpoint, the rotation to H, and H's own turn.
+        const events: string[] = [];
+        // The fake lingers after a turn starts (the flag the cut needs), so H's own turn never finishes on this box: the call is not awaited to its end. What is measured is everything up
+        // to H's turn start: the settle, the restore, the rotation, H's resume and H's turn/start, per provider process.
+        let ended: { error?: Error } | undefined;
+        const running = executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true, leaseOwner,
+          runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
+          runnerEnvironment: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+          onEvent: async (event: { eventType?: string }) => { events.push(String(event.eventType)); },
+          onLog: async (_stream: string, line: string) => { logs.push(line); } } as never).then(() => { ended = {}; }, (error: Error) => { ended = { error }; });
+        void running;
+        const sampleCounts = async () => ({ start: await box.callsByProcess("thread/start"), resume: await box.callsByProcess("thread/resume"), turn: await box.callsByProcess("turn/start") });
+        let perProcess = await sampleCounts();
+        for (let i = 0; i < 1_200 && !ended && !((perProcess.turn[2] ?? 0) >= 1); i++) {
+          await new Promise(done => setTimeout(done, 100));
+          perProcess = await sampleCounts();
+        }
+        const hAccounting = events.filter(type => ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"].includes(type));
+        process.stdout.write(`CASE4 ended=${ended ? (ended.error ? `ERROR ${ended.error.message.slice(0, 300)}` : "returned") : "still running (H's turn lingers)"} perProcess=${JSON.stringify(perProcess)} H events of B's closure=[${hAccounting.join(",")}]\n`);
+        expect(ended?.error?.message, "H's executor reached its own turn").toBeUndefined();
+        expect(perProcess.start).toEqual([1, 0, 0]);
+        expect(perProcess.resume).toEqual([0, 1, 1]);
+        expect(perProcess.turn).toEqual([1, 0, 1]);
+        expect(hAccounting, "none of the owner's closure is H's").toEqual([]);
+        return;
+      }
       // As the executor does before the inspection: B's controller checkpoint, from the database rows, is restored into the scoped root.
       const scopedRoot = nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc")).root;
       process.stdout.write(`CASE3 restored B checkpoint=${String(!!await restoreNativeRunnerCheckpoint(db, prior.binding, scopedRoot, normalizedSessionId))}\n`);
@@ -433,4 +461,6 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
   real("settles a really cut Pi turn: custody before the reap, a suspend-only relaunch (no turn start), the box left suspended with an empty outbox", case3("pre-cut"), 240_000);
   real("settles a really cut Pi turn whose journal B's own executor extended after the cut (a trailing pending maintenance command admitted): nothing of the owner reaches H's accounting", case3("post-cut-maintenance-admitted"), 240_000);
   real("admits a really cut Pi turn whose controller journal B's own executor extended after the cut", case3("post-cut"), 240_000);
+  // CASE 4: H's real path, one executePaperclipNativeSession(H), per provider process [B-turn, settle, H].
+  real("H settles B and runs its own turn in one executor call: threads started and resumed once each, no turn of B's repeated", case3("post-cut", "as_snapshotted", "executor"), 300_000);
 });
