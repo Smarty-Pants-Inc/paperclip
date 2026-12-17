@@ -1,5 +1,5 @@
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
-import { agentVisibleInteractions } from "../services/withheld-answers.js";
+import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -19390,9 +19390,11 @@ export function issueRoutes(
     }
     // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
     if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
-    res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
-    );
+    const redactedQueue = await runRedactions.redactForIssue(issue.companyId, issue.id, queue);
+    // Ours: an agent reads the queue as its provider input carries it (withheld-answers.ts).
+    res.json(req.actor.type === "agent"
+      ? await agentVisibleQueue(db, redactedQueue, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+      : redactedQueue);
   });
 
   router.patch(

@@ -1,6 +1,8 @@
-import type { Db } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
+import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor } from "./provider-input-redaction.js";
+import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "./question-response-delivery.js";
 
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
@@ -39,6 +41,7 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
   if (left === 0) return continuation;
   await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId,
     errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE, interactionIds: [...withheld] });
+  await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [...withheld] });
   return { ...continuation, ...(humanResponses ? { humanResponses } : {}), interactionOutcomes,
     withheldAnswers: { count: withheld.size, note: WITHHELD_ANSWER_NOTE } };
 }
@@ -64,12 +67,13 @@ function maskEachLeavingOutRefused<T extends Record<string, unknown>>(mask: <V>(
  * once (the same notice as the continuation's).
  */
 export async function sendableInteractionResponses<T extends { interactionId: string }>(db: Db, mask: <V>(value: V) => V,
-  responses: T[], scope: { companyId: string; runId: string }): Promise<T[]> {
+  responses: T[], scope: { companyId: string; issueId: string; runId: string }): Promise<T[]> {
   const { kept, left } = maskEachLeavingOutRefused(mask, responses as unknown as Array<T & Record<string, unknown>>,
     response => response.interactionId);
   if (left.length > 0) {
     await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId, errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE,
       interactionIds: left });
+    await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: left });
   }
   return kept;
 }
@@ -85,4 +89,48 @@ export async function agentVisibleInteractions<T extends { id: string }>(db: Db,
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return interactions;
   return maskEachLeavingOutRefused(mask, interactions as unknown as Array<T & Record<string, unknown>>, item => item.id).kept;
+}
+
+/**
+ * The person is told once about each card whose answer is left out, whatever carried it: a delivery this run failed has
+ * its notice already, and one that no delivery of this run accounts for (an answer queued to another run, or one sent
+ * before its value was registered) gets it here. The notice is keyed by the card, so it is written once.
+ */
+async function tellWithheld(db: Db, input: { companyId: string; issueId: string; interactionIds: string[] }) {
+  if (input.interactionIds.length === 0) return;
+  const publications: ActivityPublication[] = [];
+  await db.transaction(async (tx) => {
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
+    for (const interactionId of input.interactionIds) {
+      await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, interactionId,
+        reason: PROVIDER_INPUT_ID_HOLDS_VALUE }, publications);
+    }
+  });
+  for (const publication of publications) publishActivity(publication);
+}
+
+/**
+ * The task's queue as an agent reads it (GET /issues/:id/queued-comments): a queued answer is a comment whose body holds
+ * its card whole. For an agent, an entry whose card's ids hold a value registered for the task's runs or the reading run
+ * (both registries) is left out, and every other entry is masked with those values.
+ */
+export async function agentVisibleQueue<Q extends { entries: readonly object[] }>(db: Db,
+  queue: Q, scope: { companyId: string; issueId: string; runId: string | null }): Promise<Q> {
+  const entries = queue.entries as unknown as Array<Record<string, unknown> & { source?: unknown }>;
+  if (entries.length === 0) return queue;
+  const mask = await providerInputRedactor(db, scope);
+  if (mask.values.length === 0) return queue;
+  const cardOf = (entry: { source?: unknown }) => {
+    const source = entry.source as { kind?: unknown; interactionId?: unknown } | null | undefined;
+    return source?.kind === "interaction" && typeof source.interactionId === "string" ? source.interactionId : null;
+  };
+  const cardIds = entries.flatMap(entry => cardOf(entry) ?? []);
+  const cards = cardIds.length === 0 ? [] : await db.select({ id: issueThreadInteractions.id, payload: issueThreadInteractions.payload,
+    result: issueThreadInteractions.result }).from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.companyId, scope.companyId), inArray(issueThreadInteractions.id, cardIds)));
+  const refused = new Set(maskEachLeavingOutRefused(mask, cards as Array<(typeof cards)[number] & Record<string, unknown>>, card => card.id).left);
+  const listed = entries.filter(entry => !refused.has(cardOf(entry) ?? ""));
+  const { kept } = maskEachLeavingOutRefused(mask, listed, entry => String(cardOf(entry) ?? ""));
+  return { ...queue, entries: kept } as unknown as Q;
 }
