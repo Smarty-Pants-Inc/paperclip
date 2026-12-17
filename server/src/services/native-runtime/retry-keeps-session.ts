@@ -1,5 +1,5 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
@@ -116,8 +116,12 @@ export async function retryKeepsSession(tx: Db, input: {
  * saved state is consistent after a cut tool call is not proven here (Pi: the session file ends at the last durable entry; Codex: unproven). */
 export async function interruptKeepsSession(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
+  /** The wake's own authenticated requester and its queue item: the Interrupt must be THIS person's click on THIS queue item. */
+  queuedCommentInterruptId: string; actorType: string | null | undefined; actorId: string | null | undefined;
+  /** Every message this wake adopts (the wake's comment ids), each of which must be written by that same person. */
+  adoptedCommentIds: readonly string[];
 }): Promise<boolean> {
-  if (input.adapterType !== "paperclip_runner") return false;
+  if (input.adapterType !== "paperclip_runner" || input.actorType !== "user" || !input.actorId || input.adoptedCommentIds.length === 0) return false;
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   const sessionId = source?.nativeSessionId;
@@ -125,6 +129,29 @@ export async function interruptKeepsSession(tx: Db, input: {
       || source.driverKind !== "pi_rpc" || (source.nativeIssueId ?? source.issueId) !== input.issueId
       || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
       || record(source.resultJson).nativeExactResumeRefusal !== undefined) return false;
+  // The exact live cancellation by THIS writer: the run records the person who clicked and the queue item, and the queue item records its target run and that same person. Another
+  // person's Interrupt, a manager's Send, or a steer turned Interrupt does not carry this record for this actor and queue item, and starts fresh as before.
+  const stop = record(source.resultJson);
+  if (stop.operatorInterrupted !== true || stop.interruptionSource !== "issue_comment_interrupt" || stop.interruptedIssueId !== input.issueId
+      || stop.interruptedByActorType !== "user" || stop.interruptedByActorId !== input.actorId
+      || stop.queuedCommentInterruptQueueId !== input.queuedCommentInterruptId) return false;
+  const [queued] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId))).limit(1);
+  const intent = record(record(queued?.payload).queuedCommentInterrupt);
+  if (intent.targetRunId !== source.id || intent.actorId !== input.actorId) return false;
+  // The session is that writer's own: the owner's Agent Chat, or a run this same person launched.
+  const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId }).from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
+  const ownersChat = issue?.conversationAgentId === input.agentId && issue?.conversationUserId === input.actorId;
+  if (!ownersChat && source.responsibleUserId !== input.actorId) return false;
+  // Every message the wake adopts (the ones it carries and the ones its queue item holds) is that writer's own comment.
+  const queuedIds = (Array.isArray(record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds) ? record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds as unknown[] : [])
+    .concat(record(queued?.payload).commentId).filter((id): id is string => typeof id === "string");
+  const adoptedIds = [...new Set([...input.adoptedCommentIds, ...queuedIds])];
+  const adopted = await tx.select({ id: issueComments.id, authorType: issueComments.authorType, authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId })
+    .from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, adoptedIds)));
+  if (adopted.length !== adoptedIds.length
+      || adopted.some(row => row.authorUserId !== input.actorId || row.authorAgentId !== null || (row.authorType ?? "user") !== "user")) return false;
   const checkpoint = record(record(source.runnerProfileJson).sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (identity.runId !== source.id || identity.sessionId !== sessionId || checkpoint.activeTurnId != null
