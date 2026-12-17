@@ -268,6 +268,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       assertWriterAuthority: input.assertWriterAuthority,
       previousStore,
       signal: input.signal,
+      publishAdmittedBytesPastAbort: true,
       ...(spanOptIn ? { onSpanBatchesPublished } : {}),
     }), input.signal));
     handle = writer;
