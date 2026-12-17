@@ -144,12 +144,21 @@ function abortedRequestMessage(req: IncomingMessage, res: ServerResponse) {
  */
 function contentFreeErrorCause(error: unknown): { name: string; code?: string | number; stack?: string } {
   if (!error || typeof error !== "object") return { name: "Error" };
-  const record = error as { name?: unknown; code?: unknown; stack?: unknown };
+  const record = error as { name?: unknown; message?: unknown; code?: unknown; stack?: unknown };
   const name = typeof record.name === "string" && record.name ? record.name : "Error";
   const code = typeof record.code === "string" || typeof record.code === "number" ? record.code : undefined;
-  const frames = typeof record.stack === "string"
-    ? record.stack.split("\n").filter((line) => /^\s+at /.test(line)).slice(0, 25).join("\n")
-    : "";
+  // The frames come only from what follows the stack's exact "<name>: <message>" header. A message can span lines
+  // (a database error quotes its bound parameters, such as a comment's text) and a line of it can even look like a
+  // frame, so a stack that does not start with that exact header keeps no frames at all. Causes are never read.
+  const message = typeof record.message === "string" ? record.message : "";
+  const header = message ? `${name}: ${message}` : name;
+  let frames = "";
+  if (typeof record.stack === "string" && record.stack.startsWith(header)) {
+    const rest = record.stack.slice(header.length);
+    if (rest.startsWith("\n")) {
+      frames = rest.slice(1).split("\n").filter((line) => /^\s+at /.test(line)).slice(0, 25).join("\n");
+    }
+  }
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
 }
 

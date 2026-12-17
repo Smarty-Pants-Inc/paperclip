@@ -4,7 +4,7 @@ import express from "express";
 import pino from "pino";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, approvals, authUsers, companies, companyMemberships, createDb, issues, userCompanyPreferences } from "@paperclipai/db";
+import { agents, approvals, authUsers, companies, companyMemberships, createDb, issueComments, issues, userCompanyPreferences } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
 import { createHttpLogger } from "../middleware/logger.js";
@@ -129,6 +129,31 @@ describePg("failure logs of refused writes for another person's primary agent", 
       .filter((entry) => entry.reqBody !== undefined);
     expect(failures).toHaveLength(1);
     expect(failures[0].reqBody).toBe("[REDACTED]");
+  });
+
+  it("keeps a real database failure's text out of every log line, even a multiline text that looks like a stack frame", async () => {
+    // A real Drizzle failure on the real database: its message quotes the bound parameters, here a comment's text.
+    const written = `first line\n    at forged (${MARKER}:1:1)\nlast line ${MARKER}`;
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.post("/api/issues/:id/comments", async (req, res) => {
+      // A comment for a company that does not exist: the insert fails on its foreign key.
+      await db.insert(issueComments).values({ companyId: randomUUID(), issueId: req.params.id as string, body: (req.body as { body: string }).body });
+      res.status(201).end();
+    });
+    app.use(errorHandler);
+
+    const response = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: written });
+
+    expect(response.status).toBe(500);
+    const output = chunks.join("");
+    expect(output, "the written text").not.toContain(MARKER);
+    expect(output).not.toContain("first line");
+    const [line] = output.trim().split("\n").filter(Boolean).map((entry) => JSON.parse(entry));
+    expect(line.errorContext.name, "the failure's type stays").toBeTruthy();
   });
 
   it("keeps the root cause of a server fault on such a route, without its text", async () => {
