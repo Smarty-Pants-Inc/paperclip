@@ -5139,24 +5139,33 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  // The queued strip shows its own messages' delivery (each row's words and its Steer). While the message this line
+  // follows is still one of those rows, the line says what the reply is doing, with the reply's clock, rather than
+  // repeat the row: the line is the conversation's live state; the strip and the composer are where messages wait.
+  const statusLineRepeatsQueuedRow = statusLineFreshTurn && Boolean(statusLineFollowup && showComposer && !composerPause &&
+    queuedCommentIds.has(statusLineFollowup.id));
+  const statusLineReplyItems = useMemo(() => statusLineRepeatsQueuedRow && statusLineRun
+    ? transcriptToTaskChatItems(transcriptByRun.get(statusLineRun.id) ?? [], { runId: statusLineRun.id, running: true })
+    : statusLineItems, [statusLineRepeatsQueuedRow, statusLineRun, transcriptByRun, statusLineItems]);
+  const statusLineAwaitsInput = statusLineFreshTurn && !statusLineRepeatsQueuedRow;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
     clockScope={stoppingTurnClock ? "turn" : "run"}
-    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply
+    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply && !statusLineRepeatsQueuedRow
       ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
-      status: statusLineFreshTurn ? "queued" : statusLineRun.status,
+      status: statusLineAwaitsInput ? "queued" : statusLineRun.status,
       execution: liveExecution,
       // A steered message is already in this reply; the agent reads it after its current step.
-      activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
+      activityLabel: statusLineAwaitsInput ? (statusLineRun.status === "running" && statusLineInputAt != null &&
         statusLineInputAt > toMs(statusLineRun.createdAt)
         ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
           : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
-      items: statusLineItems,
+        ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? tailPreparationLabel,
+      items: statusLineReplyItems,
       stopping: stoppingReply,
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
     })}
@@ -6499,6 +6508,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
+                      {/* The reply's live state leads the stack, so the queued strip stays fused to the composer below it. */}
+                      {statusLine}
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
@@ -6570,7 +6581,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         />
                       ) : null}
                       <div className="relative z-10">
-                        {statusLine}
                         <TaskChatComposer
                           composerRef={composerRef}
                           onAdd={handleThreadAdd}
