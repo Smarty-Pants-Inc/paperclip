@@ -28,6 +28,7 @@ import {
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
+import { assertInboxReadGrantScopes } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -513,6 +514,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    await assertInboxReadGrantScopes(db, companyId, grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId)))
@@ -563,6 +565,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
+    await assertInboxReadGrantScopes(db, companyId, data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
@@ -1048,6 +1051,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
       await tx
         .delete(principalPermissionGrants)
@@ -1151,6 +1155,7 @@ export function accessService(db: Db) {
       return;
     }
 
+    await assertInboxReadGrantScopes(db, companyId, [{ permissionKey, scope }]);
     await ensureMembership(companyId, principalType, principalId, "member", "active");
 
     const existing = await db
