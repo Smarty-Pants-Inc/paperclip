@@ -256,4 +256,42 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
       await heartbeat.drainActiveRunExecutions();
     }
   }, 120_000);
+
+  it("RED: an API key of the company's owner or of an instance admin cannot ask for a base preparation (403); only a signed-in session can", async () => {
+    const f = await setup("9");
+    const key = (isInstanceAdmin: boolean) => ({ type: "board", source: "board_key", userId: f.userId, companyIds: [f.companyId],
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin,
+      keyId: randomUUID(), keyCompanyId: isInstanceAdmin ? null : f.companyId, keyScopes: null });
+    await ensureHumanRoleDefaultGrants(fixture.db, { companyId: f.companyId, principalId: f.userId, membershipRole: "owner", grantedByUserId: null });
+    const owners = await wake(key(false), f.agentId, f.issueId);
+    const admins = await wake(key(true), f.agentId, f.issueId);
+    const wakes = await fixture.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    const refused = "A workspace base preparation is asked for from a signed-in session, not an API key";
+    expect({ owners: [owners.status, (owners.body as { error?: string }).error], admins: [admins.status, (admins.body as { error?: string }).error],
+      wakes: wakes.length }).toEqual({ owners: [403, refused], admins: [403, refused], wakes: 0 });
+  }, 90_000);
+
+  it("RED: an agent waking itself by the task's key alone never joins a queued base preparation: it gets its own run", async () => {
+    const f = await setup("10");
+    // The agent runs one task at a time and is busy with another, so the preparation's run waits in the queue.
+    const [agent] = await fixture.db.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(eq(agents.id, f.agentId));
+    await fixture.db.update(agents).set({ runtimeConfig: { ...(agent!.runtimeConfig as Record<string, unknown>), heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, f.agentId));
+    const otherIssueId = randomUUID();
+    await fixture.db.insert(issues).values({ id: otherIssueId, companyId: f.companyId, title: "Other work", status: "in_progress",
+      assigneeAgentId: f.agentId, responsibleUserId: f.userId, issueNumber: 2 });
+    await fixture.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", invocationSource: "on_demand",
+      startedAt: new Date(), contextSnapshot: { issueId: otherIssueId, taskKey: otherIssueId } });
+    const prep = await wake({ type: "board", source: "local_implicit", userId: f.userId }, f.agentId, f.issueId);
+    const prepRunId = (prep.body as { id?: string }).id ?? null;
+    // The agent's own wake names the task only by its key (the issue's id), with no issue.
+    const self = await request(routeApp(fixture.db, { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId } as never, agentRoutes))
+      .post(`/api/agents/${f.agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { taskKey: f.issueId } });
+    const [prepRun] = prepRunId ? await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, prepRunId)) : [];
+    const bound = prepRunId ? await fixture.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.runId, prepRunId)) : [];
+    expect({ prep: prep.status, prepQueued: prepRun?.status, self: self.status, ownRun: Boolean((self.body as { id?: string }).id)
+      && (self.body as { id?: string }).id !== prepRunId, boundToPreparation: bound.length })
+      .toEqual({ prep: 202, prepQueued: "queued", self: 202, ownRun: true, boundToPreparation: 1 });
+  }, 90_000);
 });
