@@ -1,5 +1,5 @@
 /**
- * A task is moved to another project after its run was admitted. The run's saved context still
+ * #27640 fault (a): a task is moved to another project after its run was admitted. The run's saved context still
  * names the project it was admitted with; the product otherwise lets that run finish on its admitted context and
  * applies the move at the next admission (execution-workspaces.ts). The tool gateway compared the saved project
  * with the task's CURRENT project and refused the run with 403 run_context_mismatch, which failed the setup read of
@@ -69,8 +69,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
   const callTool = (gateway: ReturnType<typeof createTestToolGatewayService>, f: Awaited<ReturnType<typeof movedTask>>, projectId?: string) =>
     gateway.executePluginTool({ actor: { type: "agent", companyId: f.company.id, agentId: f.agent.id, runId: f.run.id },
       tool: "fixture:read_status", parameters: {},
-      // An empty project id is what the plugin route passes when the caller names none.
-      runContext: { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, projectId: projectId ?? "" } });
+      runContext: { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, ...(projectId ? { projectId } : {}) } });
   const succeeded = async () => (await h.db.select().from(toolInvocations)).filter(row => row.status === "succeeded");
   const blockIn = (f: Awaited<ReturnType<typeof movedTask>>, projectId: string) => h.db.insert(toolPolicies).values({
     companyId: f.company.id, name: "Blocked in a project", policyType: "block", priority: 0,

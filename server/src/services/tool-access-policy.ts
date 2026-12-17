@@ -1192,8 +1192,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // The project and issue the run saved at admission, when the task has since moved to another project.
     let movedAfterAdmission: { issueId: string; admittedProjectId: string } | null = null;
     let movedToProjectId: string | null = null;
-    // The task the server bound to the run. A task id a caller supplied for a run that has none is not one.
-    let serverBoundIssueId: string | null = null;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       const [run] = await cachedRead(cache, `run:${runId}`, async () =>
@@ -1224,7 +1222,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       projectId = runProjectId ?? projectId;
       if (runIssueId && runProjectId) {
         const savedIssueId = runIssueId;
-        const [savedIssue] = await cachedRead(cache, `run-saved-issue:${savedIssueId}`, async () =>
+        const [savedIssue] = await cachedRead(cache, `issue:${savedIssueId}`, async () =>
           db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
         if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId !== runProjectId) {
           movedAfterAdmission = { issueId: savedIssueId, admittedProjectId: runProjectId };
@@ -1908,7 +1906,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    let matchingPolicies = policyMatch.matching;
     if (ctx.movedToProjectId) {
       // A block of the project the task moved to refuses as well: the blocks of either project apply.
       const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
@@ -1918,14 +1916,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
           [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
       }
-      // Priority orders policies within one project. A block of the project the task moved to refuses before any
-      // grant of the project it was admitted with, whatever the two priorities are: a move tightens, never loosens.
-      const movedBlock = movedMatch.matching.find(({ policy }) => policy.policyType === "block"
+      const movedBlocks = movedMatch.matching.filter(({ policy }) => policy.policyType === "block"
         && !matchingPolicies.some((entry) => entry.policy.id === policy.id));
-      if (movedBlock) {
-        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds,
-          [movedBlock.policy.id], { redactionPlan: redaction.redactionPlan });
-      }
+      // In the order policies are always read (priority, then age), as if the task were in that project too.
+      matchingPolicies = [...matchingPolicies, ...movedBlocks].sort((left, right) =>
+        left.policy.priority - right.policy.priority
+        || new Date(left.policy.createdAt).getTime() - new Date(right.policy.createdAt).getTime());
       // An explicit exclusion in a profile bound to the moved-to project refuses too.
       const movedProfiles = await effectiveProfiles(movedCtx, cache);
       const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));
