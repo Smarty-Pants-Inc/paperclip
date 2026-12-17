@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { ADMITTED_PROJECT_ID_KEY } from "./admitted-project.js";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import {
@@ -91,7 +92,9 @@ async function loadRunTrustContext(
       : [];
   if (issueId !== undefined && issueId !== null && !issue) return null;
   if (isLowTrustQuarantined(issue?.sourceTrust)) return null;
-  const projectId = issue?.projectId ?? run.contextSnapshot?.projectId;
+  // The project the run was admitted under (admitted-project.ts) first; a run that predates it keeps the live project.
+  const admitted = run.contextSnapshot?.[ADMITTED_PROJECT_ID_KEY];
+  const projectId = (typeof admitted === "string" && admitted ? admitted : undefined) ?? issue?.projectId ?? run.contextSnapshot?.projectId;
   if (
     projectId !== undefined &&
     projectId !== null &&
