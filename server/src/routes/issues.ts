@@ -18,6 +18,7 @@ import {
   withoutRecoveryTextForSupportSession,
 } from "../services/cloud-support-session.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
+import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
@@ -23728,6 +23729,9 @@ export function issueRoutes(
       return;
 
     let mcpCleanup: McpAttachmentCleanup | null = null;
+    // Ours (a shared AI connection): removing the file withdraws it from the task. Recorded before its bytes are deleted, which cannot be undone,
+    // so a failure after that (the row kept) still leaves the withdrawal: a conversation on the task never continues for another person.
+    await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
     try {
       await storage.deleteObject(attachment.companyId, attachment.objectKey);
       mcpCleanup = await confirmMcpAttachmentCleanup(db, storage, attachment);

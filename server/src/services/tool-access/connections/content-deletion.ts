@@ -25,6 +25,7 @@ import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
+import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-use.js";
 import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RECEIPT_PROJECTION_KEY, RECEIPT_PROJECTION_VERSION, RESULT_TEXT_KEYS, RUN_RESULT_KEPT_KEYS, withOnlyKeptRunKeys, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
 import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
@@ -218,6 +219,16 @@ export function createConnectionContentDeletion(db: Db, deps: {
   const storage = deps.storage ?? (() => getStorageService());
   const storedObjects = createStoredObjectDeletion(db, { runLogStore: deps.runLogStore, storage, retryMs: deps.objectRetryMs });
 
+  // Ours (a shared AI connection): whatever a step here removes may already be in a conversation on the task it belongs to, so each scrub
+  // records the withdrawal on that task in its own transaction, and before a storage delete that cannot be undone. Such a conversation then
+  // never continues for another person (managed-ai-session-personal-use.ts, lineageContentWithdrawn).
+  async function withdrawRunTasks(executor: Db, companyId: string, runIds: readonly string[]) {
+    if (runIds.length === 0) return;
+    const rows = await executor.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [...runIds])));
+    await recordTaskContentWithdrawn(executor, { companyId, issueIds: rows.map(row => row.issueId) });
+  }
+
   async function latestDeletion(connection: { id: string; companyId: string }) {
     const [latest] = await db
       .select()
@@ -301,7 +312,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
     const ids = new Set(requests.map((row) => row.id));
     const idList = sql`array[${listSql([...ids])}]::text[]`;
     const runs = await tx
-      .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+      .select({ id: heartbeatRuns.id, issueId: heartbeatRuns.issueId, contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns)
       .where(and(
         eq(heartbeatRuns.companyId, scope.companyId),
@@ -318,6 +329,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       const cleaned = withoutActionResults(run.contextSnapshot, ids);
       if (cleaned.changed) {
         await tx.update(heartbeatRuns).set({ contextSnapshot: cleaned.value as Record<string, unknown> }).where(eq(heartbeatRuns.id, run.id));
+        await recordTaskContentWithdrawn(tx, { companyId: scope.companyId, issueIds: [run.issueId] });
       }
     }
     const wakes = await tx
@@ -337,6 +349,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
         continue;
       }
       await tx.update(agentWakeupRequests).set({ payload: cleaned.value as Record<string, unknown> }).where(eq(agentWakeupRequests.id, wake.id));
+      const wakeIssueId = (wake.payload as Record<string, unknown> | null)?.issueId;
+      await recordTaskContentWithdrawn(tx, { companyId: scope.companyId, issueIds: [typeof wakeIssueId === "string" ? wakeIssueId : null] });
     }
     return runs.filter((row) => settled.has(row.id)).map((row) => row.id);
   }
@@ -408,11 +422,12 @@ export function createConnectionContentDeletion(db: Db, deps: {
             inArray(toolActionRequests.id, requestIds),
             sql`(${toolActionRequests.canonicalArgumentsSummary}->>'contentDeletedAt' is null or ${toolActionRequests.previewMarkdown} is not null or ${toolActionRequests.signedArguments} is not null)`,
           ))
-          .returning({ id: toolActionRequests.id });
+          .returning({ id: toolActionRequests.id, issueId: toolActionRequests.issueId });
         progress.counts.approvals += clearedRequests.length;
+        await recordTaskContentWithdrawn(tx, { companyId: scope.companyId, issueIds: clearedRequests.map((row) => row.issueId) });
         const interactionIds = settledRequests.flatMap((row) => row.interactionId ? [row.interactionId] : []);
         if (interactionIds.length > 0) {
-          await tx
+          const clearedInteractions = await tx
             .update(issueThreadInteractions)
             .set({
               payload: sql`case when jsonb_typeof(${issueThreadInteractions.payload}->'toolAction') = 'object'
@@ -430,7 +445,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
                 or ${issueThreadInteractions.payload}->'toolAction'->>'argumentsSummaryJson' is not null
                 or ${issueThreadInteractions.result}->'toolAction'->>'resultSummary' is not null
                 or ${issueThreadInteractions.result}->'toolAction'->>'errorMessage' is not null)`,
-            ));
+            ))
+            .returning({ issueId: issueThreadInteractions.issueId });
+          // An approved result saved on the task's interaction reaches any later session on the task (its interaction outcomes), with no run.
+          await recordTaskContentWithdrawn(tx, { companyId: scope.companyId, issueIds: clearedInteractions.map((row) => row.issueId) });
         }
       }
     }
@@ -578,7 +596,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
         contentEventSql(),
       ))
       .returning({ id: heartbeatRunEvents.id });
-    if (cleared.length > 0) run.changed = true;
+    if (cleared.length > 0) {
+      run.changed = true;
+      await withdrawRunTasks(tx, companyId, [run.id]);
+    }
     run.eventAfterId = ids[ids.length - 1]!;
     return batch.length < EVENT_BATCH_SIZE;
   }
@@ -595,6 +616,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       const handle: RunLogHandle = { store: run.logStore, logRef: run.logRef };
       const store = deps.runLogStore();
       if (!store.remove) throw new Error("run_log_removal_unavailable");
+      await withdrawRunTasks(db, companyId, [runId]);
       await store.remove(handle, signal);
       const updated = await db
         .update(heartbeatRuns)
@@ -618,6 +640,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         sql`not exists (select 1 from issue_attachments link where link.asset_id = ${assets.id})`,
         sql`not exists (select 1 from company_logos link where link.asset_id = ${assets.id})`,
       ));
+    if (saved.length > 0) await withdrawRunTasks(db, companyId, [runId]);
     for (const asset of saved) {
       await storage().deleteObject(companyId, asset.objectKey, { signal, allVersions: true });
       await db.delete(assets).where(and(eq(assets.id, asset.id), eq(assets.companyId, companyId)));
@@ -665,6 +688,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
     await forgetRunInTrainingExamples(tx, companyId, run);
     await forgetRunCopies(tx, companyId, run, row);
     if (await forgetRunSessions(tx, companyId, run.id, row)) run.changed = true;
+    // The run's own text (its error, next action, API receipts, answers in its result and checkpoint) and anything removed in its earlier steps.
+    if (run.changed && row.issueId) await recordTaskContentWithdrawn(tx, { companyId, issueIds: [row.issueId] });
   }
 
   async function deliveredResultsStep(tx: Db, scope: Scope, progress: Progress) {

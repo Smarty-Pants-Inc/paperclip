@@ -25,7 +25,7 @@ import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiA
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
-import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { suspendedManagedAiAccountCompatible } from "../managed-ai-session-personal-use.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
@@ -836,11 +836,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     if (aiRuntimeOutcome?.kind === "managed") {
       managedAiRuntime = aiRuntimeOutcome.runtime;
       const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
-      if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
-        savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
-        managedAiRuntime.sessionIdentity,
-        managedAiRuntime.identity,
-      )) {
+      // The exact person-named account the run was suspended on: a suspended turn never resumes for another person.
+      if (persistedNativeExecutionInput && !await suspendedManagedAiAccountCompatible(db, {
+        companyId: agent.companyId, saved: savedAiAccount, managedAiRuntime, responsibleUserId, since: run.startedAt ?? run.createdAt,
+      })) {
         throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
       }
       Object.assign(resolvedConfig, managedAiRuntime.config);

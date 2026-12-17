@@ -6,6 +6,7 @@ import { connectionInstructionsWithUnavailableNotice, type ConnectionInstruction
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { managedAiTaskSessionCompatible, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -63,6 +64,8 @@ export interface HeartbeatSessionPreparationInput {
     issueAssigneeOverrides: unknown;
     originalAiIssueOverrides: unknown;
     managedAiRuntime: ManagedAiRuntime | undefined;
+    /** The person responsible for this run; an organization grant's session checks it for personal data. */
+    responsibleUserId?: string | null;
     aiBinding: AiConnectionBinding | undefined;
     requestedAiBinding: AiRuntimeConnectionBinding | undefined;
     secretManifest: SessionMetadataInput["secretManifest"];
@@ -124,8 +127,20 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision } = input.task;
   const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec } = input.session;
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
-  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
+  // A run that resumes a session it named (a Resume of an earlier run) is judged on that exact source, never on the row's record.
+  const explicitResume = explicitResumeSessionParams || explicitResumeSessionDisplayId
+    ? { runId: readNonEmptyString(context.resumeFromRunId) } : null;
   const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
+  // A portable plug-in task (the Runner in a plugin environment) never continues for another person: decided here, before placement.
+  const managedAiSession = managedAiRuntime && taskSession ? await managedAiTaskSessionCompatible(db, {
+    companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
+    sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
+    portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
+    readsCounted: readsAreCounted(agent.adapterType),
+    // Every run that ran the session this row resumes is checked, not only the row's record (nativeSessionLineage).
+    agentId: agent.id, nativeSessionId: readNonEmptyString(taskSessionDecodedParams?.sessionId),
+  }) : null;
+  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const willForceFreshForToolRefresh = (() => {
     if (context.refreshTools !== true || agent.adapterType === "paperclip_runner") return false;
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
@@ -236,6 +251,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       binding: aiBinding, router: requestedAiBinding?.mode === "router",
       storedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity,
       sessionIdentity: managedAiRuntime.sessionIdentity, credentialIdentity: managedAiRuntime.identity, revisions,
+      sharedGrantMigration: managedAiSession?.sharedGrantMigration === true,
     });
     compatibleInputs.push(...candidates.flatMap(candidate => [
       { ...sessionConfigMetadataInput, ...candidate },
@@ -341,11 +357,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
   // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
   const instructionsReplayed = !resetTaskSession && (sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions");
-  const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
-    taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
-    managedAiRuntime.sessionIdentity,
-    managedAiRuntime.identity,
-  );
+  const taskSessionCredentialCompatible = !managedAiRuntime || (managedAiSession
+    ? managedAiSession.compatible
+    : managedAiSessionIdentityCompatible(
+      taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
+      managedAiRuntime.sessionIdentity,
+      managedAiRuntime.identity,
+    ));
+  if (managedAiRuntime?.sharedIdentity) {
+    // Every save of this run (the native publication, goal checkpoints, completion) carries the continued conversation's
+    // audience record forward; an explicitly chosen source's history is unknown, so it counts as reachable.
+    sessionConfigMetadata.sharedAudience = {
+      continued: (explicitResume !== null || taskSessionForRun != null) && taskSessionCredentialCompatible,
+      previous: explicitResume ? null : readSharedAudience(taskSessionForRun?.sessionParamsJson, taskSessionForRun?.lastRunId),
+    };
+  }
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
