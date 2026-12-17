@@ -733,10 +733,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   /**
-   * Ours. Fails a queued run that would start a new session while its task's lost-box settle is incomplete: before any work (as the chat-control gate fails an
+   * Ours. Fails a queued run that would start while its task's lost-box settle is incomplete: before any work (as the chat-control gate fails an
    * unverified automatic continuation), its wake failed too and the task's execution lock released. Nothing is delivered, so the person's message stays owed.
    */
-  async function failFreshRunOnHeldLostBox(run: typeof heartbeatRuns.$inferSelect, issueId: string, ownerRunId: string) {
+  async function failNewRunOnHeldLostBox(run: typeof heartbeatRuns.$inferSelect, issueId: string, ownerRunId: string) {
     const { LOST_BOX_SETTLE_INCOMPLETE, LOST_BOX_SETTLE_INCOMPLETE_MESSAGE } = await import("../native-runtime/lost-box-fresh-hold.js");
     const now = new Date();
     const error = LOST_BOX_SETTLE_INCOMPLETE_MESSAGE;
@@ -1484,15 +1484,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         "claimQueuedRun: queued run kept queued while the task's previous session finishes cleanup");
         return null;
       }
-      // Ours: a run that would start a NEW session on a task whose lost-box settle was dispatched and never saved does not start. The box may be half settled,
-      // and nothing goes on as if it were untouched (lost-box-owner.ts lostBoxSettleIncomplete); the keep path already refuses in the executor. Every fresh
-      // fallback (a spent keep's recovery, a person's Retry, a saved input or a release that goes fresh) passes here, so this one place holds them all: the run
-      // fails before any work with lost_box_settle_incomplete, the person's message stays owed, and the chat shows the failed run.
-      if (context.forceFreshSession === true) {
+      // Ours: no new run of a task whose lost-box settle was dispatched and never saved starts. The box may be half settled, and nothing goes on as if it
+      // were untouched (lost-box-owner.ts lostBoxSettleIncomplete): a new session would reap the box a person is about to inspect, and a resume would attach
+      // to its half-settled Runner state; the keep path already refuses in the executor. Every new run passes here (a fresh fallback, a run that turns
+      // fresh only at session preparation, an ordinary resume), so this one place holds them all: the run fails before any work with
+      // lost_box_settle_incomplete, the person's message stays owed, and the chat shows the failed run with its Retry. The person's own Retry of that run
+      // is the one way out: its admission releases the hold first (lost-box-fresh-hold.ts releaseLostBoxHoldByPersonRetry).
+      {
         const { lostBoxSettleHeldOnTask } = await import("../native-runtime/lost-box-fresh-hold.js");
         const held = await lostBoxSettleHeldOnTask(db, { companyId: run.companyId, issueId });
         if (held) {
-          await failFreshRunOnHeldLostBox(run, issueId, held.ownerRunId);
+          await failNewRunOnHeldLostBox(run, issueId, held.ownerRunId);
           return null;
         }
       }
@@ -4260,6 +4262,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
+              // Ours: a person's own Retry of a run held by an incomplete lost-box settle is the one way out of that hold. Admitted for a person who may
+              // still change the task, it releases the hold as that person, in this admission's transaction, then goes on as any Retry
+              // (lost-box-fresh-hold.ts). A Retry Paperclip requests itself, or an agent's with a person's grant, never releases it.
+              if (!retry.initiatedBy) {
+                const { releaseLostBoxHoldByPersonRetry } = await import("../native-runtime/lost-box-fresh-hold.js");
+                await releaseLostBoxHoldByPersonRetry(tx as unknown as Db, { companyId: agent.companyId, issueId, actorId: retry.actorId,
+                  sourceRunId: retry.sourceRunId, retryIdempotencyKey: pending.idempotencyKey });
+              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
