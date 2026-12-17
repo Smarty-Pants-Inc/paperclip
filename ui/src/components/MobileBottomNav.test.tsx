@@ -79,7 +79,7 @@ describe("MobileBottomNav", () => {
     });
   }
 
-  it.each(["classic"])("tracks cached unread conversations on the %s Chat tab", async (workspace) => {
+  it.each(["coordinator", "classic"])("tracks cached unread conversations on the %s Chat tab", async (workspace) => {
     flags.coordinator = workspace === "coordinator";
     flags.agentChat = !flags.coordinator;
     const key = queryKeys.agentChats.list("company-1", "viewer");
@@ -101,15 +101,6 @@ describe("MobileBottomNav", () => {
     expect(chat.getAttribute("aria-label")).toBeNull();
   });
 
-  it("has no Chat tab in the coordinator workspace, whatever the unread count", () => {
-    flags.coordinator = true;
-    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
-    client.setQueryData(queryKeys.agentChats.list("company-1", "viewer"), [{ isUnreadForMe: true, unreadMessageCount: 2 }]);
-    renderNav();
-    expect(container.querySelector('a[href$="/chats"]')).toBeNull();
-    expect(container.textContent).not.toContain("Chat");
-  });
-
   it("leaves fetching to the existing navigation when the chat list is missing or stale", async () => {
     const fetch = vi.spyOn(globalThis, "fetch");
     try {
@@ -122,7 +113,7 @@ describe("MobileBottomNav", () => {
     }
   });
 
-  it.each(["classic"])("counts a large chat list in one pass in %s navigation", (workspace) => {
+  it.each(["coordinator", "classic"])("counts a large chat list in one pass in %s navigation", (workspace) => {
     flags.coordinator = workspace === "coordinator";
     flags.agentChat = !flags.coordinator;
     const size = 1_000;
