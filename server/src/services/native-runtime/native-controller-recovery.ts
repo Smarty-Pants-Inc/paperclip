@@ -1,19 +1,21 @@
 import { posix } from "node:path";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
+  NATIVE_WARM_OWNER_WEDGED } from "./native-recovery-wait-codes.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
@@ -92,6 +94,21 @@ export function unansweredWarmOwnerHandoverSeconds(failureDetail: unknown, now =
   return Math.floor((now.getTime() - since) / 1000);
 }
 
+/** How long a run waits on a live controller that holds its session warm before the run ends, keeping the session. */
+export const WARM_OWNER_HANDOVER_TIMEOUT_MS = 10 * 60_000;
+/** Hand-over timeouts on one task within an hour before the owner is named as wedged. */
+export const WARM_OWNER_WEDGED_TIMEOUTS = 3;
+const WARM_OWNER_WEDGED_WINDOW_MS = 60 * 60_000;
+
+/** The run stopped waiting on a warm owner that did not hand its session over; it ends before any provider turn. */
+export class NativeWarmOwnerHandoverTimeoutError extends Error {
+  readonly code = NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
+  constructor(readonly owner: NativeRetainedOwnerWait, readonly waitedSeconds: number) {
+    super(`${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the controller holding this session did not hand it over in ${waitedSeconds} s`);
+    this.name = "NativeWarmOwnerHandoverTimeoutError";
+  }
+}
+
 /** The hand-over request a waiting run sends to the controller that holds its session warm. */
 export function warmOwnerHandoverHint(owner: NativeRetainedOwnerWait): string {
   return JSON.stringify({ runId: owner.runId, controllerBootId: owner.controllerBootId });
@@ -120,7 +137,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; runId: string;
   leaseOwner?: string; retryAt: Date; waitingForOwner?: NativeRetainedOwnerWait;
 }): Promise<void> {
-  await db.transaction(async tx => {
+  const timedOut = await db.transaction(async (tx): Promise<NativeWarmOwnerHandoverTimeoutError | null> => {
     const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     const [owner] = await tx.select().from(nativeRunFinalizations).where(and(
@@ -138,10 +155,10 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     // Across processes a same-run resume claim takes a new generation before any provider attempt.
     // The exact current resume claimant (its history entry names this boot and generation, and it
     // holds the lease, checked below) may still wait for the retained owner.
-    const lastClaim = record(Array.isArray(owner?.recoveryHistory) ? owner.recoveryHistory.at(-1) : null);
+    // The claim is read past any later entry of another writer (restart recovery's own ownership wait).
+    const resumeClaim = owner ? currentSameRunResumeClaim(owner) : null;
     const currentResumeClaimant = crossProcessWorkEnabled() && Boolean(owner) && input.leaseOwner !== undefined
-      && lastClaim.disposition === SAME_RUN_RESUME_DISPOSITION && lastClaim.controllerBootId === owner!.controllerBootId
-      && lastClaim.controllerGeneration === owner!.controllerGeneration;
+      && resumeClaim?.controllerGeneration === owner!.controllerGeneration;
     const hasProcessIdentity = Boolean(run?.processPid || run?.processGroupId || run?.processStartedAt);
     const inheritedProcessIdentity = hasProcessIdentity
       && typeof record(run?.runnerProfileJson).inheritedProcessIdentityRunId === "string"
@@ -150,7 +167,10 @@ export async function deferNativeControllerRecovery(db: Db, input: {
         isNull(heartbeatRunEvents.sourceEventId),
         inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))).limit(1)).length;
     if (!run || run.runtimeMode !== "native" || run.status !== "running" || task?.executionRunId !== input.runId
-      || !owner || owner.phase !== "observed" || owner.resultId || owner.attempt !== 0
+      || !owner || owner.phase !== "observed" || owner.resultId
+      // A run past its first provider attempt waits only on its own exact same-run claim, and (below) only with no
+      // provider evidence and no checkpoint authority of its own: it carries its predecessor's session untouched.
+      || (owner.attempt !== 0 && !(resumeClaim && input.leaseOwner !== undefined && owner.leaseOwner === input.leaseOwner))
       || (owner.controllerGeneration !== 0 && !currentResumeClaimant) || owner.leaseOwner !== (input.leaseOwner ?? null)
       || (input.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)))
       || (hasProcessIdentity && !inheritedProcessIdentity) || authority || progress.size
@@ -172,13 +192,21 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     }
     // When this run started waiting on this same owner: kept across re-checks (each resume claim carries the
     // previous wait as its evidence), so a hand-over that does not come is reported, not waited out silently.
-    const priorWait = record(record(lastClaim.evidence).waitingForOwner);
+    const priorWait = record(record(resumeClaim?.evidence).waitingForOwner);
     const waitingSince = input.waitingForOwner && priorWait.runId === input.waitingForOwner.runId
       && priorWait.controllerBootId === input.waitingForOwner.controllerBootId && typeof priorWait.since === "string"
       ? priorWait.since : new Date(clock.now).toISOString();
+    const waitedMs = new Date(clock.now).getTime() - Date.parse(waitingSince);
+    if (input.waitingForOwner && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
+      return endOwnerWaitAtBound(tx, { ...input, waitingForOwner: input.waitingForOwner, run, waitingSince, waitedMs, now: clock.now });
+    }
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_RETAINED_OWNER_WAIT,
+      // A re-check is never due past the hand-over bound, so the wait ends at it and not one re-check later.
+      nextAttemptAt: input.waitingForOwner
+        ? new Date(Math.min(input.retryAt.getTime(), Date.parse(waitingSince) + WARM_OWNER_HANDOVER_TIMEOUT_MS))
+        : input.retryAt,
+      recoveryState: "resuming_session", failureCode: NATIVE_RETAINED_OWNER_WAIT,
       failureDetail: { originalFailureCode: NATIVE_RETAINED_OWNER_WAIT,
         message: "Waiting for the retained native controller owner to release its lease.",
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
@@ -187,13 +215,80 @@ export async function deferNativeControllerRecovery(db: Db, input: {
           controllerBootId: input.waitingForOwner.controllerBootId, since: waitingSince } } : {}) },
       updatedAt: new Date(),
     }).where(eq(nativeRunFinalizations.runId, input.runId));
+    return null;
   });
+  if (timedOut) throw timedOut;
 }
 
 
+/**
+ * Ends a run's wait on a warm owner that did not hand its session over within the bound: the run ends before any
+ * provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a person.
+ * Written under the caller's row locks; the caller throws the returned error.
+ */
+async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
+  companyId: string; agentId: string; issueId: string; runId: string; waitingForOwner: NativeRetainedOwnerWait;
+  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string;
+}): Promise<NativeWarmOwnerHandoverTimeoutError> {
+  const { run, waitingSince, waitedMs } = input;
+  const clock = { now: input.now };
+  // The owner was asked on every re-check and did not hand the session over. Stop waiting: the run ends before
+  // any provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a
+  // person (Stop on its run); it is never abandoned here, which could lose the turns it holds unsaved.
+  const timeout = new NativeWarmOwnerHandoverTimeoutError(input.waitingForOwner, Math.floor(waitedMs / 1000));
+  const owner = { runId: input.waitingForOwner.runId, controllerBootId: input.waitingForOwner.controllerBootId };
+  await tx.update(nativeRunFinalizations).set({
+    phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null,
+    recoveryState: null, failureCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
+    failureDetail: { originalFailureCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, message: timeout.message,
+      recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
+      providerSessionEstablished: false, providerEventsExist: false,
+      waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds },
+    updatedAt: new Date(),
+  }).where(eq(nativeRunFinalizations.runId, input.runId));
+  await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
+    .where(eq(heartbeatRuns.id, input.runId));
+  await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+    eventType: "lifecycle", stream: "system", level: "error",
+    message: `native continuation stopped waiting: the controller holding this session did not hand it over in ${
+      timeout.waitedSeconds} s; the task keeps its session`,
+    payload: { code: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, retryReasonCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
+      ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId, waitedSeconds: timeout.waitedSeconds } });
+  // Repeated timeouts on one task within the hour name the owner once, for whoever watches for a wedged controller.
+  const since = new Date(new Date(clock.now).getTime() - WARM_OWNER_WEDGED_WINDOW_MS);
+  const recent = await tx.select({ code: sql<string>`${heartbeatRunEvents.payload}->>'code'` }).from(heartbeatRunEvents)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
+    .where(and(eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      eq(heartbeatRunEvents.eventType, "lifecycle"), gte(heartbeatRunEvents.createdAt, since),
+      inArray(sql`${heartbeatRunEvents.payload}->>'code'`, [NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, NATIVE_WARM_OWNER_WEDGED])));
+  const timeouts = recent.filter(row => row.code === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT).length;
+  if (timeouts >= WARM_OWNER_WEDGED_TIMEOUTS && !recent.some(row => row.code === NATIVE_WARM_OWNER_WEDGED)) {
+    await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+      eventType: "lifecycle", stream: "system", level: "error",
+      message: `warm owner wedged: the controller holding this task's session did not hand it over ${timeouts} times in the last hour`,
+      payload: { code: NATIVE_WARM_OWNER_WEDGED, ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId,
+        timeouts, windowSeconds: WARM_OWNER_WEDGED_WINDOW_MS / 1000 } });
+  }
+  return timeout;
+}
+
 export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
   companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+  /** The time the deferred run is due: `retryAt`, or earlier at the bound of an owner wait it carries. */
+  onDeferred?: (dueAt: Date) => void;
 }): Promise<"deferred" | "pre_admission" | "refused"> {
+  let dueAt = input.retryAt;
+  let ended: NativeWarmOwnerHandoverTimeoutError | undefined;
+  const outcome = await deferNativeRunForBusyAgentDirectoryInTransaction(db, input, due => { dueAt = due; }, error => { ended = error; });
+  // The owner wait the attempt's claim carried is past its bound: the run ends there instead of deferring again.
+  if (ended) throw ended;
+  if (outcome === "deferred") input.onDeferred?.(dueAt);
+  return outcome;
+}
+
+async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
+  companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+}, deferredUntil: (dueAt: Date) => void, endedAtBound: (error: NativeWarmOwnerHandoverTimeoutError) => void): Promise<"deferred" | "pre_admission" | "refused"> {
   return db.transaction(async tx => {
     const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -218,18 +313,47 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
       || owner.leaseOwner !== (input.leaseOwner ?? null)
       || (input.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)))
       || run.resultJson?.startupCancellation || stop
-      || (["run", "issue"].includes(String(cancellation.scope)) && ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))
-      || deferrals >= input.maxDeferrals) return "refused";
+      || (["run", "issue"].includes(String(cancellation.scope)) && ["pending", "acknowledged"].includes(String(cancellation.dispatchState))))
+      return "refused";
+    // The owner wait the attempt's claim carried is past its hand-over bound: the run ends there, before any write of
+    // a deferral, instead of being due again at a bound that has already passed. The bound decides before the
+    // deferral limit, so a run reaching both ends with the named hand-over timeout.
+    const claimedWait = sameRunClaimOwnerWait(owner).waitingForOwner;
+    const claimedSince = typeof claimedWait?.since === "string" ? Date.parse(claimedWait.since) : Number.NaN;
+    const waitedMs = new Date(clock.now).getTime() - claimedSince;
+    if (claimedWait && typeof claimedWait.runId === "string" && typeof claimedWait.controllerBootId === "string"
+      && Number.isFinite(claimedSince) && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
+      endedAtBound(await endOwnerWaitAtBound(tx, { companyId: input.companyId, agentId: run.agentId, issueId: current.issueId,
+        runId: input.runId, waitingForOwner: { runId: claimedWait.runId, controllerBootId: claimedWait.controllerBootId },
+        run, waitingSince: claimedWait.since as string, waitedMs, now: clock.now }));
+      return "refused";
+    }
+    if (deferrals >= input.maxDeferrals) return "refused";
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: current.issueId, runId: input.runId });
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
     const detail = record(owner.failureDetail);
+    // A same-run retry's claim cleared the coordinator's detail; what it carried from the wait it consumed (the warm
+    // owner and since when, the recovery mode) goes back, so the next claim waits on the same owner on the same clock,
+    // and the retry is never due past that wait's bound.
+    // An unstarted retry (attempt 0) that waited on no named owner keeps its own checkpoint's mode and stays with the
+    // same-run dispatcher. A claim that waited on a named owner, or a retry past its first provider attempt, carries
+    // the claim's provenance back, so the next claim sees what this one saw and the existing recovery routes it.
+    const claimed = sameRunClaimOwnerWait(owner);
+    const unstarted = owner.attempt === 0;
+    const carried = claimed.waitingForOwner || !unstarted ? claimed : {};
+    const fromSameRunClaim = unstarted && Boolean(input.leaseOwner?.includes(":resume:") && currentSameRunResumeClaim(owner));
+    const dueAt = dueWithinOwnerWaitBound(input.retryAt, claimed.waitingForOwner, WARM_OWNER_HANDOVER_TIMEOUT_MS);
+    deferredUntil(dueAt);
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+      nextAttemptAt: dueAt,
+      recoveryState: "resuming_session", failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
       failureDetail: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
+        ...carried,
+        ...(fromSameRunClaim ? { [FROM_SAME_RUN_CLAIM_KEY]: true } : {}),
         ...detail,
         originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
         message: "Waiting for another run of this agent to finish with its files.",

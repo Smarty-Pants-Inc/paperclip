@@ -7,6 +7,7 @@ import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from 
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
+import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
@@ -28,7 +29,7 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -238,6 +239,16 @@ export async function predecessorWarmOwnerRetryAt(
   providerSessionId: unknown,
   now: Date,
 ): Promise<Date | null> {
+  return (await predecessorWarmOwner(tx, run, providerSessionId, now))?.retryAt ?? null;
+}
+
+/** `predecessorWarmOwnerRetryAt`, naming the predecessor run and the controller that holds its session warm. */
+export async function predecessorWarmOwner(
+  tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "createdAt" | "runnerProfileJson">,
+  providerSessionId: unknown,
+  now: Date,
+): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   if (
     !run.nativeIssueId
     || !run.nativeSessionId
@@ -250,6 +261,7 @@ export async function predecessorWarmOwnerRetryAt(
   const [prior] = await tx
     .select({
       run: {
+        id: heartbeatRuns.id,
         finishedAt: heartbeatRuns.finishedAt,
         runnerProfileJson: heartbeatRuns.runnerProfileJson,
       },
@@ -283,17 +295,18 @@ export async function predecessorWarmOwnerRetryAt(
     .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
     .limit(1);
   if (!prior) return null;
+  const named = (retryAt: Date | null) => retryAt ? { retryAt, runId: prior.run.id, controllerBootId: prior.owner.controllerBootId } : null;
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > now) {
-    return prior.owner.leaseExpiresAt;
+    return named(prior.owner.leaseExpiresAt);
   }
   const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
   if (!priorWarm) return null;
-  return liveWarmSessionOwnerRetryAt({
+  return named(await liveWarmSessionOwnerRetryAt({
     owner: prior.owner,
     finishedAt: prior.run.finishedAt,
     idleTimeoutMs: priorWarm.idleTimeoutMs,
     now,
-  });
+  }));
 }
 
 export function nextNativeProviderAttempt(
@@ -1400,7 +1413,9 @@ export async function claimNativeRestartRecoveries(input: {
         isNull(nativeRunFinalizations.resultId),
         // A pre-provider retained-owner wait belongs to normal same-run
         // resumption, including when its deadline elapsed while we were down.
-        or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT)),
+        // So does a same-run retry handed back after its preparation failed before provider work.
+        or(isNull(nativeRunFinalizations.failureCode),
+          notInArray(nativeRunFinalizations.failureCode, [NATIVE_RETAINED_OWNER_WAIT, NATIVE_RESUME_PREPARATION_FAILED])),
         or(
           eq(nativeRunFinalizations.phase, "observed"),
           and(
