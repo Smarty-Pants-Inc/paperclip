@@ -908,10 +908,6 @@ export const runnerApiReference: Record<string, { section: string; description?:
     "section": "Secrets",
     "description": "Fetch one granted secret value; request body is empty"
   },
-  "GET /api/agents/me/inboxes/{}": {
-    "section": "Fork: Read Any Member's Inbox (Read Only)",
-    "description": "Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission)"
-  },
   "PATCH /api/issues/{}/kv-labels": {
     "section": "Issues (Tasks)",
     "description": "Atomically set or unset issue `kvLabels` with optional compare-and-swap (`if`) preconditions; returns 409 `label_conflict` when preconditions do not match",
@@ -1193,5 +1189,9 @@ export const runnerApiReference: Record<string, { section: string; description?:
   "GET /api/issues/{}/records": {
     "section": "Record Databases",
     "description": "List readable records linked to a task (accepts task UUID or identifier like `PAP-142`)"
+  },
+  "GET /api/agents/me/inboxes/{}": {
+    "section": "Common Mistakes",
+    "description": "Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission)"
   }
 };

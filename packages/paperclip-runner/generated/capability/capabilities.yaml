@@ -1021,16 +1021,7 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:1769",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1769:fork-read-any-member-s-inbox-read-only",
-      "heading": "Fork: Read Any Member's Inbox (Read Only)",
-      "primaryDisposition": "optional_agent_tool",
-      "semanticOperation": "scoped_discovery",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/api-reference.md:1777",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1777:common-mistakes",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1769:common-mistakes",
       "heading": "Common Mistakes",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
