@@ -22842,7 +22842,11 @@ async function createRunnerdBackendWithinSessionClaim(
         const checkpointTurn = (recovery.checkpoint as { activeTurnId?: unknown }).activeTurnId ?? null;
         if ((checkpointTurn !== null && checkpointTurn !== provider.activeProviderTurnId)
           || (recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId !== provider.threadId) return await refuse("lost_box_checkpoint_not_the_boxes");
-        // The shared claim comes first, before anything is read from or written to the box: one settler per owner across servers. A claim of this very run that never got further is its own
+        // What the server held locally before the warm restore replaced it was written down FIRST (persistLostBoxPreimagesFirst), and it is read BEFORE the claim is taken: a continuation that
+        // reaches here without it refuses without leaving a claim that only this run could settle.
+        const preimages = readPersistedLostBoxPreimages(scopedRunnerdStateRoot(input.execution), input.execution.binding.runId);
+        if (!preimages) return await refuse("lost_box_preimages_missing");
+        // The shared claim comes next, before anything is read from or written to the box: one settler per owner across servers. A claim of this very run that never got further is its own
         // (a restart before the copy); a dispatched settle that never saved leaves the box possibly half settled and is held, never retried around.
         const claimInput = { companyId: input.execution.binding.companyId, leaseId: leases[0]!.id, settlerRunId: input.execution.binding.runId };
         if (!await claimLostBoxCustody(input.db, claimInput)) {
@@ -22851,9 +22855,6 @@ async function createRunnerdBackendWithinSessionClaim(
             && await lostBoxSettleIncomplete(input.db, { companyId: input.execution.binding.companyId, ownerRunId: identity.runId })) throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched (or its launch begun) and never saved");
           if (!(existing.claimedBy === input.execution.binding.runId && existing.state === "claimed")) return await refuse("lost_box_custody_claimed_elsewhere");
         }
-        // What the server held locally before the warm restore replaced it was written down FIRST (persistLostBoxPreimagesFirst); a continuation that reaches here without it refuses.
-        const preimages = readPersistedLostBoxPreimages(scopedRunnerdStateRoot(input.execution), input.execution.binding.runId);
-        if (!preimages) return await refuse("lost_box_preimages_missing");
         const capture = await captureLostBoxCustody({ runner: remoteCommandRunner, remoteStateDirectory, root: scopedRunnerdStateRoot(input.execution), ownerRunId: identity.runId,
           normalizedSessionId: nativeSessionKey(input.execution),
           expectedProviderSessionId: String((recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId ?? ""), providerStateFilename: runnerProviderStateFilename(input.execution),
