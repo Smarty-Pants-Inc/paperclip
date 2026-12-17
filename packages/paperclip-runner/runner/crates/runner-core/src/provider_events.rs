@@ -945,49 +945,173 @@ fn provider_performance_spans(params: &Value) -> Vec<Value> {
 /// The Pi rule-check extension's counts, as the Pi proxy sends them while their turn runs.
 pub(crate) const SMARTY_RULES_COUNTS_METHOD: &str = "paperclip/smartyRulesCounts";
 
-/// A short name, id or hash: the only strings rule-check counts may carry, as keys or values.
-fn smarty_rules_name(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && value
+/// One field of rule-check counts as rebuilt here, or the fixed reason the whole count is refused.
+type RulesField = Result<Value, &'static str>;
+
+const RULE_IDS: [&str; 3] = ["R-01", "R-02", "R-03"];
+
+/// A count: an integer from 0 to 2^53 - 1.
+fn rules_count(value: &Value) -> RulesField {
+    value
+        .as_u64()
+        .filter(|count| *count <= 9_007_199_254_740_991)
+        .map(Value::from)
+        .ok_or("bad_value")
+}
+
+/// A tool name (at most 64 bytes) or a call id (at most 128), as the extension writes them:
+/// ASCII letters, digits and `_.:/#-` only.
+fn rules_name(text: &str, limit: usize) -> bool {
+    (1..=limit).contains(&text.len())
+        && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.:/#-".contains(&byte))
 }
 
-/// The Pi driver relay's shape check: finite numbers, booleans and names only,
-/// at most 6 levels, 64 items and 128 keys. No null and no free text.
-fn smarty_rules_shape(value: &Value, depth: usize) -> Option<&'static str> {
-    if depth > 6 {
-        return Some("too_deep");
-    }
-    match value {
-        Value::Number(number) => {
-            (!number.as_f64().is_some_and(f64::is_finite)).then_some("bad_number")
-        }
-        Value::Bool(_) => None,
-        Value::String(text) => (!smarty_rules_name(text)).then_some("bad_string"),
-        Value::Array(items) if items.len() > 64 => Some("bad_array"),
-        Value::Array(items) => items
-            .iter()
-            .find_map(|item| smarty_rules_shape(item, depth + 1)),
-        Value::Object(fields) if fields.len() > 128 => Some("bad_object"),
-        Value::Object(fields) => fields.iter().find_map(|(key, item)| {
-            if smarty_rules_name(key) {
-                smarty_rules_shape(item, depth + 1)
-            } else {
-                Some("bad_key")
-            }
-        }),
-        Value::Null => Some("bad_value"),
-    }
+fn rules_id(value: &Value, limit: usize) -> RulesField {
+    let id = value.as_str().filter(|id| rules_name(id, limit));
+    id.map(Value::from).ok_or("bad_value")
 }
 
-/// `paperclip/smartyRulesCounts` as one content-free `harness.diagnostic`. Only
-/// the fields the driver relay sends are read; any other field is not passed on.
-/// Counts that fail the relay's own check, or exceed its 8 KB limit, become
-/// `smarty_rules_counts_dropped` with a fixed reason and the seq alone.
+/// One of a fixed list of values.
+fn rules_enum(value: &Value, allowed: &[&'static str]) -> RulesField {
+    let found = allowed.iter().find(|item| value.as_str() == Some(**item));
+    found.map(|item| Value::from(*item)).ok_or("bad_value")
+}
+
+/// An object whose keys are all in `fields`, each value rebuilt by `project`.
+/// Any other key refuses the whole count.
+fn rules_object(
+    value: &Value,
+    fields: &[&'static str],
+    project: impl Fn(&str, &Value) -> RulesField,
+) -> RulesField {
+    let mut rebuilt = serde_json::Map::new();
+    for (key, item) in value.as_object().ok_or("bad_value")? {
+        let field = fields.iter().find(|field| **field == key.as_str());
+        let field = *field.ok_or("unknown_field")?;
+        rebuilt.insert(field.to_string(), project(field, item)?);
+    }
+    Ok(Value::Object(rebuilt))
+}
+
+/// Counts by tool name: the extension keeps at most 60 names, and counts the rest as `other`.
+fn rules_tool_counts(value: &Value) -> RulesField {
+    let tools = value.as_object().filter(|tools| tools.len() <= 61);
+    let mut rebuilt = serde_json::Map::new();
+    for (tool, count) in tools.ok_or("bad_value")? {
+        if !rules_name(tool, 64) {
+            return Err("bad_value");
+        }
+        rebuilt.insert(tool.clone(), rules_count(count)?);
+    }
+    Ok(Value::Object(rebuilt))
+}
+
+/// One rule's verdict on one call: the rule, the tool, the call id, a 12-hex hash and the length
+/// of the text checked, and two flags. Never the text.
+fn rules_verdict(value: &Value) -> RulesField {
+    const FIELDS: [&str; 7] = ["rule", "tool", "call", "nested", "hash", "len", "flag"];
+    rules_object(value, &FIELDS, |field, item| match field {
+        "rule" => rules_enum(item, &RULE_IDS),
+        "tool" => rules_id(item, 64),
+        "call" => rules_id(item, 128),
+        "hash" => {
+            let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+            let hash = item
+                .as_str()
+                .filter(|hash| hash.len() == 12 && hash.bytes().all(hex));
+            hash.map(Value::from).ok_or("bad_value")
+        }
+        "len" => rules_count(item),
+        _ => item.as_bool().map(Value::from).ok_or("bad_value"),
+    })
+}
+
+/// Version 1 of the extension's counts, rebuilt field by field: counts, rule ids, tool names,
+/// call ids, 12-hex hashes and fixed values only. A key the extension does not write refuses the
+/// whole count (`unknown_field`), and so does a value outside its field's type, list, pattern or
+/// limit (`bad_value`). Nothing is copied unchecked.
+fn smarty_rules_v1(counts: &Value) -> RulesField {
+    const FIELDS: [&str; 17] = [
+        "v",
+        "seq",
+        "level",
+        "oversize",
+        "calls",
+        "finalized",
+        "errors",
+        "triggers",
+        "rules",
+        "over6000",
+        "argsChangedAfterCheck",
+        "inputsNotHashed",
+        "faults",
+        "checkMs",
+        "records",
+        "verdicts",
+        "verdictsDropped",
+    ];
+    const TRIGGERS: [&str; 4] = ["person", "agent", "outside", "irreversible"];
+    const HANDLERS: [&str; 5] = [
+        "session_start",
+        "tool_call",
+        "tool_result",
+        "tool_execution_end",
+        "agent_end",
+    ];
+    const RULE: [&str; 2] = ["checked", "flagged"];
+    const UNITS: [&str; 5] = ["checked", "flagged", "units", "resultUnits", "flaggedUnits"];
+    let counters = |value: &Value, fields: &[&'static str]| {
+        rules_object(value, fields, |_, count| rules_count(count))
+    };
+    rules_object(counts, &FIELDS, |field, item| match field {
+        "v" => (item.as_f64() == Some(1.0))
+            .then(|| json!(1))
+            .ok_or("bad_version"),
+        "level" => rules_enum(item, &["shadow"]),
+        "oversize" => (item.as_bool() == Some(true))
+            .then(|| json!(true))
+            .ok_or("bad_value"),
+        "calls" | "finalized" | "errors" => rules_object(item, &["top", "nested"], |_, tools| {
+            rules_tool_counts(tools)
+        }),
+        "triggers" => counters(item, &TRIGGERS),
+        "rules" => rules_object(item, &RULE_IDS, |rule, item| {
+            counters(item, if rule == "R-02" { &UNITS } else { &RULE })
+        }),
+        "faults" => counters(item, &HANDLERS),
+        "checkMs" => rules_object(item, &["sum", "max", "n"], |field, item| {
+            if field == "n" {
+                return rules_count(item);
+            }
+            let ms = item.as_f64().filter(|ms| ms.is_finite() && *ms >= 0.0);
+            ms.and(item.as_number().cloned())
+                .map(Value::Number)
+                .ok_or("bad_value")
+        }),
+        "records" => rules_object(item, &RULE_IDS, |_, state| {
+            rules_enum(state, &["found", "missing", "unread"])
+        }),
+        "verdicts" => {
+            let verdicts = item.as_array().filter(|verdicts| verdicts.len() <= 40);
+            let verdicts = verdicts.ok_or("bad_value")?.iter().map(rules_verdict);
+            verdicts.collect::<Result<Vec<_>, _>>().map(Value::Array)
+        }
+        // seq, over6000, argsChangedAfterCheck, inputsNotHashed and verdictsDropped.
+        _ => rules_count(item),
+    })
+}
+
+/// `paperclip/smartyRulesCounts` as one content-free `harness.diagnostic`. Only the fields the
+/// driver relay sends are read; any other field is not passed on. Counts pass only as version 1,
+/// rebuilt by `smarty_rules_v1` and at most the relay's 8 KB. Anything else becomes
+/// `smarty_rules_counts_dropped` with `droppedBy: "runner"`, a fixed reason and the seq alone:
+/// not_object, bad_seq, bad_version, oversize, unknown_field or bad_value.
 fn smarty_rules_counts(params: &Value) -> Value {
     const LIMIT: usize = 8 * 1024;
-    const REASONS: [&str; 13] = [
+    // The driver relay's own reasons for counts it dropped.
+    const RELAY_REASONS: [&str; 13] = [
         "not_text",
         "oversize",
         "not_json",
@@ -1007,7 +1131,7 @@ fn smarty_rules_counts(params: &Value) -> Value {
             .and_then(Value::as_u64)
             .filter(|n| (1..=9_007_199_254_740_991).contains(n))
     };
-    let dropped = |reason: &str, seq: Option<u64>, by_runner: bool| {
+    let dropped = |reason: &'static str, seq: Option<u64>, by_runner: bool| {
         let mut payload = json!({"code": "smarty_rules_counts_dropped", "reason": reason});
         if let Some(seq) = seq {
             payload["seq"] = json!(seq);
@@ -1031,13 +1155,14 @@ fn smarty_rules_counts(params: &Value) -> Value {
             if serde_json::to_string(counts).map_or(true, |text| text.len() > LIMIT) {
                 return dropped("oversize", Some(seq), true);
             }
-            if let Some(reason) = smarty_rules_shape(counts, 0) {
-                return dropped(reason, Some(seq), true);
-            }
+            let counts = match smarty_rules_v1(counts) {
+                Ok(counts) => counts,
+                Err(reason) => return dropped(reason, Some(seq), true),
+            };
             let mut payload = json!({"code": "smarty_rules_counts", "counts": counts});
             if params.get("missed").is_some() {
                 let Some(missed) = positive(params.get("missed")) else {
-                    return dropped("bad_number", Some(seq), true);
+                    return dropped("bad_value", Some(seq), true);
                 };
                 payload["missed"] = json!(missed);
             }
@@ -1045,8 +1170,8 @@ fn smarty_rules_counts(params: &Value) -> Value {
         }
         Some("smarty_rules_counts_dropped") => {
             let reason = params.get("reason").and_then(Value::as_str);
-            let Some(reason) = reason.filter(|reason| REASONS.contains(reason)) else {
-                return dropped("bad_string", None, true);
+            let Some(reason) = RELAY_REASONS.iter().find(|known| reason == Some(**known)) else {
+                return dropped("bad_value", None, true);
             };
             let seq = positive(params.get("seq"));
             if params.get("seq").is_some() && seq.is_none() {
