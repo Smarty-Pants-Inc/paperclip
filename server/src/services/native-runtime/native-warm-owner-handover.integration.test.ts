@@ -39,7 +39,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
       return actual.createNativeSessionBackend(input, { ...options, codexTransportFactory: () => state.transport as ProviderTransport });
     } };
 });
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory } from "./native-session-executor.js";
 import { deferNativeControllerRecovery } from "./native-controller-recovery.js";
 import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
 import { logger } from "../../middleware/logger.js";
@@ -196,6 +196,24 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await owner.release();
     }
     expect(readNativeSessionIdleWork()).toBe("none");
+  }, 45_000);
+
+  // A warm owner this controller retires (here its agent files changed, so the next turn cannot reuse it) has closed
+  // the session as surely as an idle close: a run that waits on it from another controller stops waiting, although
+  // this process is still alive.
+  it("records a retired warm owner's close, so another controller's run stops waiting on it", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-RETIRED-OWNER", 900_000);
+    const { waiting } = owner;
+    const { companyId, agentId } = environment.current;
+    try {
+      expect(await waiting.waitFromOtherController()).toBeInstanceOf(Date);
+      expect(await reserveWarmNativeInstructionDirectory({ companyId, agentId, previousRunId: waiting.ownerRunId,
+        runId: randomUUID(), canReuse: async () => false })).toBeNull();
+      expect(owner.closeFailures).toEqual([]);
+      expect(await waiting.waitFromOtherController()).toBeNull();
+    } finally {
+      await owner.release();
+    }
   }, 45_000);
 
   // One controller (cross-process work off, as here): a run's wait can only name another controller after a restart, and

@@ -20,6 +20,7 @@ import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
+import { predecessorWarmOwner } from "./native-restart-recovery.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 
 // A same-run retry (the run's own coordinator lease, taken by a resume claim) whose preparation fails before any
@@ -259,6 +260,10 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     const waiting = await attemptWait(claims[0]!.leaseOwner).then(() => null, (error: unknown) => error);
     expect(waiting).toBeInstanceOf(NativeControllerRecoveryWaitingError);
     expect((waiting as NativeControllerRecoveryWaitingError).owner).toEqual(waitedOn);
+    // A failed read decides nothing and strands nothing on the claim: the attempt goes on to the session's own owner checks.
+    const failingDb = new Proxy(db, { get: (target, key) => key === "select"
+      ? () => { throw new Error("Connection terminated unexpectedly"); } : Reflect.get(target, key) }) as typeof db;
+    await expect(waitForWarmPredecessorOfSameRunRetry({ db: failingDb, execution, leaseOwner: claims[0]!.leaseOwner })).resolves.toBeUndefined();
     await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: claims[0]!.leaseOwner,
       retryAt: (waiting as NativeControllerRecoveryWaitingError).retryAt, waitingForOwner: waitedOn });
     const recorded = await readOwner();
@@ -267,21 +272,40 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     // Never due past the hand-over bound.
     expect(recorded.nextAttemptAt!.getTime()).toBeLessThanOrEqual(since + WARM_OWNER_HANDOVER_TIMEOUT_MS);
 
-    // At the bound (the owner still alive): the next claim's attempt ends the run before any provider turn, session kept.
+    // Re-checks walk to the bound, never past it. One just before the bound is due exactly at the bound, not a re-check
+    // later, also when another writer (restart recovery's own ownership wait) appended to the history after the claim.
+    const nearBoundSince = Date.now() - WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_500;
     await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000), failureDetail: {
-      ...(recorded.failureDetail as Record<string, unknown>), waitingForOwner: { ...waitedOn,
-        since: new Date(Date.now() - WARM_OWNER_HANDOVER_TIMEOUT_MS - 1_000).toISOString() } } })
+      ...(recorded.failureDetail as Record<string, unknown>), waitingForOwner: { ...waitedOn, since: new Date(nearBoundSince).toISOString() } } })
       .where(eq(nativeRunFinalizations.runId, runId));
-    const [boundClaim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-3", runIds: [runId] });
-    expect(boundClaim).toBeDefined();
-    const boundWait = await attemptWait(boundClaim!.leaseOwner).then(() => null, (error: unknown) => error) as NativeControllerRecoveryWaitingError;
-    await expect(deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: boundClaim!.leaseOwner,
+    const [nearClaim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-3", runIds: [runId] });
+    expect(nearClaim).toBeDefined();
+    const claimedRow = await readOwner();
+    await db.update(nativeRunFinalizations).set({ recoveryHistory: [...claimedRow.recoveryHistory,
+      { disposition: "awaiting_evidence", reason: "controller_alive", at: new Date().toISOString(), controllerBootId: randomUUID(),
+        controllerGeneration: claimedRow.controllerGeneration }] })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    const nearWait = await attemptWait(nearClaim!.leaseOwner).then(() => null, (error: unknown) => error) as NativeControllerRecoveryWaitingError;
+    expect(nearWait).toBeInstanceOf(NativeControllerRecoveryWaitingError);
+    await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: nearClaim!.leaseOwner,
+      retryAt: nearWait.retryAt, waitingForOwner: nearWait.owner });
+    expect((await readOwner()).nextAttemptAt!.getTime()).toBe(nearBoundSince + WARM_OWNER_HANDOVER_TIMEOUT_MS);
+
+    // At the bound (the owner still alive): the claim due then ends the run before any provider turn, session kept.
+    const boundClaim = await vi.waitFor(async () => {
+      const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-4", runIds: [runId] });
+      expect(claim).toBeDefined();
+      return claim!;
+    }, { timeout: 10_000, interval: 200 });
+    const boundWait = await attemptWait(boundClaim.leaseOwner).then(() => null, (error: unknown) => error) as NativeControllerRecoveryWaitingError;
+    await expect(deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: boundClaim.leaseOwner,
       retryAt: boundWait.retryAt, waitingForOwner: boundWait.owner })).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
     expect(await readOwner()).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout", nextAttemptAt: null });
 
-    // Once the owner's controller has exited, an attempt of the session waits on nothing.
+    // Once the owner's controller has exited, a run of the session has nothing to wait on.
+    expect(await predecessorWarmOwner(db, run!, checkpoint.providerSessionId, new Date())).toMatchObject(waitedOn);
     await db.update(nativeRunFinalizations).set({ controllerPid: 2_000_000_077, controllerProcessStartedAt: new Date(Date.now() - 600_000) })
       .where(eq(nativeRunFinalizations.runId, predecessorId));
-    await expect(attemptWait(boundClaim!.leaseOwner)).resolves.toBeUndefined();
+    expect(await predecessorWarmOwner(db, run!, checkpoint.providerSessionId, new Date())).toBeNull();
   }, 60_000);
 });
