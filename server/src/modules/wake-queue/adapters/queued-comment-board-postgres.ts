@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
-import { isConversationReset } from "../../../services/agent-conversations.js";
+import { currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
 import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
@@ -431,6 +431,25 @@ export async function queueHoldSpent(executor: Pick<Db, "select">, input: {
   return !held || !["queued", "running", "scheduled_retry"].includes(held.status);
 }
 
+/**
+ * The messages of a parked receipt that still belong to the chat's current session. A person's /new starts a new
+ * session (a new generation and boundary); the opening never takes input parked before it (pendingParkedReceipts,
+ * currentConversationCommentCondition), and automatic steering must not either: such a receipt is skipped, and never
+ * holds newer work. A receipt parked in another generation is stale; every message must also follow the boundary.
+ */
+async function parkedInCurrentSession(executor: IssueQueueDb, issue: AutomaticSteeringIssue,
+  wake: Pick<IssueQueueWake, "payload">, ids: string[]): Promise<Set<string>> {
+  const [current] = await executor.select({ generation: issues.conversationSessionGeneration }).from(issues)
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).limit(1);
+  const parkedIn = parseObject(wake.payload?._paperclipWakeContext).conversationSessionGeneration;
+  if (!current || (parkedIn !== undefined && parkedIn !== current.generation)) return new Set();
+  const rows = ids.length ? await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
+    isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration), currentConversationCommentCondition(),
+  )) : [];
+  return new Set(rows.map(row => row.id));
+}
+
 export async function findAutomaticSteeringHead(
   executor: IssueQueueDb,
   issue: AutomaticSteeringIssue,
@@ -492,6 +511,10 @@ export async function findAutomaticSteeringHead(
     // will, nothing behind it is steered either. Unmarked parked input left out of this run's opening has
     // no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
     const parked = wake.payload?.preDispatchInputOnly === true;
+    // Parked input from before a person's /new is not this session's: skipped, never holding newer work.
+    const parkedCurrent = parked && issue.conversationAgentId
+      ? await parkedInCurrentSession(executor, issue, wake, ordered.map(comment => comment.id)) : null;
+    if (parkedCurrent && parkedCurrent.size === 0) continue;
     if (issue.conversationAgentId && waitsForCarriedOpening(activeRun, wake)) return null;
     if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
       ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
@@ -507,6 +530,7 @@ export async function findAutomaticSteeringHead(
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
+      if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;
       const intent = comment.chatDeliveryIntent;
       if (intent?.mode === "interrupt") continue;
       if (intent?.mode === "queue" && comment.id !== target &&
