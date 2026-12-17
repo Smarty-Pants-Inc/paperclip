@@ -158,7 +158,7 @@ export async function assertRuntimeSecretManifestCurrent(tx: Db, companyId: stri
  * then compare its committed content. No secret is ever resolved a second time. */
 export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awaited<ReturnType<typeof readExecutionConfigurationRows>>,
   manifest: RuntimeSecretManifestEntry[], supersessions: number, ownershipIssueId: string | null = null,
-  lockIssue: () => Promise<void> = async () => {}) {
+  lockIssue: () => Promise<void> = async () => {}, options: { issueRowLock?: boolean } = {}) {
   const changed = () => { throw configurationChangedBeforeLaunch(supersessions); };
   if (snapshot.environmentId) {
     const [row] = await tx.select(environmentInputs).from(environments)
@@ -200,7 +200,10 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
   if (sources?.issue && ownershipIssueId && sources.issue.id !== ownershipIssueId) changed();
   // Even ordinary recovery may own a coordinator lease: coordinator -> issue.
   await lockIssue();
-  await assertExecutionIssueConfigurationCurrent(tx, snapshot, supersessions, sources?.issue?.id !== ownershipIssueId);
+  // Protected recovery takes no new issue lock (a chat-control gate may hold the row); it compares
+  // committed issue content unlocked, as the final agent read below does.
+  await assertExecutionIssueConfigurationCurrent(tx, snapshot, supersessions,
+    options.issueRowLock !== false && sources?.issue?.id !== ownershipIssueId);
   // The earlier agent SHARE was released before routine/secret/issue waits.
   // Re-read committed content here, unlocked, at the actual final boundary.
   if (sources) {

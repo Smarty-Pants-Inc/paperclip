@@ -108,6 +108,9 @@ export interface HeartbeatExecutionConfigurationInput {
     /** Restart recovery adopts this run's still-running Runner, local or remote (including its Stop).
      * No new environment reaches a Runner, so the dispatch fence has no consumed manifest to check. */
     liveRunnerAdoption?: boolean;
+    /** Restart recovery owns this run (native lease owner). Its dispatch must not take a NEW lock on the
+     * issue row, which a chat-control gate may hold: the fence compares issue content without locking it. */
+    protectedRecovery?: boolean;
   };
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
@@ -209,7 +212,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         return lockIssue();
       }
       try {
-        return await assertExecutionConfigurationCurrent(transaction as Db, configurationRows, secretManifest, supersessions, ownershipIssueId, lockIssue);
+        return await assertExecutionConfigurationCurrent(transaction as Db, configurationRows, secretManifest, supersessions, ownershipIssueId, lockIssue,
+          { issueRowLock: !input.task.protectedRecovery });
       } catch (error) {
         onChanged?.();
         throw error;
