@@ -18,6 +18,7 @@ import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
 import { cn } from "../lib/utils";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
+import { CoordinatorOpenSidebarButton } from "./coordinator/OpenSidebarButton";
 
 type GlobalToolbarContext = { companyId: string | null; companyPrefix: string | null };
 
@@ -107,23 +108,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     />
   );
 
-  if (isMobile && mobileToolbar) {
-    return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-2">
-        {mobileToolbar}
-      </div>
-    );
-  }
-
-  if (breadcrumbs.length === 0) {
-    return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center justify-end border-b border-border px-4 md:px-6">
-        {globalToolbarSlots}
-      </div>
-    );
-  }
-
-  const menuButton = isMobile && (
+  // The one place the phone's sidebar button is built: every header below shows it exactly once.
+  const menuButton = isMobile && (coordinatorEnabled ? <CoordinatorOpenSidebarButton companyId={selectedCompanyId ?? null} onClick={toggleSidebar} /> : (
     <Button
       variant="ghost"
       size="icon-sm"
@@ -133,7 +119,25 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     >
       <Menu className="h-5 w-5" />
     </Button>
-  );
+  ));
+
+  if (isMobile && mobileToolbar) {
+    return (
+      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-2">
+        {coordinatorEnabled ? menuButton : null}
+        {mobileToolbar}
+      </div>
+    );
+  }
+
+  if (breadcrumbs.length === 0) {
+    return (
+      <div className={cn("h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6", coordinatorEnabled && isMobile ? "justify-between" : "justify-end")}>
+        {coordinatorEnabled ? menuButton : null}
+        {globalToolbarSlots}
+      </div>
+    );
+  }
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
   const isTaskTrail = Boolean(currentCrumb.identifier);
