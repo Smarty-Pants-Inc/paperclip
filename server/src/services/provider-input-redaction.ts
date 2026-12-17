@@ -52,9 +52,28 @@ export async function providerInputRedactor(db: Db, input: {
 /** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
 export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
 
-/** Whether a string that is never rewritten (an id, an object key) holds a registered value in any of its forms. */
+/** Whether a protocol value or receipt that is never rewritten (a kind, a status, a revision) holds a registered value of
+ * eight or more characters. A shorter value is not looked for here: a receipt (a digest) can hold one by chance. */
 function holdsRegisteredValue(text: string, values: string[]) {
   return text.length >= 8 && redactionForms(values).some(form => form.length >= 8 && text.includes(form));
+}
+
+/** Keys whose string values are ids. An id can carry data (a question or option id is free text), so it is checked for
+ * every registered value, whatever its length. */
+const ID_KEY = /^(?:id|ids|identifier|.*(?:Id|Ids))$/;
+/** A server-minted id: never derived from input, so only an eight-character value is looked for in it, as in a receipt. */
+const MINTED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A fixed protocol field name (a schema key, a wake key): written by the code, never data, so never checked. An agent that
+ * registers a value equal to one cannot block input. */
+const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** Objects keyed by data: a question response's answers, keyed by question id. */
+const DATA_KEYED = new Set(["answers"]);
+
+/** Whether an id or a data key that is never rewritten holds a registered value the ordinary masker would mask in text,
+ * whatever its length. */
+function dataHoldsRegisteredValue(text: string, values: string[]) {
+  if (MINTED_ID.test(text)) return holdsRegisteredValue(text, values);
+  return redactRegisteredSecretValues(text, values) !== text;
 }
 
 /**
@@ -73,13 +92,15 @@ function maskProviderText<T>(value: T, values: string[], key?: string): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return redactRegisteredSecretValues(value, values);
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
-    if (holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
   if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, key)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
-    if (holdsRegisteredValue(entryKey, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    // A key that carries data (an answer's question id, or any key that is not a field name) is checked like an id.
+    if ((DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
+      throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return [entryKey, maskProviderText(entry, values, entryKey)];
   })) as T;
 }
