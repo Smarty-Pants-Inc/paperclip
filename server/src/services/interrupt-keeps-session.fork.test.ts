@@ -96,5 +96,51 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await interrupt(mutate);
     expect((f.successor!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
   }, 120_000);
+
+  // An ordinary (non-chat) task can hold another person's messages in the interrupted session, or have them join the successor, however the Interrupt was clicked.
+  const ordinaryTask = async (f: { issueId: string }) => {
+    await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null }).where(eq(issues.id, f.issueId));
+  };
+  const othersComment = async (f: { issueId: string; companyId: string }) => {
+    const id = randomUUID();
+    await db.insert(issueComments).values({ id, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "someone-else",
+      body: "Please also send the draft to my client.", createdAt: new Date("2026-09-11T09:00:00Z") });
+    return id;
+  };
+
+  it("an ordinary task whose interrupted run took another person's message (the Interrupter pressed Send on it) starts fresh", async () => {
+    let theirs = "";
+    const f = await interrupt(async f => {
+      await ordinaryTask(f);
+      theirs = await othersComment(f);
+      // The Interrupter pressed Send on the other person's waiting message: the run is the Interrupter's (its responsible user), its input the other person's message.
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeCommentId: theirs, wakeCommentIds: [theirs] } }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    });
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+    expect(source).toMatchObject({ responsibleUserId: "board", contextSnapshot: { wakeCommentIds: [theirs] } });
+    expect((f.successor!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
+  }, 120_000);
+
+  it("an ordinary task where the successor adopts another person's waiting message starts fresh", async () => {
+    let theirs = "";
+    const f = await interrupt(async f => {
+      await ordinaryTask(f);
+      theirs = await othersComment(f);
+      // The other person's message waits in its own deferred wake of the same task.
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: (await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, f.sourceRunId)))[0]!.agentId, source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: "someone-else",
+        payload: { issueId: f.issueId, commentId: theirs, _paperclipWakeContext: { wakeCommentIds: [theirs] } } });
+    });
+    const context = f.successor!.contextSnapshot as Record<string, unknown>;
+    // The successor carries the other person's message as its own input.
+    expect(context.wakeCommentIds).toContain(theirs);
+    expect(context.forceFreshSession).toBe(true);
+  }, 120_000);
+
+  it("an ordinary task interrupted by the person whose own messages are all it holds starts fresh too (the keep is the owner's Agent Chat only)", async () => {
+    const f = await interrupt(ordinaryTask);
+    expect((f.successor!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
+  }, 120_000);
 });
 

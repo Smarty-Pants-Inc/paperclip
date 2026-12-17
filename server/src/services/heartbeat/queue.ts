@@ -5930,8 +5930,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
               personRetryQuestionSource = { sourceRunId: explicitContinuation.previousRunId, userId: opts.requestedByActorId, unstopped: true };
           }
-          // Ours: a person's queued-comment Interrupt keeps the task's session when the interrupted run's own session is
-          // still the saved one, as a task Retry does below. Only the Interrupt's own fresh request is withdrawn; stock preparation,
+          // Ours: the chat owner's queued-comment Interrupt in their own Agent Chat keeps the chat's session when the interrupted run's own
+          // session is still the saved one, as a task Retry does below (an ordinary task's Interrupt starts fresh, as stock does). Only the Interrupt's own fresh request is withdrawn; stock preparation,
           // checkpoint selection, the sandbox and the provider still decide. A reset the wake itself asked for stays.
           if (explicitContinuation && opts.queuedCommentInterruptId && opts.contextSnapshot?.forceFreshSession !== true
               && await (await import("../native-runtime/retry-keeps-session.js")).interruptKeepsSession(tx as unknown as Db, {
