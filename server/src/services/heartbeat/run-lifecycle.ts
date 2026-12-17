@@ -742,6 +742,16 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+/**
+ * What the run already owes a person's steered messages survives its terminal write, whatever the status: the acknowledgements (without them the run's end finds nothing to release), the
+ * release markers, the reply receipts and the progress-note receipts (what tells a progress note from an answer). The row's own value wins over the writer's snapshot.
+ */
+const STEERED_MESSAGE_OBLIGATION_KEYS = ["queuedSteeringAcknowledgements", "steeredWakeReleases", "steeredWakeReleaseFailure", "continuousReplies", "semanticToolReceipts"] as const;
+function steeredMessageObligations(previous: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  if (!previous || typeof previous !== "object" || Array.isArray(previous)) return {};
+  return Object.fromEntries(STEERED_MESSAGE_OBLIGATION_KEYS.flatMap(key => (previous[key] !== undefined ? [[key, previous[key]]] : [])));
+}
+
 function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown> | null, setupFailure = false) {
   const projected = preservePersonStopResultSql(incoming === null ? sql`null::jsonb` : sql`${JSON.stringify(incoming)}::jsonb`);
   const result = setupFailure ? sql`case when ${heartbeatRuns.runtimeMode} = 'native'
@@ -1201,6 +1211,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       resultJson: {
         ...(previousStatus.resultJson?.configurationSupersession ? { configurationSupersession: previousStatus.resultJson.configurationSupersession } : {}),
         ...preserveWorkspaceRestoreRecoveryMetadata(previousStatus.resultJson, patch.resultJson),
+        ...steeredMessageObligations(previousStatus.resultJson),
       },
     };
 
@@ -1324,6 +1335,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       resultJson: {
         ...(previousStatus.resultJson?.configurationSupersession ? { configurationSupersession: previousStatus.resultJson.configurationSupersession } : {}),
         ...preserveWorkspaceRestoreRecoveryMetadata(previousStatus.resultJson, patch.resultJson),
+        ...steeredMessageObligations(previousStatus.resultJson),
       },
     };
 
