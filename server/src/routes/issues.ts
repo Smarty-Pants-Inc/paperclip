@@ -425,7 +425,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
-import { assertMayWriteConversation, gatedIssueByReference } from "./primary-agent-gates.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -4043,11 +4043,12 @@ export function issueRoutes(
 
   // One gate for every write under /issues/:id to a person's chat with their primary agent (see
   // assertMayWriteConversation). It is bound to the same route parameter, and so the same case-insensitive
-  // path matching, as the routes it guards. The reader's own read and inbox state stays theirs to change.
+  // path matching, as the routes it guards, and reads the issue the way those routes do (router.param has
+  // already turned an identifier into its id). The reader's own read and inbox state stays theirs to change.
   router.use("/issues/:id", async (req, _res, next) => {
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
     if (/^\/(read|inbox-archive)\/?$/i.test(req.path)) return next();
-    await assertMayWriteConversation(db, req, await gatedIssueByReference(db, req.params.id as string));
+    await assertMayWriteConversation(db, req, await svc.getById(req.params.id as string));
     next();
   });
 

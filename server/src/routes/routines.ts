@@ -502,7 +502,6 @@ export function routineRoutes(
     const assigneeWillChange =
       req.body.assigneeAgentId !== undefined &&
       req.body.assigneeAgentId !== routine.assigneeAgentId;
-    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId, assigneeWillChange ? req.body.assigneeAgentId : null);
     if (req.body.responsibleUserId !== undefined) {
       if (req.actor.type !== "board") {
         throw forbidden("Only people can change routine responsibility");
@@ -522,6 +521,7 @@ export function routineRoutes(
       await assertBoardCanAssignTasks(req, routine.companyId);
       await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
     }
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId, assigneeWillChange ? req.body.assigneeAgentId : null);
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
@@ -576,11 +576,11 @@ export function routineRoutes(
       return;
     }
     await assertBoardCanAssignTasks(req, routine.companyId);
-    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     // A restore can make the agent run the routine and turn it on: on a routine it does not run, the
     // person it acts for must be allowed to assign. (The service refuses any agent restore that would
     // hand the routine to another agent.)
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     const result = await svc.restoreRevision(routine.id, req.params.revisionId as string, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -625,12 +625,12 @@ export function routineRoutes(
     }
     await assertBoardCanAssignTasks(req, routine.companyId);
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
-    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     // A standing check runs on its agent's heartbeat wake-ups, which only
     // happens while the responsibilities experiment is on.
     if (req.body.kind === "heartbeat" && (await instanceSettingsService(db).getExperimental()).enableResponsibilities !== true) {
       throw unprocessable("Standing checks are not enabled", { code: "standing_checks_not_enabled" });
     }
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     const created = await svc.createTrigger(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
