@@ -1,4 +1,4 @@
-import { and, count, eq, gt, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { activityLog, agentWakeupRequests, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
@@ -8,6 +8,9 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 /** Retries one granted agent may request on one task in a rolling day. */
 export const AGENT_TASK_RETRY_DAILY_CAP = 3;
 export const AGENT_TASK_RETRY_ACTION = "issue.retry_requested_by_agent";
+/** A granted agent's restore of a held task; it shares the Retry cap on that task. */
+export const AGENT_TASK_RESTORE_ACTION = "issue.restore_requested_by_agent";
+const AGENT_TASK_CONTINUE_ACTIONS = [AGENT_TASK_RETRY_ACTION, AGENT_TASK_RESTORE_ACTION];
 
 /**
  * The board actor an agent presses Retry as: the active member whose
@@ -73,16 +76,42 @@ export async function recordAgentTaskRetry(db: Db, input: {
       eq(activityLog.actorId, input.agentId), gt(activityLog.createdAt, sql`now() - interval '1 day'`),
       sql`${activityLog.details}->>'idempotencyKey' = ${input.idempotencyKey}`)).limit(1);
     if (recentReplay) return;
-    const [{ value: recent }] = await tx.select({ value: count() }).from(activityLog).where(and(
-      eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
-      eq(activityLog.entityId, input.issueId), eq(activityLog.action, AGENT_TASK_RETRY_ACTION),
-      eq(activityLog.actorId, input.agentId), gt(activityLog.createdAt, sql`now() - interval '1 day'`)));
-    if (recent >= AGENT_TASK_RETRY_DAILY_CAP)
-      throw new HttpError(429, `An agent can request at most ${AGENT_TASK_RETRY_DAILY_CAP} Retries on a task per day`,
-        { code: "agent_task_retry_cap_reached" });
+    await assertAgentContinueCapOpen(tx as unknown as Db, input);
     await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "agent", actorId: input.agentId,
       agentId: input.agentId, runId: input.runId, action: AGENT_TASK_RETRY_ACTION, entityType: "issue",
       entityId: input.issueId, details: { grantedByUserId: input.grantedByUserId, idempotencyKey: input.idempotencyKey } },
+      publications);
+  });
+  for (const publication of publications) publishActivity(publication);
+}
+
+/** The per-task daily cap counts a granted agent's Retries and restores together. */
+async function assertAgentContinueCapOpen(db: Db, input: { companyId: string; issueId: string; agentId: string }) {
+  const [{ value: recent }] = await db.select({ value: count() }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, input.issueId), inArray(activityLog.action, AGENT_TASK_CONTINUE_ACTIONS),
+    eq(activityLog.actorId, input.agentId), gt(activityLog.createdAt, sql`now() - interval '1 day'`)));
+  if (recent >= AGENT_TASK_RETRY_DAILY_CAP)
+    throw new HttpError(429, `An agent can request at most ${AGENT_TASK_RETRY_DAILY_CAP} Retries or restores on a task per day`,
+      { code: "agent_task_retry_cap_reached" });
+}
+
+/**
+ * Count a granted agent's restore of a held task (the board's recovery resolve,
+ * outcome restored) toward the same per-task daily cap as its Retries. The
+ * activity row names the agent and the grantor and is written before the
+ * restore, so refused and failed attempts count too.
+ */
+export async function recordAgentTaskRestore(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; grantedByUserId: string; recoveryActionId: string | null;
+}) {
+  const publications: ActivityPublication[] = [];
+  await db.transaction(async tx => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`agent-task-retry:${input.issueId}`}))`);
+    await assertAgentContinueCapOpen(tx as unknown as Db, input);
+    await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "agent", actorId: input.agentId,
+      agentId: input.agentId, runId: input.runId, action: AGENT_TASK_RESTORE_ACTION, entityType: "issue",
+      entityId: input.issueId, details: { grantedByUserId: input.grantedByUserId, recoveryActionId: input.recoveryActionId } },
       publications);
   });
   for (const publication of publications) publishActivity(publication);
