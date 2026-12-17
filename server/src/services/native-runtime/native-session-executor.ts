@@ -1121,6 +1121,19 @@ function isDifferentSandboxTarget(entry: WarmNativeSession, target?: AdapterExec
   return Boolean(entry.providerLeaseId && next && next !== entry.providerLeaseId);
 }
 
+/**
+ * Record on the run's coordinator that this controller closed the run's warm session. A run that waits on the
+ * session on another controller resumes it once it reads this: this process is still alive, so its liveness alone
+ * would keep that run waiting until the bound. Written after every proven close (idle, hand-over, retirement).
+ */
+async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
+  if (!entry.sandboxLeaseDb) return;
+  await recordWarmSessionOwnerClosed(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
+    controllerBootId: currentControllerBootId() }).catch(error => {
+    logger.warn({ err: error, runId: entry.runId }, "could not record that the warm native session closed");
+  });
+}
+
 async function retireWarmPredecessor(
   entry: WarmNativeSession,
   reason: string,
@@ -1148,6 +1161,7 @@ async function retireWarmPredecessor(
   for (;;) {
     try {
       await closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
+      await recordProvenWarmOwnerClose(entry);
       return "retired";
     } catch (error) {
       if (error instanceof AgentDirectoryOperationBusyError) {
@@ -10502,14 +10516,7 @@ function armWarmNativeSessionIdleTimer(
         forgetWarmNativeSession(sessionId, current);
         if (released) return;
         runAfterIdleClose(current);
-        // A run that waits on this session on another controller resumes it once it reads this: this process is
-        // still alive, so its liveness alone would keep that run waiting until the idle bound.
-        if (current.sandboxLeaseDb) {
-          await recordWarmSessionOwnerClosed(current.sandboxLeaseDb, { companyId: current.companyId, runId: current.runId,
-            controllerBootId: currentControllerBootId() }).catch(error => {
-            logger.warn({ err: error, runId: current.runId }, "could not record that the warm native session closed");
-          });
-        }
+        await recordProvenWarmOwnerClose(current);
       })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
