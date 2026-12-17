@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -47,7 +47,22 @@ const startTicks = async (pid: number) => Number((await readFile(`/proc/${pid}/s
 const children: number[] = [];
 afterEach(() => { for (const pid of children.splice(0)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } } });
 
-const suite = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary()) ? describeEmbeddedPostgres : describe.skip;
+// The runnerd under test must be built from the Rust sources of THIS head. The binary's build metadata carries no commit, so the builder states the git tree id of
+// packages/paperclip-runner/runner it built from (PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE). Evidence runs set PAPERCLIP_REQUIRE_RUNNERD=1: a missing binary, or a stated tree that
+// is not this head's, then FAILS instead of skipping or passing on another build. Without the flag a missing binary skips, as the exited-idle suite does.
+const runnerdBinary = defaultCapabilityRunnerdBinary();
+const requireRunnerd = process.env.PAPERCLIP_REQUIRE_RUNNERD === "1";
+const headRunnerTree = (() => {
+  try { return spawnSync("git", ["rev-parse", "HEAD:packages/paperclip-runner/runner"], { cwd: dirname(runnerdBinary), encoding: "utf8" }).stdout.trim(); } catch { return ""; }
+})();
+const runnerdProblem = !existsSync(runnerdBinary) ? `runnerd binary missing at ${runnerdBinary}`
+  : requireRunnerd && process.env.PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE !== headRunnerTree
+    ? `runnerd built from runner tree ${process.env.PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE ?? "(not stated)"}, this head's is ${headRunnerTree || "(unreadable)"}` : null;
+if (existsSync(runnerdBinary)) {
+  process.stdout.write(`RUNNERD_UNDER_TEST sha256=${hash(readFileSync(runnerdBinary))} path=${runnerdBinary} build_runner_tree=${process.env.PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE ?? "unstated"} head_runner_tree=${headRunnerTree} required=${requireRunnerd}\n`);
+}
+if (requireRunnerd && runnerdProblem) describe("the runnerd under test", () => { it("is built from this head", () => { throw new Error(runnerdProblem); }); });
+const suite = process.platform === "linux" && !runnerdProblem ? describeEmbeddedPostgres : describe.skip;
 suite("the lost-box settle of a cut turn, from the rows to the box", () => {
   const environment = nativeRestartFixture();
 
