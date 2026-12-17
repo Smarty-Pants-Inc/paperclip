@@ -8,8 +8,8 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces,
-  heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, applyPendingMigrations, companies, completionContracts, createDb, environmentLeases, environments, executionWorkspaces,
+  heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
@@ -150,6 +150,48 @@ describe("a stopped run's retained files are held for the right owner with the r
     const hold = await holdOf(issueId);
     expect(hold.nextAction).toBe(UNRESTORED_FILES_NEXT_ACTION);
     expect(hold.evidence).toMatchObject({ workspaceRestoreFailure: "restore_failed", filesNotPutBack: true });
+  });
+
+  /** A person's Stop that lands while an accepted result's copy-back is retrying: the run is cancelled, and the
+   * coordinator reads native_retry_cancelled with the accepted result still on it. */
+  async function stoppedDuringCopyBackRetry(options: { transfer: "failed" | "none" | "succeeded" | "other_run" }) {
+    const f = await stoppedNativeRun({ status: "cancelled" });
+    const contractId = randomUUID(), resultId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId: f.issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { objective: "Finish" }, canonicalSha256: contractId,
+      createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+      completionContractId: contractId, serverFingerprint: resultId, schemaStatus: "accepted", resultJson: { work: "Edited notes.txt" },
+      canonicalSha256: resultId });
+    await db.update(nativeRunFinalizations).set({ resultId, failureDetail: { originalFailureCode: "native_workspace_sync_out_failed",
+      message: "native_workspace_sync_out_failed", recoveryOwner: { kind: "agent" } } }).where(eq(nativeRunFinalizations.runId, f.runId));
+    if (options.transfer !== "none") {
+      const other = options.transfer === "other_run" ? (await stoppedNativeRun()).runId : f.runId;
+      await db.insert(workspaceOperations).values({ companyId: f.companyId, heartbeatRunId: other, phase: "workspace_finalize",
+        status: options.transfer === "succeeded" ? "succeeded" : "failed",
+        metadata: { workspaceSync: { code: "workspace_sync_out_failed" } } } as never);
+    }
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    return { ...f, run: run! };
+  }
+
+  it("a Stop during a real failed copy-back's retry keeps the saved-files sentence, and the Stop's board hold", async () => {
+    const f = await stoppedDuringCopyBackRetry({ transfer: "failed" });
+    expect(await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true, requireCancelledStop: true })).toBeTruthy();
+    const hold = await holdOf(f.issueId);
+    expect(hold.nextAction).toBe(UNRESTORED_FILES_NEXT_ACTION);
+    expect(hold).toMatchObject({ ownerType: "board", evidence: { filesNotPutBack: true } });
+    expect(hold.evidence.systemRecovery).toBeUndefined();
+  });
+
+  it.each(["none", "succeeded", "other_run"] as const)("a Stop alone is not a failed copy-back (transfer: %s)", async transfer => {
+    const f = await stoppedDuringCopyBackRetry({ transfer });
+    await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true, requireCancelledStop: true });
+    const hold = await holdOf(f.issueId);
+    expect(hold.nextAction).toBe("The run was stopped before it finished. Press Retry to start it again.");
+    expect(hold.evidence.filesNotPutBack).toBeUndefined();
   });
 
   it("a prompt the agent refused as too large reads its stored cause and offers no Retry", async () => {
