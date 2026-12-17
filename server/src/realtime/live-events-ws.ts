@@ -276,18 +276,40 @@ export function setupLiveEventsWebSocketServer(
   // later makes its own read. A joined read is not kept for that socket's later events.
   // A failed read is not handed on either: each joining socket then makes its own read.
   const eventReads = new Map<number | string, LiveDeliveryReads>();
+  // The reads every socket delivering this event shares, or null for an event without a publisher mark.
+  function eventSharedReads(event: LiveEvent): LiveDeliveryReads | null {
+    // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
+    const eventKey = opts.subscribeLiveEvents ? crossProcessLiveEventKey(event) : event.id;
+    if (eventKey === null) return null;
+    const opened = eventReads.get(eventKey);
+    if (opened) return opened;
+    const shared = new Map() as LiveDeliveryReads;
+    eventReads.set(eventKey, shared);
+    setTimeout(() => eventReads.delete(eventKey), 250).unref();
+    return shared;
+  }
+  // A socket's own reads for its queued events, joined with the reads every socket delivering this event shares.
+  // For reads that do not depend on the viewer: a read either set holds is used, and a new read enters both.
+  function socketAndEventReads(reads: LiveDeliveryReads, event: LiveEvent): LiveDeliveryReads {
+    const shared = eventSharedReads(event);
+    if (!shared) return reads;
+    const joined = {
+      get: (key: string) => reads.get(key) ?? shared.get(key),
+      set: (key: string, value: Promise<unknown>) => { reads.set(key, value); shared.set(key, value); return joined; },
+      delete: (key: string) => {
+        const value = joined.get(key);
+        if (reads.get(key) === value) reads.delete(key);
+        if (shared.get(key) === value) shared.delete(key);
+        return value !== undefined;
+      },
+    };
+    return joined as unknown as LiveDeliveryReads;
+  }
   function sharedEventRead<T>(reads: LiveDeliveryReads, event: LiveEvent, viewer: string | null, key: string, read: () => Promise<T>) {
     const own = reads.get(key) as Promise<T> | undefined;
     if (own) return own;
-    // With cross-process live events another publisher's event can carry the same id: key by publisher and id.
-    const eventKey = opts.subscribeLiveEvents ? crossProcessLiveEventKey(event) : event.id;
-    if (eventKey === null) return sharedDeliveryRead(reads, key, read);
-    const opened = eventReads.get(eventKey);
-    const shared = opened ?? new Map() as LiveDeliveryReads;
-    if (!opened) {
-      eventReads.set(eventKey, shared);
-      setTimeout(() => eventReads.delete(eventKey), 250).unref();
-    }
+    const shared = eventSharedReads(event);
+    if (!shared) return sharedDeliveryRead(reads, key, read);
     const sharedKey = viewer ? `${viewer}:${key}` : key;
     let started = false as boolean;
     const pending = sharedDeliveryRead(shared, sharedKey, () => {
@@ -321,10 +343,9 @@ export function setupLiveEventsWebSocketServer(
 
     const access = authorizationService(db);
     const viewer = JSON.stringify([context.actor, context.apiKeyId, context.companyId]);
-    // Only a signed-in page outside privacy shadow mode shares reads with the
-    // person's other pages. Agent-key, delegated, cloud-header and shadow-mode
-    // sockets keep their own reads.
-    const sharesEventReads = context.actor.source === "session";
+    // Outside privacy shadow mode, every socket of one authorization context (a person's signed-in or cloud pages,
+    // or one agent key) shares an event's reads with that context's other sockets. A local implicit board reads none.
+    const sharesEventReads = context.actor.source !== "local_implicit";
     const eventRead = <T,>(reads: LiveDeliveryReads, event: LiveEvent, sharedAs: string | null, key: string, read: () => Promise<T>) =>
       sharesEventReads && issuePrivacyMode() !== "shadow"
         ? sharedEventRead(reads, event, sharedAs, key, read)
@@ -384,7 +405,11 @@ export function setupLiveEventsWebSocketServer(
       // A signed-in page reads the company check, run binding and task decision of a task or run event in one
       // shared read, made after the last page joined it, rather than its own company check and run binding first.
       const folded = useSessionReads && Boolean(issueId || runId);
-      const principalActive = folded || await eventRead(reads, event, viewer, "principal", async () => {
+      // Every other sharing context (a cloud page, an agent key) reads its principal check, company scope and run
+      // binding of a task or run event inside its one shared task decision too, so the authorization reads it
+      // shares (the membership, the agent) are read once for that event.
+      const foldedContext = !useSessionReads && sharesEventReads && issuePrivacyMode() !== "shadow" && Boolean(issueId || runId);
+      const readPrincipal = async () => {
         if (useSessionReads || context!.actor.source === "local_implicit") return canReadCompany(event.companyId);
         if (context!.apiKeyId) {
           const active = await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
@@ -397,9 +422,11 @@ export function setupLiveEventsWebSocketServer(
         const admin = context!.actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
           .where(and(eq(instanceUserRoles.userId, context!.actorId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
         return membership.length > 0 || admin;
-      });
+      };
+      const principalActive = folded || foldedContext || await eventRead(reads, event, viewer, "principal", readPrincipal);
       if (!principalActive) return null;
-      if (!useSessionReads && (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress")) {
+      const transcriptEvent = event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress";
+      if (!useSessionReads && !foldedContext && transcriptEvent) {
         const allowed = await eventRead(reads, event, viewer, "transcript-scope", () => canReadCompany(event.companyId));
         if (!allowed) return null;
       }
@@ -416,17 +443,20 @@ export function setupLiveEventsWebSocketServer(
         parentId: issues.parentId,
       }).from(heartbeatRuns).leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
         .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, event.companyId))))[0];
-      if (runId && !folded) {
+      if (runId && !folded && !foldedContext) {
         const run = await eventRead(reads, event, null, `run:${runId}`, () => readRunBinding(runId));
         if (!run) return null;
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      const decision = await eventRead(reads, event, viewer, `read:${issueId ?? ""}:${runId ?? ""}`, async () => {
+      // A folded transcript decision also checks the transcript's company scope, so it is kept apart from the others.
+      const decisionKey = `read:${foldedContext && transcriptEvent ? "transcript:" : ""}${issueId ?? ""}:${runId ?? ""}`;
+      const decision = await eventRead(reads, event, viewer, decisionKey, async () => {
         let bindings = readBindings;
         let run: Awaited<ReturnType<typeof readRunBinding>> | undefined;
-        if (folded) {
-          if (!(await canReadCompany(event.companyId))) return null;
+        if (folded || foldedContext) {
+          if (foldedContext && !(await readPrincipal())) return null;
+          if ((folded || transcriptEvent) && !(await canReadCompany(event.companyId))) return null;
           run = runId ? await readRunBinding(runId) : undefined;
           if (runId && !run) return null;
           if (run) bindings = [...readBindings, run];
@@ -499,7 +529,8 @@ export function setupLiveEventsWebSocketServer(
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;
       if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("prpEvent" in payload)) return visible;
-      return redactRunEvent(visible, reads);
+      // The run's redactions do not depend on the viewer: every socket delivering this event shares them.
+      return redactRunEvent(visible, socketAndEventReads(reads, event));
     },
       decorate: async visible => {
         let toastEligible = false;
