@@ -245,19 +245,25 @@ describe("the local runtime API through a controller's drain", () => {
     const app = express();
     app.get("/api/companies/:companyId/projects", (_req, res) => { res.json([]); });
     const handleUpgrade = vi.fn();
-    const runId = "00000000-0000-4000-8000-000000000779";
-    setLiveRunDurableOwnership(async id => { markRunHandedOffForShutdown(id); return true; });
+    // Distinct runs, so each is still unfenced when its own proof starts.
+    const runId = "00000000-0000-4000-8000-000000000779", tunnelRunId = "00000000-0000-4000-8000-000000000780";
+    const proofs: string[] = [];
+    setLiveRunDurableOwnership(async id => { proofs.push(id); markRunHandedOffForShutdown(id); return true; });
     const { apiUrl, close } = await drainingServer(app);
     try {
       setNativeExecutionActive(runId, true);
+      setNativeExecutionActive(tunnelRunId, true);
       expect(await call(apiUrl, { authorization: `Bearer ${runToken(runId)}` })).toBe(503);
-      await registerRunnerPrpAuthority({ companyId: "company-a", runId,
+      await registerRunnerPrpAuthority({ companyId: "company-a", runId: tunnelRunId,
         authority: { handleUpgrade, queueCommand: vi.fn() } as unknown as DurablePrpControlPlane });
-      expect(await upgradeStatus(apiUrl, `/api/runner/v1/connect/${runId}`)).toBe(503);
+      expect(await upgradeStatus(apiUrl, `/api/runner/v1/connect/${tunnelRunId}`)).toBe(503);
       expect(handleUpgrade).not.toHaveBeenCalled();
+      // Both reached their lease proof: the refusal came from the fence read after it.
+      expect(proofs).toEqual([runId, tunnelRunId]);
     } finally {
       setLiveRunDurableOwnership(null);
       setNativeExecutionActive(runId, false);
+      setNativeExecutionActive(tunnelRunId, false);
       runnerPrpWebSocketInternals.resetForTests();
       await close();
     }
