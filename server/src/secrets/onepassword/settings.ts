@@ -9,6 +9,7 @@ export const ONEPASSWORD_DENIED_ITEMS_ENV = "PAPERCLIP_SECRETS_ONEPASSWORD_DENIE
 
 export type OnePasswordSettingsProblem =
   | "token_missing"
+  | "allowed_vaults_missing"
   | "allowed_vaults_invalid"
   | "denied_items_missing"
   | "denied_items_invalid";
@@ -56,14 +57,17 @@ function parseDeniedItems(raw: string): Set<string> | null {
 
 /**
  * Reads the provider's settings. It fails closed: the provider is ready only when the token is present, the
- * mapping parses and the refused list is present and parses. An absent refused list is not an empty list.
+ * mapping parses and maps at least one company, and the refused list is present and parses. An absent refused list is
+ * not an empty list.
  */
 export function readOnePasswordProviderSettings(env: NodeJS.ProcessEnv = process.env): OnePasswordProviderSettings {
   const problems: OnePasswordSettingsProblem[] = [];
   const tokenPresent = Boolean(env[ONEPASSWORD_PROVIDER_TOKEN_ENV]?.trim());
   if (!tokenPresent) problems.push("token_missing");
   const allowed = parseAllowedVaults(env[ONEPASSWORD_ALLOWED_VAULTS_ENV]);
+  // No company mapped to a vault: the provider could serve nothing, so it is not ready.
   if (!allowed) problems.push("allowed_vaults_invalid");
+  else if (allowed.size === 0) problems.push("allowed_vaults_missing");
   const deniedRaw = env[ONEPASSWORD_DENIED_ITEMS_ENV];
   const denied = deniedRaw === undefined ? null : parseDeniedItems(deniedRaw);
   if (deniedRaw === undefined) problems.push("denied_items_missing");

@@ -9,15 +9,14 @@
  *
  * The token needs Read Items and Write Items on that vault. The test makes its own synthetic items (titles start with
  * `paperclip-provider-live-`) with the 1Password SDK, links and reads them only through the server's routes, and
- * archives every item it made at the end. It touches no other item. It prints timings, lengths and codes only, never a
- * value or the token. If the `op` CLI is on PATH, it reads `op service-account ratelimit` before and after one read.
+ * archives every item it made at the end. It touches no other item. It prints nothing but safe codes it has checked,
+ * never a value, the token or any text from 1Password.
  *
  * What it settles: linking by ids, with one verifying read; a field in a section; an agent's read through its binding,
  * with its access record; three cold reads in a row; a 61,440-byte field; a reference made of ids resolving by id when
  * another field's label equals that id; an archived item; a refused item; listing for import; per-vault health; and a
  * failure of the whole call (a token 1Password refuses) as a safe code that never shows the token.
  */
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createClient, ItemCategory, ItemFieldType, type Client } from "@1password/sdk";
@@ -39,19 +38,13 @@ const SAFE_CODES = ["not_found", "invalid_request", "throttled", "access_denied"
 
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
-function opRateLimit(token: string): string | null {
-  try {
-    return execFileSync("op", ["service-account", "ratelimit"], {
-      env: { PATH: process.env.PATH ?? "", OP_SERVICE_ACCOUNT_TOKEN: token },
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-  } catch {
-    return null;
-  }
-}
-
 type Reply = { status: number; body: any };
+
+/** A failure message holds only a reply's safe code, checked against the fixed list; never its text. */
+function codeOf(reply: Reply): string {
+  const code = reply.body?.details?.code;
+  return typeof code === "string" && SAFE_CODES.includes(code) ? `code ${code}` : "no safe code";
+}
 
 describe.skipIf(!live)("onepassword secrets provider LIVE, through the real routes", () => {
   const token = process.env[TOKEN_ENV]?.trim() ?? "";
@@ -151,7 +144,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     const vault = await board("POST", `/companies/${companyId}/secret-provider-configs`, {
       provider: "onepassword", displayName: "Live 1Password vault", status: "ready", config: { vaultId },
     });
-    expect(vault.status, JSON.stringify(vault.body)).toBe(201);
+    expect(vault.status, codeOf(vault)).toBe(201);
     providerConfigId = vault.body.id;
   }, 180_000);
 
@@ -174,7 +167,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
 
   it("links a field by ids with one verifying read, and an agent reads it through its binding, with its access record", async () => {
     const linked = await link(reference(ids.plain, "credential"));
-    expect(linked.status, JSON.stringify(linked.body)).toBe(201);
+    expect(linked.status, codeOf(linked)).toBe(201);
     expect(linked.body).toMatchObject({ provider: "onepassword", externalRef: reference(ids.plain, "credential"), name: reference(ids.plain, "credential") });
     expect(linked.body.key).toMatch(new RegExp(`^op\\.${ids.plain}\\.credential\\.[0-9a-f]{12}$`));
     expect(JSON.stringify(linked.body)).not.toContain(runTag);
@@ -182,26 +175,14 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     const again = await link(reference(ids.plain, "credential"));
     expect(again.body.id).toBe(linked.body.id);
     const nested = await link(reference(ids.plain, "nested", "livesection"));
-    expect(nested.status, JSON.stringify(nested.body)).toBe(201);
+    expect(nested.status, codeOf(nested)).toBe(201);
 
     expect((await bindToAgent([linked.body.id, nested.body.id])).status).toBe(200);
-    const before = opRateLimit(token);
-    const timings: number[] = [];
     for (let i = 0; i < 3; i += 1) {
       // Three cold reads in a row: each a new worker and a new SDK client.
-      const started = performance.now();
       const reply = await read(linked.body.key);
-      timings.push(Math.round(performance.now() - started));
-      expect(reply.status, JSON.stringify(reply.body?.error ?? null)).toBe(200);
+      expect(reply.status, codeOf(reply)).toBe(200);
       expect(sha256(reply.body.value)).toBe(sha256(values.plain));
-    }
-    const after = opRateLimit(token);
-    console.info(`[live] three cold reads through the route (ms): ${timings.join(", ")}`);
-    if (before !== null && after !== null) {
-      console.info(`[live] op service-account ratelimit before the reads:\n${before}`);
-      console.info(`[live] op service-account ratelimit after the reads:\n${after}`);
-    } else {
-      console.info("[live] the reads' charge was not measured: the op CLI is not on PATH.");
     }
     const inSection = await read(nested.body.key);
     expect(inSection.status).toBe(200);
@@ -214,7 +195,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
 
   it("two links of one field at once end on one row", async () => {
     const [first, second] = await Promise.all([link(reference(ids.lookalike, "labelfield")), link(reference(ids.lookalike, "labelfield"))]);
-    expect([first.status, second.status], JSON.stringify([first.body, second.body])).toEqual([201, 201]);
+    expect([first.status, second.status], `${codeOf(first)} ${codeOf(second)}`).toEqual([201, 201]);
     expect(second.body.id).toBe(first.body.id);
     const listed = await board("GET", `/companies/${companyId}/secrets`);
     expect((listed.body as Array<{ externalRef: string | null }>).filter((secret) => secret.externalRef === reference(ids.lookalike, "labelfield")))
@@ -223,18 +204,17 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
 
   it("a 61,440-byte field links and reads whole", async () => {
     const linked = await link(reference(ids.large, "large"));
-    expect(linked.status, JSON.stringify(linked.body)).toBe(201);
+    expect(linked.status, codeOf(linked)).toBe(201);
     expect((await bindToAgent([linked.body.id])).status).toBe(200);
     const reply = await read(linked.body.key);
     expect(reply.status).toBe(200);
     expect(Buffer.byteLength(reply.body.value, "utf8")).toBe(LARGE_FIELD_BYTES);
     expect(sha256(reply.body.value)).toBe(sha256(values.large));
-    console.info(`[live] ${LARGE_FIELD_BYTES}-byte field: linked and read whole, matched by SHA-256`);
   }, 180_000);
 
   it("a reference made of ids reads by id when another field's label equals that id", async () => {
     const linked = await link(reference(ids.lookalike, "targetid"));
-    expect(linked.status, JSON.stringify(linked.body)).toBe(201);
+    expect(linked.status, codeOf(linked)).toBe(201);
     expect((await bindToAgent([linked.body.id])).status).toBe(200);
     const reply = await read(linked.body.key);
     // If this fails, provider_resolve must read the item and pick the field by id instead of using resolveAll.
@@ -244,7 +224,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
 
   it("an archived item does not link, and a refused item is refused before any call", async () => {
     const archived = await link(reference(ids.archived, "password"));
-    expect(archived.status, JSON.stringify(archived.body)).toBe(404);
+    expect(archived.status, codeOf(archived)).toBe(404);
     expect(archived.body).toMatchObject({ details: { code: "not_found", provider: "onepassword" } });
     const refused = await link(reference(ids.refused, "password"));
     expect(refused.status).toBe(403);
@@ -257,18 +237,18 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
 
   it("lists the vault for import without refused or archived items, and per-vault health reads the vault", async () => {
     const preview = await board("POST", `/companies/${companyId}/secrets/remote-import/preview`, { providerConfigId, query: runTag, pageSize: 100 });
-    expect(preview.status, JSON.stringify(preview.body)).toBe(200);
+    expect(preview.status, codeOf(preview)).toBe(200);
     const candidates = preview.body.candidates as Array<{ externalRef: string; name: string; remoteName: string }>;
     // Only this run's listed Login item: not the refused one, not the archived one, and no item without a default field.
     expect(candidates.map((candidate) => candidate.externalRef)).toEqual([reference(ids.login, "password")]);
     // The title is shown to the board; the pointer's name is built from the ids.
     expect(candidates[0]).toMatchObject({ name: reference(ids.login, "password"), remoteName: `${runTag} listed` });
-    expect(JSON.stringify(preview.body)).not.toContain(values.login);
+    expect(JSON.stringify(preview.body).includes(values.login), "the listing holds a value").toBe(false);
     // Importing links the row once, with one verifying read; a second import of it links nothing new.
     const imported = await board("POST", `/companies/${companyId}/secrets/remote-import`, {
       providerConfigId, secrets: [{ externalRef: reference(ids.login, "password") }],
     });
-    expect(imported.status, JSON.stringify(imported.body)).toBe(200);
+    expect(imported.status, codeOf(imported)).toBe(200);
     expect(imported.body).toMatchObject({ importedCount: 1, errorCount: 0 });
     const secretId = imported.body.results[0].secretId as string;
     const again = await board("POST", `/companies/${companyId}/secrets/remote-import`, {
@@ -280,7 +260,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     const health = await board("POST", `/secret-provider-configs/${providerConfigId}/health`);
     expect(health.status).toBe(200);
     expect(health.body).toMatchObject({ status: "ready", details: { onePassword: { vaultMapped: true, vaultVisible: true, tokenPresent: true } } });
-    expect(JSON.stringify(health.body)).not.toContain(token);
+    expect(JSON.stringify(health.body).includes(token), "the health reply holds the token").toBe(false);
   }, 180_000);
 
   it("a failure of the whole call is a safe code in the reply and the access record, and never shows the token", async () => {
@@ -292,8 +272,9 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     try {
       const reply = await read(linked.body.key);
       expect(SAFE_CODES).toContain(reply.body?.details?.code);
-      expect(JSON.stringify(reply.body)).not.toContain(badToken);
-      console.info(`[live] whole-call failure: status ${reply.status}, code ${reply.body?.details?.code}`);
+      expect(JSON.stringify(reply.body).includes(badToken), "the reply holds the token").toBe(false);
+      // A code is printed only after it is checked to be one of the fixed safe codes.
+      console.info(`[live] whole-call failure code: ${reply.body.details.code}`);
     } finally {
       process.env[TOKEN_ENV] = token;
     }

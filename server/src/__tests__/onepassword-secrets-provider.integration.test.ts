@@ -1,13 +1,18 @@
 /**
  * The `onepassword` secrets provider through the server's real HTTP routes and a real database, for everything that
  * needs no call to 1Password: readiness, the company-to-vault mapping, the refused items, `latest` only, link only and
- * company scope only. Nothing is replaced. The provider's token here is a synthetic fixture string that no 1Password
- * account accepts, so each refusal below is the server's own, made before any call. The calls themselves are proved by
- * `onepassword-provider.live.integration.test.ts` against a real account.
+ * company scope only, and the hourly budget of board reads. Nothing is replaced. The provider's token here is a synthetic
+ * fixture string that no 1Password account accepts, so each refusal below is the server's own, made before any call;
+ * where a case reaches the provider's worker (listing, for the budget), the SDK refuses the fixture token before any
+ * network request. The calls themselves are proved by `onepassword-secrets-provider.live.integration.test.ts` against a
+ * real account.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { companyMemberships, companySecrets, companySecretVersions, principalPermissionGrants, toolApplications, toolConnections } from "@paperclipai/db";
+import {
+  companyMemberships, companySecretProviderConfigs, companySecrets, companySecretVersions, principalPermissionGrants, toolApplications,
+  toolConnections,
+} from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -41,6 +46,10 @@ const REFUSALS = {
   invalidReference: "Use a reference made of ids: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section.",
   companyScopeOnly: "1Password secrets are company secrets only.",
   relink: "A 1Password secret keeps the field it was linked to. Link another field as another secret.",
+  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: it reads the field's latest value from 1Password on every use.",
+  vaultNotReady: "A 1Password secret needs this company's 1Password provider vault, in the ready state.",
+  tokenRefused: "1Password denied this read. Check the provider's service account and its vault access.",
+  budget: "This company has used its hourly budget of 1Password reads for listing, linking and health checks. Try again later.",
 };
 
 type Reply = { status: number; body: any };
@@ -166,6 +175,12 @@ describe("onepassword secrets provider through the real routes", () => {
     });
     // With no mapping, no 1Password provider vault can be made for this company.
     expectRefusal(await f.createVault(), 422, "access_denied", REFUSALS.notMapped);
+    // The token and the refused-items list, but no company mapped to a vault: not ready either.
+    settings({ token: FIXTURE_TOKEN, denied: REFUSED_ITEM });
+    const unmapped = await f.board("GET", `/companies/${f.companyId}/secret-providers/health`);
+    expect((unmapped.body.providers as any[]).find((provider) => provider.provider === "onepassword")).toMatchObject({
+      status: "warn", details: { ready: false, tokenPresent: true, deniedItemsPresent: true, problems: ["allowed_vaults_missing"] },
+    });
 
     // The token and the mapping, but no refused-items list: an absent list is not an empty list.
     f.ready({ denied: undefined });
@@ -236,6 +251,8 @@ describe("onepassword secrets provider through the real routes", () => {
     const pointer = await f.linkedEarlier(vault.body.id);
     expectRefusal(await f.board("POST", `/secrets/${pointer.id}/rotate`, { value: "fixture-new-value" }), 422, "invalid_request", REFUSALS.linkOnly);
     expectRefusal(await f.board("POST", `/secrets/${pointer.id}/rotate`, { externalRef: ref(OTHER_ITEM) }), 422, "invalid_request", REFUSALS.relink);
+    // Saving the same reference again is not a rotation, and none is recorded.
+    expectRefusal(await f.board("POST", `/secrets/${pointer.id}/rotate`, { externalRef: ref(ITEM) }), 422, "invalid_request", REFUSALS.nothingToRotate);
     expectRefusal(await f.board("PATCH", `/secrets/${pointer.id}`, { externalRef: ref(OTHER_ITEM) }), 422, "invalid_request", REFUSALS.relink);
     expectRefusal(await f.board("PATCH", `/secrets/${pointer.id}`, { name: "A friendlier name" }), 422, "invalid_request", REFUSALS.relink);
     expect(await f.listed()).toEqual([expect.objectContaining({
@@ -301,6 +318,44 @@ describe("onepassword secrets provider through the real routes", () => {
     expectRefusal(await f.board("POST", `/secrets/${pointer.id}/rotate`, { providerVersionRef: "2" }), 422, "invalid_request", REFUSALS.pinnedVersion);
     expect((await f.bindToProject(pointer.id, "latest")).status).toBe(200);
   });
+
+  it("a disabled provider vault serves nothing, and the access record holds the safe code", async () => {
+    const f = await company();
+    f.ready();
+    const vault = await f.createVault();
+    const pointer = await f.linkedEarlier(vault.body.id);
+    expect((await f.bindToAgent(pointer.id)).status).toBe(200);
+    const disabled = await f.board("PATCH", `/secret-provider-configs/${vault.body.id}`, { status: "disabled" });
+    expect(disabled.status, JSON.stringify(disabled.body)).toBe(200);
+    expectRefusal(await f.agent("POST", `/agents/me/secrets/${encodeURIComponent(pointer.key)}/value`), 503, "provider_unavailable", REFUSALS.vaultNotReady);
+    expectRefusal(await f.bindToProject(pointer.id), 503, "provider_unavailable", REFUSALS.vaultNotReady);
+    const events = await f.board("GET", `/secrets/${pointer.id}/access-events`);
+    expect(events.body).toEqual([expect.objectContaining({ outcome: "failure", errorCode: "provider_unavailable", provider: "onepassword" })]);
+  });
+
+  it("never uses another company's provider vault", async () => {
+    const f = await company();
+    f.ready({ vaults: `${f.companyId}:${VAULT},${f.foreignCompanyId}:${VAULT}` });
+    const [foreignVault] = await server.db.insert(companySecretProviderConfigs).values({
+      companyId: f.foreignCompanyId, provider: "onepassword", displayName: "Another company's vault", status: "ready", config: { vaultId: VAULT },
+    }).returning();
+    expectRefusal(await f.link(foreignVault!.id, ref(ITEM)), 503, "provider_unavailable", REFUSALS.vaultNotReady);
+    expect((await f.board("POST", `/secret-provider-configs/${foreignVault!.id}/health`)).status).toBe(404);
+    expect(await f.listed()).toEqual([]);
+  });
+
+  it("bounds a company's listings: the hourly budget is refused before any call once used", async () => {
+    const f = await company();
+    f.ready();
+    const vault = await f.createVault();
+    const preview = () => f.board("POST", `/companies/${f.companyId}/secrets/remote-import/preview`, { providerConfigId: vault.body.id });
+    // Each listing reaches the worker, where the SDK refuses the fixture token before any network request: a credential
+    // problem, with the fixed message. A failed listing is not kept, so each request is a new read, counted.
+    for (let i = 0; i < 20; i += 1) {
+      expectRefusal(await preview(), 403, "access_denied", REFUSALS.tokenRefused);
+    }
+    expectRefusal(await preview(), 429, "throttled", REFUSALS.budget);
+  }, 180_000);
 
   it("is company scope only: a user's own secret is never a 1Password pointer", async () => {
     const f = await company();

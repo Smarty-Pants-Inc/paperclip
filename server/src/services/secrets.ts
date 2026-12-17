@@ -75,6 +75,7 @@ import {
   assertOnePasswordLatestOnly,
   assertOnePasswordTarget,
   checkOnePasswordVault,
+  listOnePasswordVaultItems,
   onePasswordGlobalHealth,
   ONEPASSWORD_PROVIDER_ID,
   ONEPASSWORD_REFUSALS,
@@ -1521,12 +1522,11 @@ function createSecretService(db: Db | DbTransaction) {
           }
         }
         const providerConfig = secret.providerConfigId
-          ? await source.select().from(companySecretProviderConfigs)
-            .where(eq(companySecretProviderConfigs.id, secret.providerConfigId)).then((rows) => rows[0] ?? null)
+          ? await getCompanyProviderConfig(companyId, secret.providerConfigId, source)
           : null;
         assertOnePasswordTarget({
           companyId,
-          providerConfig: providerConfig?.companyId === companyId ? toProviderVaultRuntimeConfig(providerConfig) : null,
+          providerConfig: providerConfig ? toProviderVaultRuntimeConfig(providerConfig) : null,
           ids: requireOnePasswordReference(secret.externalRef, operation),
           operation,
         });
@@ -1650,6 +1650,19 @@ function createSecretService(db: Db | DbTransaction) {
       .select()
       .from(companySecretProviderConfigs)
       .where(eq(companySecretProviderConfigs.id, id))
+      .then((rows) => rows[0] ?? null);
+  }
+
+  /** A provider vault of this company, read with the company in the query: another company's row is never read. */
+  async function getCompanyProviderConfig(
+    companyId: string,
+    id: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    return source
+      .select()
+      .from(companySecretProviderConfigs)
+      .where(and(eq(companySecretProviderConfigs.id, id), eq(companySecretProviderConfigs.companyId, companyId)))
       .then((rows) => rows[0] ?? null);
   }
 
@@ -1989,6 +2002,10 @@ function createSecretService(db: Db | DbTransaction) {
         companyId,
         provider: providerId,
         providerConfigId: secret.providerConfigId,
+      }).catch((error: unknown) => {
+        // A 1Password pointer whose provider vault is disabled, missing or not its own: the safe code, not a generic one.
+        if (providerId !== ONEPASSWORD_PROVIDER_ID) throw error;
+        throw onePasswordProviderError("provider_unavailable", "provider_resolve", ONEPASSWORD_REFUSALS.vaultNotReady);
       });
       const value = await provider.resolveVersion({
         material: versionRow.material as Record<string, unknown>,
@@ -2920,8 +2937,8 @@ function createSecretService(db: Db | DbTransaction) {
     try {
       assertOnePasswordLatestOnly({ providerVersionRef: input.providerVersionRef }, operation);
       const ids = requireOnePasswordReference(input.externalRef?.trim(), operation);
-      const providerConfigRow = input.providerConfigId ? await getProviderConfigById(input.providerConfigId) : null;
-      const providerConfig = providerConfigRow?.companyId === companyId ? toProviderVaultRuntimeConfig(providerConfigRow) : null;
+      const providerConfigRow = input.providerConfigId ? await getCompanyProviderConfig(companyId, input.providerConfigId) : null;
+      const providerConfig = providerConfigRow ? toProviderVaultRuntimeConfig(providerConfigRow) : null;
       assertOnePasswordTarget({ companyId, providerConfig, ids, operation });
       const requested = prepareOnePasswordPointerVersion(ids);
       const existing = await findLiveOnePasswordPointer(companyId, requested.externalRef!);
@@ -3016,8 +3033,12 @@ function createSecretService(db: Db | DbTransaction) {
   }): Promise<{ secretId: string; reference: string } & OnePasswordVerifyResult> {
     const operation = "provider_verify";
     try {
-      const secret = await getById(input.secretId);
-      if (!secret || secret.companyId !== input.companyId || secret.status === "deleted" || secret.scope !== "company") {
+      const secret = await db
+        .select()
+        .from(companySecrets)
+        .where(and(eq(companySecrets.id, input.secretId), eq(companySecrets.companyId, input.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!secret || secret.status === "deleted" || secret.scope !== "company") {
         throw onePasswordProviderError("not_found", operation, "Secret not found.");
       }
       if (!input.pointer && secret.provider !== ONEPASSWORD_PROVIDER_ID) {
@@ -3026,8 +3047,8 @@ function createSecretService(db: Db | DbTransaction) {
       const providerConfigId = input.pointer ? input.pointer.providerConfigId : secret.providerConfigId;
       const externalRef = input.pointer ? input.pointer.externalRef : secret.externalRef;
       const ids = requireOnePasswordReference(externalRef, operation);
-      const providerConfigRow = providerConfigId ? await getProviderConfigById(providerConfigId) : null;
-      if (!providerConfigRow || providerConfigRow.companyId !== input.companyId || providerConfigRow.provider !== ONEPASSWORD_PROVIDER_ID) {
+      const providerConfigRow = providerConfigId ? await getCompanyProviderConfig(input.companyId, providerConfigId) : null;
+      if (!providerConfigRow || providerConfigRow.provider !== ONEPASSWORD_PROVIDER_ID) {
         throw onePasswordProviderError("invalid_request", operation, "The provider vault must be this company's 1Password provider vault.");
       }
       const verified = await verifyOnePasswordField({
@@ -3310,6 +3331,8 @@ function createSecretService(db: Db | DbTransaction) {
       if (input.providerVersionRef?.trim()) refuse(ONEPASSWORD_REFUSALS.pinnedVersion);
       if (input.externalRef?.trim() && input.externalRef.trim() !== secret.externalRef) refuse(ONEPASSWORD_REFUSALS.relink);
       if (input.providerConfigId !== undefined && input.providerConfigId !== secret.providerConfigId) refuse(ONEPASSWORD_REFUSALS.relink);
+      // What is left changes nothing; recording it would be a rotation that did not happen.
+      refuse(ONEPASSWORD_REFUSALS.nothingToRotate);
     }
     const providerId = secret.provider as SecretProvider;
     const provider = getSecretProvider(providerId);
@@ -5836,13 +5859,22 @@ function createSecretService(db: Db | DbTransaction) {
       }
       let listed: RemoteSecretListResult;
       try {
-        listed = await provider.listRemoteSecrets({
-          providerConfig: runtimeConfig,
-          query: input.query,
-          nextToken: input.nextToken,
-          pageSize: input.pageSize,
-        });
+        listed = providerId === ONEPASSWORD_PROVIDER_ID
+          ? await listOnePasswordVaultItems({
+            companyId,
+            providerConfig: runtimeConfig,
+            query: input.query,
+            nextToken: input.nextToken,
+            pageSize: input.pageSize,
+          })
+          : await provider.listRemoteSecrets({
+            providerConfig: runtimeConfig,
+            query: input.query,
+            nextToken: input.nextToken,
+            pageSize: input.pageSize,
+          });
       } catch (error) {
+        if (providerId === ONEPASSWORD_PROVIDER_ID) throw onePasswordHttpError(error);
         throw remoteProviderHttpError(error, {
           companyId,
           provider: providerId,

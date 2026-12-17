@@ -3,11 +3,13 @@ import type { SecretProviderDescriptor } from "@paperclipai/shared";
 import type {
   PreparedSecretVersion,
   RemoteSecretListEntry,
+  RemoteSecretListResult,
   SecretProviderModule,
   SecretProviderVaultRuntimeConfig,
 } from "./types.js";
 import { SecretProviderClientError } from "./types.js";
 import { callOnePasswordProviderWorker, onePasswordProviderError } from "./onepassword/client.js";
+import { onePasswordListingOnce, takeOnePasswordBoardRead } from "./onepassword/call-budget.js";
 import type { OnePasswordSafeCode, OnePasswordVerifyResult } from "./onepassword/operations.js";
 import {
   formatOnePasswordReference,
@@ -38,6 +40,8 @@ export const ONEPASSWORD_REFUSALS = {
   companyScopeOnly: "1Password secrets are company secrets only.",
   serviceTagged: "This 1Password item is tagged as a service's own key and cannot be linked.",
   relink: "A 1Password secret keeps the field it was linked to. Link another field as another secret.",
+  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: it reads the field's latest value from 1Password on every use.",
+  listByCompany: "A 1Password vault is listed for import through its company's secret service.",
 } as const;
 
 function refusal(code: OnePasswordSafeCode, operation: string, message: string) {
@@ -128,6 +132,7 @@ export async function verifyOnePasswordField(input: {
 }): Promise<OnePasswordVerifyResult> {
   const operation = "provider_verify";
   const settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: input.ids, operation, env: input.env });
+  takeOnePasswordBoardRead(input.companyId, operation);
   const result = await callOnePasswordProviderWorker({
     operation,
     vaultId: input.ids.vaultId,
@@ -203,6 +208,7 @@ export async function checkOnePasswordVault(input: {
 }): Promise<{ vaultVisible: boolean; code: OnePasswordSafeCode | null }> {
   const operation = "provider_health";
   assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, operation, env: input.env });
+  takeOnePasswordBoardRead(input.companyId, operation);
   try {
     await callOnePasswordProviderWorker({ operation, vaultId: onePasswordConfigVaultId(input.providerConfig)! }, { env: input.env });
     return { vaultVisible: true, code: null };
@@ -217,6 +223,7 @@ export function onePasswordGlobalHealth(env: NodeJS.ProcessEnv = process.env) {
   return {
     ready: settings.ready,
     tokenPresent: settings.tokenPresent,
+    allowedVaultsPresent: !settings.problems.includes("allowed_vaults_missing"),
     allowedVaultsParse: !settings.problems.includes("allowed_vaults_invalid"),
     mappedCompanyCount: settings.allowedVaults.size,
     deniedItemsPresent: !settings.problems.includes("denied_items_missing"),
@@ -240,6 +247,43 @@ function descriptor(): SecretProviderDescriptor {
 }
 
 const IMPORT_PAGE_SIZE = 50;
+
+/**
+ * Listing for import (`provider_list`, one read of the vault, board only). The company boundary and readiness are
+ * checked first; the read counts against the company's budget and is reused for sixty seconds. Refused items are left out
+ * in the worker and again here; only items with a default field are listed, and only their title, id and category.
+ */
+export async function listOnePasswordVaultItems(input: {
+  companyId: string;
+  providerConfig: SecretProviderVaultRuntimeConfig | null;
+  query?: string | null;
+  nextToken?: string | null;
+  pageSize?: number;
+  env?: NodeJS.ProcessEnv;
+}): Promise<RemoteSecretListResult> {
+  const operation = "provider_list";
+  const settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, operation, env: input.env });
+  const vaultId = onePasswordConfigVaultId(input.providerConfig)!;
+  const { items } = await onePasswordListingOnce(input.companyId, vaultId, () =>
+    callOnePasswordProviderWorker({ operation, vaultId, deniedItemIds: [...settings.deniedItemIds] }, { env: input.env }));
+  const query = input.query?.trim().toLowerCase() ?? "";
+  const entries: RemoteSecretListEntry[] = items
+    .filter((item) => !isRefusedOnePasswordItem(settings, item.id))
+    .filter((item) => !query || item.title.toLowerCase().includes(query))
+    .flatMap((item) => {
+      const fieldId = onePasswordDefaultFieldId(item.category);
+      if (!fieldId) return [];
+      const externalRef = formatOnePasswordReference({ vaultId, itemId: item.id, sectionId: null, fieldId });
+      return [{ externalRef, name: item.title, providerVersionRef: null, metadata: { category: item.category, itemId: item.id, fieldId } }];
+    })
+    .sort((a, b) => a.name.localeCompare(b.name) || a.externalRef.localeCompare(b.externalRef));
+  // S pages the one list: the token is an offset.
+  const pageSize = Math.max(1, Math.min(input.pageSize ?? IMPORT_PAGE_SIZE, 100));
+  const offset = input.nextToken && /^\d{1,7}$/.test(input.nextToken) ? Number(input.nextToken) : 0;
+  const page = entries.slice(offset, offset + pageSize);
+  const next = offset + pageSize < entries.length ? String(offset + pageSize) : null;
+  return { secrets: page, nextToken: next };
+}
 
 export const onePasswordProvider: SecretProviderModule = {
   id: ONEPASSWORD_PROVIDER_ID,
@@ -268,33 +312,10 @@ export const onePasswordProvider: SecretProviderModule = {
     assertOnePasswordTarget({ companyId: input.context?.companyId, providerConfig: input.providerConfig, ids, operation });
     return prepareOnePasswordPointerVersion(ids);
   },
-  async listRemoteSecrets(input) {
-    const operation = "provider_list";
-    const providerConfig = input.providerConfig ?? null;
-    // The caller (S) has already checked the company boundary with `assertOnePasswordTarget`; the vault comes from the
-    // provider vault, which S has matched to the company's mapped vault.
-    const vaultId = onePasswordConfigVaultId(providerConfig);
-    const settings = readOnePasswordProviderSettings();
-    if (!settings.ready) throw refusal("provider_unavailable", operation, ONEPASSWORD_REFUSALS.notReady);
-    if (!vaultId || providerConfig?.status !== "ready") throw refusal("provider_unavailable", operation, ONEPASSWORD_REFUSALS.vaultNotReady);
-    const { items } = await callOnePasswordProviderWorker({ operation, vaultId, deniedItemIds: [...settings.deniedItemIds] });
-    const query = input.query?.trim().toLowerCase() ?? "";
-    const entries: RemoteSecretListEntry[] = items
-      .filter((item) => !isRefusedOnePasswordItem(settings, item.id))
-      .filter((item) => !query || item.title.toLowerCase().includes(query))
-      .flatMap((item) => {
-        const fieldId = onePasswordDefaultFieldId(item.category);
-        if (!fieldId) return [];
-        const externalRef = formatOnePasswordReference({ vaultId, itemId: item.id, sectionId: null, fieldId });
-        return [{ externalRef, name: item.title, providerVersionRef: null, metadata: { category: item.category, itemId: item.id, fieldId } }];
-      })
-      .sort((a, b) => a.name.localeCompare(b.name) || a.externalRef.localeCompare(b.externalRef));
-    // S pages the one list: the token is an offset.
-    const pageSize = Math.max(1, Math.min(input.pageSize ?? IMPORT_PAGE_SIZE, 100));
-    const offset = input.nextToken && /^\d{1,7}$/.test(input.nextToken) ? Number(input.nextToken) : 0;
-    const page = entries.slice(offset, offset + pageSize);
-    const next = offset + pageSize < entries.length ? String(offset + pageSize) : null;
-    return { secrets: page, nextToken: next };
+  async listRemoteSecrets() {
+    // A listing is counted against the company's budget, so it needs the company: S lists through
+    // `listOnePasswordVaultItems`.
+    throw refusal("invalid_request", "provider_list", ONEPASSWORD_REFUSALS.listByCompany);
   },
   async resolveVersion(input) {
     const operation = "provider_resolve";

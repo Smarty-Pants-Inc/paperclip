@@ -382,8 +382,16 @@ rejected.
 
 The `onepassword` provider reads fields of existing 1Password items with a
 service account token that the deployment holds. It fills the same provider
-slot as AWS Secrets Manager. Paperclip stores a pointer, never the value: each
-resolution reads 1Password, and nothing is cached in the provider.
+slot as AWS Secrets Manager. Paperclip's secret store keeps a pointer, never the
+value: each resolution reads 1Password, and nothing is cached in the provider.
+
+**The run's copy.** A value served to an agent's run, in its environment or
+through the agent's own read, is also registered on that run so Paperclip can
+mask it in the run's logs, outputs and task text, as it does for every secret.
+That copy is encrypted with the server's master key and kept in the run record's
+redaction registry for as long as the run record exists. Turning a provider
+vault off, refusing the item or unlinking the secret does not remove it, and run
+records are never rewritten. It is read only to mask.
 
 **Server settings.** All three are deployment settings; none is a company
 secret or a vault config field.
@@ -395,7 +403,7 @@ secret or a vault config field.
 | `PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS` | Comma-separated 26-character item ids that are never served, such as the server's own keys. |
 
 The provider is ready only when the token is present, the mapping parses and
-the refused list is present and parses. An absent refused list is not an empty
+maps at least one company, and the refused list is present and parses. An absent refused list is not an empty
 list: the provider then reports not ready and serves nothing. A board user
 cannot change the mapping; adding a company is an edit and a restart.
 
@@ -414,6 +422,8 @@ cannot change the mapping; adding a company is an edit and a restart.
 - A refused item id is refused at linking, at binding and at every resolution,
   and again on the item id 1Password returns.
 - Only `latest`. A pinned version or a provider version reference is refused.
+  A pointer has nothing to rotate in Paperclip: a rotation of one is refused,
+  including one that saves the same reference again.
 - One pointer per field: a partial unique index on the company and the stored
   reference. Linking the same field again returns the existing secret. A
   pointer's name and key are built from the field's ids, never from the item's
@@ -428,8 +438,9 @@ items; an import's commit verifies each row.
 
 **Resolution** uses one `secrets.resolveAll` call. The value is used only if
 the returned vault is the company's mapped vault and the returned item is the
-stored item. Failures map to fixed codes, which are also written to the access
-records: `not_found`, `invalid_request`, `throttled`, `access_denied` and
+stored item. A provider vault that is turned off, missing or another company's
+answers `provider_unavailable`. Failures map to fixed codes, which are also
+written to the access records: `not_found`, `invalid_request`, `throttled`, `access_denied` and
 `provider_unavailable`. All of them fail closed, and no text from 1Password is
 shown. A prepared setup that holds a 1Password value is never kept for warm
 turns.
@@ -447,12 +458,20 @@ compared by SHA-256 so that neither is shown.
 
 **Import.** A ready 1Password vault lists its items for import (board only). The
 default field is `credential` for API Credential items and `password` for
-Password and Login items; any other field is linked by its ids.
+Password and Login items; any other field is linked by its ids. A vault's
+listing is kept for sixty seconds and shared by requests made at the same time, so
+paging and searching reuse one read.
+
+**Budget.** Each company has an hourly budget of 1Password reads for board work:
+at most 20 listings, and at most 300 reads in all for listing, verifying links
+and imports, and health checks. Past it, these are refused with `throttled`
+before any call. Reads for a run's secrets are not counted: a pointer is read on
+every use. The budget is kept in memory by each server process.
 
 **Tests.** `server/src/__tests__/onepassword-secrets-provider.integration.test.ts`
 drives the server's routes and database, with nothing replaced, for what needs no
-call to 1Password: readiness, the mapping, refused items, `latest` only, link only
-and company scope only. The calls are tested against a real account by
+call to 1Password: readiness, the mapping, refused items, `latest` only, link only,
+company scope only and the listing budget. The calls are tested against a real account by
 `server/src/__tests__/onepassword-secrets-provider.live.integration.test.ts`, which
 runs only with `PAPERCLIP_ONEPASSWORD_LIVE=1`; see its header. The typecheck holds
 the SDK 0.5.0 contract in `server/src/secrets/onepassword/sdk-contract.ts`.
