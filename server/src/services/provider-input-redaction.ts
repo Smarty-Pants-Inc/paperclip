@@ -94,9 +94,9 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   )).limit(1);
   if (existing) return;
   const { issueService } = await import("./issues.js");
-  const body = "Your answer is saved on its card but was not sent to the agent: this task's record of secret values " +
-    "could not be read, so the answer could not be checked for secrets before sending. An admin can repair the record; " +
-    "your answer stays on the card.";
+  const body = "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
+    "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
+    "once an admin has repaired the record.";
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
     presentation: { kind: "system_notice", tone: "warning", title: "Answer not sent", detailsDefaultOpen: true, density: "compact" },
