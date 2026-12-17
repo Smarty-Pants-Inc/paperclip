@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream executor suite so upstream syncs merge cleanly
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,7 +16,7 @@ import { nativeSha256 } from "./canonical.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import * as warmRecovery from "./remote-warm-session-recovery.js";
-import { verifyLostBoxCustody } from "./lost-box-custody.js";
+import { lostBoxCustodyDirectories, verifyLostBoxCustody } from "./lost-box-custody.js";
 import { REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 
 /**
@@ -84,7 +84,7 @@ vi.mock("../issue-recovery-actions.js", () => ({
   issueRecoveryActionService: () => ({ upsertSourceScoped: async () => ({}) }),
 }));
 
-import { createRunnerdBackend, nativeSessionCheckpointPath, readLostBoxPreimages, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { createRunnerdBackend, nativeSessionCheckpointPath, persistLostBoxPreimagesFirst, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -252,6 +252,8 @@ async function cutTurnChain(options: { processAlive?: boolean } = {}) {
     effectiveCapabilities: { runnerWebSocketIngress: true },
     sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: BOX }, runner: { execute, syncIn: vi.fn(async () => undefined) } };
   void options;
+  // The executor's first step for a keep-stamped continuation (before any restore replaces what the server holds locally): write the local preimages down.
+  await persistLostBoxPreimagesFirst({ db: db as unknown as Db, execution: current as never, useRunnerd: true, runnerExecutionTarget: target as never });
   return { current, root, target, execute, identity, ownerId, keptId, companyId, issueId, agentId, runnerState, providerState, checkpoint };
 }
 type Chain = Awaited<ReturnType<typeof cutTurnChain>>;
@@ -369,24 +371,63 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
     expect((await transportOf({})).lostBoxPredecessor).toBeUndefined();
   }, 120_000);
 
-  // What the server held locally before the warm restore replaced it is part of the original: read ahead of the restore, handed to the settle backend, and kept with the rest.
-  it("keeps the local journal and supervisor file as they were before the warm restore, with the original", async () => {
-    const c = await cutTurnChain();
-    const root = scopedRunnerdStateRoot(c.current as never);
-    mkdirSync(resolve(root, "control-plane"), { recursive: true });
-    writeFileSync(resolve(root, "control-plane", "control-plane-state.json"), '{"local":"journal before the restore"}');
-    writeFileSync(nativeSessionCheckpointPath(c.current as never), '{"local":"supervisor before the restore"}');
-    const preimages = readLostBoxPreimages(c.current as never);
-    expect(preimages.map(file => [file.name, Buffer.from(file.bytes).toString("utf8")])).toEqual([
-      ["preimage-control-plane-state.json", '{"local":"journal before the restore"}'], ["preimage-supervisor-checkpoint.json", '{"local":"supervisor before the restore"}']]);
-    let kept: { directory: string } | undefined;
-    await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
-      runnerExecutionTarget: c.target as never, lostBoxPreimages: preimages,
-      remoteWarmRecovery: { ...recoveryHandedTo(c), onLostBoxCustody: (capture: { directory: string }) => { kept = capture; } }, onLog: async () => undefined } as never);
-    expect(readFileSync(resolve(kept!.directory, "preimage-control-plane-state.json"), "utf8")).toBe('{"local":"journal before the restore"}');
-    expect(readFileSync(resolve(kept!.directory, "preimage-supervisor-checkpoint.json"), "utf8")).toBe('{"local":"supervisor before the restore"}');
-    expect(verifyLostBoxCustody(kept!.directory)).toMatchObject({ ok: true });
-  }, 120_000);
+  // What the server held locally before the warm restore replaced it is part of the original: written down FIRST (the executor's first step), kept whatever happens next.
+  describe("the local preimages", () => {
+    const replaceLocalFiles = (c: Awaited<ReturnType<typeof cutTurnChain>>) => {
+      const root = scopedRunnerdStateRoot(c.current as never);
+      writeFileSync(resolve(root, "control-plane", "control-plane-state.json"), '{"replaced":"by the warm restore"}');
+      writeFileSync(nativeSessionCheckpointPath(c.current as never), '{"replaced":"supervisor"}');
+    };
+    const custodyOf = (c: Awaited<ReturnType<typeof cutTurnChain>>) => lostBoxCustodyDirectories(scopedRunnerdStateRoot(c.current as never), c.keptId);
+    it("are persisted before the first replacement and found, unchanged, after it, on the capture and on a refusal", async () => {
+      const c = await cutTurnChain();
+      const root = scopedRunnerdStateRoot(c.current as never);
+      const original = readFileSync(resolve(root, "control-plane", "control-plane-state.json"), "utf8");
+      const [persisted] = custodyOf(c);
+      expect(persisted).toBeDefined();
+      expect(verifyLostBoxCustody(persisted!)).toMatchObject({ ok: true });
+      expect(readFileSync(resolve(persisted!, "preimage-control-plane-state.json"), "utf8")).toBe(original);
+      // the warm restore replaces both; the persisted copy is the original
+      replaceLocalFiles(c);
+      let kept: { directory: string } | undefined;
+      await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
+        runnerExecutionTarget: c.target as never, remoteWarmRecovery: { ...recoveryHandedTo(c), onLostBoxCustody: (capture: { directory: string }) => { kept = capture; } }, onLog: async () => undefined } as never);
+      expect(readFileSync(resolve(kept!.directory, "preimage-control-plane-state.json"), "utf8")).toBe(original);
+      expect(verifyLostBoxCustody(kept!.directory)).toMatchObject({ ok: true });
+    }, 120_000);
+    it("survive a restart: a second start writes no second copy from files that are already replaced, and a refusal keeps them", async () => {
+      const c = await cutTurnChain();
+      const original = readFileSync(resolve(custodyOf(c)[0]!, "preimage-control-plane-state.json"), "utf8");
+      replaceLocalFiles(c);
+      const second = await persistLostBoxPreimagesFirst({ db: db as unknown as Db, execution: c.current as never, useRunnerd: true, runnerExecutionTarget: c.target as never });
+      expect(second).toMatchObject({ reused: true });
+      expect(custodyOf(c)).toHaveLength(1);
+      // a refusal (the checkpoint is not the box's) leaves the persisted original where it was
+      const logs: string[] = [];
+      await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true, runnerExecutionTarget: c.target as never,
+        lostBoxSettle: { ownerRunId: c.ownerId, eventsFile: resolve(scopedRunnerdStateRoot(c.current as never), "lost-box-custody", `events-${c.ownerId}.jsonl`) },
+        remoteWarmRecovery: { ...recoveryHandedTo(c), checkpoint: { ...c.checkpoint, providerSessionId: "another-session" } }, onLog: async (_s: string, line: string) => { logs.push(line); } } as never).catch(() => undefined);
+      expect(logs.join("\n")).toContain("lost_box_checkpoint_not_the_boxes");
+      expect(readFileSync(resolve(custodyOf(c)[0]!, "preimage-control-plane-state.json"), "utf8")).toBe(original);
+    }, 120_000);
+    it("are written for a keep-stamped continuation only, and a failed row read stops the start instead of being suppressed", async () => {
+      const c = await cutTurnChain();
+      const plain = { ...c.current, binding: { ...c.current.binding, runId: randomUUID() } };
+      expect(await persistLostBoxPreimagesFirst({ db: db as unknown as Db, execution: plain as never, useRunnerd: true, runnerExecutionTarget: c.target as never })).toBeNull();
+      expect(await persistLostBoxPreimagesFirst({ db: db as unknown as Db, execution: c.current as never, useRunnerd: false, runnerExecutionTarget: c.target as never })).toBeNull();
+      const broken = { select: () => { throw new Error("database unavailable"); } };
+      await expect(persistLostBoxPreimagesFirst({ db: broken as unknown as Db, execution: c.current as never, useRunnerd: true, runnerExecutionTarget: c.target as never })).rejects.toThrow("database unavailable");
+    }, 120_000);
+    it("refuse the settle before anything is copied when a continuation reaches the capture without them", async () => {
+      const c = await cutTurnChain();
+      rmSync(custodyOf(c)[0]!, { recursive: true, force: true });
+      const logs: string[] = [];
+      await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true, runnerExecutionTarget: c.target as never,
+        remoteWarmRecovery: { ...recoveryHandedTo(c) }, onLog: async (_s: string, line: string) => { logs.push(line); } } as never).catch(() => undefined);
+      expect(logs.join("\n")).toContain("lost_box_preimages_missing");
+      expect(c.execute.mock.calls.map(call => (call[0] as { args: string[] }).args[2] ?? "")).not.toContain("paperclip-lost-box-custody");
+    }, 120_000);
+  });
 
   // The attempt is shared across servers: a claim of another settler refuses this one before anything is read from or written to the box, and a dispatched settle that never saved holds.
   it.each([

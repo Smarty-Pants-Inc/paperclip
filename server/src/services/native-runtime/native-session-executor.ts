@@ -328,6 +328,7 @@ import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
 import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "./lost-box-custody-object.js";
 import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
+import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -10342,15 +10343,20 @@ function releasedWarmSource(input: Parameters<typeof executePaperclipNativeSessi
   return source;
 }
 
-/** The two local files the warm restore replaces, as they are right now (an absent file is simply absent; one larger than its bound is refused by the bounded read). */
-export function readLostBoxPreimages(execution: NativeExecutionInput): Array<{ name: string; bytes: Uint8Array; source: string }> {
-  const root = scopedRunnerdStateRoot(execution);
-  const files: Array<{ name: string; path: string; max: number }> = [
-    { name: "preimage-control-plane-state.json", path: resolve(root, "control-plane", "control-plane-state.json"), max: NATIVE_CONTROL_PLANE_STATE_MAX_BYTES },
-    { name: "preimage-supervisor-checkpoint.json", path: nativeSessionCheckpointPath(execution), max: NATIVE_WARM_CHECKPOINT_MAX_BYTES },
-  ];
-  return files.filter(file => existsSync(file.path)).map(file => ({ name: file.name, source: `${file.name} (before the warm restore)`,
-    bytes: readBoundedNativeFile(file.path, file.max, "lost_box_custody_preimage_unreadable") }));
+/**
+ * FIRST, before any restore or replacement of the local journal and the supervisor checkpoint: for a keep-stamped continuation of a remote run (which may be admitted later as the settler
+ * of a stopped box's owner), write down what the server holds locally right now, through the custody writer, and keep it whatever happens next (a refusal, a restart). The row read that
+ * decides this is NOT suppressed: a failure stops the run's start rather than let the preimages be replaced unseen.
+ */
+export async function persistLostBoxPreimagesFirst(input: Pick<NativeSessionExecutionInput, "db" | "execution" | "useRunnerd" | "runnerExecutionTarget">): Promise<{ directory: string; reused: boolean } | null> {
+  // The keep stamp is only ever written for a Pi session (the keep rule), so the row is the gate; no provider guess is made from the input.
+  if (!(input.useRunnerd && input.runnerExecutionTarget?.kind === "remote")) return null;
+  if (!await isKeptContinuationCandidate(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, runId: input.execution.binding.runId })) return null;
+  const root = scopedRunnerdStateRoot(input.execution);
+  return persistLostBoxPreimages({ root, runId: input.execution.binding.runId, sources: [
+    { name: "preimage-control-plane-state.json", path: resolve(root, "control-plane", "control-plane-state.json"), maxBytes: NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, source: "control-plane/control-plane-state.json" },
+    { name: "preimage-supervisor-checkpoint.json", path: nativeSessionCheckpointPath(input.execution), maxBytes: NATIVE_WARM_CHECKPOINT_MAX_BYTES, source: "the supervisor checkpoint" },
+  ] });
 }
 
 function writeWarmNativeEnvelope(execution: NativeExecutionInput, envelope: Record<string, unknown>): void {
@@ -13016,6 +13022,8 @@ async function executePaperclipNativeSessionAttempt(
   ownDiagnosticLease?: (lease: NativeDiagnosticLease) => void,
   clippedChatWakeComment?: ClippedChatWakeComment,
 ): Promise<AdapterExecutionResult> {
+  // First of all, before any restore or replacement of what the server holds locally.
+  await persistLostBoxPreimagesFirst(input);
   const attemptDiagnosticLeases: NativeDiagnosticLease[] = [];
   const ownRunDiagnosticLease = ownDiagnosticLease;
   ownDiagnosticLease = lease => { attemptDiagnosticLeases.push(lease); ownRunDiagnosticLease?.(lease); };
@@ -13231,11 +13239,6 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
-  // The warm restore below replaces the local journal and the supervisor file with the database's copy. A keep-stamped continuation of a run whose box the product stopped may be
-  // admitted later as that run's settler, and what the server held locally BEFORE the replacement is part of the original: read it now, ahead of the first replacement.
-  const lostBoxPreimages = input.useRunnerd && input.runnerExecutionTarget?.kind === "remote" && input.execution.provider.kind === "pi_rpc"
-    && await isKeptContinuationCandidate(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, runId: input.execution.binding.runId }).catch(() => false)
-    ? readLostBoxPreimages(input.execution) : undefined;
   if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
     replayPortablePreparation
       ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
@@ -14903,7 +14906,6 @@ async function executePaperclipNativeSessionAttempt(
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
-      ...(remoteWarmRecovery?.lostBoxOwner && lostBoxPreimages ? { lostBoxPreimages } : {}),
       ...(remoteWarmRecovery?.lostBoxOwner ? { lostBoxSettle: { ownerRunId: remoteWarmRecovery.identity.runId,
         eventsFile: resolve(scopedRunnerdStateRoot(input.execution), LOST_BOX_CUSTODY_ENTRY, `events-${remoteWarmRecovery.identity.runId}.jsonl`) } } : {}),
       executionContext,
@@ -19705,8 +19707,6 @@ export async function createRunnerdBackend(input: {
   lostBoxSettle?: { ownerRunId: string; eventsFile: string;
     /** The provider turn the owner's cut left open, read from the box before the relaunch: the settle sets aside the owner's closure only for it. */
     vanishedTurnId?: string };
-  /** What the server held locally (journal, supervisor file) before the warm restore replaced it: kept with the original of a stopped box's owner. */
-  lostBoxPreimages?: ReadonlyArray<{ name: string; bytes: Uint8Array; source: string }>;
   /** The answering backend after a lost-box settle: the owner's run and the provider turn its cut left open. Its transport fails closed on any
    * event of that run, naming that turn, or ending a turn or the run before this run's own first turn (never charged or filed as this run's). */
   lostBoxPredecessor?: { runId: string; providerTurnId: string | null };
@@ -22817,13 +22817,16 @@ async function createRunnerdBackendWithinSessionClaim(
           if (existing.state === "dispatch_consumed") throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched and never saved");
           if (!(existing.claimedBy === input.execution.binding.runId && existing.state === "claimed")) return await refuse("lost_box_custody_claimed_elsewhere");
         }
+        // What the server held locally before the warm restore replaced it was written down FIRST (persistLostBoxPreimagesFirst); a continuation that reaches here without it refuses.
+        const preimages = readPersistedLostBoxPreimages(scopedRunnerdStateRoot(input.execution), input.execution.binding.runId);
+        if (!preimages) return await refuse("lost_box_preimages_missing");
         const capture = await captureLostBoxCustody({ runner: remoteCommandRunner, remoteStateDirectory, root: scopedRunnerdStateRoot(input.execution), ownerRunId: identity.runId,
           normalizedSessionId: nativeSessionKey(input.execution),
           expectedProviderSessionId: String((recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId ?? ""), providerStateFilename: runnerProviderStateFilename(input.execution),
           localFiles: [{ name: "warm-checkpoint.json", path: nativeSessionCheckpointPath(input.execution) }],
           // The owner's controller checkpoint as the database holds it (every part, as stored): the warm restore projected it into the local root before this claim, so the
           // projected files are not the original.
-          inlineFiles: [...(input.lostBoxPreimages ?? []), { name: "controller-checkpoint-rows.json", source: "native_runner_checkpoints",
+          inlineFiles: [...preimages, { name: "controller-checkpoint-rows.json", source: "native_runner_checkpoints",
             bytes: Buffer.from(JSON.stringify(await input.db.select().from(nativeRunnerCheckpoints).where(and(
               eq(nativeRunnerCheckpoints.companyId, input.execution.binding.companyId), eq(nativeRunnerCheckpoints.runId, identity.runId))))) }] });
         const objectStore = configuredLostBoxCustodyProvider();
