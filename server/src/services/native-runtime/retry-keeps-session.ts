@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups,
-  statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions,
+  nativeHarnessBackups, runIdentityContexts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
@@ -147,6 +148,31 @@ export async function interruptKeepsSession(tx: Db, input: {
   const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId }).from(issues)
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
   if (issue?.conversationAgentId !== input.agentId || issue?.conversationUserId !== input.actorId) return false;
+  // ... but the chat route is not the only way in: the headless comment route and a person-attributing plugin save a member's comment under
+  // ordinary issue access, and it can be steered into the owner's live turn before the owner interrupts. So the session's whole provenance must
+  // be the owner's, whatever the ingress and whether or not it still waits: every comment the chat ever held (deleted ones included) is the
+  // owner's own, the agent's own or the system's; every answered question was the owner's; every run of the chat acted for the owner only
+  // (its identity contexts record each steer's sender). Anything else, or anything unattributed, starts fresh.
+  const [foreignComment] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    sql`not coalesce((${issueComments.authorUserId} = ${input.actorId} and ${issueComments.authorAgentId} is null
+        and ${issueComments.derivedAuthorAgentId} is null and coalesce(${issueComments.authorType}, 'user') = 'user')
+      or (${issueComments.authorAgentId} = ${input.agentId} and ${issueComments.authorUserId} is null)
+      or (${issueComments.authorType} = 'system' and ${issueComments.authorUserId} is null and ${issueComments.authorAgentId} is null), false)`)).limit(1);
+  if (foreignComment) return false;
+  const [foreignAnswer] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId),
+    sql`${issueThreadInteractions.resolvedByUserId} is not null and ${issueThreadInteractions.resolvedByUserId} <> ${input.actorId}`)).limit(1);
+  if (foreignAnswer) return false;
+  const [foreignIdentity] = await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, runIdentityContexts.runId)).where(and(
+      eq(runIdentityContexts.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), sql`${boundRunIssueIdSql()} = ${input.issueId}`,
+      sql`${runIdentityContexts.responsibleUserId} is not null and ${runIdentityContexts.responsibleUserId} <> ${input.actorId}`)).limit(1);
+  if (foreignIdentity) return false;
+  const [foreignRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), sql`${boundRunIssueIdSql()} = ${input.issueId}`,
+    sql`${heartbeatRuns.responsibleUserId} is not null and ${heartbeatRuns.responsibleUserId} <> ${input.actorId}`)).limit(1);
+  if (foreignRun) return false;
   // Every message the wake adopts (the ones it carries and the ones its queue item holds) is that writer's own comment.
   const queuedIds = (Array.isArray(record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds) ? record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds as unknown[] : [])
     .concat(record(queued?.payload).commentId).filter((id): id is string => typeof id === "string");
