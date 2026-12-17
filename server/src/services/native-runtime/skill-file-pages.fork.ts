@@ -14,13 +14,15 @@ export const fileContinuesInstruction = (nextOffset: number, input: { versionId:
 
 /** A page of a skill file: at most `chars` UTF-16 characters and at most `bytes` bytes of UTF-8 text. */
 export type SkillPage = { chars: number; bytes: number };
-/** 18 KiB sits under a harness's 20 KiB cut of one result, leaving room for the fields besides the text. */
-export const SKILL_FILE_PAGE: SkillPage = { chars: SKILL_FILE_PAGE_CHARS, bytes: 18 * 1024 };
+/** 19 KiB of serialized result, through the end of the text field, sits under a harness's 20 KiB cut. (Stub: the bound is still on the raw UTF-8 text.) */
+export const SKILL_FILE_PAGE: SkillPage = { chars: SKILL_FILE_PAGE_CHARS, bytes: 19 * 1024 };
+/** Stub: reserves nothing yet. */
+export const textFieldReserve = (_prefix: Record<string, unknown>) => 0;
 /**
  * The end of the page that starts at `offset`: as far as both bounds allow, at a character boundary (a surrogate pair is never
  * split). A page always holds at least one character, so a reader following nextOffset always advances.
  */
-export function skillPageEnd(text: string, offset: number, page: SkillPage): number {
+export function skillPageEnd(text: string, offset: number, page: SkillPage, _reserved = 0): number {
   const limit = Math.min(offset + page.chars, text.length);
   let end = offset, used = 0;
   while (end < limit) {
