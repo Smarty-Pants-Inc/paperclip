@@ -3694,11 +3694,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     if (mode === "agent_safe" && IMPORT_FORBIDDEN_ADAPTER_TYPES.has(effectiveAdapterType)) {
       throw forbidden(`Adapter type "${effectiveAdapterType}" is not allowed in safe imports`);
     }
-    await assertImportAdapterConfigConstraints(
-      companyId,
-      effectiveAdapterType,
-      applyImportAdapterRunDefaults(effectiveAdapterType, resolved.adapterConfig),
-    );
+    const config = applyImportAdapterRunDefaults(effectiveAdapterType, resolved.adapterConfig);
+    await assertImportAdapterConfigConstraints(companyId, effectiveAdapterType, config);
+    // The bindings the supplied inputs produce must be persistable (a redacted placeholder, a strict-mode plain secret).
+    await secrets.assertAdapterConfigPersistable?.(config, { strictMode: strictSecretsMode, adapterType: effectiveAdapterType });
   }
 
   async function prepareImportedAgentAdapter(

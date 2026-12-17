@@ -444,4 +444,18 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     const rows = await db.select().from(agents).where(eq(agents.companyId, c));
     expect(rows.map(row => row.name)).toEqual(["Renamed by import"]);
   });
+
+  it("refuses, with every name unchanged, an import whose supplied input is a redacted placeholder, and the corrected retry makes no duplicate", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const target = await plainAgent(c, "Imported twin");
+    const placeholder = inputsBundle("claude_local", "        {}", "ANTHROPIC_MODEL", "***REDACTED***");
+    await expect(asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(inputsImport(c, placeholder, "claude_local", "legacy"), "owner-o")))
+      .rejects.toMatchObject({ status: 422 });
+    expect(await nameOf(target.id)).toBe("Imported twin");
+    const corrected = inputsBundle("claude_local", "        {}", "ANTHROPIC_MODEL", "claude-sonnet-5-5");
+    await asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(inputsImport(c, corrected, "claude_local", "legacy"), "owner-o"));
+    const rows = await db.select().from(agents).where(eq(agents.companyId, c));
+    expect(rows.map(row => row.name)).toEqual(["Renamed by import"]);
+  });
 });
