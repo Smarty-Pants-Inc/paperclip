@@ -484,6 +484,17 @@ export type RunnerActionDecisionOptions = {
   knownArgumentPath?: (path: string) => boolean;
 };
 
+/**
+ * Whether a policy's conditions apply to this call apart from the ones on its arguments (project, actor, risk, time).
+ * An argument condition that cannot be evaluated only matters for a rule that applies at all.
+ */
+function conditionsApplyBesidesArguments(conditions: unknown, ctx: ToolAccessContext): boolean {
+  if (!isRecord(conditions)) return true;
+  const { arguments: _arguments, args: _args, ...rest } = conditions;
+  if (Object.keys(rest).length === 0) return true;
+  return evaluatePolicyConditions(rest as ToolPolicyConditions, ctx).matched;
+}
+
 /** Every argument path a policy's conditions read. */
 function conditionArgumentPaths(conditions: unknown): string[] {
   if (!isRecord(conditions)) return [];
@@ -2766,8 +2777,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // A condition reads the call's arguments and its risk. Without them it cannot be evaluated, and it is
     // never evaluated on a placeholder: a selected policy with conditions refuses the call, with that reason.
     if (input.request.arguments === undefined || !input.request.riskLevel) {
+      // A rule whose other conditions (project, actor, time) do not apply to this call is not one the call is held to.
+      const riskMissing = !input.request.riskLevel;
       const unevaluable = enabledPolicies.candidates(ctx).find((entry) =>
-        entry.policy.policyType === "block" && entry.selector.matches(ctx) && entry.conditions);
+        entry.policy.policyType === "block" && entry.selector.matches(ctx) && entry.conditions
+        && (riskMissing || conditionsApplyBesidesArguments(entry.conditions, ctx)));
       if (unevaluable) {
         return decision("deny", "deny_policy_block",
           "This action is denied because a matching policy has conditions that cannot be evaluated without the call's arguments and risk level.",
@@ -2777,7 +2791,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // A condition on a path the action never has would silently never match. It cannot be evaluated, so it refuses.
     if (options.knownArgumentPath) {
       const unknownPath = enabledPolicies.candidates(ctx).find((entry) =>
-        entry.policy.policyType === "block" && entry.selector.matches(ctx) && conditionArgumentPaths(entry.conditions).some((path) => !options.knownArgumentPath!(path)));
+        entry.policy.policyType === "block" && entry.selector.matches(ctx)
+        && conditionArgumentPaths(entry.conditions).some((path) => !options.knownArgumentPath!(path))
+        && conditionsApplyBesidesArguments(entry.conditions, ctx));
       if (unknownPath) {
         return decision("deny", "deny_policy_block",
           "This action is denied because a matching policy has a condition on an argument this action does not have, so it cannot be evaluated.",
