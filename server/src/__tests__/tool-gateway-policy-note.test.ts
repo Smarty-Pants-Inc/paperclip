@@ -37,7 +37,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway: what a policy refusal tells t
     let selectors: Record<string, unknown> = { toolName: "fixture:read_status" };
     let routineId: string | null = null;
     if (variant === "routine") {
-      const [routine] = await h.db.insert(routines).values({ companyId: f.company.id, projectId: f.project?.id ?? null, title: "Mail intake", assigneeAgentId: f.agent.id } as never).returning();
+      const [routine] = await h.db.insert(routines).values({ companyId: f.company.id, projectId: f.issue.projectId ?? null, title: "Mail intake", assigneeAgentId: f.agent.id } as never).returning();
       await h.db.update(issues).set({ originKind: "routine_execution", originId: routine!.id }).where(eq(issues.id, f.issue.id));
       selectors = { toolName: "fixture:read_status", routineIds: [routine!.id] };
       routineId = routine!.id;
