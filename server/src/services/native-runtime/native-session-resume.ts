@@ -18,6 +18,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -63,15 +64,20 @@ export function nativeRuntimeContractForProvider(
  * the server-authorized native tool definitions or advertisement policy
  * changes. The execution target remains part of compatibility because local and
  * remote files use different server-bound readers.
+ *
+ * While run_paperclip_script is switched off (the default), the served
+ * contract is exactly the earlier v20 one: no runPaperclipScript policy and no
+ * run_paperclip_script entry. See run-paperclip-script-switch.ts.
  */
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
 ): string {
+  const scriptTool = runPaperclipScriptEnabled();
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v20",
+        schema: scriptTool ? "paperclip.native-tool-contract.v21" : "paperclip.native-tool-contract.v20",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -88,6 +94,7 @@ export function nativeToolContractFingerprintForTarget(
           structuredHumanInput:
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
+          ...(scriptTool ? { runPaperclipScript: "always_advertised_standard_planning_ask.v1" } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -121,6 +128,7 @@ export function nativeToolContractFingerprintForTarget(
             version: 1,
           },
           { name: "request_human_input", version: 1 },
+          ...(scriptTool ? [{ name: "run_paperclip_script", version: 1 }] : []),
         ],
       }),
     )
@@ -905,6 +913,21 @@ export function piInstructionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
+/**
+ * Fork (pi_rpc): a release that changes only the runtime prompt (its template revision and text). The prompt reaches a Pi session only as
+ * the system text of each launch (composeNativeSystemInstructions), which a resumed Pi session takes at its next turn, as it does an edited
+ * AGENTS.md. Strict and alone: both sides Pi with exactly the same provider (model and settings), and every other part of the runtime
+ * context exactly equal (the tool set, skills, instructions and connection instructions). It never composes with another rule (tool refresh,
+ * a skill or instructions replay, a Pi model change): a prompt change together with any other change still refuses.
+ */
+export function piRuntimePromptOnlyChanged(previous: NativeExecutionInput, current: NativeExecutionInput): boolean {
+  if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
+  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
+  const { aggregateDigest: _previousDigest, ...parts } = previous.runtimeContext;
+  return !isDeepStrictEqual(previous.runtimeContext.prompt, current.runtimeContext.prompt) &&
+    canonicalNativeRuntimeContextDigest({ ...parts, prompt: current.runtimeContext.prompt }) === current.runtimeContext.aggregateDigest;
+}
+
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
   allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
@@ -913,7 +936,8 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
     (allowPiSkillVersionChange === true && pi &&
       piSkillVersionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
     (allowPiInstructionChange === true && pi &&
-      piInstructionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume));
+      piInstructionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+    piRuntimePromptOnlyChanged(previous, current);
 }
 
 /**

@@ -31,6 +31,7 @@ import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailable
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -603,6 +604,7 @@ export function environmentRunOrchestrator(
       runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
+      newRunHarness: newTaskHostRunHarness(environment.driver, input),
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
       ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),

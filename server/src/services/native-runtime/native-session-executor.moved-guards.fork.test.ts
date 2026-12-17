@@ -30,7 +30,7 @@ import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { configuredEnvironment, configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { beginRunStartupStages, finishRunStartupStages, getRunStartupStage } from "../run-startup-stage.js";
 import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
@@ -579,6 +579,10 @@ import {
   restoreRemoteSuspendedRunnerCheckpoint,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
+
+// Production serves the run_paperclip_script tool switched off; run this suite in that mode.
+beforeAll(() => vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "false"));
+afterAll(() => vi.unstubAllEnvs());
 
 beforeEach(() => {
   state.localRuntimeApiUrl.mockReset().mockReturnValue("http://127.0.0.1:43219");
@@ -2883,6 +2887,10 @@ describe("native warm session supervision", () => {
         return { ...result, normalizedSessionId: base.session.normalizedSessionId };
       });
       await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner", useRunnerd: true, runnerExecutionTarget: target() });
+      // The first run makes the one backend the cached owner was built on.
+      const firstRunBackends = state.createBackend.mock.calls.length;
+      expect(firstRunBackends).toBe(1);
+      const followUpBackends = () => state.createBackend.mock.invocationCallOrder.slice(firstRunBackends);
       restore.mockClear();
       const currentDb = leaseDb(next);
       const nextDb = { ...currentDb, select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
@@ -2892,8 +2900,10 @@ describe("native warm session supervision", () => {
       if (mode === "closed-missing-checkpoint") {
         await expect(followUp).rejects.toThrow("native_runner_checkpoint_missing_after_closed_owner");
         expect(state.execute).toHaveBeenCalledTimes(2); // Initial run + failed attachment; no fresh session.
-        expect(state.createBackend).toHaveBeenCalledTimes(2); // No fallback backend was created.
+        // The attachment to the cached owner is the warm fast path, which makes no backend, and
+        // no fallback backend is made after the dead owner is let go: the follow-up makes none.
         expect(detach).toHaveBeenCalledOnce();
+        expect(followUpBackends()).toEqual([]);
         expect(close).not.toHaveBeenCalled();
         return;
       }
@@ -2901,6 +2911,10 @@ describe("native warm session supervision", () => {
       expect(answer.summary).toBe("completed");
       expect(state.execute).toHaveBeenCalledTimes(mode === "closed" ? 3 : 2);
       expect(attachmentAttempts).toBe(mode === "closed" || mode === "healthy" ? 1 : 0);
+      // A healthy owner is attached on the warm fast path: no backend. Every other follow-up makes
+      // exactly one, for its fresh owner, and only after the dead owner was let go.
+      expect(followUpBackends()).toHaveLength(mode === "healthy" ? 0 : 1);
+      if (mode !== "healthy") expect(followUpBackends()[0]).toBeGreaterThan(detach.mock.invocationCallOrder[0]!);
       expect(close).not.toHaveBeenCalled();
       if (mode === "healthy") expect(detach).not.toHaveBeenCalled();
     });

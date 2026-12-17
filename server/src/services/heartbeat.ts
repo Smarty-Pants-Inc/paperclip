@@ -63,7 +63,7 @@ import { AgentDirectoryPreparationDeferral, agentDirectoryBusyRetryDelayMs, defe
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
-import { adoptsLiveRemoteRunner } from "./heartbeat/live-runner-adoption.js";
+import { adoptsLiveRemoteRunner, adoptsLiveRunner } from "./heartbeat/live-runner-adoption.js";
 import { createRunLogWriterAuthority } from "./heartbeat/run-log-authority.js";
 import { watchShutdownHandoff } from "./heartbeat/shutdown-handoff.js";
 import { createHeartbeatRunOutput } from "./heartbeat/run-output.js";
@@ -72,7 +72,7 @@ import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-obse
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { runContentDeleted } from "./tool-access/connections/run-session-reset.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
+import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmentPreparation, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { handBackFailedReattachPreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS } from "./native-runtime/native-execution-lease.js";
@@ -294,6 +294,7 @@ import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
 
 
 import {
+  readClaimedNativeStopRecovery,
   startupCancellationFence,
 } from "./native-runtime/native-cancellation-request.js";
 import {
@@ -384,6 +385,7 @@ import {
   hasQualifiedGitHubLauncherTemplates,
   prepareGitHubExecutionEnvironment,
   startAdapterExecutionTargetPaperclipBridge,
+  type AdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
 import { agentInstructionWorkingCopyService } from "./agent-instruction-working-copies.js";
 
@@ -2623,7 +2625,7 @@ export function heartbeatService(
               [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
                 ...(blockedState ? ["blocked"] : [])],
               run.id,
-              blockedState ? { blockedState } : undefined,
+              blockedState ? { blockedState, companyId: agent.companyId } : { companyId: agent.companyId },
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
@@ -2722,6 +2724,7 @@ export function heartbeatService(
               agent.id,
               typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
               run.id,
+              { companyId: agent.companyId },
             ));
             context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
           } catch (error) {
@@ -3200,20 +3203,6 @@ export function heartbeatService(
         }).where(eq(heartbeatRuns.id, run.id));
         return scope;
       };
-      const [
-        {
-          continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-        },
-        runLedgerScope,
-      ] = await Promise.all([
-        timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-          run, agent,
-          task: { issueRef, issueContext, context, taskSession },
-          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-          services: { issuesSvc, getPinnedSkillTestContext },
-        })),
-        persistLedgerScope(),
-      ]);
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -3240,7 +3229,23 @@ export function heartbeatService(
         }));
         return { ...selection, sourceWorkspaceConfig };
       };
-      let workspaceSelection = await selectWorkspace();
+      const preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
+        context,
+        prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+          run, agent,
+          task: { issueRef, issueContext, context, taskSession },
+          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+          services: { issuesSvc, getPinnedSkillTestContext },
+        })),
+        persistLedgerScope,
+        selectWorkspace,
+      });
+      const {
+        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+      } = preparedTaskAndEnvironment.taskContext;
+      const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
+      let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
+      // Fork: plugin-worker readiness gate and deferred run-start event, after upstream's parallel preparation.
       if (crossProcessWorkEnabled() && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
         const releasedAfterLocalFailure = heartbeatQueue.takePluginWorkerFailure(run.id);
         pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
@@ -3255,11 +3260,22 @@ export function heartbeatService(
       if (workspaceSelection.detachedCrossStorageReview) {
         requestedExecutionWorkspaceMode = "isolated_workspace";
       }
+      // Realized below, before dispatch. The fence reads it to tell a reattach claim whose box restarted.
+      let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, issueLaunchConfiguration: issueContext,
           context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
-          adoptingLiveRunner: adoptsLiveRemoteRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }) },
+          adoptingLiveRunner: adoptsLiveRemoteRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }),
+          liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
+            leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
+          claimedStopCleanup: async transaction => {
+            if (runOptions.nativeRestartRecovery?.kind !== "reattach_remote_runner") return false;
+            const [current] = await transaction.select().from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+            return !!current && await readClaimedNativeStopRecovery(transaction, current, runOptions.nativeLeaseOwner);
+          },
+          protectedRecovery: runOptions.nativeLeaseOwner !== undefined },
         config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
         policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
@@ -3359,6 +3375,7 @@ export function heartbeatService(
         if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
           throw new Error("Retry environment changed during workspace verification");
         workspaceSelection = selected;
+        applyConcurrentWorkspaceNoteToContext(context, selected.concurrentWorkspaceNote);
         if (selected.detachedCrossStorageReview) {
           requestedExecutionWorkspaceMode = "isolated_workspace";
         }
@@ -3420,6 +3437,7 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      fenceExecutionTarget = executionTarget;
       const preparedAgentFilesConfig = selectedEnvironment?.driver === "sandbox" ? parseObject(selectedEnvironment.config) : {};
       const instructionsTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
         && typeof preparedAgentFilesConfig.from === "string" && preparedAgentFilesConfig.from.trim()
@@ -3480,7 +3498,9 @@ export function heartbeatService(
                 runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
               ),
             ),
-            recovery.legacyRepairDispatchBlock(run.id),
+            parseObject(context.legacyDispositionEpisode).id
+              ? recovery.legacyRepairDispatchBlock(run.id)
+              : Promise.resolve(null),
           ]),
         );
         if (chatGateResult.status === "rejected") throw chatGateResult.reason;
@@ -3513,6 +3533,10 @@ export function heartbeatService(
           expectedStatus: "running",
           reservationId: reservation.id,
           enforceContinuationOwnership,
+          // Every dispatch re-checks the configuration and secrets it consumed
+          // under the final ownership lock. A rotation supersedes (the same wake
+          // is prepared again); a revocation blocks with its named error.
+          configurationFence: executionConfiguration.assertConfigurationCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
           // The gate persists admission under the ownership lock, then invokes
           // this callback after commit so provider I/O holds no accounting lock.
@@ -3528,6 +3552,18 @@ export function heartbeatService(
         }
         return { dispatched: false };
       };
+      // A recovery whose reattach claim named a Runner that proved gone after the gate launches a
+      // replacement with the environment resolved above. It never launches unchecked: the same fence
+      // runs again under the final ownership locks first. A refusal fails like the gate's own refusal.
+      const admitReplacementRunnerLaunch = async () => {
+        const admission = await runDispatch.admitReplacementRunnerLaunch({
+          runId: run.id, companyId: run.companyId, expectedStatus: "running",
+          enforceContinuationOwnership: false,
+          configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
+          ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
+        });
+        if (!admission.admitted) throw conflict(admission.reason);
+      };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
       ) => {
@@ -3537,7 +3573,7 @@ export function heartbeatService(
         // final ownership gate, whose callback must enter the adapter directly.
         const reservation = await measureRunPhase("execution.budget_reservation", () =>
           reserveRunBudget(db, run.companyId, run.id,
-            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner))
+            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
           .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false, superseded = false;
@@ -3980,6 +4016,7 @@ export function heartbeatService(
               typeof entry[0] === "string" && typeof entry[1] === "string",
           ),
         );
+        // Not exactly-once: local workspace services get adapterEnv before the dispatch gate, so a re-prepare can start an ephemeral command twice.
         const runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
           run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
           persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
@@ -4189,6 +4226,7 @@ export function heartbeatService(
             executionControl,
             executionPhaseContext,
             dispatchResolvedInteractionContinuationWithAtomicGate,
+            admitReplacementRunnerLaunch,
           },
           output: {
             identityRedactor,
