@@ -2,6 +2,7 @@ import type { Db } from "@paperclipai/db";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, gt, inArray, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
+import { RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
 import { currentNativeControllerIdentity, type NativeControllerIdentity } from "./native-restart-recovery.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-recovery.js";
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
@@ -394,6 +395,9 @@ export async function handBackFailedResumePreparation(input: {
     if (stopRequested || count >= maxHandBacks) {
       await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
         .where(eq(nativeRunFinalizations.runId, input.runId));
+      // Every try failed in preparation, before the dispatch gate: the run's failure is not about its session.
+      if (!stopRequested) await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, [RESUME_PREPARATION_EXHAUSTED_KEY]: true } })
+        .where(eq(heartbeatRuns.id, input.runId));
       return { outcome: "released" as const, reason: stopRequested ? "stop_requested" as const : "bound_reached" as const, count };
     }
     // The resume claim kept what the retry it consumed was waiting for; the next claim reads the same.
