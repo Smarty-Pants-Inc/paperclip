@@ -71,7 +71,7 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
+import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, findCommentaryBeforeOwnCard, withoutDisplayCommentId } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
@@ -1132,6 +1132,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
         let presentationDecision = resolved.decision;
+        // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
+        const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const candidate = finalAgentMessage?.stopMarker;
         const stopMarker = candidate && presentationDecision.chosenSource === "final_agent_message" &&
           presentationDecision.sourceEventId === candidate.sourceEventId &&
@@ -1165,6 +1167,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
+        if (displayOnly) presentationDecision = withoutDisplayCommentId(presentationDecision);
         if (stopMarker && presentationDecision.commentAction === "reuse") {
           const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
           if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
@@ -1215,14 +1218,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           const scope = { companyId: livenessRun.companyId, runId: livenessRun.id, issueId };
           const actor = { agentId: agent.id, runId: livenessRun.id };
           // Prose written before the card is display only: its key tells every "was it answered" reader to skip it.
-          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true,
-            ...(finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD && finalAgentMessage.replyKey ? { clientRequestId: finalAgentMessage.replyKey } : {}) };
+          // It is no completion reply (it must not mark a queued completion report delivered) and its decision names no comment.
+          const options = displayOnly && finalAgentMessage?.replyKey
+            ? { authorizationReason: presentationAuthorizationReason, clientRequestId: finalAgentMessage.replyKey }
+            : { authorizationReason: presentationAuthorizationReason, completionReply: true };
           const body = resolved.text;
-          const materialized = (commentId: string): RunPresentationDecision => ({
-            ...presentationDecision,
-            commentId,
-            reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
-          });
+          const materialized = (commentId: string): RunPresentationDecision => displayOnly
+            ? withoutDisplayCommentId({ ...presentationDecision, reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"] })
+            : ({
+              ...presentationDecision,
+              commentId,
+              reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"],
+            });
           const comment = await measureRunPhase("response.add_comment", async () => {
             if (!stopMarker) return issuesSvc.addComment(issueId, body, actor, options);
 

@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
+import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { nativeSha256 } from "./canonical.js";
 import { releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { settleReportedChatCompletions } from "../chat-completion-delivery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -30,7 +31,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   // and the run's result is the server's own governed wait (yielded, turn completed).
   const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
 
-  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread" }) {
+  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -54,6 +55,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
         normalizedSessionId: sessionId, turnId, itemId, payload: { ...payload, item: { id: itemId, type: payload.kind, status: "completed", ...(payload.channel ? { channel: payload.channel } : {}) } } } } });
     let steerId: string | null = null;
     let queueId: string | null = null;
+    let deliveryId: string | null = null;
     if (input.steered) {
       // The opening message and its answer, then the person's steered message entering the turn, then the final answering it (the run's own card, if any, is made after it).
       const [opening] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "Move the work?", createdAt: new Date(Date.now() - 90_000) }).returning();
@@ -71,6 +73,14 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       // turn.started, the person's message entering the turn, the model's commentary prose, then the tool call that made the card. The turn is cut there: no final item follows.
       const [asked] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "Should this move to billing?", createdAt: new Date(Date.now() - 90_000) }).returning();
       await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, conversationSessionGeneration: 1, wakeCommentId: asked!.id } }).where(eq(heartbeatRuns.id, runId));
+      if (input.delivery) {
+        // A finished task's completion report is queued for this run to tell the person.
+        const [task] = await db.insert(issues).values({ companyId, title: "Task", status: "done", completedAt: new Date(Date.now() - 120_000) }).returning();
+        await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId: issueId, agentId, sessionGeneration: 1 });
+        const [delivered] = await db.insert(chatCompletionDeliveries).values({ companyId, taskId: task!.id, statusVersion: 1, status: "queued", targetRunId: runId }).returning();
+        deliveryId = delivered!.id;
+        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, conversationSessionGeneration: 1, wakeCommentId: asked!.id, chatCompletionDeliveryIds: [deliveryId] } }).where(eq(heartbeatRuns.id, runId));
+      }
       if (input.ackedSteer) {
         // A second message of the person, acknowledged into the turn (its wake cancelled, as the real acknowledgement leaves it). "read": it reached the model as an input item before the
         // prose. "unread": it was acknowledged while the card's tool call ran and the turn was cut before the model read it: no input item.
@@ -123,7 +133,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const [wakeAfter] = queueId ? await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId)) : [];
     // Whether the person's last message is still owed an answer (a reply of the run's agent that answers it retires it).
     const owed = (await conversationOwedInputs(db, companyId, [issueId])).has(issueId);
-    return { owed, released, wakeStatus: wakeAfter?.status, steerId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
+    return { owed, deliveryStatus: deliveryId ? (await db.select({ status: chatCompletionDeliveries.status }).from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))[0]?.status : undefined, released, wakeStatus: wakeAfter?.status, steerId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
       chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
   }
 
@@ -176,6 +186,35 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(withProse.bodies).toEqual([COMMENTARY]);
     expect(cardOnly.owed).toBe(true);
     expect(withProse.owed).toBe(true);
+  }, 60_000);
+
+  it("the prose beside the card is no completion report: a queued completion report for the run is not marked delivered by it", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, delivery: true });
+    expect(settled.bodies).toEqual([COMMENTARY]);
+    expect(settled.deliveryStatus).toBe("queued");
+  }, 60_000);
+
+  it("the prose beside the card does not stand for an earlier completion report: no later report is skipped as already reported by it", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), conversationId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Report", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Receiver", adapterType: "paperclip_runner", status: "active" });
+    await db.insert(issues).values({ id: conversationId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "person",
+      conversationState: "waiting", conversationSessionGeneration: 1 });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: conversationId } });
+    const result: Record<string, string> = {};
+    for (const [label, clientRequestId] of [["display", `native-prose-before-card:${runId}:turn`], ["reply", null]] as const) {
+      const [task] = await db.insert(issues).values({ companyId, title: `Task ${label}`, status: "done", identifier: `RPT-${label === "display" ? 1 : 2}`, completedAt: new Date(Date.now() - 120_000) }).returning();
+      await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId, agentId, sessionGeneration: 1 });
+      const [delivery] = await db.insert(chatCompletionDeliveries).values({ companyId, taskId: task!.id, statusVersion: 1, status: "pending" }).returning();
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: label === "display" ? 1 : 2, eventType: "chat_handoff.completed_read", stream: "system", level: "info",
+        payload: { taskId: task!.id, statusVersion: 1 }, createdAt: new Date(Date.now() - 60_000) });
+      await db.insert(issueComments).values({ companyId, issueId: conversationId, authorAgentId: agentId, authorType: "agent", createdByRunId: runId, body: `The work is finished: RPT-${label === "display" ? 1 : 2}.`,
+        ...(clientRequestId ? { clientRequestId } : {}), createdAt: new Date(Date.now() - 30_000) });
+      await settleReportedChatCompletions(db, { companyId, conversationId, agentId });
+      result[label] = (await db.select({ status: chatCompletionDeliveries.status }).from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery!.id)))[0]!.status;
+    }
+    // Control: an ordinary reply that links the task still reports it. The display prose reports nothing.
+    expect(result).toEqual({ display: "pending", reply: "delivered" });
   }, 60_000);
 
   it("a message acknowledged into the turn but never read by the model is not answered by prose written before it: no prose is posted and its wake is released", async () => {
