@@ -99,7 +99,7 @@ export async function createLocalSandboxPiBox(input: {
   await writeFile(join(pack, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", { mode: 0o600 });
   await writeFile(join(pack, "pi-runtime", "README"), "The fake app server stands in for Pi.\n", { mode: 0o600 });
   const providerState = join(root, "fake-provider-state.json");
-  // A Pi proxy reports its session as the thread itself (--account-session-is-thread): the Pi session file names it.
+  // A Pi proxy reports its session as the thread itself (--account-session-is-thread), the id its session file's header names.
   const providerArgs = ["--state-file", providerState, "--call-log", callLog, "--record-process-start",
     "--durable-turn-ids", "--account-session-is-thread", ...(input.providerFlags ?? []).filter(flag => flag !== "--account-session-is-thread")];
   await writeFile(join(pack, "dist", "cli", "pi-rpc-command.sh"), [

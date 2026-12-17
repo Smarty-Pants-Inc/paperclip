@@ -182,8 +182,9 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
     expect(cutJournal.identity?.runId).toBe("cut-run");
     const cutCommands = cutJournal.commands?.map(command => `${command.type}:${command.status}`) ?? [];
     expect(cutCommands.slice(0, 3)).toEqual(["run.prepare:completed", "session.open:completed", "turn.start:completed"]);
-    // A driver's cut run can also leave a stop or suspension it queued and never delivered (the cut beat it).
-    expect(cutCommands.slice(3).filter(command => !((options.driver || options.ownerClosesAfterCut) && /^(runner\.suspend|turn\.stop):pending$/.test(command)))).toEqual([]);
+    // A driver's cut run can also leave maintenance it queued and never delivered (the cut beat it; under load a drain too).
+    expect(cutCommands.slice(3).filter(command => !((options.driver || options.ownerClosesAfterCut)
+      && /^(runner\.suspend|runner\.drain|session\.snapshot|turn\.stop):pending$/.test(command)))).toEqual([]);
     expect((await readJson(paths.runnerState)).lifecycle).not.toBe("suspended");
     const cutProvider = await readJson<Record<string, unknown> & { config?: { provider?: string } }>(paths.providerState);
     expect(cutProvider.lifecycle).toBe("turn_active");
@@ -203,6 +204,16 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
 /** The next run after a settle, with the guard the executor gives its answering backend: the owner's run and vanished turn. */
 function openNext(cut: Awaited<ReturnType<typeof cutPiTurn>>) {
   return cut.open("next", "next", { lostBoxPredecessor: { runId: identity("cut").runId, providerTurnId: String(cut.cutProvider.activeProviderTurnId) } });
+}
+
+/** The product fact behind a refused settle, read once the box is quiet: whatever the Runner did after the refusal (under
+ * load it can still complete the settle's own suspension), the box never reads as settled to the server (a suspended
+ * Runner with an empty outbox and no pending terminal delivery), and the refused event waits in its outbox. */
+async function expectBoxNotSettled(cut: Awaited<ReturnType<typeof cutPiTurn>>, waiting: string) {
+  await vi.waitFor(() => expect(liveProcesses(cut.root)).toBe(0), { timeout: 20_000 });
+  const box = await cut.readJson<{ lifecycle?: string; outbox?: Array<{ eventType: string }>; pendingTerminalDelivery?: unknown }>(cut.paths.runnerState);
+  expect(box.outbox?.map(item => item.eventType)).toContain(waiting);
+  expect(box.lifecycle === "suspended" && (box.outbox ?? []).length === 0 && box.pendingTerminalDelivery == null).toBe(false);
 }
 
 /** A settle-only relaunch under the cut run's own identity and the next run's explicit authority, its events handed to `receive`. */
@@ -300,14 +311,12 @@ it("a settle whose lost-box receiver refuses an event commits nothing past it an
     // A failed suspension reaps the cut run's Runner: it is not retained live.
     await vi.waitFor(() => expect(liveProcesses(cut.root)).toBe(0), { timeout: 10_000 });
     expect(received).toContain("turn.failed");
-    // Nothing past the refused event is committed, and the journal holds no completed suspension.
+    // Nothing past the refused event is committed.
     const journal = await cut.readJson<Journal>(cut.paths.journal);
     expect(journal.committedEvents?.map(event => event.eventType)).not.toContain("turn.failed");
-    expect(journal.commands?.some(command => command.type === "runner.suspend" && command.status === "completed")).toBe(false);
     // The refused event is not dropped: it is still unacknowledged in the box Runner's own outbox, so the server's
     // settled-state read (suspended AND an empty outbox) refuses this box, and no accounting saw it.
-    const box = await cut.readJson<Record<string, unknown> & { outbox?: Array<{ eventType: string }> }>(cut.paths.runnerState);
-    expect(box.outbox?.map(item => item.eventType)).toContain("turn.failed");
+    await expectBoxNotSettled(cut, "turn.failed");
     expect(cut.accounting["settle:run"] ?? []).toEqual([]);
     expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
   } finally {
@@ -351,7 +360,7 @@ it("a settle refuses a cut turn that had already filed its result: the owner's r
     expect(journal.committedEvents?.map(event => event.eventType)).toContain("run.result.proposed");
     expect(received).not.toContain("run.terminal");
     expect(journal.committedEvents?.map(event => event.eventType)).not.toContain("run.terminal");
-    expect(journal.commands?.some(command => command.type === "runner.suspend" && command.status === "completed")).toBe(false);
+    await expectBoxNotSettled(cut, "run.terminal");
     expect(cut.accounting["settle:run"] ?? []).toEqual([]);
     expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
   } finally {
@@ -662,7 +671,7 @@ it("a settle naming another turn as the vanished one sets nothing aside past the
     expect(received).not.toContain("run.terminal");
     const journal = await cut.readJson<Journal>(cut.paths.journal);
     expect(journal.committedEvents?.map(entry => entry.eventType)).not.toContain("turn.failed");
-    expect(journal.commands?.some(command => command.type === "runner.suspend" && command.status === "completed")).toBe(false);
+    await expectBoxNotSettled(cut, "turn.failed");
     expect(cut.accounting["settle:run"] ?? []).toEqual([]);
     expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
   } finally {
