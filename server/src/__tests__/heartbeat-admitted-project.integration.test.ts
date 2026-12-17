@@ -263,6 +263,61 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
   }, 60_000);
 
+  it("admits a run under NO project when its task has none, whatever stale project the wake's caller sent: no project environment", async () => {
+    const f = await seed();
+    await db.update(issues).set({ projectId: null }).where(eq(issues.id, f.issueId));
+    // The caller still names the project the task has left.
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, projectId: f.p1 } });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const snapshot = await snapshotOf(run!.id);
+    expect(snapshot).toHaveProperty("admittedProjectId", null);
+    expect(snapshot.projectId ?? null).toBeNull();
+    const env = (seen.get(run!.id)?.config as { env?: Record<string, unknown> } | undefined)?.env ?? {};
+    expect(env).not.toHaveProperty("ADMITTED_ONLY");
+    expect(env).not.toHaveProperty("SHARED_VALUE");
+  }, 60_000);
+
+  it("admits a scheduled retry under NO project once the task's project was cleared, not under the project the failed run named", async () => {
+    const f = await seed();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    const failedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: failedRunId, companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment", status: "failed",
+      error: "runner exited", errorCode: "native_runner_process_exited", finishedAt: now, createdAt: now, updatedAt: now,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned", projectId: f.p1, admittedProjectId: f.p1 } });
+    await db.update(issues).set({ projectId: null }).where(eq(issues.id, f.issueId));
+    expect(await heartbeat.scheduleBoundedRetry(failedRunId, { now, random: () => 0 })).toMatchObject({ outcome: "scheduled" });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, failedRunId));
+    expect(retry!.contextSnapshot).toHaveProperty("admittedProjectId", null);
+    expect((retry!.contextSnapshot as Record<string, unknown>).projectId ?? null).toBeNull();
+  }, 60_000);
+
+  describe("two low-trust boundaries on one task are intersected on what each EFFECTIVELY allows", () => {
+    const lowTrust = (f: Awaited<ReturnType<typeof seed>>, lists: Record<string, string[]>) => ({ authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
+      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, issueIds: [f.issueId], ...lists } } });
+    async function retainedBoundary(f: Awaited<ReturnType<typeof seed>>) {
+      const run = await runMovedAtPreparation(f);
+      const policy = (await snapshotOf(run.id)).executionPolicy as { authorizationPolicy?: { trustBoundary?: Record<string, unknown> } } | undefined;
+      return policy?.authorizationPolicy?.trustBoundary ?? {};
+    }
+
+    it("a secret binding only the admitted project names is refused when the project the task moved INTO names none", async () => {
+      const f = await seed();
+      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { allowedSecretBindingIds: [randomUUID()], allowedToolClasses: [] }) }).where(eq(projects.id, f.p1));
+      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, {}) }).where(eq(projects.id, f.p2));
+      expect(await retainedBoundary(f)).toMatchObject({ allowedSecretBindingIds: [] });
+    });
+
+    it("a tool class the moved-to project names is refused when the admitted project omits its list", async () => {
+      const f = await seed();
+      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { allowedSecretBindingIds: [] }) }).where(eq(projects.id, f.p1));
+      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { allowedToolClasses: ["runner.human_input"], allowedSecretBindingIds: [] }) }).where(eq(projects.id, f.p2));
+      expect(await retainedBoundary(f)).toMatchObject({ allowedToolClasses: [] });
+    });
+  });
+
   it("selects, and mints, the managed MCP gateway of the admitted project after the task moved", async () => {
     const f = await seed();
     const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `managed-${randomUUID().slice(0, 8)}`,

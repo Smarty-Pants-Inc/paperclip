@@ -1,5 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
-import { admittedProjectIdOf } from "./admitted-project.js";
+import { admittedProjectOf } from "./admitted-project.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
@@ -2767,9 +2767,12 @@ export function heartbeatService(
       const taskProjectContext = await loadProjectContext(taskProjectId);
       // Workspace and placement follow the task's LIVE project (below). Project environment, secrets and gateways follow
       // the project the run was ADMITTED under, which a move to another project must not change (admitted-project.ts).
-      const admittedProjectId = admittedProjectIdOf(context);
-      const admittedProjectContext = !admittedProjectId || admittedProjectId === taskProjectId
-        ? taskProjectContext : await loadProjectContext(admittedProjectId);
+      // A run admitted under NO project (an explicit null key) has no project environment, whatever project the task has now;
+      // only a run that predates the key falls back to the project its task has.
+      const admittedProject = admittedProjectOf(context);
+      const admittedProjectContext = admittedProject === undefined ? taskProjectContext
+        : admittedProject === null ? null
+          : admittedProject === taskProjectId ? taskProjectContext : await loadProjectContext(admittedProject);
       const executionProjectId = externalProvider ? null : boundSourceWorkspace ? boundSourceWorkspace.projectId
         : taskWorkspaceIntentRow?.intent?.selection.kind === "task_directory" ? null
           : selectedWorkspaceSource?.projectId ?? (taskProjectContext?.hasWorkspace ? taskProjectId : null);

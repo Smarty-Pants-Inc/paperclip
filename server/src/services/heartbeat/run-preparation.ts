@@ -1,5 +1,5 @@
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
-import { ADMITTED_PROJECT_ID_KEY, admittedProjectIdOf } from "../admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY } from "../admitted-project.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
