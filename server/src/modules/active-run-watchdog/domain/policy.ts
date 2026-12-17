@@ -17,19 +17,12 @@ export type ClassifySilenceLevelInput = {
 };
 
 /**
- * Picks the timestamp the silence clock started counting from: the latest of
- * the last output time, the process start time, the run start time and the
- * run creation time. A run on a resumed native session can carry its settled
- * predecessor's runner process start until its own process starts
- * (native-inherited-runner-retry.ts), so the first non-null value can be hours
- * older than the run itself; silence never starts before the run's own start.
+ * Picks the timestamp the silence clock started counting from: the latest one set, since a resumed
+ * run carries its predecessor's older runner process start until its own process starts.
  */
 export function silenceStartedAt(run: RunSilenceTimestamps): Date | null {
-  let latest: Date | null = null;
-  for (const at of [run.lastOutputAt, run.processStartedAt, run.startedAt, run.createdAt]) {
-    if (at && (!latest || at.getTime() > latest.getTime())) latest = at;
-  }
-  return latest;
+  const times = [run.lastOutputAt, run.processStartedAt, run.startedAt, run.createdAt].filter((at): at is Date => at != null);
+  return times.length ? new Date(Math.max(...times.map((at) => at.getTime()))) : null;
 }
 
 export function silenceAgeMs(run: RunSilenceTimestamps, now: Date): number | null {
