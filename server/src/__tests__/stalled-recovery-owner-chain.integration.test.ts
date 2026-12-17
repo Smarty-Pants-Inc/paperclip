@@ -645,6 +645,8 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     await sweep(companyId);
     expect((await request(lead).get(`/api/issues/${task!.id}`)).status, "no task left behind for the lead").not.toBe(200);
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
+    const closed = await request(person).get(`/api/issues/${task!.id}`);
+    expect([closed.status, closed.body.status], "closed, not left open for the source's readers").toEqual([200, "cancelled"]);
   }, 60_000);
 
   it("drops the person's bare-block card once an agent holds the stalled task's recovery task", async () => {

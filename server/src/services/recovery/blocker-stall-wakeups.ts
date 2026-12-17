@@ -413,17 +413,16 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
     .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
   if (!stalledIssue || RECOVERY_TASK_ORIGIN_KINDS.includes(stalledIssue.originKind)) return "skipped" as const;
   const fingerprint = `${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:${stall.actionId}`;
-  // An agent that may no longer read the source loses this stall's recovery task: it is closed, unassigned and
-  // hidden, and the assignment grant a privatized tree gave it is revoked, so the privacy tree hides it from that
+  // An agent that may no longer read the source loses this stall's recovery task: it is closed and unassigned,
+  // and the assignment grant a privatized tree gave it is revoked, so the privacy tree hides it from that
   // agent too.
   const [own] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId,
     responsibleUserId: issues.responsibleUserId }).from(issues).where(and(eq(issues.companyId, stall.companyId),
     eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
-    eq(issues.originFingerprint, fingerprint), isNull(issues.hiddenAt), notInArray(issues.status, TERMINAL_ISSUE_STATUSES)))
-    .limit(1);
+    eq(issues.originFingerprint, fingerprint), notInArray(issues.status, TERMINAL_ISSUE_STATUSES))).limit(1);
   if (own?.assigneeAgentId && !(await canRead(own.assigneeAgentId, own.responsibleUserId))) {
     const now = new Date();
-    await db.update(issues).set({ status: "cancelled", cancelledAt: now, assigneeAgentId: null, hiddenAt: now, updatedAt: now })
+    await db.update(issues).set({ status: "cancelled", cancelledAt: now, assigneeAgentId: null, updatedAt: now })
       .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, own.id)));
     await db.update(issueAccessGrants).set({ revokedAt: now }).where(and(eq(issueAccessGrants.issueId, own.id),
       eq(issueAccessGrants.subjectType, "agent"), eq(issueAccessGrants.subjectId, own.assigneeAgentId),
