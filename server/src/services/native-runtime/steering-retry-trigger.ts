@@ -4,6 +4,8 @@ const TOOL_ITEM_KINDS = new Set(["commandExecution", "builtinToolCall", "dynamic
 
 /** A committed run event that ends one tool call: a tool boundary of the live turn. */
 export function isToolCompletedEvent(event: { eventType: string; payload?: unknown }): boolean {
+  // The Runner reports each tool call it ends (Bash, builtin, dynamic and MCP tools) as its own event.
+  if (event.eventType === "tool.execution.completed") return true;
   if (event.eventType !== "item.completed") return false;
   const kind = (event.payload as { kind?: unknown } | null | undefined)?.kind;
   return typeof kind === "string" && TOOL_ITEM_KINDS.has(kind);
