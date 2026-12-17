@@ -394,6 +394,8 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       process.stdout.write(`CASE3 settle backend built; custody kept=${String(!!kept)} sent=${box.sent.map(entry => entry.label).slice(-12).join(",")}\n`);
       const recovered = await hBackend.recoverSession!(snapshot, { signal: new AbortController().signal });
       process.stdout.write(`CASE3 recoverSession recovered=${String(recovered.recovered)} reason=${String((recovered as { reason?: unknown }).reason ?? "")} cause=${String((recovered as { cause?: unknown }).cause ?? "").slice(0, 200)}\n`);
+      process.stdout.write(`CASE3 H accounting during the settle: [${accounting.join(",")}]\n`);
+      expect(accounting.filter(type => ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"].includes(type)), "none of the owner's closure is charged to H's accounting").toEqual([]);
       expect(recovered.recovered, "the settle's recovery recovered the cut session").toBe(true);
       await recovered.session.close({ reason: "settle the stopped box's owner" });
       const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
