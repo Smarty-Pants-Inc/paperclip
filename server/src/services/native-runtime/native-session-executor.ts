@@ -10494,20 +10494,29 @@ function nativeHarnessBackupManifest(
 }
 
 /** `verifyNativeHarnessBackup` for run paths: the same checks, streamed. */
+/** A backup tree this process hashed in full, found unchanged by its entries' stamps, is not hashed again at a run start. `settleMs` is how
+ * long every entry must have sat unchanged before a hash is trusted for that (a later write in the same clock tick would keep its stamp). */
+export const nativeHarnessBackupReuse = { settleMs: 2_000 };
+
 export async function verifyNativeHarnessBackupStreamed(input: {
   root: string;
   execution: NativeExecutionInput;
   runnerInstanceId: string;
   db?: Db;
+  /** Run-start lifecycle reads only: accept a directory this process already hashed whose entries are all unchanged. Restores never set it. */
+  reuseUnchanged?: boolean;
+  /** What this verification read: files hashed, bytes, directories hashed, and directories reused. */
+  onWork?: (work: { files: number; bytes: number; directories: number; reusedDirectories: number }) => void;
 }, candidateRoots?: string[]): Promise<VerifiedHarnessBackup | null> {
   const candidates = input.db
     ? await recordedCompatibleNativeHarnessBackupManifests({ ...input, db: input.db })
     : compatibleNativeHarnessBackupManifests(input, candidateRoots);
   // The whole backup tree is read and hashed here: a state migration says how many files and bytes that was.
-  const counter = { files: 0, bytes: 0, directories: 0 };
+  const counter = { files: 0, bytes: 0, directories: 0, reused: 0 };
   try {
     return await stateMigrationStep("state_migration_backup_rehash", () => verifyCandidateBackupsStreamed(candidates, counter));
   } finally {
+    input.onWork?.({ files: counter.files, bytes: counter.bytes, directories: counter.directories, reusedDirectories: counter.reused });
     const detail = stateMigrationProbe.getStore()?.detail;
     if (detail) detail.backupRehash = { bytes: (detail.backupRehash?.bytes ?? 0) + counter.bytes, files: (detail.backupRehash?.files ?? 0) + counter.files,
       directories: (detail.backupRehash?.directories ?? 0) + counter.directories, runs: (detail.backupRehash?.runs ?? 0) + 1 };
@@ -10515,7 +10524,7 @@ export async function verifyNativeHarnessBackupStreamed(input: {
 }
 
 async function verifyCandidateBackupsStreamed(
-  candidates: Array<{ root: string; manifest: NativeHarnessBackupManifest }>, counter: { files: number; bytes: number; directories: number },
+  candidates: Array<{ root: string; manifest: NativeHarnessBackupManifest }>, counter: { files: number; bytes: number; directories: number; reused: number },
 ): Promise<VerifiedHarnessBackup | null> {
   for (const {
     root: candidateRoot,
