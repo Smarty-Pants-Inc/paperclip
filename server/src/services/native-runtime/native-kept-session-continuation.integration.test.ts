@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, issueComments, issues } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -57,8 +58,13 @@ describe("the opening of a kept native session's next turn", () => {
     });
     return { wake: wake as Record<string, unknown>, input };
   }
-  const openingBytes = (input: { continuationPrompt?: string | null; task: { prompt: string } }) =>
-    Buffer.byteLength(input.continuationPrompt ?? input.task.prompt, "utf8");
+  /** The opening the kept session receives (the compact continuation, else the full bootstrap), against the bootstrap. */
+  const recordOpening = (label: string, input: { continuationPrompt?: string | null; task: { prompt: string } }) => {
+    const opening = Buffer.byteLength(input.continuationPrompt ?? input.task.prompt, "utf8");
+    const bootstrap = Buffer.byteLength(input.task.prompt, "utf8");
+    process.stderr.write(`[opening] ${label}: ${opening} bytes; full bootstrap ${bootstrap} bytes\n`);
+    expect(opening).toBeLessThan(bootstrap / 10);
+  };
 
   it("opens with the compact continuation when a wake comment is longer than the wake input keeps", async () => {
     const issue = await task();
@@ -72,7 +78,7 @@ describe("the opening of a kept native session's next turn", () => {
     // The whole comment is in it: the continuation carries the comment's own row, not the cut wake copy.
     expect(input.continuationPrompt).toContain("END_OF_LONG_COMMENT");
     expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
-    console.info(`opening bytes, long comment: ${openingBytes(input)} (full bootstrap ${Buffer.byteLength(input.task.prompt, "utf8")})`);
+    recordOpening("long comment", input);
   }, 60_000);
 
   it("opens with the compact continuation carrying a monitor-due wake's own framing", async () => {
@@ -83,7 +89,7 @@ describe("the opening of a kept native session's next turn", () => {
     const opening = JSON.parse(input.continuationPrompt!) as Record<string, unknown>;
     expect(opening.wake).toMatchObject({ reason: "issue_monitor_due" });
     expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
-    console.info(`opening bytes, monitor due: ${openingBytes(input)} (full bootstrap ${Buffer.byteLength(input.task.prompt, "utf8")})`);
+    recordOpening("monitor due", input);
   }, 60_000);
 
   // Paths that need the full framing for a reason keep it.
@@ -97,5 +103,41 @@ describe("the opening of a kept native session's next turn", () => {
     const { input } = await nextTurn(issue, { wakeReason: "issue_commented", wakeCommentIds: [comment!.id] },
       [{ id: comment!.id, body: "Short follow-up." }], extraWake);
     expect(input.continuationPrompt).toBeNull();
+  }, 60_000);
+
+  // A kept session over several runs: each run's delta holds only what the session has not received, whether the run
+  // before it opened with the compact delta or with the full history. Pi's runs record their accepted turn and the
+  // session they resumed (checkpoint and read state), but no session.* event and no provider id in the coverage.
+  it("keeps each run's delta to the comments posted since the run before it", async () => {
+    const issue = await task();
+    const sessionId = randomUUID(), providerSessionId = randomUUID();
+    const post = async (body: string, at: Date) => (await db.insert(issueComments).values({ companyId, issueId: issue.id,
+      authorType: "user", authorUserId: owner, body, createdAt: at, updatedAt: at }).returning())[0]!;
+    const start = Date.now() - 60 * 60_000;
+    for (let index = 0; index < 5; index += 1) await post(`Earlier post ${index}`, new Date(start + index * 60_000));
+    // One run of the kept session: its continuation is built the way run preparation builds it, then stored with the
+    // read state and the session it resumed, and its turn is accepted.
+    let previousRunId: string | null = null;
+    const deltas: string[][] = [];
+    for (let turn = 0; turn < 3; turn += 1) {
+      const comment = await post(`Bridge post ${turn}`, new Date(start + (10 + turn * 10) * 60_000));
+      const turnRunId = randomUUID(), createdAt = new Date(start + (11 + turn * 10) * 60_000);
+      const context = { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment.id] };
+      let readState: unknown = null;
+      const envelope = await buildExecutionContinuation({ db, companyId, issueId: issue.id, agentId, context,
+        previousContextRunId: previousRunId, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId,
+        runId: turnRunId, summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { readState = state; } });
+      if (previousRunId) deltas.push((envelope.resumeDelta?.messages ?? []).map(message => message.id));
+      await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
+        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation", createdAt,
+        startedAt: createdAt, finishedAt: new Date(createdAt.getTime() + 60_000),
+        contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState },
+        runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } });
+      await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, index) =>
+        ({ companyId, agentId, runId: turnRunId, seq: index + 1, eventType })));
+      expect(deltas.at(-1) ?? [comment.id], `turn ${turn}: only the new post`).toEqual([comment.id]);
+      previousRunId = turnRunId;
+    }
+    expect(deltas).toHaveLength(2);
   }, 60_000);
 });
