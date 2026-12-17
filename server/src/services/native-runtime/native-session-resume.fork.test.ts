@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
-import { matchesRemoteWarmExecution } from "./native-session-executor.js";
+import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "./native-session-executor.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -172,5 +172,14 @@ describe("rebindNativeSessionCheckpoint", () => {
     }).toEqual({ authorized: true, unauthorized: false, wrongSuffix: false, wrongSuffixUnauthorized: false, changed: false });
     // The cold gate refuses the wrong suffix too, even with this run's omissions.
     expect(rebind(wrongSuffix, { allowPiConnectionNotice: omissions })).toBeNull();
+    // A remote Pi holder whose model changed before its first migrated turn: the provider-pack predecessor check
+    // (recordedPiPredecessorProviderDigest) applies the same authorization, and only it.
+    const switched = pair(`${standing}\n\n${notice}`, standing);
+    switched.current.provider = { kind: "pi_rpc", model: "fixture/other-model" };
+    expect(typeof piPackPredecessorMatches).toBe("function");
+    expect({
+      authorized: piPackPredecessorMatches(switched.prior, switched.current, previousRunId, undefined, omissions),
+      unauthorized: piPackPredecessorMatches(switched.prior, switched.current, previousRunId),
+    }).toEqual({ authorized: true, unauthorized: false });
   });
 });
