@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
-import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
@@ -23,17 +23,23 @@ type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean 
 export function steeredWakeReleaseWork(db: Db) {
   // The unscoped reload's place: the company it is reading and the last run it returned there.
   let cursor: { companyId: string; afterRunId: string | null } | null = null;
-  /** One company's undecided runs, after a run id: every query of the work names its company. */
-  const companyRuns = (companyId: string, runId: string | null, afterRunId: string | null, limit: number) => db.select({ id: heartbeatRuns.id,
-    companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
-    presented: sql<boolean>`${heartbeatRuns.resultJson} ? 'presentationDecision'` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.runtimeMode} = 'native'`, inArray(heartbeatRuns.status, TERMINAL),
+  /** A run the work still has to decide: a native run that ended with acknowledged steered messages and no decision, which the work has not given up on. */
+  const undecided = and(sql`${heartbeatRuns.runtimeMode} = 'native'`, inArray(heartbeatRuns.status, TERMINAL),
     sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`not (${heartbeatRuns.resultJson} ? 'steeredWakeReviewed')`,
     // A run the work gave up on (bounded failures) is not retried: its failure record says so.
     sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleaseFailure' ? 'gaveUpAt'
-      and not (${heartbeatRuns.resultJson}->'steeredWakeReleaseFailure' ? 'settledAt'), false)`,
+      and not (${heartbeatRuns.resultJson}->'steeredWakeReleaseFailure' ? 'settledAt'), false)`);
+  /** One company's undecided runs, after a run id: every query that reads runs names its company. */
+  const companyRuns = (companyId: string, runId: string | null, afterRunId: string | null, limit: number) => db.select({ id: heartbeatRuns.id,
+    companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+    presented: sql<boolean>`${heartbeatRuns.resultJson} ? 'presentationDecision'` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), undecided,
     runId ? eq(heartbeatRuns.id, runId) : undefined, afterRunId ? gt(heartbeatRuns.id, afterRunId) : undefined))
     .orderBy(asc(heartbeatRuns.id)).limit(limit);
+  /** The next company (in id order, after `after`) that has a run to decide: its id only. It reads the runs' index, never the companies
+   * table, so the work's startup reload does not scan companies. */
+  const nextCompany = (after: string | null) => db.select({ id: heartbeatRuns.companyId }).from(heartbeatRuns)
+    .where(and(undecided, after ? gt(heartbeatRuns.companyId, after) : undefined)).orderBy(asc(heartbeatRuns.companyId)).limit(1);
   return {
     /** With a scope, only that run (a signal from the write that made it eligible); without one, every run still undecided, one company's page at a time. */
     load: async (scope?: SteeredWakeReleaseScope): Promise<{ rows: Entry[]; complete: boolean }> => {
@@ -41,12 +47,9 @@ export function steeredWakeReleaseWork(db: Db) {
       let complete = true;
       if (scope) rows = await companyRuns(scope.companyId, scope.runId, null, 1);
       else {
-        // Companies in id order; each page reads one company's runs only.
+        // Companies with runs to decide, in id order; each page reads one company's runs only.
         for (;;) {
-          const [company] = cursor
-            ? cursor.afterRunId ? [{ id: cursor.companyId }]
-              : await db.select({ id: companies.id }).from(companies).where(gt(companies.id, cursor.companyId)).orderBy(asc(companies.id)).limit(1)
-            : await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.id)).limit(1);
+          const [company] = cursor?.afterRunId ? [{ id: cursor.companyId }] : await nextCompany(cursor?.companyId ?? null);
           if (!company) { cursor = null; complete = true; break; }
           rows = await companyRuns(company.id, null, cursor?.afterRunId ?? null, 100);
           cursor = rows.length === 100 ? { companyId: company.id, afterRunId: rows.at(-1)!.id } : { companyId: company.id, afterRunId: null };
