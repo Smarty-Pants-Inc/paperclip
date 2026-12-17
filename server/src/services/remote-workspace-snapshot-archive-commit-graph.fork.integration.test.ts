@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { workspaceSaveCheckFeedback } from "./native-runtime/native-workspace-save-check.js";
 
 const execute = promisify(execFile);
 const gitEnv = {
@@ -43,6 +44,13 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     await fs.writeFile(file, bytes);
   }
   const saveFrom = (cwd: string, kind: "capture" | "check") => workspaceArchive({ kind, cwd, archivePath: path.join(root, `${kind}.pcws`), gitSourceRoots: [root] });
+  // The finish's check as the run's sandbox runs it (the check script in its own node process), and the answer the agent then gets.
+  async function finishCheck(cwd: string, env: Record<string, string> = {}) {
+    const { stdout } = await execute(process.execPath, ["-e", remoteWorkspaceCheckScript(), cwd],
+      { cwd, env: { ...gitEnv, NODE_OPTIONS: "", ...env }, maxBuffer: 16 * 1024 * 1024 });
+    const check = readRemoteWorkspaceSaveCheck(stdout.trim());
+    return { stdout: stdout.trim(), check, feedback: check ? workspaceSaveCheckFeedback(check) : null };
+  }
 
   it("the control: git itself refuses the damaged graph, as the fsck does", async () => {
     const { cwd } = await repository();
@@ -78,6 +86,49 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     expect(checked).toBe("refused");
   }, 60_000);
 
+  // The same class: the multi-pack-index is an optional cache over the packs, and git's fsck verifies it too (exit bit 32).
+  it("saves a repository whose multi-pack-index is damaged, and the finish's check passes it; git itself refuses it (32)", async () => {
+    const { cwd, git } = await repository({ packed: true });
+    await git(["multi-pack-index", "write"]);
+    const file = path.join(cwd, ".git", "objects", "pack", "multi-pack-index");
+    await fs.chmod(file, 0o644);
+    const bytes = await fs.readFile(file);
+    for (let index = Math.min(40, bytes.length - 1); index < Math.min(bytes.length, 80); index++) bytes[index] = bytes[index]! ^ 0xff;
+    await fs.writeFile(file, bytes);
+    const control = await execute("git", ["-C", cwd, "-c", "core.commitGraph=false", "fsck", "--connectivity-only", "--no-dangling"], { env: gitEnv })
+      .then(() => 0, (error: { code?: number }) => error.code);
+    expect(control).toBe(32);
+    await expect(saveFrom(cwd, "capture")).resolves.toMatchObject({ schema: "paperclip.remote-workspace-archive.v1" });
+    await expect(saveFrom(cwd, "check")).resolves.toBeDefined();
+  }, 60_000);
+
+  it("the finish answers a real missing object with its own refusal, and never tells the agent to remove the repository", async () => {
+    const { cwd, git } = await repository();
+    const tree = await git(["rev-parse", "HEAD^{tree}"]);
+    await fs.rm(path.join(cwd, ".git", "objects", tree.slice(0, 2), tree.slice(2)), { force: true });
+    const { check, feedback } = await finishCheck(cwd);
+    expect(check).toMatchObject({ refusal: "remote_workspace_archive_git_object_missing", repository: "repo=." });
+    expect(feedback).toContain("missing");
+    expect(feedback).toContain("paperclip_block");
+    // Never the stale-entry answer: removing this .git or its directory would lose five real commits. The one "remove" is the warning.
+    expect(feedback).toContain("Do not remove the repository's .git or its directory");
+    expect(feedback!.replace("Do not remove the repository's .git or its directory", "")).not.toMatch(/remove|prune|delete/iu);
+    expect(await git(["rev-list", "--count", "HEAD"])).toBe("5");
+  }, 60_000);
+
+  it("git dying inside the finish's fsck (a fatal allocation, exit 128) is not a refusal: the save decides", async () => {
+    const { cwd, git } = await repository();
+    await fs.writeFile(path.join(root, "message.txt"), `${"m".repeat(300_000)}\n`);
+    await git(["commit", "-q", "--allow-empty", "-F", path.join(root, "message.txt")]);
+    // Control: under this allocation limit git's fsck dies (exit 128, "fatal: attempting to allocate"); the other Git calls of the check do not.
+    const fsck = await execute("git", ["-C", cwd, "-c", "core.commitGraph=false", "fsck", "--connectivity-only", "--no-dangling"], { env: { ...gitEnv, GIT_ALLOC_LIMIT: "100000" } })
+      .then(() => ({ code: 0, stderr: "" }), (error: { code?: number; stderr?: string }) => ({ code: error.code, stderr: error.stderr ?? "" }));
+    expect(fsck).toMatchObject({ code: 128, stderr: expect.stringContaining("fatal: attempting to allocate") });
+    const { stdout, check } = await finishCheck(cwd, { GIT_ALLOC_LIMIT: "100000" });
+    expect(check).toBeNull();
+    expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null });
+  }, 60_000);
+
   // The sharper shape: a SHALLOW repository whose graph is intact on disk but was written before a fetch that moved the shallow boundary: no flipped bytes, git itself calls it inconsistent.
   async function staleShallowRepository() {
     const upstream = path.join(root, "upstream");
@@ -95,7 +146,16 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
   }
 
   it("saves a shallow repository whose commit-graph is stale against the moved shallow boundary, and the check passes it", async () => {
-    const { cwd } = await staleShallowRepository();
+    const { cwd, git } = await staleShallowRepository();
+    // The stale state: a graph written over the full history (eight commits), in a repository now cut to two.
+    await expect(fs.stat(path.join(cwd, ".git", "objects", "info", "commit-graph"))).resolves.toBeDefined();
+    expect((await fs.readFile(path.join(cwd, ".git", "shallow"), "utf8")).trim()).toMatch(/^[0-9a-f]{40}$/u);
+    expect(await git(["rev-list", "--count", "HEAD"])).toBe("2");
+    // The base's verification (the graph read): git 2.43, as on the real box, refuses this shape with the graph-only bit (16); a git that
+    // never reads a graph in a shallow repository passes it either way. Either way the save, which ignores the graph, must save it.
+    const graphVerify = await git(["commit-graph", "verify"]).then(() => 0, (error: { code?: number }) => error.code);
+    const baseFsck = await git(["fsck", "--connectivity-only", "--no-dangling"]).then(() => 0, (error: { code?: number }) => error.code);
+    expect(baseFsck).toBe(graphVerify === 0 ? 0 : 16);
     await expect(saveFrom(cwd, "capture")).resolves.toMatchObject({ schema: "paperclip.remote-workspace-archive.v1" });
     await expect(saveFrom(cwd, "check")).resolves.toBeDefined();
   }, 60_000);
