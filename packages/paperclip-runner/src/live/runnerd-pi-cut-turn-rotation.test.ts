@@ -409,7 +409,9 @@ it("a held-result cut leaves the filed result in the Runner's provider state and
   try {
     const entries = (await readFile(cut.piSessionFile, "utf8")).trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
     expect(entries[0]).toMatchObject({ type: "session", version: 3, id: "codex-thread-1" });
-    expect(entries.at(-1)).toMatchObject({ type: "message", parentId: null,
+    // The turn's own prompt, then the reply hanging off it, as Pi links them.
+    expect(entries.at(-2)).toMatchObject({ type: "message", parentId: null, message: { role: "user", content: "Run the long command." } });
+    expect(entries.at(-1)).toMatchObject({ type: "message", parentId: entries.at(-2)!.id,
       message: { role: "assistant", content: [{ type: "text", text: FINAL_REPLY }], stopReason: "stop" } });
     // The reply is on disk before the result is filed, so it is there whenever the filed result is visible.
     const calls = await cut.callLog();

@@ -185,9 +185,10 @@ fn save_state_with_write(
     saved
 }
 
-/// Pi's version-3 assistant message entry for `text`, appended to the Pi session file as Pi appends the model's final
-/// answer: its parent is the last entry that has an id (the header's id is the session's, not an entry's).
-fn append_pi_session_final_reply(path: &Path, text: &str) -> io::Result<()> {
+/// The turn's user message and the model's final answer, appended to the Pi session file as Pi appends them (version-3
+/// message entries linked by parentId): the user entry hangs off the last entry that has an id (the header's id is the
+/// session's, not an entry's), the assistant entry off the user entry.
+fn append_pi_session_final_reply(path: &Path, prompt: &str, text: &str) -> io::Result<()> {
     let existing = fs::read_to_string(path).unwrap_or_default();
     let parent_id = existing
         .lines()
@@ -221,10 +222,18 @@ fn append_pi_session_final_reply(path: &Path, text: &str) -> io::Result<()> {
         ms_of_day / 1_000 % 60,
         ms_of_day % 1_000
     );
+    let user_id = format!("fake{:04x}", existing.lines().count());
+    let user = json!({
+        "type": "message",
+        "id": user_id,
+        "parentId": parent_id,
+        "timestamp": timestamp,
+        "message": {"role": "user", "content": prompt, "timestamp": now_ms}
+    });
     let entry = json!({
         "type": "message",
-        "id": format!("fake{:04x}", existing.lines().count()),
-        "parentId": parent_id,
+        "id": format!("fake{:04x}", existing.lines().count() + 1),
+        "parentId": user_id,
         "timestamp": timestamp,
         "message": {
             "role": "assistant",
@@ -237,6 +246,7 @@ fn append_pi_session_final_reply(path: &Path, text: &str) -> io::Result<()> {
         }
     });
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{user}")?;
     writeln!(file, "{entry}")
 }
 
@@ -1450,7 +1460,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("thread/start omitted the durable completion contract".into());
                 }
-                state.thread_id = "codex-thread-1".to_owned();
+                // --thread-id names the thread a thread/start opens (Pi's own session ids are UUIDs); the default is unchanged.
+                state.thread_id =
+                    argument(&args, "--thread-id").unwrap_or_else(|| "codex-thread-1".to_owned());
                 state.active_turn_id = None;
                 if agent_created_goal {
                     state.goal = Some(json!({
@@ -2388,7 +2400,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         pi_session_file.as_deref(),
                         pi_session_final_reply.as_deref(),
                     ) {
-                        append_pi_session_final_reply(path, text)?;
+                        let prompt = message
+                            .pointer("/params/input/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        append_pi_session_final_reply(path, prompt, text)?;
                         log_call(call_log.as_deref(), "pi-session-final-reply:written")?;
                     }
                     send(json!({
@@ -2396,6 +2412,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "params": { "threadId": state.thread_id, "turnId": provider_turn_id, "result": result }
                     }))?;
                     log_call(call_log.as_deref(), "proxy-run-result:sent")?;
+                    // A provider that is not held ends its turn once the result is filed (Pi's turn ends after its final reply);
+                    // a held one (--linger-after-turn-start, or its first process with --linger-first-process-only) keeps it open.
+                    if !hold_turn {
+                        finish_turn(&state_path, &mut state, "completed")?;
+                    }
                 } else if let Some(result) =
                     terminal_result.as_ref().filter(|_| tool_burst_count == 0)
                 {
