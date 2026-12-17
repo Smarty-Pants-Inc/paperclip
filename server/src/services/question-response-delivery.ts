@@ -2,7 +2,7 @@ import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
-import { PROVIDER_INPUT_UNMASKABLE, postUnmaskableAnswerNotice } from "./provider-input-redaction.js";
+import { PROVIDER_INPUT_UNMASKABLE, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -28,7 +28,7 @@ import { unreadSteeredMessageIds, type PaperclipQuestionResponse } from "../vend
 import { isUniqueViolation } from "../db-errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -1120,6 +1120,7 @@ export function questionResponseDeliveryService(
     ordinaryFallback?: boolean;
   }): Promise<QuestionResponseDeliveryOutcome> {
     const at = now();
+    const noticePublications: ActivityPublication[] = [];
     const updated = await db.transaction(async (tx) => {
       await notifyChatRunMilestones(tx, { companyId: input.delivery.companyId, issueId: input.delivery.issueId });
       const row = await tx
@@ -1199,8 +1200,14 @@ export function questionResponseDeliveryService(
           errorCode: input.errorCode ?? null,
         },
       });
+      // Ours: an answer that could not be masked is never sent; the person learns it was not, in this same commit.
+      if (input.status === "failed" && input.errorCode === PROVIDER_INPUT_UNMASKABLE) {
+        await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.interaction.companyId,
+          issueId: input.interaction.issueId, interactionId: input.interaction.id }, noticePublications);
+      }
       return row;
     });
+    for (const publication of noticePublications) publishActivity(publication);
 
     const persisted =
       updated ??
@@ -1784,7 +1791,7 @@ export function questionResponseDeliveryService(
           "native question response delivery will retry",
         );
         if (!exhausted) return null;
-        const failed = await recordTerminal({
+        return recordTerminal({
           delivery: claimed,
           interaction,
           status: "failed",
@@ -1793,12 +1800,6 @@ export function questionResponseDeliveryService(
           adapter,
           errorCode,
         });
-        // Ours: an answer that could not be masked is never sent; the person learns it was not.
-        if (errorCode === PROVIDER_INPUT_UNMASKABLE) {
-          await postUnmaskableAnswerNotice(db, { companyId: interaction.companyId, issueId: interaction.issueId,
-            interactionId: interaction.id }).catch((err) => logger.warn({ err, interactionId }, "could not post the answer-not-sent notice"));
-        }
-        return failed;
       }
     }
 
