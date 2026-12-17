@@ -23,6 +23,8 @@ import { createNativeSessionHandoffLoader } from "../native-runtime/native-sessi
 import { documentService } from "../documents.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import { selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
+import { projectHumanInteractionResponse } from "../execution-continuation.js";
+import { nativeSha256 } from "../native-runtime/canonical.js";
 
 // The runtime-selection suite's boundaries: filesystem materialization and sandbox synchronization only.
 vi.mock("../native-runtime/runtime-context.js", async (original) => ({
@@ -200,5 +202,31 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
     expect({ workMode: selected.nativeExecution.task.workMode, issueId: selected.nativeExecution.binding.issueId })
       .toEqual({ workMode: "standard", issueId: f.issue.id });
+  }, 120_000);
+
+  it("(3) the opening witness of an answer that holds a registered value is the original's revision, which the settling side checks", async () => {
+    const f = await fixture();
+    const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issue.id, kind: "ask_user_questions",
+      sourceRunId: f.run.id, status: "answered", continuationPolicy: "wake_assignee", createdByAgentId: f.agent.id,
+      resolvedByUserId: "task-owner", resolvedAt: new Date(),
+      payload: { version: 1, questions: [{ id: "why", prompt: "Which key?", selectionMode: "single", required: true, allowOther: true, options: [{ id: "a", label: "The old one" }] }] },
+      result: { version: 1, answers: [{ questionId: "why", optionIds: [], otherText: `use ${NEW_TO_RUN}` }] } }).returning();
+    const original = projectHumanInteractionResponse(interaction!)!;
+    const continuation = { version: 1, companyId: f.companyId, issueId: f.issue.id,
+      trigger: { reason: "issue_interaction_answered", interactionId: interaction!.id, sourceRunId: f.run.id },
+      originCommentIds: [], objective: "Carry on.", messages: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
+      humanResponses: [original], coverage: { kind: "full_task_history", throughCommentId: null, summaryThroughCommentId: null } };
+    f.input.task.executionContinuation = continuation as never;
+    f.input.task.context.paperclipWake = { reason: "issue_interaction_answered", issue: { id: f.issue.id, title: f.issue.title },
+      executionContinuation: continuation } as never;
+    const sent = await modelReceives(f.input);
+    const [saved] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    const witness = (saved!.profile as { nativeOpeningHumanResponses?: { bootstrap?: Record<string, string> } } | null)?.nativeOpeningHumanResponses;
+    // The settling side's revision (queued-interaction-response.ts, question-response-delivery.ts openingAnswerRevision).
+    const strip = (value: unknown) => JSON.parse(JSON.stringify(value, (_key, item) =>
+      typeof item === "string" ? item.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : item));
+    expect({ sent: sent.includes(NEW_TO_RUN), witnessed: Boolean(witness?.bootstrap?.[interaction!.id]),
+      matchesOriginal: witness?.bootstrap?.[interaction!.id] === nativeSha256(strip(original)) })
+      .toEqual({ sent: false, witnessed: true, matchesOriginal: true });
   }, 120_000);
 });
