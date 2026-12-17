@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
@@ -90,6 +90,25 @@ describe("the opening of a kept native session's next turn", () => {
     expect(opening.wake).toMatchObject({ reason: "issue_monitor_due" });
     expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
     recordOpening("monitor due", input);
+  }, 60_000);
+
+  // The compact turn carries no file: a wake comment with an attached file keeps the full framing, which tells the
+  // session how to read the file, whether or not the wake input cut the comment.
+  it.each([
+    ["a short comment", "Here is the receipt."],
+    ["a comment longer than the wake input keeps", `Here is the receipt: ${"x".repeat(5_000)} END`],
+  ])("keeps the full framing for %s with an attached file", async (_label, body) => {
+    const issue = await task();
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner, body }).returning();
+    const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: `receipts/${randomUUID()}.txt`,
+      contentType: "text/plain", byteSize: 12, sha256: "b".repeat(64), originalFilename: "receipt.txt" }).returning();
+    await db.insert(issueAttachments).values({ companyId, issueId: issue.id, assetId: asset!.id,
+      issueCommentId: comment!.id });
+    const { wake, input } = await nextTurn(issue, { wakeReason: "issue_commented", wakeCommentIds: [comment!.id] },
+      [{ id: comment!.id, body }]);
+    expect((wake.comments as Array<{ attachments?: unknown[] }>)[0]!.attachments).toHaveLength(1);
+    // The run opens with its task prompt, whose wake section names the file and how to read it (task-markdown).
+    expect(input.continuationPrompt).toBeNull();
   }, 60_000);
 
   // Paths that need the full framing for a reason keep it.
