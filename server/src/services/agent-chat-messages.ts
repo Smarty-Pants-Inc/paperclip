@@ -20,8 +20,12 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
  * victim (40P01) or a serialization failure (40001) completely, and the
  * idempotency key turns a replay of a committed send into its receipt. */
 export const CHAT_MESSAGE_TRANSACTION_ATTEMPTS = 3;
-export const CHAT_MESSAGE_CONTENTION_MESSAGE = "The chat message was not saved: other database writes kept "
-  + "conflicting with it. Nothing was posted. Send it again with the same idempotencyKey.";
+/** Every attempt of this send rolled back, so it saved nothing. An earlier
+ * send with the same key may still have posted the message: this send's
+ * receipt lookup never ran, so delivery is unconfirmed, not denied. */
+export const CHAT_MESSAGE_CONTENTION_MESSAGE = "The chat message could not be confirmed: other database writes kept "
+  + "conflicting with this send, and it saved nothing. An earlier send with the same idempotencyKey may have posted it. "
+  + "Send it again with the same idempotencyKey: that posts it at most once and returns its receipt.";
 
 function rolledBackContention(error: unknown): "40P01" | "40001" | null {
   const code = postgresErrorCode(error);
@@ -212,10 +216,11 @@ export async function sendAgentChatMessage(
   }, CHAT_MESSAGE_TRANSACTION_ATTEMPTS, { shouldRetry: error => rolledBackContention(error) !== null }).catch((error: unknown) => {
     const sqlState = rolledBackContention(error);
     if (!sqlState) throw error;
-    logger.warn({ err: error, companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId, sqlState, attempts },
-      "send_chat_message exhausted its lock-conflict retries");
-    // The SQL text stays in the log; the agent gets what happened and what to do.
-    throw new HttpError(503, CHAT_MESSAGE_CONTENTION_MESSAGE, { code: "chat_message_not_saved", sqlState, attempts, saved: false });
+    // No `err`: a failed query's text carries its parameters, the chat body
+    // among them. The SQLSTATE and the attempt count say what happened.
+    logger.warn({ companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId, sqlState, attempts },
+      "send_chat_message exhausted its lock-conflict retries; delivery unconfirmed");
+    throw new HttpError(503, CHAT_MESSAGE_CONTENTION_MESSAGE, { code: "chat_message_unconfirmed", sqlState, attempts, delivery: "unconfirmed" });
   });
   for (const publication of publications) publishActivity(publication);
   return result;
