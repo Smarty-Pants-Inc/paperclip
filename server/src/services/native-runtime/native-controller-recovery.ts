@@ -18,6 +18,7 @@ import { logger } from "../../middleware/logger.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 
 export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
 
@@ -80,6 +81,30 @@ export type NativeControllerRecoveryOutcome =
 
 export type NativeRetainedOwnerWait = { runId: string; controllerBootId: string };
 
+/** A named owner that has not handed its session over within this long is reported on every later re-check. */
+export const WARM_OWNER_HANDOVER_UNANSWERED_MS = 60_000;
+export const NATIVE_WARM_OWNER_HANDOVER_UNANSWERED = "native_warm_owner_handover_unanswered";
+
+/** The seconds a run has waited on a named warm owner that has not handed its session over, once past the bound. */
+export function unansweredWarmOwnerHandoverSeconds(failureDetail: unknown, now = new Date()): number | null {
+  const since = Date.parse(String(record(record(failureDetail).waitingForOwner).since ?? ""));
+  if (!Number.isFinite(since) || now.getTime() - since < WARM_OWNER_HANDOVER_UNANSWERED_MS) return null;
+  return Math.floor((now.getTime() - since) / 1000);
+}
+
+/** The hand-over request a waiting run sends to the controller that holds its session warm. */
+export function warmOwnerHandoverHint(owner: NativeRetainedOwnerWait): string {
+  return JSON.stringify({ runId: owner.runId, controllerBootId: owner.controllerBootId });
+}
+
+export function readWarmOwnerHandoverHint(hint: string): NativeRetainedOwnerWait | null {
+  try {
+    const value = record(JSON.parse(hint));
+    return typeof value.runId === "string" && typeof value.controllerBootId === "string"
+      ? { runId: value.runId, controllerBootId: value.controllerBootId } : null;
+  } catch { return null; }
+}
+
 export class NativeControllerRecoveryWaitingError extends Error {
   constructor(readonly retryAt: Date, readonly owner?: NativeRetainedOwnerWait) {
     super(NATIVE_RETAINED_OWNER_WAIT);
@@ -139,6 +164,18 @@ export async function deferNativeControllerRecovery(db: Db, input: {
         .where(eq(heartbeatRuns.id, input.runId));
     }
     await notifyNativeFinalizationWork(tx, input);
+    // The controller that holds the session warm learns at this commit that a run waits on it, and hands the
+    // session over through its hand-over close. Without this it keeps the session until its idle timeout.
+    // Each re-check writes the wait again, so a lost hint is sent again within one re-check.
+    if (input.waitingForOwner) {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint(input.waitingForOwner));
+    }
+    // When this run started waiting on this same owner: kept across re-checks (each resume claim carries the
+    // previous wait as its evidence), so a hand-over that does not come is reported, not waited out silently.
+    const priorWait = record(record(lastClaim.evidence).waitingForOwner);
+    const waitingSince = input.waitingForOwner && priorWait.runId === input.waitingForOwner.runId
+      && priorWait.controllerBootId === input.waitingForOwner.controllerBootId && typeof priorWait.since === "string"
+      ? priorWait.since : new Date(clock.now).toISOString();
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
       nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_RETAINED_OWNER_WAIT,
@@ -147,7 +184,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
         ...(input.waitingForOwner ? { waitingForOwner: { runId: input.waitingForOwner.runId,
-          controllerBootId: input.waitingForOwner.controllerBootId } } : {}) },
+          controllerBootId: input.waitingForOwner.controllerBootId, since: waitingSince } } : {}) },
       updatedAt: new Date(),
     }).where(eq(nativeRunFinalizations.runId, input.runId));
   });

@@ -1529,6 +1529,7 @@
     "server/src/services/native-runtime/native-warm-capability.test.ts": 3054,
     "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts": 51009,
     "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts": 10307,
+    "server/src/services/native-runtime/native-warm-owner-handover.integration.test.ts": 30000,
     "server/src/services/native-runtime/native-warm-transition-restart.integration.test.ts": 2492,
     "server/src/services/native-runtime/native-workspace-best-effort.test.ts": 2238,
     "server/src/services/native-runtime/native-workspace-export-resume.live.test.ts": 2865,
