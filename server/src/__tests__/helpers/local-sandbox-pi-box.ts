@@ -25,6 +25,7 @@ import { sha256DirectoryTree } from "../../services/native-runtime/native-sessio
  * - The Pi proxy keeps a version-3 Pi session file where Pi keeps it (PAPERCLIP_PI_RUNTIME_DIR/pi-sessions/<sha256 of the
  *   normalized session>/session.jsonl): it writes the header once and appends one line per proxy start, as Pi appends
  *   to a version-3 file on resume. The conversation itself is the fake app server's (its --call-log and --state-file).
+ *   With finalAssistantReply the proxy also appends the model's final answer there, as Pi's assistant entry, as it files a result.
  * - The Runner listens where the executor tells it, except the port: the box's ingress maps the fixed provider port to a
  *   free local one, as a provider's ingress maps it into the sandbox.
  * - cut() kills every process of the box at once and stops the box: every command fails until restore(). It removes
@@ -79,6 +80,9 @@ export async function createLocalSandboxPiBox(input: {
   remoteCwd?: string;
   /** Extra fake app server flags, e.g. --linger-after-turn-start. */
   providerFlags?: string[];
+  /** The model's final answer, written into the Pi session file as an assistant entry just before a result is filed
+   * (with --proxy-run-result-file): the file has it whenever the filed result is visible, and the Runner never sees it. */
+  finalAssistantReply?: string;
 }) {
   const unavailable = localSandboxPiBoxUnavailable;
   if (unavailable) throw new Error(unavailable);
@@ -112,7 +116,8 @@ export async function createLocalSandboxPiBox(input: {
     'session_file="$session_dir/session.jsonl"',
     `[ -s "$session_file" ] || printf '%s\\n' ${quote(JSON.stringify({ type: "session", version: 3, id: LOCAL_BOX_PI_SESSION_ID, cwd: remoteCwd }))} > "$session_file"`,
     `printf '%s\\n' ${quote(JSON.stringify({ type: "custom", customType: "local-box-proxy-start" }))} >> "$session_file"`,
-    `exec ${[LOCAL_BOX_FAKE_PROVIDER, ...providerArgs].map(quote).join(" ")}`,
+    `exec ${[LOCAL_BOX_FAKE_PROVIDER, ...providerArgs].map(quote).join(" ")}${input.finalAssistantReply === undefined ? ""
+      : ` --pi-session-file "$session_file" --pi-session-final-reply ${quote(input.finalAssistantReply)}`}`,
     "",
   ].join("\n"), { mode: 0o700 });
   const runnerSourceRevision = (() => {
