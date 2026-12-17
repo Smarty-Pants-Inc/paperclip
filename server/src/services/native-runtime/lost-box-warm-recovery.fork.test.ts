@@ -8,6 +8,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
+import { canonicalJson, heldProposalFromJournal, provenHeldProposal } from "./lost-box-held-result.js";
 import { abandonLostBoxSettle, advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
@@ -186,6 +187,45 @@ describe("the journal of a run cut mid-turn", () => {
   ])("refuses %s", (_name, control) => {
     expect(isCutRemoteWarmControlState(control as never, identity)).toBe(false);
   });
+});
+
+describe("the result a cut run had already filed, proven twice", () => {
+  const proposal = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.", runnerFallback: undefined,
+    completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [{ criterionId: "output", status: "satisfied", evidenceRefs: [] }], remainingWork: [] },
+    evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+  const journalWith = (ownerId: string, bodies: unknown[]) => ({ identity: {}, commands: [], committedEvents: [{ eventType: "session.opened", envelope: {} },
+    ...bodies.map(body => ({ eventType: "run.result.proposed", envelope: { kind: "event", payload: { runId: ownerId, eventType: "run.result.proposed", payload: body } } }))] });
+  const insertProposal = async (w: Awaited<ReturnType<typeof world>>, body: unknown, seq: number) => {
+    await db.insert(heartbeatRunEvents).values({ companyId: w.companyId, runId: w.ownerId, agentId: w.agentId, seq, eventType: "run.result.proposed", stream: "system", level: "info",
+      payload: { prpEvent: { eventType: "run.result.proposed", runId: w.ownerId, payload: body } } as never, sourceInstanceId: "runner-1", sourceEventId: `src-${seq}`, sourceSeq: seq });
+  };
+  it("compares canonically: key order does not matter", () => {
+    expect(canonicalJson({ b: 1, a: { d: [2, { y: 1, x: 2 }], c: null } })).toBe(canonicalJson({ a: { c: null, d: [2, { x: 2, y: 1 }] }, b: 1 }));
+  });
+  it("is the one proposal in the kept journal AND in the run's events, the same bytes", async () => {
+    const w = await world();
+    await insertProposal(w, { ...proposal }, 5);
+    const proven = await provenHeldProposal(db as never, { companyId: w.companyId, runId: w.ownerId, custodyJournal: journalWith(w.ownerId, [{ ...proposal }]) });
+    expect(proven).toMatchObject({ ok: true, proposal: { summary: "Done." } });
+  }, 60_000);
+  it.each([
+    ["none in the kept journal", (id: string) => journalWith(id, []), "held_proposal_not_in_journal", true],
+    ["two in the kept journal", (id: string) => journalWith(id, [{ a: 1 }, { a: 2 }]), "held_proposal_not_unique_in_journal", true],
+    ["one that differs from the database's", (id: string) => journalWith(id, [{ ...proposal, summary: "Other." }]), "held_proposal_differs_between_custody_and_database", true],
+    ["none in the database", (id: string) => journalWith(id, [{ ...proposal }]), "held_proposal_not_in_run_events", false],
+  ] as Array<[string, (id: string) => unknown, string, boolean]>)("refuses %s", async (_name, journal, reason, inDatabase) => {
+    const w = await world();
+    if (inDatabase) await insertProposal(w, { ...proposal }, 5);
+    expect(await provenHeldProposal(db as never, { companyId: w.companyId, runId: w.ownerId, custodyJournal: journal(w.ownerId) })).toEqual({ ok: false, reason });
+  }, 60_000);
+  it("refuses two proposals in the database, and one of another run in the journal", async () => {
+    const w = await world();
+    await insertProposal(w, { ...proposal }, 5);
+    await insertProposal(w, { ...proposal, summary: "again" }, 6);
+    expect(await provenHeldProposal(db as never, { companyId: w.companyId, runId: w.ownerId, custodyJournal: journalWith(w.ownerId, [{ ...proposal }]) }))
+      .toEqual({ ok: false, reason: "held_proposal_not_unique_in_run_events" });
+    expect(heldProposalFromJournal(journalWith("another-run", [{ ...proposal }]), w.ownerId)).toEqual({ ok: false, reason: "held_proposal_not_in_journal" });
+  }, 60_000);
 });
 
 describe("the admission names the gate that refused", () => {
