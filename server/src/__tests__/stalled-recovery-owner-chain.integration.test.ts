@@ -426,4 +426,15 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private task").toEqual([]);
     expect(await wakesFor(ids.lead!)).toEqual([]);
   }, 60_000);
+
+  it("passes over an agent that takes no assignments from agents", async () => {
+    const { companyId, ids } = await company(["lead", "director"]);
+    await db.update(agents).set({ permissions: { interactions: { canReceiveAssignmentsFromAgents: false } } })
+      .where(eq(agents.id, ids.lead!));
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
+    expect(await recoveryTasksFor(ids.director!, spent.issueId), "the next manager up holds it").toHaveLength(1);
+  }, 60_000);
 });
