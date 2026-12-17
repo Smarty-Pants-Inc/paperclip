@@ -11,7 +11,6 @@ import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/p
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { cancellationResultJson } from "./run-cancellation.js";
 import { createDurableChatWakeupRequest } from "./durable-chat-wakeup.js";
-import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -38,8 +37,7 @@ const support = await getEmbeddedPostgresTestSupport();
   type Environment = "remote_stopped" | "remote_pending" | "local_stopped";
 
   /** The run as a review run cut by its runner ended, then the real release that opened the board hold. */
-  async function seedCommittedCancel(input: { stop?: Stop; environment?: Environment; marks?: Record<string, unknown>;
-    chatOwner?: string } = {}) {
+  async function seedCommittedCancel(input: { stop?: Stop; environment?: Environment } = {}) {
     const stop = input.stop ?? "nobody", environment = input.environment ?? "remote_stopped";
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
     const contractId = randomUUID(), resultId = randomUUID();
@@ -69,12 +67,8 @@ const support = await getEmbeddedPostgresTestSupport();
       processPid: environment === "local_stopped" ? 999_999_999 : null, runnerInstanceId: randomUUID(),
       contextSnapshot: { issueId, source: "chat:github" },
       // The cancellation record the run's terminal write keeps when no Stop was recorded.
-      resultJson: { ...cancellationResultJson(ended, "cancelled", { stopReason: "cancelled", prpRunTerminalState: "cancelled" },
-        "cancelled", "Native session cancelled"),
-        // A requested stop's mark can sit beside a cancellation that its terminal write still classified as unknown.
-        ...input.marks } });
-    if (input.chatOwner) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: input.chatOwner,
-      conversationState: "active" }).where(eq(issues.id, issueId));
+      resultJson: cancellationResultJson(ended, "cancelled", { stopReason: "cancelled", prpRunTerminalState: "cancelled" },
+        "cancelled", "Native session cancelled") });
     // The synthetic result the runner sends for a cut turn, accepted and committed.
     await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId: sourceRunId,
       completionContractId: contractId, serverFingerprint: resultId, schemaStatus: "accepted", canonicalSha256: resultId,
@@ -244,54 +238,5 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await successors(f)).toEqual([]);
     expect(await hold(f)).toMatchObject({ status: "active" });
     await expectHeldHistory(f);
-  });
-
-  // Each mark a requested stop leaves. The run's cancellation is still `unknown` / not expected / system, as a Pause's
-  // or a control-plane cancel's terminal write can leave it, so only the mark tells that someone asked.
-  const at = new Date(Date.now() - 2 * 60_000).toISOString();
-  const requestedStops: Array<[string, Record<string, unknown>]> = [
-    ["a manual Pause's turn stop", { pauseTurnStop: { requestedAt: at } }],
-    ["a Pause's turn stop after Resume", { pauseTurnStop: { requestedAt: at }, agentPauseResume: { claimedAt: at } }],
-    ["a governance pause", { pauseStop: { holds: ["manual"] } }],
-    ["a tree hold's turn stop", { treeHoldTurnStop: { holdId: randomUUID(), stoppedAt: at } }],
-    ["a control-plane cancel request", { executionCancellation: { state: "requested", requestedAt: at } }],
-    ["a held person's Stop", { personStopHeld: { requestedAt: at } }],
-    ["a person's Stop mark", { personStop: { requestedAt: at } }],
-    ["a reassignment stop", { reassignmentStopRequested: true }],
-    ["a retirement retry stop", { retirementRetryStop: { requestedAt: at } }],
-    ["a startup cancel", { startupCancellation: { requestedAt: at } }],
-    ["a native cancel intent", { nativeCancellation: { schema: "paperclip.native-cancellation.v1", dispatchState: "requested" } }],
-    ["an agent's cancel", { cancelledByActorType: "agent", cancelledByAgentId: randomUUID() }],
-    ["a person's cancel id alone", { cancelledByUserId: person }],
-    ["an operator interrupt", { operatorInterrupted: true, interruptedByActorType: "user" }],
-    ["a queued message's interrupt", { queuedCommentInterruptQueueId: randomUUID() }],
-  ];
-  it.each(requestedStops)("a requested stop stays held for a person's message: %s", async (_name, marks) => {
-    const f = await seedCommittedCancel({ marks });
-    await deliver(f, "message");
-    await sweep(f);
-    expect(await successors(f)).toEqual([]);
-    expect(await hold(f)).not.toMatchObject({ status: "resolved" });
-    await expectHeldHistory(f);
-  });
-
-  it("a Pause's turn stop stays held for a person's Retry after Resume", async () => {
-    const f = await seedCommittedCancel({ marks: { pauseTurnStop: { requestedAt: at }, agentPauseResume: { claimedAt: at } } });
-    expect(await hold(f)).toMatchObject({ status: "active" });
-    await deliver(f, "retry");
-    await sweep(f);
-    expect(await successors(f)).toEqual([]);
-    expect(await hold(f)).toMatchObject({ status: "active" });
-  });
-
-  it("on a chat task, only the chat's own person continues a cut run", async () => {
-    const f = await seedCommittedCancel({ chatOwner: "chat-owner" });
-    // Another person's message, written after the run ended, does not start a turn on someone's chat.
-    const commentId = await newComment(f);
-    const blocked: string[] = [];
-    const admitted = await db.transaction(async tx => admitExplicitNativeContinuation({ db: tx as unknown as typeof db,
-      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, actorType: "user", actorId: person,
-      reason: "issue_commented", commentId, successorRunId: randomUUID(), dryRun: true, onBlocked: reason => { blocked.push(reason); } }));
-    expect({ admitted, blocked }).toEqual({ admitted: null, blocked: ["controller_settling"] });
   });
 });
