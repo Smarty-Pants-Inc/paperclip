@@ -106,8 +106,6 @@ export interface CreateAgentOptions {
   importAgentKey?: string; // A company import's package agent slug: the model policy subject `import:SLUG`.
   responsibleUserId?: string | null;
   createdByUserId?: string | null;
-  /** False when the hire came from a key, a run or a system path: the creator's primary is then not set. Default: set. */
-  automaticPrimary?: boolean;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
   claudeLogin?: ClaudeLoginContext;

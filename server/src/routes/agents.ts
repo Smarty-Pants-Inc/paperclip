@@ -160,7 +160,6 @@ import {
   syncInstructionsBundleConfigFromFilePath,
   workspaceOperationService,
 } from "../services/index.js";
-import { isSomeonesPrimaryAgent } from "../services/primary-agent.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
@@ -1922,25 +1921,6 @@ export function agentRoutes(
       ? ` The current hiring manager can also terminate this agent. ${NOT_CURRENT_HIRING_MANAGER}`
       : "";
     throw forbidden(`User access required: only a user can terminate an agent.${managerNote} Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
-  }
-
-  /**
-   * A person's primary agent keeps its name: only an instance admin (or the local-trusted board) may change it,
-   * through any route that writes `name`. Setting the same name is not a change.
-   */
-  async function assertAgentNameNotFixed(req: Request, existing: { id: string; companyId: string; name: string }, nextName: unknown) {
-    if (typeof nextName !== "string" || nextName === existing.name) return;
-    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
-    if (await isSomeonesPrimaryAgent(db, existing.companyId, existing.id)) throw forbidden("This Smarty's name is fixed.");
-  }
-
-  /**
-   * A hire sets its creator's primary only when a person made it in a signed-in browser: a session, the cloud
-   * tenant's header sign-in, or the single local board. A board API key, an OAuth tool grant, an agent or any
-   * system path does not make the key's owner an agent owner.
-   */
-  function hiredByPerson(req: Request) {
-    return req.actor.type === "board" && (["session", "cloud_tenant", "local_implicit"] as const).some(source => source === req.actor.source);
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
@@ -4739,7 +4719,6 @@ export function agentRoutes(
     if (!rollbackConfig) {
       throw unprocessable("Invalid revision snapshot");
     }
-    await assertAgentNameNotFixed(req, existing, rollbackConfig.name);
     if (typeof rollbackConfig.budgetMonthlyCents === "number" && rollbackConfig.budgetMonthlyCents !== existing.budgetMonthlyCents) {
       assertBoard(req, agentBudgetPage(existing.id));
     }
@@ -5153,7 +5132,6 @@ export function agentRoutes(
         {
           ...(setupAgentId ? { setupAgentId } : {}),
           createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
-          ...(hiredByPerson(req) ? {} : { automaticPrimary: false }),
           createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
           interactionTexts: [JSON.stringify(req.body)],
           ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
@@ -5469,7 +5447,6 @@ export function agentRoutes(
       {
         ...(setupId ? { setupOnly: true } : {}),
         createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
-        ...(hiredByPerson(req) ? {} : { automaticPrimary: false }),
         createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
         interactionTexts: [JSON.stringify(req.body)],
         ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
@@ -6039,7 +6016,6 @@ export function agentRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
-    await assertAgentNameNotFixed(req, existing, (req.body as Record<string, unknown>).name);
     // A budget change is the board-only budget control (PATCH /agents/:id/budgets),
     // so PATCH is never a way around it.
     if (hasOwn(req.body as object, "budgetMonthlyCents") && req.body.budgetMonthlyCents !== existing.budgetMonthlyCents) {

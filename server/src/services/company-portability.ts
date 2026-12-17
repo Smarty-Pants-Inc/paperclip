@@ -82,6 +82,8 @@ import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/serv
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
+import { currentActorIsInstanceAdmin } from "../lib/request-attribution.js";
+import { isSomeonesPrimaryAgent } from "./primary-agent.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -5337,6 +5339,17 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       throw unprocessable("Safe import routes only allow create or skip actions.");
     }
 
+    // A person's primary agent keeps its name: refuse an update plan that renames one (a name override) before
+    // anything is paused, created or updated. The write itself checks again under the agent row lock.
+    if (!currentActorIsInstanceAdmin() && input.target.mode === "existing_company") {
+      for (const entry of plan.preview.plan.agentPlans) {
+        if (entry.action !== "update" || !entry.existingAgentId) continue;
+        const current = await agents.getById(entry.existingAgentId);
+        if (!current || current.name === entry.plannedName) continue;
+        if (current.status === "pending_approval" || current.lifecycleHolds?.includes("setup")) continue;
+        if (await isSomeonesPrimaryAgent(db, current.companyId, current.id)) throw forbidden("This Smarty's name is fixed.");
+      }
+    }
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);

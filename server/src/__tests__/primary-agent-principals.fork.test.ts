@@ -9,6 +9,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { agentRoutes } from "../routes/agents.js";
+import { attributionOf, requestAttribution, runWithAttribution } from "../lib/request-attribution.js";
+import { companyPortabilityService } from "../services/company-portability.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 if (!support.supported) console.warn(`Primary agent principals tests unavailable: ${support.reason}`);
@@ -36,6 +38,7 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
   const app = (identity: Express.Request["actor"]) => {
     const result = express(); result.use(express.json());
     result.use((req, _res, next) => { req.actor = identity; next(); });
+    result.use(requestAttribution());
     result.use("/api", primaryAgentRoutes(db));
     result.use("/api", agentRoutes(db));
     result.use(errorHandler);
@@ -129,5 +132,58 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     const signedIn = await create(actor(c, "session-s"), "Made by person");
     expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(201);
     expect(await primaryOf("session-s")).toBe(signedIn.body.id);
+  });
+
+  const asActor = <T>(actorIdentity: Express.Request["actor"], work: () => Promise<T>) => runWithAttribution(attributionOf(actorIdentity), work);
+  const bundle = (slug: string, name: string) => ({
+    "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+    [`agents/${slug}/AGENTS.md`]: `---\nname: "${name}"\nrole: engineer\n---\nInitial instructions.`,
+    ".paperclip.yaml": `schemaVersion: 7\nagents:\n  ${slug}:\n    adapterType: claude_local\n`,
+  });
+  const importInput = (companyId: string, slug: string, name: string, extra: Record<string, unknown> = {}) => ({
+    source: { type: "inline" as const, files: bundle(slug, name) },
+    include: { company: false, agents: true, projects: false, issues: false },
+    target: { mode: "existing_company" as const, companyId }, collisionStrategy: "rename" as const,
+    adapterOverrides: { [slug]: { adapterType: "claude_local" } }, ...extra,
+  });
+  const primaryOf = async (companyId: string, userId: string) => (await db.select().from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId))))[0]?.primaryAgentId ?? null;
+
+  it("makes a primary from an imported agent only for a signed-in person, never for a board key", async () => {
+    const c = await company(["key-k", "session-s"]);
+    await person("key-k", "Key Holder"); await person("session-s", "Sam Session");
+    const portability = companyPortabilityService(db);
+    await asActor(actor(c, "key-k", { source: "board_key" }), () => portability.importBundle(importInput(c, "keyed-import", "Keyed import"), "key-k"));
+    expect(await primaryOf(c, "key-k")).toBeNull();
+    const made = await asActor(actor(c, "session-s"), () => portability.importBundle(importInput(c, "person-import", "Person import"), "session-s"));
+    expect(made.agents.some(entry => entry.name === "Person import")).toBe(true);
+    expect(await primaryOf(c, "session-s")).not.toBeNull();
+  });
+
+  it("refuses an import that renames a primary agent before it changes anything, and lets an instance admin do it", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const primary = await asActor(actor(c, "owner-o"), () => hire(c, "Imported twin", "owner-o"));
+    const input = importInput(c, "imported-twin", "Imported twin", { collisionStrategy: "replace", nameOverrides: { "imported-twin": "Renamed by import" }, pauseAutomations: true });
+    const portability = companyPortabilityService(db);
+    await expect(asActor(actor(c, "owner-o"), () => portability.importBundle(input, "owner-o"))).rejects.toMatchObject({ status: 403 });
+    const after = (await db.select().from(agents).where(eq(agents.id, primary.id)))[0]!;
+    expect(after.name).toBe("Imported twin");
+    expect(after.pauseReason).not.toBe("import");
+    await asActor(actor(c, "root-r", { isInstanceAdmin: true, memberships: [] }), () => portability.importBundle(input, "root-r"));
+    expect(await nameOf(primary.id)).toBe("Renamed by import");
+  });
+
+  it("keeps the name of a live primary agent against any service write, and leaves a hire waiting for approval free to be named", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const lifecycle = createAgentLifecycle(db);
+    const live = await asActor(actor(c, "owner-o"), () => hire(c, "Live main", "owner-o"));
+    // No request, no admin: a direct write cannot rename it.
+    await expect(lifecycle.updateConfiguration(live.id, { name: "Sneaky" })).rejects.toMatchObject({ status: 403 });
+    expect(await nameOf(live.id)).toBe("Live main");
+    const pending = await asActor(actor(c, "owner-o"), () => lifecycle.requestHire(c, { name: "Waiting", adapterType: "process", status: "pending_approval" }, { createdByUserId: "owner-o" }));
+    const renamed = await lifecycle.updateConfiguration(pending.id, { name: "Named at approval" }, { allowPendingApprovalConfigUpdate: true });
+    expect(renamed?.name).toBe("Named at approval");
   });
 });
