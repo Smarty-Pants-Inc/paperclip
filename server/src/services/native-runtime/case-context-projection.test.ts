@@ -182,7 +182,7 @@ describe("native workflow case projection", () => {
     expect(input.task.prompt.split("TRIAGE_INSTRUCTIONS")).toHaveLength(2);
   });
 
-  it.each([{ recovery: { cause: "interrupted" } }, { executionStage: { stageType: "review", wakeRole: "reviewer" } }])(
+  it.each([{ recovery: { cause: "interrupted" } }, { executionStage: { stageType: "review", wakeRole: "reviewer" } }, { fallbackFetchNeeded: true }])(
     "preserves specialized continuation exclusions: %j", extra => {
       const input = buildNativeExecutionInput({ ...args(), runId: "second", resumedSession: true,
         previousTurn: { runId: "first", task, nativeExecutionInput: buildNativeExecutionInput(args()) },
