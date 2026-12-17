@@ -1,4 +1,4 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -81,8 +81,8 @@ import {
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
-import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
-import { assertInboxReadGrantScopes, assertNoInboxReadWidening, INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
+import { forbidden, notFound, unprocessable } from "../errors.js";
+import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -871,17 +871,6 @@ function normalizePortablePermissionGrants(value: unknown): PortableAgentPermiss
     if (!isPlainRecord(entry)) return [];
     const permissionKey = asString(entry.permissionKey);
     if (!permissionKey || !VALID_PERMISSION_KEYS.has(permissionKey as PermissionKey)) return [];
-    if (permissionKey === INBOX_READ_PERMISSION) {
-      // Checked on the raw entry, before any coercion: absent, a scalar, a list, {} or a misspelt key
-      // would otherwise be read as "every member". Unscoped must be an explicit null.
-      const raw = Object.prototype.hasOwnProperty.call(entry, "scope") ? entry.scope : undefined;
-      if (parseInboxReadScope(raw).kind === "malformed") {
-        throw unprocessable("A package's inbox:read grant needs scope: null (every member) or exactly { userId } of one member", {
-          code: "inbox_read_scope_invalid", field: "permissionGrants",
-        });
-      }
-      return [{ permissionKey: INBOX_READ_PERMISSION as PermissionKey, scope: raw as Record<string, unknown> | null }];
-    }
     return [{
       permissionKey: permissionKey as PermissionKey,
       scope: isPlainRecord(entry.scope) ? entry.scope : null,
@@ -3620,25 +3609,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     agentId: string,
     permissionGrants: PortableAgentPermissionGrant[],
     grantedByUserId: string | null,
-    warn: (message: string) => void = () => {},
   ) {
     if (permissionGrants.length === 0) return;
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
     for (const grant of permissionGrants) {
-      if (grant.permissionKey === INBOX_READ_PERMISSION) {
-        // A package from another company, or a stale one, may name a person who is not a member here,
-        // or meet a narrower grant already in place: keep the import going without either grant.
-        try {
-          await assertInboxReadGrantScopes(db, companyId, [grant]);
-          await assertNoInboxReadWidening(db, companyId, "agent", agentId, [grant]);
-        } catch (error) {
-          if (error instanceof HttpError && (error.status === 422 || error.status === 409)) {
-            warn(`Skipped the inbox:read grant for imported agent ${agentId}: ${error.message}.`);
-            continue;
-          }
-          throw error;
-        }
-      }
       await access.setPrincipalPermission(
         companyId,
         "agent",
@@ -5351,22 +5325,25 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       await access.setPrincipalPermission(companyId, "agent", agent.id, "agents:create", false, null);
       return updated;
     };
-    // Fork: only a person who manages permissions in the target company confers inbox:read: never an agent
-    // actor, and never a package alone. Read lazily, so imports without such a grant make no extra read.
-    const inboxReadAuthority = new Map<string, boolean>();
-    const mayConferInboxRead = async (companyId: string) => {
-      if (actorAgentId || !actorUserId) return false;
-      if (!inboxReadAuthority.has(companyId)) {
-        inboxReadAuthority.set(companyId, await access.canUser(companyId, actorUserId, "users:manage_permissions"));
-      }
-      return inboxReadAuthority.get(companyId)!;
-    };
-    const importedGrants = async (companyId: string, agent: { role: string }, manifestAgent: { slug?: string; permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) => {
+    // Fork: a package never carries inbox:read. It is granted only by a person with permission management,
+    // one agent at a time, through the permission-grants route. The entry is dropped with a warning in the
+    // result and a logged reason.
+    const importedGrants = async (companyId: string, agent: { id: string; role: string }, manifestAgent: { slug?: string; permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) => {
       const kept: PortableAgentPermissionGrant[] = [];
       for (const grant of manifestAgent.permissionGrants ?? []) {
         if (agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)) continue;
-        if (grant.permissionKey === INBOX_READ_PERMISSION && !(await mayConferInboxRead(companyId))) {
-          warnings.push(`Dropped the inbox:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: only a person who manages permissions can import it.`);
+        if (grant.permissionKey === INBOX_READ_PERMISSION) {
+          warnings.push(`Dropped the inbox:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${INBOX_READ_DROPPED_WARNING}`);
+          await logActivity(db, {
+            companyId,
+            actorType: actorAgentId ? "agent" : "user",
+            actorId: actorAgentId ?? actorUserId ?? "system",
+            agentId: actorAgentId ?? null,
+            action: "company.import_inbox_read_dropped",
+            entityType: "agent",
+            entityId: agent.id,
+            details: { reason: "packages_never_carry_inbox_read", slug: manifestAgent.slug ?? null },
+          });
           continue;
         }
         kept.push(grant);
@@ -5866,7 +5843,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               updated.id,
               await importedGrants(targetCompany.id, updated, manifestAgent),
               actorUserId ?? null,
-              (message) => warnings.push(message),
             );
             agentStatusById.set(updated.id, updated.status ?? agentStatusById.get(updated.id) ?? null);
             await secrets.syncEnvBindingsForTarget?.(
@@ -5916,7 +5892,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             created.id,
             await importedGrants(targetCompany.id, created, manifestAgent),
             actorUserId ?? null,
-            (message) => warnings.push(message),
           );
           agentStatusById.set(created.id, created.status ?? (pauseAutomations ? "paused" : "idle"));
           await secrets.syncEnvBindingsForTarget?.(
