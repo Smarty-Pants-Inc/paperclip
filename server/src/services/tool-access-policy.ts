@@ -208,6 +208,8 @@ type EffectiveProfileState = {
   hasTimeWindowConditions: boolean;
 };
 
+type IssueContextRows = Array<{ companyId: string; projectId: string | null; originKind: string; originId: string | null }>;
+
 type DecisionCacheState = {
   resolved: Map<string, unknown>;
   effectiveProfilesResolved: Map<string, EffectiveProfileState>;
@@ -237,7 +239,7 @@ type DecisionCacheState = {
     routineId: string | null;
   }> | undefined;
   lastIssueId: string | null;
-  lastIssueRows: Array<{ companyId: string; projectId: string | null }> | undefined;
+  lastIssueRows: IssueContextRows | undefined;
   lastProjectId: string | null;
   lastProjectRows: Array<{ companyId: string }> | undefined;
   lastRoutineId: string | null;
@@ -371,6 +373,8 @@ function getDecisionCacheState(cache: ToolAccessDecisionCache | undefined): Deci
 export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
   return new Map();
 }
+
+const ROUTINE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function cachedRead<T>(
   cache: ToolAccessDecisionCache | undefined,
@@ -1829,7 +1833,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     if (issueId) {
       const contextIssueId = issueId;
-      let issueRows: Array<{ companyId: string; projectId: string | null }>;
+      let issueRows: IssueContextRows;
       if (cacheState && cacheState.lastIssueId === contextIssueId && cacheState.lastIssueRows !== undefined) {
         issueRows = cacheState.lastIssueRows;
       } else {
@@ -1838,7 +1842,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         issueRows = cachedIssue !== undefined
           ? cachedIssue
           : await cachedRead(cache, cacheState, issueKey, async () =>
-              db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, contextIssueId)));
+              db.select({ companyId: issues.companyId, projectId: issues.projectId, originKind: issues.originKind, originId: issues.originId }).from(issues).where(eq(issues.id, contextIssueId)));
         if (cacheState) {
           cacheState.lastIssueId = contextIssueId;
           cacheState.lastIssueRows = issueRows;
@@ -1852,6 +1856,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       projectId = projectId ?? issue.projectId;
+      // A routine's task names the routine on its origin. A run woken by assignment has no routine in its
+      // snapshot, so the task's origin is where the routine is found.
+      if (!routineId && issue.originKind === "routine_execution" && issue.originId && ROUTINE_ID_RE.test(issue.originId)) {
+        routineId = issue.originId;
+      }
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -2637,6 +2646,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const enabledPolicies = indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true)))
         .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
+    // A condition reads the call's arguments and its risk. Without them it cannot be evaluated, and it is
+    // never evaluated on a placeholder: a selected policy with conditions refuses the call, with that reason.
+    if (input.request.arguments === undefined || !input.request.riskLevel) {
+      const unevaluable = enabledPolicies.candidates(ctx).find((entry) => entry.selector.matches(ctx) && entry.conditions);
+      if (unevaluable) {
+        return decision("deny", "deny_policy_block",
+          "This action is denied because a matching policy has conditions that cannot be evaluated without the call's arguments and risk level.",
+          [], [unevaluable.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
     if ("unsupportedConditions" in policyMatch) {
       return decision("deny", "deny_policy_block",
