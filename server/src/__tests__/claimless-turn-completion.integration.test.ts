@@ -3,7 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
   workspaceOperations } from "@paperclipai/db";
-import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL }
+  from "../vendor/paperclip-runner/testing.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { reconcileNativeFinalizations } from "../services/native-runtime/native-finalization-reconciler.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
@@ -13,7 +14,8 @@ const suite = support.supported ? describe : describe.skip;
 
 /**
  * A provider turn on a task can end with neither a finish nor a block. The Runner then proposes a result of its own
- * (runnerFallback) that claims the task done, citing only the agent's last message. That claim is nobody's: it must
+ * that claims the task done, citing only the agent's last message; the transport strips the Runner's own marker, so
+ * the server stores exactly the shape below. That claim is nobody's: it must
  * never close the task, even where the task's completion policy accepts an agent's claim. The task gets one
  * continuation on the same session; when that also ends without a claim, a named recovery owner. An agent's own
  * finish still closes it.
@@ -70,8 +72,8 @@ suite("a task turn that ends without a finish or a block", () => {
     return { agentId, turn, continuations, recoveryOwners };
   }
 
-  /** What the Runner proposes for a turn that ended without the agent's own claim (provider_backend.rs). */
-  const claimDone = (extra: Record<string, unknown>) => ({
+  /** What the server stores for a turn that ended without the agent's own claim (provider_backend.rs, transport-stripped). */
+  const runnerFallback = {
     schema: "paperclip.run_result.v1",
     reportedWorkDisposition: "done",
     summary: "The provider turn completed.",
@@ -80,18 +82,19 @@ suite("a task turn that ends without a finish or a block", () => {
       remainingWork: [] },
     evidence: [{ ref: "provider:pi_rpc:agent-message" }],
     verification: [], attentionRequests: [], artifacts: [],
-    ...extra,
-  });
+  };
+  /** An agent's own finish: its claim cites its own evidence and a passed check. */
+  const agentFinish = CONTROL_PLANE_CONFORMANCE_RESULT as unknown as Record<string, unknown>;
 
   it("does not close the task on the Runner's own fallback claim: one continuation, then a named owner", async () => {
     const { agentId, turn, continuations, recoveryOwners } = await lowRiskTask();
-    expect(await turn(claimDone({ runnerFallback: true })), "not closed").toBe("in_progress");
+    expect(await turn(runnerFallback), "not closed").toBe("in_progress");
     const [continuation, ...more] = await continuations();
     expect(continuation, "one continuation on the same session").toBeTruthy();
     expect(more).toEqual([]);
 
     // The continuation also ends without a claim: no endless loop, a named owner instead.
-    expect(await turn(claimDone({ runnerFallback: true }), continuation!.id), "still not closed").toBe("in_progress");
+    expect(await turn(runnerFallback, continuation!.id), "still not closed").toBe("in_progress");
     expect(await continuations(), "no second continuation").toHaveLength(1);
     expect(await recoveryOwners(), "a named recovery owner").toEqual([
       expect.objectContaining({ ownerType: "agent", ownerAgentId: agentId, cause: "completion_evidence_incomplete" })]);
@@ -99,6 +102,6 @@ suite("a task turn that ends without a finish or a block", () => {
 
   it("control: the agent's own claim closes it under the same policy", async () => {
     const { turn } = await lowRiskTask();
-    expect(await turn(claimDone({}))).toBe("done");
+    expect(await turn(agentFinish)).toBe("done");
   }, 60_000);
 });
