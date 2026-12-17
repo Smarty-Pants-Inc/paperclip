@@ -536,6 +536,27 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  it("RED 21: a rule on another project is not evaluated: an argument path the action lacks fails only a rule that applies", async () => {
+    // The rule applies in the intake project only and reads payload.options, which a confirmation card never has.
+    const policy = await block("Block option cards in the intake project", { toolNames: ["request_human_input"] },
+      { context: { projectIds: [mailProjectId] }, arguments: { fieldExists: ["payload.options"] } });
+    const confirmation = (key: string) => ({
+      tool: "request_human_input", callId: `call-${key}`,
+      arguments: { idempotencyKey: key, interactionKind: "confirmation", title: "Confirm", prompt: "Proceed?", continuationPolicy: "none", payload: {} },
+    });
+    try {
+      const elsewhere = await startTask({ projectId: otherProjectId });
+      expect(await elsewhere.authority.execute(confirmation("unrelated-project"))).toMatchObject({ disposition: "applied" });
+      expect(await cardsOn(elsewhere.issueId)).toHaveLength(1);
+      // In the project the rule names, the path the card lacks still cannot be evaluated, so the card is refused.
+      const inside = await startTask({ projectId: mailProjectId });
+      const error = await inside.authority.execute(confirmation("rule-project")).then(() => null, (e: { status?: number; message?: string }) => e);
+      expect(error?.status).toBe(403);
+      expect(error?.message).toContain("cannot be evaluated");
+      expect(await cardsOn(inside.issueId)).toEqual([]);
+    } finally { await removePolicy(policy.id); }
+  });
+
   it("RED 16: a deliverable's file reference is the trimmed one the action reads", async () => {
     const policy = await block("Block this file", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { contentRef: "out/note.txt", filename: "note.txt" } } });
     try {
