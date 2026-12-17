@@ -117,14 +117,15 @@ for (const entry of ordered) {
     strictFailed = true;
     console.log(`::error title=native e2e strict::${entry.config} ${result.outcome}: ${result.detail}`);
   } else {
-    console.log(`::warning title=native e2e report-only::${entry.config} ${result.outcome} (${result.detail || "see log"}); listed reason: ${entry.reason}`);
+    const why = result.detail && result.detail !== entry.reason ? ` (${result.detail})` : "";
+    console.log(`::warning title=native e2e report-only::${entry.config} ${result.outcome}${why}; listed reason: ${entry.reason}`);
   }
 }
 
 const summary = [
   "| config | mode | result | detail |",
   "| --- | --- | --- | --- |",
-  ...rows.map((row) => `| ${row.name} | ${row.mode} | ${row.outcome} | ${[row.detail, row.mode === "report" ? row.reason : ""].filter(Boolean).join("; ")} |`),
+  ...rows.map((row) => `| ${row.name} | ${row.mode} | ${row.outcome} | ${[...new Set([row.detail, row.mode === "report" ? row.reason : ""])].filter(Boolean).join("; ")} |`),
 ].join("\n");
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Native e2e\n\n${summary}\n`);

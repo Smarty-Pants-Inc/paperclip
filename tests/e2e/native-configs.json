@@ -28,7 +28,7 @@
       "mode": "report",
       "server": "local_trusted",
       "port": 3104,
-      "reason": "7 of 20 fail against a local_trusted server on fix-line 712c573a"
+      "reason": "7 to 9 of 20 fail against a local_trusted server on fix-line 712c573a"
     },
     {
       "config": "playwright-multiuser-authenticated.config.ts",
