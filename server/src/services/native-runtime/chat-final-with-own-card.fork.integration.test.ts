@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
+import { agents, agentWakeupRequests, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { nativeSha256 } from "./canonical.js";
+import { conversationOwedInputs } from "../conversation-owed-input.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -28,7 +29,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   // and the run's result is the server's own governed wait (yielded, turn completed).
   const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
 
-  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; parked?: boolean; commentary?: string[]; replay?: boolean }) {
+  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread" }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
@@ -51,6 +52,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", sourceKind: "runner", sourceEventId: `${runId}:${seq}`, runId,
         normalizedSessionId: sessionId, turnId, itemId, payload: { ...payload, item: { id: itemId, type: payload.kind, status: "completed", ...(payload.channel ? { channel: payload.channel } : {}) } } } } });
     let steerId: string | null = null;
+    let queueId: string | null = null;
     if (input.steered) {
       // The opening message and its answer, then the person's steered message entering the turn, then the final answering it (the run's own card, if any, is made after it).
       const [opening] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "Move the work?", createdAt: new Date(Date.now() - 90_000) }).returning();
@@ -66,10 +68,25 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       await event(4, `${turnId}:m2:b1`, { kind: "agentMessage", channel: "final", text: FINAL, answers: [steerId] });
     } else if (input.parked) {
       // turn.started, the person's message entering the turn, the model's commentary prose, then the tool call that made the card. The turn is cut there: no final item follows.
+      const [asked] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "Should this move to billing?", createdAt: new Date(Date.now() - 90_000) }).returning();
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, conversationSessionGeneration: 1, wakeCommentId: asked!.id } }).where(eq(heartbeatRuns.id, runId));
+      if (input.ackedSteer) {
+        // A second message of the person, acknowledged into the turn (its wake cancelled, as the real acknowledgement leaves it). "read": it reached the model as an input item before the
+        // prose. "unread": it was acknowledged while the card's tool call ran and the turn was cut before the model read it: no input item.
+        const [steer] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user", body: "And also check billing.", createdAt: new Date(Date.now() - 60_000), updatedAt: new Date(Date.now() - 60_000) }).returning();
+        steerId = steer!.id;
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented", status: "cancelled", requestedByActorType: "user", requestedByActorId: userId,
+          idempotencyKey: `conversation-comment:${steerId}`, finishedAt: new Date(Date.now() - 59_000),
+          payload: { issueId, commentId: steerId, _paperclipWakeContext: { issueId, wakeCommentId: steerId, wakeCommentIds: [steerId] } } }).returning();
+        queueId = wake!.id;
+        await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [steerId]: { status: "acknowledged", queueId, turnId, afterEventSeq: 2, acknowledgedAt: new Date(Date.now() - 59_000).toISOString() } } } })
+          .where(eq(heartbeatRuns.id, runId));
+      }
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", stream: "system", level: "info", sourceEventId: `${runId}:turn`,
         protocolSchemaVersion: 1, payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId } } });
       await event(2, `${turnId}:input:opening`, { kind: "userMessage", text: "Should this move to billing?" });
       let seq = 3;
+      if (input.ackedSteer === "read") await event(seq++, `${turnId}:input:${steerId}`, { kind: "userMessage", text: "And also check billing." });
       for (const [index, text] of (input.commentary ?? [COMMENTARY]).entries()) {
         await event(seq++, `${turnId}:m${index + 1}:b1`, { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text });
       }
@@ -100,7 +117,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(asc(issueComments.createdAt));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const decision = (run!.resultJson as Record<string, unknown> | null)?.presentationDecision as { reasonCodes?: string[]; chosenSource?: string } | undefined;
-    return { bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
+    // Whether the person's last message is still owed an answer (a reply of the run's agent that answers it retires it).
+    const owed = (await conversationOwedInputs(db, companyId, [issueId])).has(issueId);
+    return { owed, steerId, bodies: comments.filter(comment => comment.authorAgentId === agentId).map(comment => comment.body), reasons: decision?.reasonCodes ?? [], chosenSource: decision?.chosenSource,
       chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
   }
 
@@ -145,6 +164,26 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     process.stdout.write(`CHAT parked at own card: bodies=${JSON.stringify(settled.bodies)} reasons=${settled.reasons} source=${settled.chosenSource}\n`);
     expect(settled.bodies).toEqual([COMMENTARY]);
     expect(settled.chat).toMatchObject({ state: "waiting" });
+  }, 60_000);
+
+  it("the prose beside the card is display only: it does not retire the question the turn was asked, as a card-only turn does not", async () => {
+    const withProse = await chatRun({ disposition: "yielded", ownCard: true, parked: true });
+    const cardOnly = await chatRun({ disposition: "yielded", ownCard: true, parked: true, commentary: [] });
+    expect(withProse.bodies).toEqual([COMMENTARY]);
+    expect(cardOnly.owed).toBe(true);
+    expect(withProse.owed).toBe(true);
+  }, 60_000);
+
+  it("a message acknowledged into the turn but never read by the model is not answered by prose written before it: no prose is posted and the message stays owed", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "unread" });
+    expect(settled.bodies).toEqual([]);
+    expect(settled.owed).toBe(true);
+  }, 60_000);
+
+  it("a message the model read before it wrote the prose: the prose is shown beside the card, and the message is still not covered by it (it stays owed)", async () => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read" });
+    expect(settled.bodies).toEqual([COMMENTARY]);
+    expect(settled.owed).toBe(true);
   }, 60_000);
 
   it("every commentary item of the parked turn after the person's last message is posted as one comment, in order", async () => {
