@@ -129,6 +129,54 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null });
   }, 60_000);
 
+  /** A workspace holding two repositories: `a`, whose fsck dies under GIT_ALLOC_LIMIT (one 300 KB commit message), then `b`, optionally mid-rebase. */
+  async function twoRepositories(options: { rebaseInB: boolean }) {
+    const workspace = path.join(root, "workspace");
+    const gitIn = (cwd: string) => (args: string[]) => execute("git", ["-C", cwd, ...args], { env: gitEnv, maxBuffer: 16 * 1024 * 1024 }).then(result => result.stdout.trim());
+    const a = gitIn(path.join(workspace, "a")), b = gitIn(path.join(workspace, "b"));
+    for (const [name, git] of [["a", a], ["b", b]] as const) {
+      await fs.mkdir(path.join(workspace, name), { recursive: true });
+      await git(["init", "-q", "-b", "main"]);
+      await fs.writeFile(path.join(workspace, name, "work.txt"), "base\n");
+      await git(["add", "."]);
+      await git(["commit", "-qm", "base"]);
+    }
+    await fs.writeFile(path.join(root, "message.txt"), `${"m".repeat(300_000)}\n`);
+    await a(["commit", "-q", "--allow-empty", "-F", path.join(root, "message.txt")]);
+    if (options.rebaseInB) {
+      await b(["checkout", "-q", "-b", "topic"]);
+      await fs.writeFile(path.join(workspace, "b", "work.txt"), "topic\n");
+      await b(["commit", "-qam", "topic"]);
+      await b(["checkout", "-q", "main"]);
+      await fs.writeFile(path.join(workspace, "b", "work.txt"), "main\n");
+      await b(["commit", "-qam", "main"]);
+      await b(["checkout", "-q", "topic"]);
+      const stopped = await b(["rebase", "main"]).then(() => false, () => true);
+      expect(stopped).toBe(true);
+      await expect(fs.lstat(path.join(workspace, "b", ".git", "rebase-merge"))).resolves.toBeDefined();
+    }
+    // Control: under this allocation limit git's fsck of `a` dies (exit 128); `b` is small.
+    const fsck = await execute("git", ["-C", path.join(workspace, "a"), "-c", "core.commitGraph=false", "fsck", "--connectivity-only", "--no-dangling"],
+      { env: { ...gitEnv, GIT_ALLOC_LIMIT: "100000" } }).then(() => 0, (error: { code?: number }) => error.code);
+    expect(fsck).toBe(128);
+    return workspace;
+  }
+
+  it("RED: git dying in an earlier repository's fsck still leaves a later repository's unfinished rebase to the agent", async () => {
+    const workspace = await twoRepositories({ rebaseInB: true });
+    const { stdout, check, feedback } = await finishCheck(workspace, { GIT_ALLOC_LIMIT: "100000" });
+    process.stdout.write(`TWO_REPOSITORIES ${stdout}\n`);
+    expect(check).toMatchObject({ refusal: expect.stringMatching(/^remote_workspace_archive_git_operation_in_progress/u), repository: "repo=b", operation: "rebase" });
+    expect(feedback).toContain("rebase --abort");
+  }, 60_000);
+
+  it("an earlier repository's dying fsck with a clean later repository stays undecided: the save decides", async () => {
+    const workspace = await twoRepositories({ rebaseInB: false });
+    const { stdout, check } = await finishCheck(workspace, { GIT_ALLOC_LIMIT: "100000" });
+    expect(check).toBeNull();
+    expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null });
+  }, 60_000);
+
   // The sharper shape: a SHALLOW repository whose graph is intact on disk but was written before a fetch that moved the shallow boundary: no flipped bytes, git itself calls it inconsistent.
   async function staleShallowRepository() {
     const upstream = path.join(root, "upstream");
