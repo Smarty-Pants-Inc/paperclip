@@ -291,7 +291,7 @@ export { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
 
 import { decisionModelService } from "./decision-models.js";
 import { TASK_QUESTION_GUIDANCE } from "./issue-question-context.js";
-import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretOutputForms } from "./agent-identity-redaction.js";
 
 
 import {
@@ -583,7 +583,8 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { maskProviderContext } from "./provider-input-redaction.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3169,6 +3170,14 @@ export function heartbeatService(
         onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
       }));
       if (!executionConfiguration.prepared) return;
+      // Ours: the task's text was masked before this run's environment resolved. Register the values it resolved to
+      // (as runtime-execution.ts does again before dispatch) and mask the provider-bound context once more, so a value
+      // new to this run is masked in the wake, the full wake comment and the task markdown too.
+      if (issueRef) {
+        await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
+          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
+      }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
         resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,

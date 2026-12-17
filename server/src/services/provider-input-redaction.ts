@@ -32,14 +32,35 @@ export async function providerInputRedactor(db: Db, input: {
       : typeof context.taskId === "string" ? context.taskId : run?.nativeIssueId ?? run?.issueId ?? null;
   }
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
-  // The issue's runs as the issue redaction reads them (run-secret-redaction.ts valuesForIssue), and the live run.
+  // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
+  // issue only as their native issue or task), and the live run.
   const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
-    or(eq(heartbeatRuns.issueId, issueId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
       sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
   )) : [];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
   const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
   return <T>(value: T): T => redactRegisteredSecretValues(value, values);
+}
+
+/**
+ * The fields of a heartbeat context that reach the provider as a person's or the task's text: the wake (its comment
+ * previews), the full wake comment (sent whole to a Pi chat when its preview was clipped), the issue, the case, and the
+ * task markdown. Masked with providerInputRedactor in place; a field that is absent stays absent.
+ */
+export const PROVIDER_CONTEXT_TEXT_KEYS = [
+  "paperclipWake", "paperclipWakeComment", "paperclipIssue", "paperclipCase", "paperclipTaskCommunicationGuidance",
+  "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact", "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact",
+] as const;
+
+export async function maskProviderContext(db: Db, scope: { companyId: string; runId?: string | null; issueId?: string | null },
+  context: Record<string, unknown>) {
+  const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
+    .map(key => [key, context[key]]));
+  if (Object.keys(fields).length === 0) return;
+  const masked = (await providerInputRedactor(db, scope))(fields);
+  for (const [key, value] of Object.entries(masked)) context[key] = value;
 }
