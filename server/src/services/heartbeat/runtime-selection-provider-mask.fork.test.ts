@@ -229,4 +229,26 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
       matchesOriginal: witness?.bootstrap?.[interaction!.id] === nativeSha256(strip(original)) })
       .toEqual({ sent: false, witnessed: true, matchesOriginal: true });
   }, 120_000);
+
+  it("(1) a question id that holds a short registered value (a 6-character PIN) fails the selection, and the run's receipts are untouched", async () => {
+    const pin = "K7Q2X9";
+    const f = await fixture({}, [NEW_TO_RUN, pin]);
+    const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issue.id, kind: "ask_user_questions",
+      sourceRunId: f.run.id, status: "answered", continuationPolicy: "wake_assignee", createdByAgentId: f.agent.id,
+      resolvedByUserId: "task-owner", resolvedAt: new Date(),
+      payload: { version: 1, questions: [{ id: `pin-${pin}`, prompt: "Which PIN?", selectionMode: "single", required: true, allowOther: true, options: [] }] },
+      result: { version: 1, answers: [{ questionId: `pin-${pin}`, optionIds: [], otherText: "the plain answer" }] } }).returning();
+    const original = projectHumanInteractionResponse(interaction!)!;
+    const continuation = { version: 1, companyId: f.companyId, issueId: f.issue.id,
+      trigger: { reason: "issue_interaction_answered", interactionId: interaction!.id, sourceRunId: f.run.id },
+      originCommentIds: [], objective: "Carry on.", messages: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
+      humanResponses: [original], coverage: { kind: "full_task_history", throughCommentId: null, summaryThroughCommentId: null } };
+    f.input.task.executionContinuation = continuation as never;
+    f.input.task.context.paperclipWake = { reason: "issue_interaction_answered", issue: { id: f.issue.id, title: f.issue.title },
+      executionContinuation: continuation } as never;
+    const [before] = await db.select({ profile: heartbeatRuns.runnerProfileJson, result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    const outcome = await modelReceives(f.input).then(sent => (sent.includes(pin) ? "sent" : "masked"), (error: Error) => `error:${error.message}`);
+    const [after] = await db.select({ profile: heartbeatRuns.runnerProfileJson, result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    expect({ outcome, receipts: after }).toEqual({ outcome: "error:provider_input_id_holds_registered_value", receipts: before });
+  }, 120_000);
 });
