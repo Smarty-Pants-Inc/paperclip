@@ -69,7 +69,42 @@ export function eligibleNativeTaskSessionPublication(snapshot: PersistedNativeSe
 export type NativeTaskSessionPublicationRun = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "status" | "resultJson" | "contextSnapshot" | "startedAt" | "createdAt" | "runnerProfileJson">;
 export type NativeTaskSessionPublicationIssue = Pick<typeof issues.$inferSelect,
-  "id" | "companyId" | "executionRunId" | "conversationAgentId" | "conversationSessionGeneration">;
+  "id" | "companyId" | "executionRunId" | "conversationAgentId" | "conversationSessionGeneration">
+  & Partial<Pick<typeof issues.$inferSelect, "assigneeAgentId">>;
+
+/** The task session's configuration fingerprint (heartbeat/workspaces.ts SESSION_CONFIG_FINGERPRINT_KEY). */
+function configFingerprint(params: unknown): string | null {
+  const value = record(params).__paperclipConfigFingerprint;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
+ * Fork: a run outside the fresh-session fence (runner-goals.ts currentFreshSession) may still replace a task session
+ * that nobody can resume: its saved fingerprint differs from this run's, so every run under the current configuration
+ * resets it. It may only when nobody else can own the row: no run holds execution, the run is the assignee's, and the
+ * earlier goal source is the same agent's terminal run on this task with no unfinished goal. Without this, every comment
+ * on a blocked task whose row went stale starts another fresh session.
+ */
+async function staleTaskSessionReplaceable(tx: Transaction, input: {
+  binding: PaperclipControlPlaneBinding;
+  issue: NativeTaskSessionPublicationIssue;
+  session: { goalSourceId: string | null; goalJson: unknown; sessionParamsJson: Record<string, unknown> | null };
+  context: NativeTaskSessionPublicationContext;
+}): Promise<boolean> {
+  const { binding, issue, session, context } = input;
+  const stored = configFingerprint(session.sessionParamsJson), current = configFingerprint(context.sessionParamsJson);
+  if (!stored || !current || stored === current) return false;
+  if ((issue.executionRunId && issue.executionRunId !== binding.runId) || issue.assigneeAgentId !== binding.agentId) return false;
+  if (session.goalJson != null && record(session.goalJson).status !== "complete") return false;
+  if (!session.goalSourceId) return true;
+  const priorRunId = session.goalSourceId.split(":").at(-1);
+  if (!uuid(priorRunId)) return false;
+  const [prior] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, priorRunId), eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+  )).limit(1);
+  return Boolean(prior && ["succeeded", "failed", "cancelled", "timed_out"].includes(prior.status));
+}
 
 export async function taskSessionLinkReplaceable(tx: Transaction, lastRunId: string | null, owner: {
   companyId: string; agentId: string; issueId: string; runId: string; startedAt: Date | null;
@@ -135,7 +170,8 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
       && run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return receipt("suppressed_reset");
   if (issue.executionRunId && issue.executionRunId !== binding.runId) return receipt("suppressed_newer");
   const [session] = await tx.select({ id: agentTaskSessions.id, goalSourceId: agentTaskSessions.goalSourceId,
-    lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+    lastRunId: agentTaskSessions.lastRunId, goalJson: agentTaskSessions.goalJson,
+    sessionParamsJson: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, binding.companyId), eq(agentTaskSessions.agentId, binding.agentId),
     eq(agentTaskSessions.adapterType, context.adapterType), eq(agentTaskSessions.taskKey, context.taskKey),
   )).for("update").limit(1);
@@ -145,13 +181,16 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
   const boundSources = [binding.sourceInstanceId, binding.controlPlaneSourceInstanceId]
     .filter((value): value is string => typeof value === "string" && value.length > 0)
     .map(source => `${source}:${binding.runId}`);
-  if (!session.goalSourceId || !boundSources.includes(session.goalSourceId)) return receipt("suppressed_newer");
+  // Fork: a stale row nobody else can own moves its goal source to this run, so the next run resuming this session follows it.
+  const takeover = !session.goalSourceId || !boundSources.includes(session.goalSourceId);
+  if (takeover && !await staleTaskSessionReplaceable(tx, { binding, issue, session, context })) return receipt("suppressed_newer");
   if (!await taskSessionLinkReplaceable(tx, session.lastRunId, { companyId: binding.companyId, agentId: binding.agentId,
     issueId: binding.issueId, runId: binding.runId, startedAt: run.startedAt })) return receipt("suppressed_newer");
   await tx.update(agentTaskSessions).set({
     sessionParamsJson: await sharedAudienceSessionParams(tx, { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
       context.sharedAudience, { companyId: binding.companyId, runId: binding.runId }),
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,
+    ...(takeover && boundSources[0] ? { goalSourceId: boundSources[0] } : {}),
     lastError: null, updatedAt: new Date(),
   }).where(eq(agentTaskSessions.id, session.id));
   return receipt("published");
