@@ -10,7 +10,8 @@ import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
-import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
+import { FROM_SAME_RUN_CLAIM_KEY } from "./same-run-resume-disposition.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -275,12 +276,15 @@ export async function claimNativeSessionResumptions(input: {
       // Even before restart recovery has written restartOnlyRouting, if a failed warm bootstrap_retry
       // follow-up still has a live warm predecessor controller, route it to restart recovery and defer
       // rather than letting the ordinary retry dispatcher claim it without checking A.
-      // A same-run retry handed back after a failed preparation stays with this dispatcher: restart recovery leaves
-      // that code to the same-run retry. Its attempt waits on the predecessor's live warm owner itself, as every
-      // run of the session does (hand-over requested, and ended at the hand-over bound with the session kept).
+      // A same-run retry handed back after a failed preparation, or deferred by a busy agent directory, stays with
+      // this dispatcher: restart recovery leaves those to the same-run retry. Its attempt waits on the predecessor's
+      // live warm owner itself, as every run of the session does (hand-over requested, and ended at the hand-over
+      // bound with the session kept).
+      const sameRunRetryExit = row.coordinator.failureCode === NATIVE_RESUME_PREPARATION_FAILED
+        || (row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && failureDetail[FROM_SAME_RUN_CLAIM_KEY] === true);
       if (
         !providerEvent
-        && row.coordinator.failureCode !== NATIVE_RESUME_PREPARATION_FAILED
+        && !sameRunRetryExit
         && failureDetail.recoveryMode === "bootstrap_retry"
         && failureDetail.providerSessionEstablished === false
         && checkpointHasProviderIdentity
