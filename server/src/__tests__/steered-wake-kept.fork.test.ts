@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, agentTaskSessions, companies, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+  agents, agentWakeupRequests, agentTaskSessions, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
@@ -28,7 +28,7 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
-  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean }) {
+  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "late_save_early_write" | "none"; waiting?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
     const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
@@ -38,7 +38,7 @@ const support = await getEmbeddedPostgresTestSupport();
       conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }).returning();
     const alphaId = randomUUID(), kiwiId = randomUUID();
     await db.insert(issueComments).values({ id: alphaId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "ALPHA", createdAt: at(-30) });
-    await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "KIWI", createdAt: at(30) });
+    await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "KIWI", createdAt: at(30), updatedAt: at(30) });
     const ackAt = at(60);
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: input.status, runtimeMode: "native", nativeIssueId: issue!.id,
       invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: at(120),
@@ -54,9 +54,20 @@ const support = await getEmbeddedPostgresTestSupport();
         wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: [kiwiId] } } }).returning();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [kiwiId]: { status: "acknowledged", queueId: wake!.id, turnId: "turn-1",
       acknowledgedAt: ackAt.toISOString(), afterEventSeq: 91 } } } }).where(eq(heartbeatRuns.id, runId));
+    // The run's own events, as the Pi driver writes them: the steered message ENTERS the turn (item.started, a userMessage item named '<turn>:input:<comment>'), and a final reply is an
+    // agentMessage item.completed on the final channel. Their ORDER says which reply the model wrote after it read the message; the comment's save time does not.
+    const event = (seq: number, eventType: string, payload: Record<string, unknown>, itemId: string, secondsAfterStart: number) => db.insert(heartbeatRunEvents).values({
+      companyId, runId, agentId, seq, eventType, sourceEventId: `${runId}:${seq}`, createdAt: at(secondsAfterStart),
+      payload: { prpEvent: { turnId: "turn-1", itemId, payload } } });
+    await event(1, "turn.started", {}, "turn-1", 1);
+    const entered = (seq: number) => event(seq, "item.started", { kind: "userMessage" }, `turn-1:input:${kiwiId}`, 61);
+    const finalMessage = (seq: number) => event(seq, "item.completed", { kind: "agentMessage", channel: "final" }, "turn-1:final", 62);
+    if (input.reply === "after_ack") { await entered(2); await finalMessage(3); }
+    else if (input.reply === "before_ack" || input.reply === "late_save_early_write") { await finalMessage(2); await entered(3); }
+    else await entered(2);
     if (input.reply && input.reply !== "none") {
       await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
-        body: "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) });
+        body: "an answer", createdAt: input.reply === "before_ack" ? at(45) : at(90) });
     }
     // The run ended 'waiting' on a card it made: the chat is parked, as the product leaves it.
     if (input.waiting) await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, issue!.id));
@@ -107,6 +118,12 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("a reply the run saved BEFORE the acknowledgement does not cover the message (it was written without seeing it)", async () => {
     const f = await ended({ status: "succeeded", reply: "before_ack" });
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(1);
+  }, 60_000);
+
+  it("a final the model wrote BEFORE the message entered its turn does not cover it, even if the reply was saved after the acknowledgement", async () => {
+    const f = await ended({ status: "succeeded", reply: "late_save_early_write" });
     await f.end();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
