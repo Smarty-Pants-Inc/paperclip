@@ -257,6 +257,7 @@ type DecisionCacheState = {
     agentId: string;
     issueId: string | null;
     projectId: string | null;
+    admittedNoProject: boolean;
     routineId: string | null;
   }> | undefined;
   lastIssueId: string | null;
