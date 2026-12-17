@@ -54,6 +54,7 @@ const { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbed
 const { prepareHeartbeatTaskContext } = await import("../services/heartbeat/task-context.js");
 const { steerCommittedQueuedComment } = await import("../modules/wake-queue/adapters/automatic-comment-steering.js");
 const providerInputRedaction = await import("../services/provider-input-redaction.js") as Record<string, unknown>;
+const { nativeCompletionRequestsWithSources } = await import("../services/native-runtime/completion-contracts.js");
 
 // A value registered for the task's run, and one its environment resolved to (the run's output registry only).
 const REGISTERED = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
@@ -173,11 +174,11 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const [issue] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
     const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented",
       source: "issue.comment", wakeCommentId: commentId, wakeCommentIds: [commentId] };
-    await prepareHeartbeatTaskContext(ctx.db, { run: run!, agent: agent!,
+    const prepared = await prepareHeartbeatTaskContext(ctx.db, { run: run!, agent: agent!,
       task: { issueRef: issue as never, issueContext: issue as never, context, taskSession: null },
       policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} as never, recovering: false },
       services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
-    return context;
+    return Object.assign(context, { prepared });
   }
 
   it("(c) the full wake comment a Pi chat receives past its clipped preview is masked with the output registry too", async () => {
@@ -225,5 +226,32 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     await steerCommittedQueuedComment(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId });
     expect({ wake: wake.status, steered: steered.length, raw: steered.some(text => text.includes(REGISTERED)) })
       .toEqual({ wake: "deferred_issue_execution", steered: 0, raw: false });
+  }, 60_000);
+
+  it("(c) a value this run's environment resolved to is masked in the completion contract built from its wake", async () => {
+    const f = await task();
+    const NEW_TO_RUN = "PLKMJNHBGVFCDXSZPLKMJNHBGV";
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: `deploy with ${NEW_TO_RUN} today` }).returning();
+    const context = await taskContext(f, comment!.id);
+    const { prepared } = context as unknown as { prepared: { safeWakeComments: Array<{ id?: string; body: string }>;
+      safeWakeCommentContext: { id: string; body: string } | null; paperclipWakePayload: unknown } };
+    // The environment resolves after the task context is built (heartbeat.ts), and its values are registered.
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [NEW_TO_RUN]);
+    type Locals = typeof prepared;
+    const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.runId };
+    // What the run's preparation hands the runtime selection after the environment resolved.
+    const afterEnvironment = providerInputRedaction.maskProviderInputAfterEnvironment as undefined |
+      ((db: unknown, scope: unknown, context: Record<string, unknown>, locals: Locals) => Promise<Locals>);
+    const locals = afterEnvironment
+      ? await afterEnvironment(ctx.db, scope, context, prepared)
+      : (await (providerInputRedaction.maskProviderContext as (db: unknown, scope: unknown, context: Record<string, unknown>) => Promise<void>)(
+        ctx.db, scope, context), prepared);
+    // The completion contract's requirements are built from these (runtime-selection.ts -> completion-contracts.ts).
+    const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments.length > 0 ? locals.safeWakeComments as never
+      : locals.safeWakeCommentContext ? [locals.safeWakeCommentContext] as never : []);
+    const text = JSON.stringify({ requests, wake: locals.paperclipWakePayload, comment: locals.safeWakeCommentContext });
+    expect({ requests: requests.length > 0, newValue: text.includes(NEW_TO_RUN), keepsTheRest: requests.join(" ").includes("deploy with ") })
+      .toEqual({ requests: true, newValue: false, keepsTheRest: true });
   }, 60_000);
 });
