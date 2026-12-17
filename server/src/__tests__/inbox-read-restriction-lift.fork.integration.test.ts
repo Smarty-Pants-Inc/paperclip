@@ -202,4 +202,24 @@ describeEmbeddedPostgres("inbox:read grant and a lifted restriction (fork)", () 
     expect(await retiredRows(f.companyId)).toEqual([expect.objectContaining({
       entityId: agent.id, details: expect.objectContaining({ source: "hire_approval" }) })]);
   });
+  it("a package entry for inbox:read is reported as not imported, and says an existing grant is unchanged", async () => {
+    const f = await seed();
+    const agent = await restrictedReader(f, "reader", { canCreateAgents: false }); // unrestricted, holds an unscoped grant
+    const files = {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+      "agents/reader/AGENTS.md": '---\nname: "reader"\nslug: reader\nkind: agent\nrole: engineer\n---\nInstructions.\n',
+      ".paperclip.yaml": "schema: paperclip/v1\nagents:\n  reader:\n    adapter:\n      type: claude_local\n      config: {}\n    permissionGrants:\n      - permissionKey: inbox:read\n        scope: null\n",
+    };
+
+    const result = await companyPortabilityService(ctx.db).importBundle({
+      source: { type: "inline", files }, include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId: f.companyId }, collisionStrategy: "replace",
+    }, f.userId);
+
+    expect(await grants(agent.id)).toHaveLength(1); // the stored grant is not touched by an import
+    expect(await canRead(f, agent.id)).toBe(true);
+    const text = result.warnings.filter((warning) => warning.includes("inbox:read")).join("\n");
+    expect(text).toContain("unchanged");
+    expect(text).not.toMatch(/removed|dropped the inbox:read grant/i);
+  });
 });

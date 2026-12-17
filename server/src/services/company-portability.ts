@@ -5355,7 +5355,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       for (const grant of manifestAgent.permissionGrants ?? []) {
         if (agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)) continue;
         if (grant.permissionKey === INBOX_READ_PERMISSION) {
-          warnings.push(`Dropped the inbox:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${INBOX_READ_DROPPED_WARNING}`);
+          // The entry in the package is what is ignored; an inbox:read grant the agent already holds is not touched.
+          warnings.push(`Did not import the inbox:read entry for agent ${manifestAgent.slug ?? "(unnamed)"}; any inbox:read grant that agent already holds is unchanged. A package never grants inbox:read: it is granted only by a person with permission management, one agent at a time (PATCH /agents/:id/permission-grants).`);
           await logActivity(db, {
             companyId,
             actorType: actorAgentId ? "agent" : "user",
