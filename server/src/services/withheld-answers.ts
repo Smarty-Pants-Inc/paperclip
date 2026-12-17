@@ -122,6 +122,18 @@ export async function sendableInteractionResponses<T extends { interactionId: st
 }
 
 /**
+ * A direct adapter's prompt leaves out an answer whose question or choice id holds a registered value
+ * (native-interaction-bridge.ts). The answer this run was carrying to the agent for that card fails, and the person is told
+ * once. A task's continuation has told them already (the notice is keyed by the card, so it is not written twice); a chat's
+ * run carries no task continuation, so without this the answer would be dropped with no word.
+ */
+export async function withholdLegacyAnswer(db: Db, scope: { companyId: string; issueId: string; runId: string; interactionId: string }) {
+  await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId, errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE,
+    interactionIds: [scope.interactionId] });
+  await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [scope.interactionId] });
+}
+
+/**
  * What an agent reads of a task's cards (GET /issues/:id/interactions): each card masked with the values registered for
  * the task's runs and the reading run, as its provider input is. A card whose question or choice id holds one of them is
  * left out, so an agent never reads back an id the provider input refused to send.
