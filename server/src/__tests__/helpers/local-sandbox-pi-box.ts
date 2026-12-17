@@ -35,6 +35,8 @@ const repoRoot = resolve(import.meta.dirname, "../../../..");
 const runnerTarget = join(repoRoot, "packages/paperclip-runner/runner/target/debug");
 export const LOCAL_BOX_RUNNERD = process.env.PAPERCLIP_LOCAL_BOX_RUNNERD ?? join(runnerTarget, "paperclip-runnerd");
 export const LOCAL_BOX_FAKE_PROVIDER = join(runnerTarget, "fake-codex-app-server");
+/** The Pi session the box keeps is the provider's own thread: its header id is the thread id the fake reports. */
+export const LOCAL_BOX_PI_SESSION_ID = "codex-thread-1";
 /** Why a local box cannot run here, or null. A suite skips on it with the reason stated. */
 export const localSandboxPiBoxUnavailable: string | null = process.platform !== "linux" ? "local sandbox box needs Linux /proc"
   : !existsSync(LOCAL_BOX_RUNNERD) ? `runnerd binary missing at ${LOCAL_BOX_RUNNERD} (cargo build --locked in packages/paperclip-runner/runner)`
@@ -97,15 +99,16 @@ export async function createLocalSandboxPiBox(input: {
   await writeFile(join(pack, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", { mode: 0o600 });
   await writeFile(join(pack, "pi-runtime", "README"), "The fake app server stands in for Pi.\n", { mode: 0o600 });
   const providerState = join(root, "fake-provider-state.json");
+  // A Pi proxy reports its session as the thread itself (--account-session-is-thread): the Pi session file names it.
   const providerArgs = ["--state-file", providerState, "--call-log", callLog, "--record-process-start",
-    "--durable-turn-ids", ...(input.providerFlags ?? [])];
+    "--durable-turn-ids", "--account-session-is-thread", ...(input.providerFlags ?? []).filter(flag => flag !== "--account-session-is-thread")];
   await writeFile(join(pack, "dist", "cli", "pi-rpc-command.sh"), [
     "#!/bin/sh",
     "set -eu",
     'session_dir="$PAPERCLIP_PI_RUNTIME_DIR/pi-sessions/$(printf %s "$PAPERCLIP_NORMALIZED_SESSION_ID" | sha256sum | cut -d" " -f1)"',
     'mkdir -p "$session_dir"',
     'session_file="$session_dir/session.jsonl"',
-    `[ -s "$session_file" ] || printf '%s\\n' ${quote(JSON.stringify({ type: "session", version: 3, id: "local-box-pi-session", cwd: remoteCwd }))} > "$session_file"`,
+    `[ -s "$session_file" ] || printf '%s\\n' ${quote(JSON.stringify({ type: "session", version: 3, id: LOCAL_BOX_PI_SESSION_ID, cwd: remoteCwd }))} > "$session_file"`,
     `printf '%s\\n' ${quote(JSON.stringify({ type: "custom", customType: "local-box-proxy-start" }))} >> "$session_file"`,
     `exec ${[LOCAL_BOX_FAKE_PROVIDER, ...providerArgs].map(quote).join(" ")}`,
     "",

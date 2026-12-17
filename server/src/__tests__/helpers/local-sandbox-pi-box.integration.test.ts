@@ -60,7 +60,9 @@ suite("a local sandbox box running a real Runner and a Pi proxy", () => {
       expect(existsSync(join(runnerState, "runner-process.identity"))).toBe(true);
       expect(existsSync(join(runnerState, "runner-state.json"))).toBe(true);
       const piSession = join(runnerState, "pi-sessions", createHash("sha256").update(native.normalizedSessionId).digest("hex"), "session.jsonl");
-      expect(JSON.parse((await readFile(piSession, "utf8")).split("\n")[0]!)).toMatchObject({ type: "session", version: 3 });
+      // The Pi session file is the provider's own thread: its header names the thread the session opened.
+      expect(JSON.parse((await readFile(piSession, "utf8")).split("\n")[0]!)).toMatchObject({ type: "session", version: 3,
+        id: (await session.snapshot()).sessionId });
       const target = box.target({ environmentId, leaseId, providerLeaseId });
       expect((await target.runner!.execute({ command: "true" })).exitCode).toBe(255);
       box.restore();
