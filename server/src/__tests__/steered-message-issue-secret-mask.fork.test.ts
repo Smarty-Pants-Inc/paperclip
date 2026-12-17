@@ -2,7 +2,9 @@
 // as a wake's own comment copy is (heartbeat/run-preparation.ts redactForIssue). Every steer reaches the provider through
 // deliverSteeredMessage (queued-comment-steering.ts), which sent the text as is, so a value registered for the issue that
 // a person pasted into a follow-up reached the provider whole: from the automatic steer, the Steer button and GitHub
-// inbound steering alike. When the registry cannot be read, nothing is sent and the message keeps its normal queued path.
+// inbound steering alike. The copy is masked with every value registered for the issue's runs AND the live run, in both
+// registries (paperclipSecretRedactions, and paperclipOutputSecretRedactions: the run's resolved environment secrets).
+// When a registry cannot be read, nothing is sent and the message keeps its normal queued path.
 // A follow-up with files is not steered either: steering carries only text, and the files reach the run only through
 // the normal wake's file handoff.
 import { randomUUID } from "node:crypto";
@@ -23,24 +25,11 @@ vi.mock("../services/native-runtime/native-session-executor.js", async (importOr
     return { turnId: "turn-1" };
   }) };
 });
-// The registry read can fail (a database or key error); one case turns that on.
-const registry = vi.hoisted(() => ({ unreadable: false }));
-vi.mock("../services/run-secret-redaction.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/run-secret-redaction.js")>();
-  return { ...actual, createRunSecretRedactionRegistry: (...args: Parameters<typeof actual.createRunSecretRedactionRegistry>) => {
-    const real = actual.createRunSecretRedactionRegistry(...args);
-    return { ...real, redactForIssue: (async (...call: Parameters<typeof real.redactForIssue>) => {
-      if (registry.unreadable) throw new Error("registry unavailable");
-      return real.redactForIssue(...call);
-    }) as typeof real.redactForIssue };
-  } };
-});
-
 const { steerCommittedQueuedComment } = await import("../modules/wake-queue/index.js");
 const { deliverSteeredMessage } = await import("../services/queued-comment-steering.js");
 const { NativeSessionSteeringError } = await import("../services/native-runtime/native-session-executor.js");
 const { currentControllerBootId } = await import("../services/controller-process-identity.js");
-const { createRunSecretRedactionRegistry } = await import("../services/run-secret-redaction.js");
+const { createRunOutputSecretStore, createRunSecretRedactionRegistry } = await import("../services/run-secret-redaction.js");
 const { heartbeatService } = await import("../services/heartbeat.js");
 const { createInboundWakeups } = await import("../services/chat-channels/inbound/wakeups.js");
 const { initializeRunIdentity } = await import("../services/run-identity.js");
@@ -49,6 +38,8 @@ const { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } = aw
 process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
 // A value registered for the task's run (an environment secret, say), and the follow-up a person pastes it into.
 const SECRET = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
+// A value the run's environment resolved to: registered only in the run's OUTPUT registry, as execution configuration does.
+const OUTPUT_ONLY = "ZXWVTSRQPNMLKJHGZXWVTSRQPN";
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a steered message and its issue's registered secrets", () => {
   let db: ReturnType<typeof createDb>;
@@ -59,7 +50,7 @@ const support = await getEmbeddedPostgresTestSupport();
     db.$client.options.onnotice = () => {};
   }, 120_000);
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
-  beforeEach(() => { sent.length = 0; registry.unreadable = false; });
+  beforeEach(() => { sent.length = 0; });
 
   /** A chat run that already replied, a value registered for its issue, and a follow-up carrying it, saved mid-turn. */
   async function chat(input: { file?: boolean } = {}) {
@@ -115,9 +106,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(stored?.body).toContain(SECRET);
   });
 
+  it("automatic steer: masks a value registered only in the run's output registry (an environment secret)", async () => {
+    const f = await chat();
+    await createRunOutputSecretStore(db).registerAll(f.companyId, f.runId, [OUTPUT_ONLY]);
+    await db.update(issueComments).set({ body: `env says ${OUTPUT_ONLY} and token=${SECRET}` }).where(eq(issueComments.id, f.followUpId));
+    await attempt(f.scope);
+    expect(sent).toHaveLength(1);
+    expect({ outputOnly: sent[0]!.includes(OUTPUT_ONLY), issueValue: sent[0]!.includes(SECRET), keepsTheRest: sent[0]!.startsWith("env says ") })
+      .toEqual({ outputOnly: false, issueValue: false, keepsTheRest: true });
+  });
+
   it("automatic steer: sends nothing when the registry cannot be read; the message keeps its queued wake", async () => {
     const f = await chat();
-    registry.unreadable = true;
+    // A registry entry the product cannot read (no material): the read fails, it is never treated as empty.
+    const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...(row!.context as Record<string, unknown>),
+      paperclipOutputSecretRedactions: [{ fingerprintSha256: "0".repeat(64) }] } }).where(eq(heartbeatRuns.id, f.runId));
     await attempt(f.scope);
     expect({ sent: sent.length, unmasked: sent.some(text => text.includes(SECRET)), wake: await f.wakeStatus() })
       .toEqual({ sent: 0, unmasked: false, wake: "deferred_issue_execution" });
@@ -135,7 +139,9 @@ const support = await getEmbeddedPostgresTestSupport();
       message: `again: ${SECRET}`, identity: null });
     await steer();
     expect(sent.map(text => text.includes(SECRET))).toEqual([false]);
-    registry.unreadable = true;
+    const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...(row!.context as Record<string, unknown>),
+      paperclipSecretRedactions: "not a registry" } }).where(eq(heartbeatRuns.id, f.runId));
     const refused = await steer().then(() => null, (error: unknown) => error);
     // A refusal that is certain (not a timeout): the caller keeps the message for its normal path.
     expect({ refused: refused instanceof NativeSessionSteeringError && refused.code !== "steering_timeout", sent: sent.length })
