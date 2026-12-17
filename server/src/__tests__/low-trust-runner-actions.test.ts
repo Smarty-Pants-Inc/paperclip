@@ -24,6 +24,17 @@ type Db = ReturnType<typeof createDb>;
 
 const INBOUND_DEFAULT_CLASSES = ["git.read", "github.pr.read", "tests.local"];
 
+// The catalog check reads no table, so it runs wherever the tests do, with or without an embedded database.
+describe("the runner's gated actions in the operation catalog", () => {
+  it("every gated action is in the operation catalog, with a write side effect", () => {
+    for (const operationId of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
+      const operation = CAPABILITY_CANONICAL_OPERATIONS.find((candidate) => candidate.operationId === operationId);
+      expect(operation?.sideEffectClass, operationId).toBeDefined();
+      expect(operation?.sideEffectClass, operationId).not.toBe("read");
+    }
+  });
+});
+
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("the runner's outward actions", () => {
   let db: Db;
@@ -176,14 +187,6 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it("every gated action is in the operation catalog, with a write side effect", () => {
-    for (const operationId of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
-      const operation = CAPABILITY_CANONICAL_OPERATIONS.find((candidate) => candidate.operationId === operationId);
-      expect(operation?.sideEffectClass, operationId).toBeDefined();
-      expect(operation?.sideEffectClass, operationId).not.toBe("read");
-    }
-  });
-
   it("RED 7c: a condition that cannot be evaluated refuses with a reason, never on a placeholder", async () => {
     const { issueId, runId } = await startTask({ projectId: mailProjectId });
     const decide = () => toolAccessPolicyService(db).decideRunnerAction({
@@ -321,16 +324,112 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { await removePolicy(dependencies.id); }
   });
 
-  it("RED 11e: input the action would refuse is not evaluated: a conditional policy refuses it as unevaluable, and the action's own error stands without one", async () => {
+  it("RED 11e: input the action would refuse reaches the agent as that action's own input error, not as a policy refusal; a block without conditions still refuses it", async () => {
     const { issueId, authority } = await startTask({ projectId: mailProjectId });
     const bad = { tool: "set_task_title", callId: "norm-invalid", arguments: { title: "   ", idempotencyKey: "norm-invalid" } };
     const own = await authority.execute(bad).then(() => null, (e: { status?: number; message?: string }) => e);
     expect(own?.status).not.toBe(403);
     const conditional = await block("Block this title", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { title: "Renamed" } } });
     try {
+      const error = await authority.execute(bad).then(() => null, (e: { status?: number; message?: string }) => e);
+      expect(error?.status).toBe(own?.status);
+      expect(error?.message).toBe(own?.message);
+    } finally { await removePolicy(conditional.id); }
+    const plain = await block("Block the intake project", { projectIds: [mailProjectId] });
+    try {
       expect(await refusedBy(authority, bad)).toBe(true);
       expect((await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId)))[0]!.title).toBe("Task");
-    } finally { await removePolicy(conditional.id); }
+    } finally { await removePolicy(plain.id); }
+  });
+
+  it("RED 13: the refusal never carries the policy's own description", async () => {
+    const secret = "board note: private matter of another task";
+    const [policy] = await db.insert(toolPolicies).values({
+      companyId, name: "Rule with a private note", description: secret, policyType: "block", enabled: true,
+      selectors: { projectIds: [mailProjectId] },
+    }).returning();
+    try {
+      const { authority } = await startTask({ projectId: mailProjectId });
+      const error = await authority.execute(card("described")).then(() => null, (e: { status?: number; message?: string; details?: unknown }) => e);
+      expect(error?.status).toBe(403);
+      expect(JSON.stringify({ message: error?.message, details: error?.details })).not.toContain("private matter");
+      expect(error?.message).toContain("This action is blocked by policy");
+      expect(error?.details).toMatchObject({ reason: "deny_policy_block" });
+    } finally { await removePolicy(policy!.id); }
+  });
+
+  it("RED 14: a policy sees the card as the interaction service will create it, defaults and validation applied", async () => {
+    const confirmation = (key: string) => ({
+      tool: "request_human_input", callId: `call-${key}`,
+      arguments: { idempotencyKey: key, interactionKind: "confirmation", title: "Confirm", prompt: "Proceed?", continuationPolicy: "none", payload: {} },
+    });
+    for (const [path, expected] of [
+      ["payload.acceptLabel", "Confirm"], ["payload.rejectRequiresReason", false], ["payload.rejectLabel", "Request changes"],
+      ["payload.allowDeclineReason", true], ["payload.supersedeOnUserComment", false], ["payload.version", 1],
+    ] as const) {
+      const policy = await block(`Block ${path}`, { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { [path]: expected } } });
+      try {
+        const { issueId, authority } = await startTask({ projectId: mailProjectId });
+        expect(await refusedBy(authority, confirmation(`default-${path}`)), path).toBe(true);
+        expect(await cardsOn(issueId), path).toEqual([]);
+      } finally { await removePolicy(policy.id); }
+    }
+    // A planning task's confirmation names the plan revision it targets, which the writer infers.
+    const target = await block("Block plan targets", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { "payload.target.key": "plan" } } });
+    try {
+      const { issueId, authority } = await startTask({ projectId: mailProjectId });
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issueId));
+      const call = confirmation("planning-target");
+      expect(await refusedBy(authority, { ...call, arguments: { ...call.arguments, targetRevisionId: randomUUID() } })).toBe(true);
+    } finally { await removePolicy(target.id); }
+  });
+
+  it("RED 15: a condition on a path the action never has refuses as one that cannot be evaluated, and a declared optional path is evaluated", async () => {
+    const calls = [
+      { tool: "set_task_title", callId: "never-title", arguments: { title: "Renamed", idempotencyKey: "never-title" } },
+      { tool: "set_dependencies", callId: "never-deps", arguments: { blockedByTaskIds: [], idempotencyKey: "never-deps" } },
+      { tool: "submit_complaint", callId: "never-complaint", arguments: { body: "Broken", idempotencyKey: "never-complaint" } },
+      { tool: "register_deliverable", callId: "never-file", arguments: { idempotencyKey: "never-file", filename: "n.txt", title: "N", byteSize: 4, sha256: "a".repeat(64), contentRef: "n.txt", contentType: "text/plain", extra: "ignored by the action" } },
+      card("never-card"),
+    ];
+    for (const conditions of [
+      { arguments: { fieldEquals: { noSuchField: "x" } } },
+      { arguments: { fieldNotEquals: { "payload.noSuchField": "x" } } },
+      { arguments: { fieldAbsent: ["extra"] } },
+      { args: { fieldExists: ["title.deeper"] } },
+    ]) {
+      const policy = await block("Block a path nothing has", { projectIds: [mailProjectId] }, conditions);
+      try {
+        for (const call of calls) {
+          const { issueId, authority } = await startTask({ projectId: mailProjectId });
+          const error = await authority.execute(call).then(() => null, (e: { status?: number; message?: string; details?: unknown }) => e);
+          expect(error?.status, `${call.tool} ${JSON.stringify(conditions)}`).toBe(403);
+          expect(error?.message, call.tool).toContain("cannot be evaluated");
+          expect(await cardsOn(issueId)).toEqual([]);
+        }
+      } finally { await removePolicy(policy.id); }
+    }
+    // A path the card kind declares but this call leaves out is a real absence, not an unknown path.
+    const absent = await block("Block cards without a tool action", { projectIds: [mailProjectId] }, { arguments: { fieldAbsent: ["payload.toolAction"] } });
+    try {
+      const { issueId, authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, { ...card("absent"), arguments: { ...card("absent").arguments, interactionKind: "confirmation", payload: {} } })).toBe(true);
+      expect(await cardsOn(issueId)).toEqual([]);
+    } finally { await removePolicy(absent.id); }
+    const exists = await block("Block cards with a tool action", { projectIds: [mailProjectId] }, { arguments: { fieldExists: ["payload.toolAction"] } });
+    try {
+      const { authority } = await startTask({ projectId: mailProjectId });
+      expect(await authority.execute({ ...card("exists"), arguments: { ...card("exists").arguments, interactionKind: "confirmation", payload: {} } })).toMatchObject({ disposition: "applied" });
+    } finally { await removePolicy(exists.id); }
+  });
+
+  it("RED 16: a deliverable's file reference is the trimmed one the action reads", async () => {
+    const policy = await block("Block this file", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { contentRef: "out/note.txt", filename: "note.txt" } } });
+    try {
+      const { authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, { tool: "register_deliverable", callId: "norm-ref", arguments: {
+        idempotencyKey: "norm-ref", filename: " note.txt ", title: "Note", byteSize: 4, sha256: "a".repeat(64), contentRef: "  out/note.txt  ", contentType: "text/plain" } })).toBe(true);
+    } finally { await removePolicy(policy.id); }
   });
 
   it("RED 2: a trusted run elsewhere raises its card as before, with the block in force", async () => {
