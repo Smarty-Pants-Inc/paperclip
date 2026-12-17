@@ -96,6 +96,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessage
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -330,8 +331,16 @@ export async function prepareAndSelectHeartbeatRuntime(
 export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
   const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
-  const { issueRef, issueContext, context, executionContinuation, safeWakeComments, safeWakeCommentContext,
-    paperclipWakePayload, acceptedPlanContinuationWake } = input.task;
+  const { issueContext, context, acceptedPlanContinuationWake } = input.task;
+  // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
+  // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
+  // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
+  // answers keep their text, and ids and revision receipts are not text a value can match.
+  const maskForProvider = await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
+  const { issueRef, executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
+    issueRef: input.task.issueRef, executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
+    safeWakeCommentContext: input.task.safeWakeCommentContext, paperclipWakePayload: input.task.paperclipWakePayload,
+  });
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
@@ -701,7 +710,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
     } else {
       const interactionId = readNonEmptyString(context.interactionId);
-      const interactionResponses = context[
+      const interactionResponses = maskForProvider(context[
         EXTERNAL_CHAT_QUESTION_RESPONSE_KEY
       ]
         ? await measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
@@ -732,7 +741,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               : interactionId
                 ? [interactionId]
                 : [],
-          }));
+          })));
       const runnerAdapterConfig = parseObject(agent.adapterConfig);
       const managedProfile =
         nativeRuntimeResolution.profile.backend ===
@@ -883,21 +892,22 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               runId: run.id,
               issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
               taskPrompt: [
-                nativeReviewRequest ?? readNonEmptyString(
+                nativeReviewRequest ?? readNonEmptyString(maskForProvider(
                   selectPaperclipTaskMarkdown(context, {
                     resumedSession: false,
                     includeCommunicationGuidance: false,
                   }),
-                ) ??
+                )) ??
                 `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`,
                 !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n"),
-              initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
-              wakePayload: context.paperclipWake,
-              caseContext: nativeReviewRequest ? null : context.paperclipCase as CaseExecutionContext | undefined,
+              initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
+              // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
+              wakePayload: maskForProvider(context.paperclipWake),
+              caseContext: nativeReviewRequest ? null : maskForProvider(context.paperclipCase) as CaseExecutionContext | undefined,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
