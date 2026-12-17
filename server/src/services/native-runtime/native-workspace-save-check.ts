@@ -3,7 +3,8 @@ import { executionWorkspaces, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
+import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, remoteWorkspaceSaveCheckUnchecked,
+  type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
 // A check costs about one `git fsck --connectivity-only` per repository: well under
 // a second for a small history, about 1.5 s for a Paperclip-sized clone, and more for
@@ -13,7 +14,8 @@ import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspa
 const SAVE_CHECK_TIMEOUT_MS = 15_000;
 export const WORKSPACE_SAVE_CHECK_EVENT_TYPE = "workspace.save_check";
 
-type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out"; reason: string | null };
+/** `unchecked`: the repositories an undecided check left unchecked, each a bounded hash of its path (never the path). */
+type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out"; reason: string | null; unchecked?: string[] };
 
 /**
  * The finish's workspace save check. The workspace is saved after the turn; a
@@ -36,13 +38,14 @@ export async function finishWorkspaceSaveCheck(input: {
   const checked = await nativeWorkspaceSaveCheck({ db: input.db, companyId: input.binding.companyId, workspaceId, leaseId,
     runner: input.runner, stop: runStopSignal(input.session) });
   const refusal = "refusal" in checked ? workspaceSaveCheckFeedback(checked) : null;
-  const { outcome, reason } = "refusal" in checked
-    ? { outcome: refusal ? "refused" as const : "skipped" as const, reason: refusalReason(checked.refusal) } : checked;
+  const { outcome, reason, unchecked } = "refusal" in checked
+    ? { outcome: refusal ? "refused" as const : "skipped" as const, reason: refusalReason(checked.refusal), unchecked: undefined } : checked;
   const durationMs = Date.now() - startedAt;
   await appendHeartbeatRunEvent(input.db, { companyId: input.binding.companyId, agentId: input.binding.agentId, runId: input.runId,
     eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
     message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
-    payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString() },
+    payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
+      ...(unchecked?.length ? { uncheckedRepositories: unchecked } : {}) },
   }).catch(() => undefined); // The record cannot change the finish.
   if (refusal) throw new Error(refusal);
 }
@@ -98,8 +101,10 @@ export async function nativeWorkspaceSaveCheck(input: {
     if (result.exitCode !== 0) return { outcome: "skipped", reason: "check_failed" };
     const stdout = result.stdout.trim();
     if (stdout === JSON.stringify({ ok: true })) return { outcome: "passed", reason: null };
+    const unchecked = remoteWorkspaceSaveCheckUnchecked(stdout);
     return readRemoteWorkspaceSaveCheck(stdout)
-      ?? (remoteWorkspaceSaveCheckTimedOut(stdout) ? { outcome: "timed_out", reason: "check_budget" } : { outcome: "skipped", reason: "check_unreadable" });
+      ?? { ...(remoteWorkspaceSaveCheckTimedOut(stdout) ? { outcome: "timed_out" as const, reason: "check_budget" } : { outcome: "skipped" as const, reason: "check_unreadable" }),
+        ...(unchecked.length ? { unchecked } : {}) };
   } catch {
     return { outcome: "skipped", reason: "check_failed" };
   } finally {
