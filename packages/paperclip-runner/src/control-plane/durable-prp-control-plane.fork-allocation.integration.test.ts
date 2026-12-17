@@ -1,0 +1,394 @@
+// Fork-only cases for the work the control plane does per inbound event and per queued command. Kept apart from the
+// upstream-mirrored test file. Real plane, real socket, real encrypted wire; the plane runs as the controller does, with its
+// checkpoints going to the persistence callback.
+// - A full event window costs no more work per event than an empty one.
+// - Characters cloned (structuredClone) and serialized (JSON.stringify) by the plane's own functions, per event and per command.
+// - Never-OK guards: the checkpoint records and frames of a fixed run are unchanged (golden), secure frames are on the wire as the
+//   text JSON.stringify writes, a queued command stays isolated from its caller, and canonicalJsonEqual agrees with canonicalJson.
+import { createCipheriv, createDecipheriv, createHash, createHmac } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+
+import { expect, it, vi, describe } from "vitest";
+
+import { DurablePrpControlPlane, durablePrpWorkCounters, durableRecoveryInternals } from "./durable-prp-control-plane.js";
+import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
+
+const identity: DurableRecoveryIdentity = {
+  runnerInstanceId: "runner-fork-allocation",
+  environmentLeaseId: "environment-fork-allocation",
+  runId: "00000000-0000-4000-8000-000000000403",
+  normalizedSessionId: "session-fork-allocation",
+  turnId: "turn-fork-allocation",
+  itemId: "item-fork-allocation",
+};
+const expectedRunnerVersion = "0.3.0";
+const expectedRunnerDigest = `sha256:${"a".repeat(64)}`;
+
+type Frame = Record<string, unknown>;
+
+function framed(domain: string, parts: readonly Buffer[]): Buffer {
+  const values: Buffer[] = [Buffer.from(domain), Buffer.from([0])];
+  for (const part of parts) {
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(BigInt(part.length));
+    values.push(length, part);
+  }
+  return Buffer.concat(values);
+}
+const digest = (domain: string, parts: readonly Buffer[]) => createHash("sha256").update(framed(domain, parts)).digest();
+const hmac = (key: Buffer, domain: string, parts: readonly Buffer[]) =>
+  createHmac("sha256", key).update(framed(domain, parts)).digest();
+
+function nonce(prefix: "P3C1" | "P3S1", counter: number): Buffer {
+  const value = Buffer.alloc(12);
+  value.write(prefix, 0, "ascii");
+  value.writeBigUInt64BE(BigInt(counter), 4);
+  return value;
+}
+
+interface Runner {
+  /** Every frame the runner received after the handshake, decrypted. */
+  readonly received: Frame[];
+  /** The text of every frame as it arrived on the wire, handshake included. */
+  readonly raw: string[];
+  readonly leaseToken: string | null;
+  send(value: Frame): void;
+  /** The next frame, or null once the controller closed the connection. */
+  next(timeoutMs?: number): Promise<Frame | null>;
+  nextCommand(timeoutMs?: number): Promise<Frame | null>;
+  close(): void;
+}
+
+// Synthetic runner process boundary; authentication and the encrypted wire are
+// real. Kept local to this file rather than exported from the controller.
+async function connectRunner(core: DurablePrpControlPlane, token: string, acknowledgedSourceSeq = 0): Promise<Runner> {
+  const credential = Buffer.from(token);
+  const authKey = digest("paperclip-runner-auth-key-v1", [credential]);
+  const credentialId = `sha256:${digest("paperclip-runner-credential-id-v1", [credential]).toString("hex")}`;
+  const socket = new WebSocket(core.connectUrl);
+  const queued: Array<Frame | null> = [];
+  const waiters: Array<(frame: Frame | null) => void> = [];
+  const publish = (frame: Frame | null) => {
+    const waiter = waiters.shift();
+    if (waiter) waiter(frame);
+    else queued.push(frame);
+  };
+  const nextRaw = (timeoutMs = 5_000): Promise<Frame | null> => {
+    if (queued.length > 0) return Promise.resolve(queued.shift()!);
+    return new Promise((resolveFrame, rejectFrame) => {
+      const timer = setTimeout(() => rejectFrame(new Error("runner frame timed out")), timeoutMs);
+      waiters.push((frame) => { clearTimeout(timer); resolveFrame(frame); });
+    });
+  };
+  const raw: string[] = [];
+  socket.addEventListener("message", (event) => { raw.push(String(event.data)); publish(JSON.parse(String(event.data)) as Frame); });
+  socket.addEventListener("close", () => publish(null));
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    socket.addEventListener("open", () => resolveOpen(), { once: true });
+    socket.addEventListener("error", () => rejectOpen(new Error("runner socket failed")), { once: true });
+  });
+  socket.send(JSON.stringify({ protocol: "paperclip.runner", version: 1, kind: "auth_hello", payload: {
+    credentialId, clientNonce: "client-nonce-fork-allocation", protocolMin: 1, protocolMax: 1,
+    warmTransitionVersion: 1, recoveryCursorVersion: 1,
+    resume: { ackedSourceSeq: acknowledgedSourceSeq, nextSourceEventSeq: acknowledgedSourceSeq + 1 },
+    ...identity, runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
+  } }));
+  const challenge = (await nextRaw())!.payload as Frame;
+  const { serverProof, ...challengeFields } = challenge;
+  const canonical = Buffer.from(durableRecoveryInternals.canonicalJson(challengeFields));
+  expect(serverProof).toBe(hmac(authKey, "paperclip-runner-server-proof-v1", [canonical]).toString("hex"));
+  const clientProof = hmac(authKey, "paperclip-runner-client-proof-v1", [canonical, Buffer.from(String(serverProof))]).toString("hex");
+  socket.send(JSON.stringify({ protocol: "paperclip.runner", version: challenge.selectedVersion, kind: "auth_response",
+    payload: { credentialId, clientNonce: challenge.clientNonce, serverNonce: challenge.serverNonce, clientProof } }));
+  const binding = digest("paperclip-runner-session-binding-v1",
+    [canonical, Buffer.from(String(serverProof)), Buffer.from(clientProof)]);
+  const sessionId = `sha256:${binding.toString("hex")}`;
+  const aad = (direction: "client_to_core" | "core_to_client", counter: number) =>
+    Buffer.from(`paperclip.runner.secure-frame.v1\0${sessionId}\0${direction}\0${counter}`);
+  const toClient = hmac(authKey, "paperclip-runner-core-to-client-key-v1", [binding]);
+  const toCore = hmac(authKey, "paperclip-runner-client-to-core-key-v1", [binding]);
+  let receiveCounter = 0;
+  let sendCounter = 0;
+  const received: Frame[] = [];
+  const next = async (timeoutMs?: number): Promise<Frame | null> => {
+    const frame = await nextRaw(timeoutMs);
+    if (frame === null) return null;
+    expect(frame.counter).toBe(receiveCounter);
+    const sealed = Buffer.from(String(frame.ciphertext), "hex");
+    const decipher = createDecipheriv("aes-256-gcm", toClient, nonce("P3S1", receiveCounter));
+    decipher.setAAD(aad("core_to_client", receiveCounter));
+    decipher.setAuthTag(sealed.subarray(-16));
+    const opened = JSON.parse(Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).toString("utf8")) as Frame;
+    receiveCounter += 1;
+    received.push(opened);
+    return opened;
+  };
+  const welcome = await next();
+  expect(welcome).toMatchObject({ kind: "welcome" });
+  const leaseToken = (welcome!.payload as Frame).connectionLeaseToken;
+  return {
+    received,
+    raw,
+    leaseToken: typeof leaseToken === "string" ? leaseToken : null,
+    send(value) {
+      const cipher = createCipheriv("aes-256-gcm", toCore, nonce("P3C1", sendCounter));
+      cipher.setAAD(aad("client_to_core", sendCounter));
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final(), cipher.getAuthTag()]);
+      socket.send(JSON.stringify({ schema: "paperclip.runner.secure-frame.v1", counter: sendCounter, ciphertext: ciphertext.toString("hex") }));
+      sendCounter += 1;
+    },
+    next,
+    async nextCommand(timeoutMs) {
+      for (;;) {
+        const frame = await next(timeoutMs);
+        if (frame === null || frame.kind === "command") return frame;
+      }
+    },
+    close: () => socket.close(),
+  };
+}
+
+
+/** A runner event frame; `eventType` and `payload` as the case needs. */
+function eventFrame(sourceSeq: number, eventType = "harness.diagnostic", payload: Record<string, unknown> = {}): Frame {
+  return {
+    protocol: "paperclip.runner", version: 1, kind: "event",
+    runnerInstanceId: identity.runnerInstanceId, environmentLeaseId: identity.environmentLeaseId,
+    runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId,
+    payload: {
+      sourceSeq, sourceEventId: `event-${sourceSeq}`, sourceInstanceId: identity.runnerInstanceId, sourceKind: "runner",
+      runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId,
+      eventType, schema: "paperclip.prp.event.v1", schemaVersion: 1, priority: 0,
+      emittedAt: "2026-12-15T07:00:00.000Z", payload,
+    },
+  };
+}
+
+function commandResult(command: { commandId: string; type: string; controllerSeq: number }): Frame {
+  return { protocol: "paperclip.runner", version: 1, kind: "command_result",
+    payload: { commandId: command.commandId, commandType: command.type, controllerSeq: command.controllerSeq, status: "completed", result: { status: "completed" } } };
+}
+
+const commandPayload = (index: number, size = 2_000) => ({ callId: `call-${index}`, operationId: "get_task_context", input: {}, sourceEventId: `event-${index}`,
+  sourceEventType: "semantic_tool.input", correlation: {}, result: { text: "r".repeat(size) } });
+
+describe("control plane work per event", () => {
+  it("does work per inbound event that stays flat when the event window is full, and evicts the same events", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-window-work-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    const eventAt = (sourceSeq: number) => {
+      const envelope = eventFrame(sourceSeq, sourceSeq === 1 ? "harness.ready" : "harness.diagnostic");
+      const event = envelope.payload as Record<string, unknown>;
+      return {
+        sourceSeq, sourceEventId: String(event.sourceEventId), eventType: String(event.eventType), priority: 0 as const,
+        envelope, deliveryCount: 1, logicalEffectCount: 1 as const,
+      };
+    };
+    core.store.state.committedEvents = Array.from({ length: 4096 }, (_, index) => eventAt(index + 1));
+    core.store.state.ackedSourceSeq = 4096;
+    writeFileSync(core.store.path, JSON.stringify(core.store.state), { mode: 0o600 });
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket(), 4096);
+      const send = async (sourceSeq: number) => {
+        runner.send(eventAt(sourceSeq).envelope);
+        expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+      };
+      await send(4097);
+      durablePrpWorkCounters.eventIndexBuilds = 0;
+      durablePrpWorkCounters.evictionScanSteps = 0;
+      for (let sourceSeq = 4098; sourceSeq <= 4296; sourceSeq += 1) await send(sourceSeq);
+      // The window is full: the oldest event that is not the latest of an anchor type goes first, so the first
+      // event (the only harness.ready) stays and the second to 200th are gone.
+      const kept = core.store.state.committedEvents;
+      expect(kept).toHaveLength(4096);
+      expect(kept[0]!.sourceSeq).toBe(1);
+      expect(kept[1]!.sourceSeq).toBe(202);
+      expect(kept.at(-1)!.sourceSeq).toBe(4296);
+      // 199 events at a window of 4,096: an index rebuild or a scan of the window per event would be ~800,000 steps.
+      expect(durablePrpWorkCounters.eventIndexBuilds).toBe(0);
+      expect(durablePrpWorkCounters.evictionScanSteps).toBeLessThanOrEqual(199 * 16);
+      runner.close();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+// ---- Allocation per inbound event and per queued command ----------------------------------------------------------------------
+// The controller serves many sessions on one thread; every clone and every JSON.stringify of a record is garbage it must collect.
+// This counts the characters cloned (structuredClone) and serialized (JSON.stringify) BY the control plane's own source, by function,
+// on a real plane over a real socket in the controller's own mode (checkpoints go to the persistence callback, not to a state file).
+type WorkRow = { calls: number; chars: number };
+let workBucket = "";
+async function measureControlPlaneWork<T>(run: () => Promise<T>): Promise<{ value: T; rows: Map<string, WorkRow> }> {
+  const rows = new Map<string, WorkRow>();
+  const realClone = globalThis.structuredClone, realStringify = JSON.stringify;
+  let busy = false;
+  const note = (kind: string, chars: number) => {
+    const frame = new Error().stack!.split("\n").slice(3).find(line => line.includes("durable-prp-control-plane.ts"));
+    if (!frame) return;
+    const name = /at (?:async )?(\S+) \(/.exec(frame)?.[1] ?? "?";
+    const key = `${workBucket}|${kind} ${name}`;
+    const row = rows.get(key) ?? { calls: 0, chars: 0 };
+    row.calls += 1; row.chars += chars; rows.set(key, row);
+  };
+  (globalThis as { structuredClone: unknown }).structuredClone = (value: unknown, options?: StructuredSerializeOptions) => {
+    if (!busy) { busy = true; try { note("clone", realStringify(value)?.length ?? 0); } finally { busy = false; } }
+    return realClone(value, options);
+  };
+  (JSON as { stringify: unknown }).stringify = (...args: Parameters<typeof JSON.stringify>) => {
+    const out = realStringify(...args);
+    if (!busy && typeof out === "string") { busy = true; try { note("stringify", out.length); } finally { busy = false; } }
+    return out;
+  };
+  workBucket = "";
+  try { return { value: await run(), rows }; }
+  finally { (globalThis as { structuredClone: unknown }).structuredClone = realClone; (JSON as { stringify: unknown }).stringify = realStringify; }
+}
+/** Characters by rows whose bucket and "<kind> <function>" name match. */
+const chars = (rows: Map<string, WorkRow>, match: (name: string, bucket: string) => boolean) =>
+  [...rows].filter(([key]) => match(key.slice(key.indexOf("|") + 1), key.slice(0, key.indexOf("|")))).reduce((sum, [, row]) => sum + row.chars, 0);
+
+const NORMALIZE = [[/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, "<time>"], [/\b1[0-9]{12}\b/g, "<ms>"], [/[0-9a-f]{24,}/g, "<hex>"], [/[A-Za-z0-9_-]{40,}/g, "<token>"]] as const;
+const normalized = (text: string) => NORMALIZE.reduce((out, [pattern, to]) => out.replace(pattern, to), text);
+
+
+/** One real plane, its persisted checkpoint records and the frames its runner decrypts, for a fixed run of events then commands.
+ * `bucket` names, per command, the bucket the work of that command is counted in. */
+async function allocationScenario(events: number, commands: number, bucket: (command: number) => string = () => "") {
+  const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-allocation-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  // The stored checkpoint after the last write, by record (how writes were batched does not matter), and the frames in order.
+  const records: Record<string, string> = {}, frames: string[] = [];
+  core.setCheckpointPersistence(async saved => {
+    if (saved.reset) for (const key of Object.keys(records)) delete records[key];
+    for (const [key, text] of saved.changedRecords) records[key] = normalized(text);
+    for (const key of saved.removedRecords) delete records[key];
+  });
+  try {
+    await core.start();
+    const runner = await connectRunner(core, core.issueBootstrapTicket());
+    for (let seq = 1; seq <= events; seq += 1) {
+      workBucket = "event";
+      runner.send(eventFrame(seq, "harness.diagnostic", { text: "e".repeat(400) }));
+      frames.push(normalized(JSON.stringify(await runner.next())));
+    }
+    for (let index = 1; index <= commands; index += 1) {
+      workBucket = bucket(index);
+      core.queueCommand("semantic_tool.result", commandPayload(index), undefined, true);
+      frames.push(normalized(JSON.stringify(await runner.nextCommand())));
+    }
+    workBucket = "";
+    runner.close();
+    return { records, frames };
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe("control plane allocation", () => {
+  const EVENTS = 100, COMMANDS = 80;
+  it("does no canonicalJson work for an inbound event", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
+    expect(chars(rows, (name, at) => at === "event" && name.includes("canonicalJson"))).toBe(0);
+  }, 60_000);
+  it("sends the frames it builds without cloning them first", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, COMMANDS, () => "command"));
+    expect(chars(rows, (name, at) => at !== "" && name.startsWith("clone ") && name.includes("#sendJson"))).toBe(0);
+  }, 60_000);
+  it("serializes a queued command once for its size check and its checkpoint record", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
+    // Each command is about 2,400 characters; the size check and the checkpoint record are the same text.
+    const serialized = chars(rows, (name, at) => at === "command" && name.startsWith("stringify ")
+      && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
+    expect(serialized / COMMANDS).toBeLessThanOrEqual(1.2 * 2_400);
+  }, 60_000);
+  it("costs about half the characters it cloned and serialized per event and per command", async () => {
+    const events = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
+    const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
+    // Counting only the work of each event or command (not the handshake). Before: X characters per event (a 1.1 KB event,
+    // acknowledged one at a time) and X per command (a 2.4 KB command). Half is X and X; what remains
+    // per event is the clone the journal keeps, its checkpoint record and the acknowledgement, and per command its clone, record and frame.
+    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(3_100);
+    expect(chars(commands.rows, (_, at) => at === "command") / COMMANDS).toBeLessThanOrEqual(10_659);
+  }, 120_000);
+});
+
+describe("control plane outputs", () => {
+  it("compares values as canonicalJson does, without building it", () => {
+    const { canonicalJson, canonicalJsonEqual } = durableRecoveryInternals;
+    const values: unknown[] = [null, true, false, 0, -0, 1, 1.5, "", "a", [], {}, [1, 2], [2, 1], { a: 1, b: 2 }, { b: 2, a: 1 }, { a: 1 }, { a: 1, b: [1, { c: null }] },
+      { b: [1, { c: null }], a: 1 }, { a: 1, b: [1, { c: 0 }] }, [{ a: 1 }], { 0: "x" }, ["x"], { a: { b: { c: { d: 1 } } } }, { a: { b: { c: { d: 2 } } } }];
+    for (const left of values) for (const right of values)
+      expect(canonicalJsonEqual(left, right), `${JSON.stringify(left)} ${JSON.stringify(right)}`).toBe(canonicalJson(left) === canonicalJson(right));
+    // What canonicalJson refuses it is refused here too, whatever the other side is.
+    const refused: unknown[] = [undefined, Number.NaN, Number.POSITIVE_INFINITY, new Date(0), { a: undefined }, [undefined], Object.assign([1], { length: 2 }), new Map()];
+    for (const bad of refused) for (const other of [bad, {}, "a", 1, null]) {
+      const direct = () => canonicalJson(bad) === canonicalJson(other);
+      const compared = () => canonicalJsonEqual(bad, other);
+      let expected: boolean | string, actual: boolean | string;
+      try { expected = direct(); } catch (error) { expected = (error as Error).message; }
+      try { actual = compared(); } catch (error) { actual = (error as Error).message; }
+      expect(actual, String(bad)).toEqual(expected);
+    }
+    const cyclic: Record<string, unknown> = {}; cyclic.self = cyclic;
+    expect(() => canonicalJsonEqual(cyclic, cyclic)).toThrow(/durable_prp_canonical_json/);
+    let deep: unknown = 1; for (let level = 0; level < 70; level += 1) deep = [deep];
+    expect(() => canonicalJsonEqual(deep, deep)).toThrow(/durable_prp_canonical_json_too_large/);
+  });
+  it("writes the same checkpoint records and sends the same frames as before for a fixed run", async () => {
+    const run = await allocationScenario(30, 12);
+    const golden = new URL("../../test/fixtures/control-plane-allocation-golden.json", import.meta.url);
+    if (process.env.UPDATE_CONTROL_PLANE_GOLDEN === "1") writeFileSync(golden, `${JSON.stringify(run, null, 1)}\n`);
+    expect(run).toEqual(JSON.parse(readFileSync(golden, "utf8")));
+  }, 60_000);
+  it("puts each secure frame on the wire as the text JSON.stringify writes, whatever its length class", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-wire-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    core.setCheckpointPersistence(async () => undefined);
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket());
+      runner.raw.length = 0;
+      // About 10, 2,000, 30,000 and 120,000 characters of payload: the 1-, 2- and 8-byte WebSocket length forms.
+      for (const [index, size] of [10, 2_000, 30_000, 120_000].entries()) {
+        const text = "é𝄞".repeat(size / 2);
+        const queued = core.queueCommand("semantic_tool.result", { ...commandPayload(index, 0), result: { text } }, `wire-${index}`, true);
+        const frame = await runner.nextCommand(10_000);
+        expect(((frame!.payload as { payload: { result: { text: string } } }).payload).result.text).toBe(text);
+        runner.send(commandResult(queued));
+        await vi.waitFor(() => expect(core.commandOutcome(queued.commandId)?.status).toBe("completed"), { timeout: 10_000, interval: 10 });
+      }
+      expect(runner.raw.length).toBeGreaterThanOrEqual(4);
+      for (const text of runner.raw) {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        expect(Object.keys(parsed)).toEqual(["schema", "counter", "ciphertext"]);
+        expect(text).toBe(JSON.stringify(parsed));
+      }
+      runner.close();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+  it("keeps a command's payload isolated from the caller after it is queued", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-isolation-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      core.setCheckpointPersistence(async () => undefined);
+      const payload = commandPayload(1, 6);
+      payload.result.text = "before";
+      const queued = core.queueCommand("semantic_tool.result", payload, undefined, false);
+      payload.result.text = "after";
+      expect((queued.payload.result as { text: string }).text).toBe("before");
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

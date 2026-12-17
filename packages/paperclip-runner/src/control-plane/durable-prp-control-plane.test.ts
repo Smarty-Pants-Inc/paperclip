@@ -45,7 +45,6 @@ import {
   type DurablePrpControlPlaneStore,
   type RunnerProcessHandle,
   durableRecoveryInternals,
-  durablePrpWorkCounters,
   runAttachToolCatalogFits,
   SemanticToolNotDispatchedError,
   inspectWarmRunTransition,
@@ -3647,8 +3646,6 @@ function credentialMaterial(token: string): {
 }
 
 class ServerFrameReader {
-  /** The text of every frame as it arrived on the wire. */
-  readonly raw: string[] = [];
   #buffer = Buffer.alloc(0);
   #frames: Array<Record<string, unknown> | null> = [];
   #waiters: Array<(value: Record<string, unknown> | null) => void> = [];
@@ -3698,7 +3695,6 @@ class ServerFrameReader {
       if (this.#buffer.length < cursor + length) return;
       const payload = this.#buffer.subarray(cursor, cursor + length);
       this.#buffer = this.#buffer.subarray(cursor + length);
-      this.raw.push(payload.toString("utf8"));
       this.#publish(
         JSON.parse(payload.toString("utf8")) as Record<string, unknown>,
       );
@@ -4441,48 +4437,6 @@ it("refuses a processing-drain absence claim while local or remote ingress remai
 });
 
 describe("DurablePrpControlPlane", () => {
-  it("does work per inbound event that stays flat when the event window is full, and evicts the same events", async () => {
-    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-window-work-"));
-    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
-    const eventAt = (sourceSeq: number) => {
-      const envelope = semanticInputEvent(sourceSeq);
-      const event = envelope.payload as Record<string, unknown>;
-      event.eventType = sourceSeq === 1 ? "harness.ready" : "harness.diagnostic";
-      event.payload = {};
-      return {
-        sourceSeq, sourceEventId: String(event.sourceEventId), eventType: String(event.eventType), priority: 0 as const,
-        envelope, deliveryCount: 1, logicalEffectCount: 1 as const,
-      };
-    };
-    core.store.state.committedEvents = Array.from({ length: 4096 }, (_, index) => eventAt(index + 1));
-    core.store.state.ackedSourceSeq = 4096;
-    writeFileSync(core.store.path, JSON.stringify(core.store.state), { mode: 0o600 });
-    try {
-      await core.start();
-      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
-      const send = async (sourceSeq: number) => {
-        sendSecure(client, eventAt(sourceSeq).envelope);
-        await expect(receiveSecure(client)).resolves.toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
-      };
-      await send(4097);
-      durablePrpWorkCounters.eventIndexBuilds = 0;
-      durablePrpWorkCounters.evictionScanSteps = 0;
-      for (let sourceSeq = 4098; sourceSeq <= 4296; sourceSeq += 1) await send(sourceSeq);
-      // The window is full: the oldest event that is not the latest of an anchor type goes first, so the first
-      // event (the only harness.ready) stays and the second to 200th are gone.
-      const kept = core.store.state.committedEvents;
-      expect(kept).toHaveLength(4096);
-      expect(kept[0]!.sourceSeq).toBe(1);
-      expect(kept[1]!.sourceSeq).toBe(202);
-      expect(kept.at(-1)!.sourceSeq).toBe(4296);
-      // 199 events at a window of 4,096: an index rebuild or a scan of the window per event would be ~800,000 steps.
-      expect(durablePrpWorkCounters.eventIndexBuilds).toBe(0);
-      expect(durablePrpWorkCounters.evictionScanSteps).toBeLessThanOrEqual(199 * 16);
-    } finally {
-      await core.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 60_000);
   it.each(["pending_first", "all_pending", "completed_first"] as const)(
     "retains unanswered semantic input across the bounded event window (%s)",
     async (mode) => {
@@ -6957,183 +6911,6 @@ describe("host-tool callback orphaned by a server restart", () => {
       expect(core.store.state.commands).toEqual([]);
       expect(core.semanticToolResultsSettled()).toBe(false);
       client.socket.destroy();
-    } finally {
-      await core.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-// ---- Allocation per inbound event and per queued command ----------------------------------------------------------------------
-// The controller serves many sessions on one thread; every clone and every JSON.stringify of a record is garbage it must collect.
-// This counts the characters cloned (structuredClone) and serialized (JSON.stringify) BY the control plane's own source, by function,
-// on a real plane over a real socket in the controller's own mode (checkpoints go to the persistence callback, not to a state file).
-type WorkRow = { calls: number; chars: number };
-let workBucket = "";
-async function measureControlPlaneWork<T>(run: () => Promise<T>): Promise<{ value: T; rows: Map<string, WorkRow> }> {
-  const rows = new Map<string, WorkRow>();
-  const realClone = globalThis.structuredClone, realStringify = JSON.stringify;
-  let busy = false;
-  const note = (kind: string, chars: number) => {
-    const frame = new Error().stack!.split("\n").slice(3).find(line => line.includes("durable-prp-control-plane.ts"));
-    if (!frame) return;
-    const name = /at (?:async )?(\S+) \(/.exec(frame)?.[1] ?? "?";
-    const key = `${workBucket}|${kind} ${name}`;
-    const row = rows.get(key) ?? { calls: 0, chars: 0 };
-    row.calls += 1; row.chars += chars; rows.set(key, row);
-  };
-  (globalThis as { structuredClone: unknown }).structuredClone = (value: unknown, options?: StructuredSerializeOptions) => {
-    if (!busy) { busy = true; try { note("clone", realStringify(value)?.length ?? 0); } finally { busy = false; } }
-    return realClone(value, options);
-  };
-  (JSON as { stringify: unknown }).stringify = (...args: Parameters<typeof JSON.stringify>) => {
-    const out = realStringify(...args);
-    if (!busy && typeof out === "string") { busy = true; try { note("stringify", out.length); } finally { busy = false; } }
-    return out;
-  };
-  workBucket = "";
-  try { return { value: await run(), rows }; }
-  finally { (globalThis as { structuredClone: unknown }).structuredClone = realClone; (JSON as { stringify: unknown }).stringify = realStringify; }
-}
-/** Characters by rows whose bucket and "<kind> <function>" name match. */
-const chars = (rows: Map<string, WorkRow>, match: (name: string, bucket: string) => boolean) =>
-  [...rows].filter(([key]) => match(key.slice(key.indexOf("|") + 1), key.slice(0, key.indexOf("|")))).reduce((sum, [, row]) => sum + row.chars, 0);
-
-const NORMALIZE = [[/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, "<time>"], [/\b1[0-9]{12}\b/g, "<ms>"], [/[0-9a-f]{24,}/g, "<hex>"], [/[A-Za-z0-9_-]{40,}/g, "<token>"]] as const;
-const normalized = (text: string) => NORMALIZE.reduce((out, [pattern, to]) => out.replace(pattern, to), text);
-
-/** One real plane, its persisted checkpoint records and the frames its client decrypts, for a fixed run of events then commands.
- * `bucket` names, per command, the bucket the work of that command is counted in. */
-async function allocationScenario(events: number, commands: number, bucket: (command: number) => string = () => "") {
-  const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-allocation-"));
-  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
-  // The stored checkpoint after the last write, by record (how writes were batched does not matter), and the frames in order.
-  const records: Record<string, string> = {}, frames: string[] = [];
-  core.setCheckpointPersistence(async saved => {
-    if (saved.reset) for (const key of Object.keys(records)) delete records[key];
-    for (const [key, text] of saved.changedRecords) records[key] = normalized(text);
-    for (const key of saved.removedRecords) delete records[key];
-  });
-  try {
-    await core.start();
-    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
-    for (let seq = 1; seq <= events; seq += 1) {
-      const envelope = semanticInputEvent(seq);
-      const event = envelope.payload as Record<string, unknown>;
-      event.eventType = "harness.diagnostic";
-      event.payload = { text: "e".repeat(400) };
-      workBucket = "event";
-      sendSecure(client, envelope);
-      frames.push(normalized(JSON.stringify(await receiveSecure(client))));
-    }
-    for (let index = 1; index <= commands; index += 1) {
-      workBucket = bucket(index);
-      core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "get_task_context", input: {}, sourceEventId: `event-${index}`,
-        sourceEventType: "semantic_tool.input", correlation: {}, result: { text: "r".repeat(2000) } }, undefined, true);
-      frames.push(normalized(JSON.stringify(await receiveSecure(client))));
-    }
-    workBucket = "";
-    return { records, frames };
-  } finally {
-    await core.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-}
-
-describe("control plane allocation", () => {
-  const EVENTS = 100, COMMANDS = 80;
-  it("does no canonicalJson work for an inbound event", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
-    expect(chars(rows, (name, at) => at === "event" && name.includes("canonicalJson"))).toBe(0);
-  }, 60_000);
-  it("sends the frames it builds without cloning them first", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, COMMANDS, () => "command"));
-    expect(chars(rows, (name, at) => at !== "" && name.startsWith("clone ") && name.includes("#sendJson"))).toBe(0);
-  }, 60_000);
-  it("serializes a queued command once for its size check and its checkpoint record", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
-    // Each command is about 2,400 characters; the size check and the checkpoint record are the same text.
-    const serialized = chars(rows, (name, at) => at === "command" && name.startsWith("stringify ") && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
-    expect(serialized / COMMANDS).toBeLessThanOrEqual(1.2 * 2_400);
-  }, 60_000);
-  it("costs about half the characters it cloned and serialized per event and per command", async () => {
-    const events = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
-    const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
-    // Counting only the work of each event or command (not the handshake). Before: 5,603 characters per event (a 1.1 KB event,
-    // acknowledged one at a time) and 20,957 per command (a 2.4 KB command). Half is 2,801 and 10,479; what remains per event is
-    // the clone the journal keeps, its checkpoint record and the acknowledgement, and per command its clone, record and frame.
-    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(2_900);
-    expect(chars(commands.rows, (_, at) => at === "command") / COMMANDS).toBeLessThanOrEqual(10_480);
-  }, 120_000);
-});
-
-describe("control plane outputs", () => {
-  it("compares values as canonicalJson does, without building it", () => {
-    const { canonicalJson, canonicalJsonEqual } = durableRecoveryInternals;
-    const values: unknown[] = [null, true, false, 0, -0, 1, 1.5, "", "a", [], {}, [1, 2], [2, 1], { a: 1, b: 2 }, { b: 2, a: 1 }, { a: 1 }, { a: 1, b: [1, { c: null }] },
-      { b: [1, { c: null }], a: 1 }, { a: 1, b: [1, { c: 0 }] }, [{ a: 1 }], { 0: "x" }, ["x"], { a: { b: { c: { d: 1 } } } }, { a: { b: { c: { d: 2 } } } }];
-    for (const left of values) for (const right of values)
-      expect(canonicalJsonEqual(left, right), `${JSON.stringify(left)} ${JSON.stringify(right)}`).toBe(canonicalJson(left) === canonicalJson(right));
-    // What canonicalJson refuses it is refused here too, whatever the other side is.
-    const refused: unknown[] = [undefined, Number.NaN, Number.POSITIVE_INFINITY, new Date(0), { a: undefined }, [undefined], Object.assign([1], { length: 2 }), new Map()];
-    for (const bad of refused) for (const other of [bad, {}, "a", 1, null]) {
-      const direct = () => canonicalJson(bad) === canonicalJson(other);
-      const compared = () => canonicalJsonEqual(bad, other);
-      let expected: boolean | string, actual: boolean | string;
-      try { expected = direct(); } catch (error) { expected = (error as Error).message; }
-      try { actual = compared(); } catch (error) { actual = (error as Error).message; }
-      expect(actual, String(bad)).toEqual(expected);
-    }
-    const cyclic: Record<string, unknown> = {}; cyclic.self = cyclic;
-    expect(() => canonicalJsonEqual(cyclic, cyclic)).toThrow(/durable_prp_canonical_json/);
-    let deep: unknown = 1; for (let level = 0; level < 70; level += 1) deep = [deep];
-    expect(() => canonicalJsonEqual(deep, deep)).toThrow(/durable_prp_canonical_json_too_large/);
-  });
-  it("writes the same checkpoint records and sends the same frames as before for a fixed run", async () => {
-    const run = await allocationScenario(30, 12);
-    const golden = new URL("../../test/fixtures/control-plane-allocation-golden.json", import.meta.url);
-    if (process.env.UPDATE_CONTROL_PLANE_GOLDEN === "1") writeFileSync(golden, `${JSON.stringify(run, null, 1)}\n`);
-    expect(run).toEqual(JSON.parse(readFileSync(golden, "utf8")));
-  }, 60_000);
-  it("puts each secure frame on the wire as the text JSON.stringify writes, whatever its length class", async () => {
-    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-wire-"));
-    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
-    core.setCheckpointPersistence(async () => undefined);
-    try {
-      await core.start();
-      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
-      client.reader.raw.length = 0;
-      // About 100, 2,000, 40,000 and 150,000 characters of payload: the 1-, 2- and 8-byte WebSocket length forms.
-      for (const [index, size] of [10, 2_000, 30_000, 120_000].entries()) {
-        const queued = core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "get_task_context", input: {}, sourceEventId: `event-${index}`,
-          sourceEventType: "semantic_tool.input", correlation: {}, result: { text: "é𝄞".repeat(size / 2) } }, `wire-${index}`, true);
-        const frame = await receiveCommand(client);
-        expect(((frame.payload as { payload: { result: { text: string } } }).payload).result.text).toBe("é𝄞".repeat(size / 2));
-        sendSecure(client, commandResultFrame(client, queued));
-        await vi.waitFor(() => expect(core.commandOutcome(queued.commandId)?.status).toBe("completed"), { timeout: 10_000, interval: 10 });
-      }
-      expect(client.reader.raw.length).toBeGreaterThanOrEqual(4);
-      for (const text of client.reader.raw) {
-        const parsed = JSON.parse(text) as Record<string, unknown>;
-        expect(Object.keys(parsed)).toEqual(["schema", "counter", "ciphertext"]);
-        expect(text).toBe(JSON.stringify(parsed));
-      }
-      client.socket.destroy();
-    } finally {
-      await core.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 60_000);
-  it("keeps a command's payload isolated from the caller after it is queued", async () => {
-    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-isolation-"));
-    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
-    try {
-      core.setCheckpointPersistence(async () => undefined);
-      const payload = { callId: "call-1", operationId: "get_task_context", input: {}, sourceEventId: "event-1", sourceEventType: "semantic_tool.input",
-        correlation: {}, result: { text: "before" } };
-      const queued = core.queueCommand("semantic_tool.result", payload, undefined, false);
-      payload.result.text = "after";
-      expect((queued.payload.result as { text: string }).text).toBe("before");
     } finally {
       await core.stop();
       rmSync(root, { recursive: true, force: true });
