@@ -67,11 +67,14 @@ export function buildPinnedNavigationItems(
   destinations: readonly { to: string; label: string; icon: LucideIcon }[],
   tasks: readonly IssueSummary[] = [],
   projects: readonly Project[] = [],
+  /** Agents already shown in the agents section: a pin of one of them is not repeated. */
+  excludeAgentIds: ReadonlySet<string> = new Set(),
 ): PinnedNavigationItem[] {
   if (!pins.length) return [];
   const keys = new Set(pins);
   const items = new Map<string, PinnedNavigationItem>(destinations.map(item => [item.to, { key: item.to, to: item.to, label: item.label, icon: <item.icon className="size-4" /> }]));
   for (const agent of agents) {
+    if (excludeAgentIds.has(agent.id)) continue;
     const key = agentChatPinKey(agent.companyId, agent.id);
     if (keys.has(key)) items.set(key, { key, to: `/chats/${encodeURIComponent(agentRouteRef(agent))}`, label: agent.name, icon: <AgentAvatar agent={agent} size={16} /> });
   }
@@ -172,8 +175,13 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
+  const ownPrimaryAgentId = usePrimaryAgentPresentation(companyId)?.primaryAgentId ?? null;
+  const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
+  // Every agent shown in the primary-agents section stays out of Recents and out of the pins.
+  const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess]);
+    pinnedTasks, session.isSuccess ? projectList : undefined, new Set(primaryAgentIdsShown)),
+    [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, primaryAgentIdsShown]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -184,10 +192,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     if (!project) return;
     setProjectVisits(previous => recordProjectRecentVisit(previous, scope, project));
   }, [location.pathname, projectList, scope]);
-  const ownPrimaryAgentId = usePrimaryAgentPresentation(companyId)?.primaryAgentId ?? null;
-  const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
-  // Every agent shown in the primary-agents section stays out of Recents.
-  const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
