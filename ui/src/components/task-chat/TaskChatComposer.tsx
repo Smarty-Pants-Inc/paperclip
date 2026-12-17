@@ -2179,7 +2179,7 @@ export function TaskChatComposer({
                   // menu offers Queue ("After this reply finishes") and Interrupt. The send key shows beside Steer only
                   // when a plain Send steers (no Queue or Interrupt default).
                   ...((offerDelivery.offersSteer ?? offerDelivery.canSteer)
-                    ? [["steer", "Steer", "After the current tool calls", offerDelivery.defaultMode ? "" : defaultKey]] : []),
+                    ? [["steer", "Steer", "Joins this reply at its next step, or the next turn if it can't", offerDelivery.defaultMode ? "" : defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
                 ]
