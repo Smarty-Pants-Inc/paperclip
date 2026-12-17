@@ -360,7 +360,7 @@ export async function settleConversationTurn(
   let publication: ActivityPublication | null = null;
   let onboardingWelcomeCommentId: string | undefined;
   // Ours: the turn parks on its own pending card with no reply; the chat gets one fixed line (chat-card-wait-notice.ts).
-  let cardWait: { issueId: string; agentId: string } | null = null;
+  let cardWait: { issueId: string; agentId: string; ownerUserId: string | null } | null = null;
   const settled = await db.transaction(async (tx) => {
     const [issue] = await tx
       .select({
@@ -469,7 +469,10 @@ export async function settleConversationTurn(
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
     }
-    if (!pending && !response && interaction) cardWait = { issueId: issue.id, agentId: issue.conversationAgentId! };
+    // Only a turn that succeeded: the model-selection failure path also parks the chat, on a system notice of its own.
+    if (run.status === "succeeded" && !pending && !response && interaction) {
+      cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
+    }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
     if (
@@ -517,7 +520,7 @@ export async function settleConversationTurn(
   });
   if (publication) publishActivity(publication);
   if (settled && cardWait && options.cardWaitNotice) {
-    const wait: { issueId: string; agentId: string } = cardWait;
+    const wait: { issueId: string; agentId: string; ownerUserId: string | null } = cardWait;
     await ensureChatCardWaitNotice(db, { companyId: run.companyId, runId: run.id, ...wait })
       .catch((err) => logger.warn({ err, issueId: wait.issueId, runId: run.id }, "Could not post the chat card-wait line"));
   }
