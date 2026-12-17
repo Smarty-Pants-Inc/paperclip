@@ -2554,28 +2554,43 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // (by the run-history row or by the run's own snapshot) has drawn work. Ids and flags only; never the message text.
   const beaconSocketConnected = useHasCompanyLiveConnection(companyId);
   const pinnedBeacon = useRef({ since: new Map<string, number>(), withWork: new Map<string, number>(), sent: new Set<string>() });
-  const pinnedBeaconInputs = useRef({ pinnedInputIds, commentsById, runs, deliveryPointsByRun, rawTranscriptByRun,
-    nativeTranscriptByRun, linkedRunMetaById, requestCommentByRun, socketConnected: beaconSocketConnected });
-  pinnedBeaconInputs.current = { pinnedInputIds, commentsById, runs, deliveryPointsByRun, rawTranscriptByRun,
-    nativeTranscriptByRun, linkedRunMetaById, requestCommentByRun, socketConnected: beaconSocketConnected };
+  // The two links are read from separate sources and never from a value derived from both: the window is the
+  // run-history row (the issue's runs read); the snapshot is the run's own live context (live run, active run, or the
+  // live run this page kept while it settled).
+  const snapshotRequestsByRun = useMemo(() => {
+    const byRun = new Map<string, Set<string>>();
+    const add = (runId: string, ids: Array<string | null | undefined>) => {
+      for (const id of ids) if (id) byRun.set(runId, (byRun.get(runId) ?? new Set<string>()).add(id));
+    };
+    for (const run of [...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]) add(run.id, [run.contextWakeCommentId, run.contextCommentId]);
+    if (retainedSource) add(retainedSource.run.id, [retainedSource.requestId]);
+    return byRun;
+  }, [liveRuns, activeRun, retainedSource]);
+  const pinnedBeaconInputs = useRef({ pinnedInputIds, runs, deliveryPointsByRun, rawTranscriptByRun,
+    nativeTranscriptByRun, linkedRunMetaById, snapshotRequestsByRun, socketConnected: beaconSocketConnected });
+  pinnedBeaconInputs.current = { pinnedInputIds, runs, deliveryPointsByRun, rawTranscriptByRun,
+    nativeTranscriptByRun, linkedRunMetaById, snapshotRequestsByRun, socketConnected: beaconSocketConnected };
   useEffect(() => {
     if (!isBeaconId(companyId) || !isBeaconId(issueId)) return;
     const timer = window.setInterval(() => {
       const input = pinnedBeaconInputs.current;
       const { since, withWork, sent } = pinnedBeacon.current;
       const now = Date.now();
-      for (const id of [...since.keys()]) if (!input.pinnedInputIds.has(id)) { since.delete(id); withWork.delete(id); }
-      for (const id of input.pinnedInputIds) {
+      // Only a pin this page drew: the message row in the pinned tail, not a computed id that no row shows.
+      const shown = new Set([...input.pinnedInputIds].filter(id => isBeaconId(id) &&
+        document.querySelector(`[data-pinned-input][data-thread-anchor="${id}"]`) !== null));
+      for (const id of [...since.keys()]) if (!shown.has(id)) { since.delete(id); withWork.delete(id); }
+      for (const id of shown) {
         if (!since.has(id)) since.set(id, now);
-        if (sent.has(id) || !isBeaconId(id)) continue;
-        const comment = input.commentsById.get(id);
+        if (sent.has(id)) continue;
         const drewWork = (runId: string) => [input.rawTranscriptByRun.get(runId), input.nativeTranscriptByRun.get(runId)]
           .some(entries => entries?.some(entry => !entry.steeringEvent && (entry.kind === "thinking" || entry.kind === "tool_call" ||
             entry.kind === "tool_result" || entry.kind === "diff" || (entry.kind === "assistant" && Boolean(entry.text.trim())))));
         const linked = input.runs.flatMap(run => {
-          const linkedByWindow = comment?.consumedByRunId === run.id;
-          const linkedBySnapshot = input.requestCommentByRun.get(run.id) === id ||
-            Boolean(input.linkedRunMetaById.get(run.id)?.firstTurnCommentIds?.includes(id));
+          const row = input.linkedRunMetaById.get(run.id);
+          const linkedByWindow = Boolean(row && (row.wakeCommentId === id || row.contextCommentId === id ||
+            row.wakeCommentIds?.includes(id) || row.firstTurnCommentIds?.includes(id)));
+          const linkedBySnapshot = Boolean(input.snapshotRequestsByRun.get(run.id)?.has(id));
           return (linkedByWindow || linkedBySnapshot) && isBeaconId(run.id) ? [{ runId: run.id, linkedByWindow, linkedBySnapshot }] : [];
         });
         const hit = linked.find(candidate => drewWork(candidate.runId));

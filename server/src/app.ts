@@ -833,7 +833,7 @@ export async function createApp(
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
-  api.use(chatPinnedMessageBeaconRoutes());
+  api.use(chatPinnedMessageBeaconRoutes(db));
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(headlessChannelsSchemasRoutes(db, {

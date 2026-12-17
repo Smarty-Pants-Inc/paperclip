@@ -1,8 +1,11 @@
 import { Router } from "express";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { issueComments, type Db } from "@paperclipai/db";
 import { HEARTBEAT_RUN_STATUSES } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { accessService, activityService, issueService } from "../services/index.js";
+import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_BEACONS_PER_WINDOW = 20;
@@ -39,8 +42,11 @@ export interface ChatPinnedMessageBeaconRouteOptions {
  * Diagnostic receipt for a chat message that stays pinned while its run already works. The page sends it at most
  * once per message per load; the server writes one info log line with exactly the fields above and stores nothing.
  */
-export function chatPinnedMessageBeaconRoutes(options: ChatPinnedMessageBeaconRouteOptions = {}) {
+export function chatPinnedMessageBeaconRoutes(db: Db, options: ChatPinnedMessageBeaconRouteOptions = {}) {
   const router = Router();
+  const access = accessService(db);
+  const issues = issueService(db);
+  const activity = activityService(db);
   const windowMs = options.windowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
   const maxPerWindow = options.maxPerWindow ?? DEFAULT_MAX_BEACONS_PER_WINDOW;
   const now = options.now ?? Date.now;
@@ -68,7 +74,7 @@ export function chatPinnedMessageBeaconRoutes(options: ChatPinnedMessageBeaconRo
 
   router.post(
     "/companies/:companyId/issues/:issueId/pinned-message-beacon",
-    (req, res) => {
+    async (req, res) => {
       const parsed = chatPinnedMessageBeaconSchema.safeParse(req.body);
       if (!parsed.success) {
         // The request log records the body of a failed request; a rejected beacon's body is never kept.
@@ -77,17 +83,48 @@ export function chatPinnedMessageBeaconRoutes(options: ChatPinnedMessageBeaconRo
         return;
       }
       req.body = parsed.data;
-      assertBoard(req);
-      assertCompanyAccess(req, req.params.companyId as string);
-      if (!z.uuid().safeParse(req.params.issueId).success) {
-        res.status(400).json({ error: "Invalid issue id" });
+      const companyId = req.params.companyId as string;
+      const issueId = req.params.issueId as string;
+      if (!z.uuid().safeParse(companyId).success || !z.uuid().safeParse(issueId).success) {
+        res.status(400).json({ error: "Invalid pinned-message beacon" });
         return;
       }
+      assertBoard(req);
+      assertCompanyAccess(req, companyId);
       if (!allowActor(getActorInfo(req).actorId)) {
         res.status(429).json({ error: "Too many pinned-message beacons" });
         return;
       }
       const body = req.body as ChatPinnedMessageBeacon;
+      // Every id must name this company's issue that the caller can read, a comment on that issue and one of that
+      // issue's runs. Anything else gets the same bare 404, so the route tells nothing about other ids.
+      const notFound = { error: "Not found" };
+      const issue = await getAccessibleResource(req, res, issues.getById(issueId).then(found =>
+        found?.companyId === companyId ? found : null), "Not found", notFound);
+      if (!issue) return;
+      const readable = await access.decide({
+        actor: req.actor,
+        action: "issue:read",
+        resource: {
+          type: "issue",
+          companyId: issue.companyId,
+          issueId: issue.id,
+          projectId: issue.projectId,
+          parentIssueId: issue.parentId,
+          assigneeAgentId: issue.assigneeAgentId,
+          assigneeUserId: issue.assigneeUserId,
+          status: issue.status,
+        },
+      });
+      const [comment] = readable.allowed ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.id, body.commentId), eq(issueComments.issueId, issue.id), eq(issueComments.companyId, issue.companyId))) : [];
+      const viewerUserId = getActorInfo(req).actorId;
+      const runs = comment ? await activity.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, [body.runId],
+        { skipLivenessBackfill: true }) : [];
+      if (!runs.some(run => run.runId === body.runId)) {
+        res.status(404).json(notFound);
+        return;
+      }
       // Exactly the validated fields, in a fixed order: nothing from the request beyond them.
       log({
         commentId: body.commentId,
