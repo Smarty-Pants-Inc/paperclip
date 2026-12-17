@@ -4,6 +4,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
+import { createServer as createNetServer } from "node:net";
 import type { Duplex } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
@@ -77,5 +78,23 @@ describe("a runner ingress that refuses the WebSocket upgrade", () => {
   it("without the expected path to compare with, it says 'other' (never the path)", async () => {
     const { rejections } = await dial(PATH, undefined);
     expect(rejections).toEqual([{ statusCode: 400, route: "other" }]);
+  }, 30_000);
+
+  it("reports nothing for a dial that never got an HTTP answer (a refused connection is not a refused upgrade, and there is no status 0)", async () => {
+    const closed = createNetServer();
+    await new Promise<void>(done => closed.listen(0, "127.0.0.1", done));
+    const closedPort = (closed.address() as { port: number }).port;
+    await new Promise<void>(done => closed.close(() => done()));
+    const endpoint = { kind: "authenticated_websocket", websocketUrl: `wss://127.0.0.1:${closedPort}${PATH}`, secretHeaders: [], generation: "g1", refresh: async () => endpoint,
+      close: async () => undefined } as unknown as RunnerIngressEndpoint;
+    const warn = vi.spyOn(logger, "warn").mockImplementation((() => undefined) as never);
+    const rejections: unknown[] = [];
+    try {
+      const handle = connectRunnerPrpIngress({ authority: {} as never, endpoint, expectedPath: PATH, startupDeadlineMs: 800, random: () => 0.5, onUpgradeRejected: rejection => rejections.push(rejection) });
+      await expect(handle.ready).rejects.toMatchObject({ code: "runner_ingress_unavailable" });
+      await handle.close();
+      expect(rejections).toEqual([]);
+      expect(warn.mock.calls.filter(call => String(call[1]).includes("refused the WebSocket upgrade"))).toEqual([]);
+    } finally { warn.mockRestore(); }
   }, 30_000);
 });

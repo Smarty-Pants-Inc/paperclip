@@ -443,7 +443,7 @@ export function connectRunnerPrpIngress(input: {
             ? Number((error as { statusCode?: unknown }).statusCode)
             : null;
         // A refused upgrade is otherwise invisible: the redials are silent and the run fails a minute later with a generic code. Name the status and the dialed path once per distinct status.
-        if (statusCode !== null && Number.isInteger(statusCode) && !reportedStatuses.has(statusCode)) {
+        if (statusCode !== null && Number.isInteger(statusCode) && statusCode >= 100 && !reportedStatuses.has(statusCode)) {
           reportedStatuses.add(statusCode);
           const route = input.expectedPath !== undefined && dialedPath(endpoint) === input.expectedPath ? "expected" as const : "other" as const;
           logger.warn({ statusCode, route, attempt }, "the runner ingress refused the WebSocket upgrade");
