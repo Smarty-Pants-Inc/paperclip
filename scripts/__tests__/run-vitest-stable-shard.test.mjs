@@ -360,12 +360,6 @@ const pluginEvictionSuitePaths = [
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
 ];
 const dotRunnerSuitePath = "server/src/__tests__/dot-runner.test.ts";
-// The lost-box settle cases need a real runnerd and the fake app server: they run in the Rust-built native lane only.
-const lostBoxSuitePaths = [
-  "server/src/services/native-runtime/lost-box-settle.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-exited-idle-save.fork.integration.test.ts",
-  "server/src/__tests__/helpers/local-sandbox-pi-box.integration.test.ts",
-];
 const restartRecoverySuitePath =
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts";
 const cutTurnStartRetrySuitePath = "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts";
@@ -426,7 +420,7 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   for (const shard of shards) {
     assert.deepEqual(shard.excludedNightlySuites ?? [], excludedNightly, "nightly exclusions must agree across shards");
   }
-  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts", "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts", usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, ...lostBoxSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
+  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts", "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts", usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
   assert.equal(new Set(files).size, files.length);
   const defaultRun = dryRunJson([], prEnv);
   assert.ok(defaultRun.generalServerSuiteCount === full.generalServerSuiteCount);
@@ -495,7 +489,6 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
     pluginWarmOwnerSuitePath,
     ...pluginReleaseResumeSuitePaths,
     ...pluginEvictionSuitePaths,
-    ...lostBoxSuitePaths,
   ]);
 });
 

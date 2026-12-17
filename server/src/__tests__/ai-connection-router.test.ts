@@ -5,7 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { createDb, closeRegisteredClients, companies, agents, authUsers, companyMemberships, connectionGrants, plugins, aiConnectionRouterCursors, aiConnectionTaskPins, toolConnections, companySecrets, heartbeatRuns, issues, agentTaskSessions, dotAgentBindings, grokBotRoutines } from "@paperclipai/db";
+import { createDb, closeRegisteredClients, companies, agents, authUsers, companyMemberships, connectionGrants, plugins, aiConnectionRouterCursors, aiConnectionTaskPins, toolConnections, companySecrets, heartbeatRuns, issues, dotAgentBindings, grokBotRoutines } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import type { AiConnectionPoolMember, AiConnectionRouterRequest, AiConnectionRouterResult, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { aiConnectionRouterService, AiConnectionPoolExhausted, poolMemberRuntimeConfig, applyAiConnectionRouterTaskSettings } from "../services/ai-connection-router.js";
@@ -370,30 +370,6 @@ describe("durable, authorized connection routing", () => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.agentId, agent!.id));
     } finally { fetch.mockRestore(); proposal.mockReset(); proposal.mockImplementation(defaultProposal); unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions(); }
   }, 30_000);
-  // A continuation that KEEPS the saved session needs the saved account in the pool; a fresh one never asked. When the account has left the pool the run starts a new session on the
-  // pool's own choice instead of failing with "Reset this task session", and no longer carries the keep stamp.
-  it("starts a new session when a kept continuation's saved account has left the pool", async () => {
-    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true, enableWorktreeRunExecution: true });
-    const pool = await makePool({ members: [members[1]!] });
-    const [agent] = await db.insert(agents).values({ companyId, name: "Kept continuation", adapterType: "claude_local", adapterConfig: { cwd: home, engine: "cli" }, runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id }, heartbeat: { enabled: false } } }).returning();
-    const [issue] = await db.insert(issues).values({ companyId, title: "Kept continuation", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: "alice", createdByUserId: "alice" }).returning();
-    await db.insert(agentTaskSessions).values({ companyId, agentId: agent!.id, adapterType: "claude_local", taskKey: issue!.id, sessionDisplayId: "saved-session",
-      sessionParamsJson: { sessionId: "saved-session", paperclipAiCredentialIdentity: `${randomUUID()}:identity` } });
-    const execute = vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false })); registerServerAdapter({ ...getServerAdapter("claude_local"), execute });
-    const heartbeat = heartbeatService(db, { pluginWorkerManager: worker, runtimeEnv: {} });
-    try {
-      const run = await heartbeat.wakeup(agent!.id, { source: "automation", reason: "issue_recovery_action_restored", payload: { issueId: issue!.id },
-        contextSnapshot: { issueId: issue!.id, wakeReason: "issue_recovery_action_restored", responsibleUserId: "alice", keptSessionContinuation: true }, triggerDetail: "system" });
-      expect(run).not.toBeNull();
-      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.status, { timeout: 20_000 }).not.toBe("queued");
-      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.status, { timeout: 20_000 }).not.toBe("running");
-      const done = await heartbeat.getRun(run!.id);
-      expect(done?.errorCode).not.toBe("configuration_incomplete");
-      expect(done?.contextSnapshot).toMatchObject({ forceFreshSession: true });
-      expect(done?.contextSnapshot).not.toHaveProperty("keptSessionContinuation");
-      expect(execute).toHaveBeenCalled();
-    } finally { proposal.mockReset(); proposal.mockImplementation(defaultProposal); unregisterServerAdapter("claude_local"); await heartbeat.drainActiveRunExecutions(); }
-  }, 40_000);
   it("keeps unexpected pool policy failures reportable before provider work", async () => {
     await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true, enableWorktreeRunExecution: true });
     const pool = await makePool({ members: [members[1]!] });

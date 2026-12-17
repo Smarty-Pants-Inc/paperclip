@@ -146,11 +146,9 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-codex-abrupt.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
-  // The lost-box settle cases run a real runnerd, a real Pi proxy (the fake app server) and real Postgres: they need the binaries this lane builds, and skip without them.
-  "server/src/services/native-runtime/lost-box-settle.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-exited-idle-save.fork.integration.test.ts",
-  "server/src/__tests__/helpers/local-sandbox-pi-box.integration.test.ts",
 ];
+// Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
+if (process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1") nativeRunnerSuites.push(...JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")));
 // In the PR workflow (pr.yml, the caller of pr-trusted.yml — reusable
 // workflows inherit the caller's GITHUB_WORKFLOW), the last Verify Paperclip
 // Runner vitest shard runs the native-runner group instead, because those
