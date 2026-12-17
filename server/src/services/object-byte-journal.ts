@@ -546,7 +546,13 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     if (!stored.bytes.equals(proof.bytes)) throw new ObjectJournalSourcePrefixProofInvalidError();
     return true;
   }
-  async function recordVerifiedSourcePrefix(writer: ObjectJournalWriter, sourceCursor: number, signal?: AbortSignal) {
+  /**
+   * onHeadPublished receives this writer's new head as soon as the cursor's conditional head write lands, before the
+   * optional proof. Whatever fails after it (a refused proof write, a lost reply, the caller's abort), the caller writes on
+   * from that head and is not fenced by its own write.
+   */
+  async function recordVerifiedSourcePrefix(writer: ObjectJournalWriter, sourceCursor: number, signal?: AbortSignal,
+    onHeadPublished?: (writer: ObjectJournalWriter) => void) {
     const callerSignal = signal;
     signal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
@@ -559,8 +565,23 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     if (current.etag !== writer.etag || current.head.closed || current.head.deleted)
       throw new ObjectJournalConflictError();
     // One-time verification can repair legacy max-cursor metadata, never payload bytes.
-    if (sourceCursor !== writer.head.sourceCursor)
-      writer = await publish({ ...writer.head, sourceCursor }, writer.etag, signal);
+    if (sourceCursor !== writer.head.sourceCursor) {
+      const intended = headSchema.parse({ ...writer.head, sourceCursor });
+      try {
+        writer = await publish(intended, writer.etag, signal);
+      } catch (error) {
+        if (error instanceof ObjectJournalConflictError) throw error;
+        // The head write's outcome is unknown: its reply, or the re-read after it, was lost or cut by the deadline. Read
+        // the head once more on a deadline of its own and keep exactly what it holds: this writer's head before the
+        // cursor, the same head after it, or else another owner's (a conflict).
+        const observed = await head(AbortSignal.timeout(15_000));
+        if (observed?.etag === writer.etag) throw error;
+        if (!observed || JSON.stringify(observed.head) !== JSON.stringify(intended)) throw new ObjectJournalConflictError();
+        onHeadPublished?.(observed);
+        throw new ObjectJournalSourcePrefixProofUnavailableError(observed);
+      }
+      onHeadPublished?.(writer);
+    }
     const proof = sourcePrefixProof(writer.head);
     try {
       await retryObjectOperation(() => putConditional({

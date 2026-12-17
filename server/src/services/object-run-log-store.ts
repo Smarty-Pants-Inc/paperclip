@@ -357,7 +357,9 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         try {
           let proofUnavailable = false;
           try {
-            state.writer = await state.journal.recordVerifiedSourcePrefix(state.writer, sourceCursor, state.signal);
+            // The cursor's head write is this writer's own: its new head is kept even when the proof after it fails.
+            state.writer = await state.journal.recordVerifiedSourcePrefix(state.writer, sourceCursor, state.signal,
+              (published) => { state.writer = published; });
           } catch (error) {
             if (proofFailureIsFatal(error, state.signal)) throw error;
             if (error instanceof ObjectJournalSourcePrefixProofUnavailableError) state.writer = error.writer;
