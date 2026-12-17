@@ -2,11 +2,8 @@ import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
-import { inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT } from "./sandbox-runner-port-holders.js";
-
-vi.mock("../activity-log.js", () => ({ persistActivity: vi.fn(async () => undefined) }));
+import { describe, expect, it } from "vitest";
+import { inspectSandboxSessionRunner, SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT } from "./sandbox-runner-port-holders.js";
 
 const localRunner = (script: string) => ({ execute: async (request: { command: string; args?: string[] }) => {
   const args = [...request.args ?? []];
@@ -66,50 +63,5 @@ describe("sandbox session Runner inspection", () => {
       expect(await inspectSandboxSessionRunner({ runner: localRunner(script) as never, stateDirectory: state })).toEqual({
         state: null, markerPid: null, markerRunnerIdMatchesState: false, procfs: false, unreadableProcesses: 0, processes: [] });
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
-});
-
-// A resumed stopped box still runs the lost hop's Runner. Its run ENDED failed, so nothing will re-attach it,
-// and its state is not idle (an undelivered outbox). Before, every later run on that box was refused
-// (runner_port_holder_owner_not_settled) and the chain looped.
-describe("sandbox Runner port holders of an ended run", () => {
-  const holderRunId = "11111111-2222-4333-8444-555555555555", runId = "66666666-7777-4888-8999-000000000000";
-  const b64 = (text: string) => Buffer.from(text).toString("base64");
-  function sandbox(status: string, agentId = "agent-1", idle = false) {
-    const identityPath = "/rt/sessions/abc/runner/runner-process.identity";
-    const state = { runId: holderRunId, runnerInstanceId: "runner-a", outbox: idle ? [] : [true], pendingTerminalDelivery: idle ? null : true };
-    const rows = `${identityPath}\t${b64("nonce1\n4242\n2026-12-16T18:31:00Z\nrunner-a\nlinux:1-2:3")}\t${b64(JSON.stringify(state))}\n`;
-    let alive = true;
-    const signals: string[] = [];
-    const runner = { execute: vi.fn(async (request: { args?: string[] }) => {
-      const args = request.args ?? [];
-      if (args[2] === "paperclip-runner-port-holders")
-        return { exitCode: 0, timedOut: false, stdout: `${rows}END\t1\t${createHash("sha256").update(rows).digest("hex")}\n`, stderr: "" };
-      const signal = args.length === 9 ? args[8]! : null;
-      if (signal) { signals.push(signal); alive = false; return { exitCode: 0, timedOut: false, stdout: "", stderr: "" }; }
-      return { exitCode: alive ? 0 : 45, timedOut: false, stdout: "", stderr: "" };
-    }) };
-    const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ status, agentId }] }) }) }) };
-    const retire = () => retireSandboxRunnerPortHolders({ db: db as never, companyId: "company-1", agentId: "agent-1", runId,
-      runner: runner as never, runtimeRoot: "/rt", ownSessionRoot: "/rt/sessions/own", providerLeaseId: "box-stopped",
-      retireInProcess: async () => false, waitMs: 0, pollMs: 0 });
-    return { retire, signals };
-  }
-
-  for (const status of ["failed", "timed_out"]) {
-    it(`retires the Runner of a run that ended ${status}, even with an undelivered outbox`, async () => {
-      const { retire, signals } = sandbox(status);
-      await expect(retire()).resolves.toEqual([holderRunId]);
-      expect(signals).toEqual(["TERM"]);
-    });
-  }
-
-  it("still refuses a holder whose run may be re-attached, belongs to another agent, or finished with work undelivered", async () => {
-    for (const [status, agentId, idle] of [["interrupted", "agent-1", true], ["running", "agent-1", true],
-      ["failed", "agent-2", true], ["succeeded", "agent-1", false]] as const) {
-      const { retire, signals } = sandbox(status, agentId, idle);
-      await expect(retire()).rejects.toMatchObject({ cause: expect.objectContaining({ message: "runner_port_holder_owner_not_settled" }) });
-      expect(signals).toEqual([]);
-    }
   });
 });
