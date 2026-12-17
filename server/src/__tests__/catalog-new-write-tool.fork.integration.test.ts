@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agents, companies, createDb, toolApplications, toolCatalogEntries, toolConnections, type Db } from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { agents, companies, companyMemberships, createDb, toolApplications, toolCatalogEntries, toolConnections, toolProfileEntries, type Db } from "@paperclipai/db";
+import { fakeConnector } from "./helpers/managed-google-connection.js";
+import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { createToolProfileService } from "../services/tool-access/profiles/service.js";
 import { createOAuthCatalogCompletion } from "../services/tool-access/oauth/catalog-completion.js";
 
@@ -13,6 +16,7 @@ import { createOAuthCatalogCompletion } from "../services/tool-access/oauth/cata
 // later (a write tool on a connection approved for reading) arrived allowed to every agent holding the connection. A new write or
 // destructive entry on a catalog that already exists is now stored quarantined with the reason new_write_tool, whatever quarantineNewEntries says; a new
 // read tool, an existing entry (changed or not), and a connection's first discovery keep today's rule.
+vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
 const read = (name: string) => ({ name, description: "Reads a record", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } });
@@ -24,7 +28,7 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
   let db: Db;
   let companyId: string;
   let connectionId: string;
-  beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-catalog-new-write-"); db = createDb(database.connectionString); }, 90_000);
+  beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-catalog-new-write-"); db = createDb(database.connectionString); await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true }); }, 90_000);
   afterAll(async () => { await database?.cleanup(); });
   beforeEach(async () => {
     companyId = randomUUID();
@@ -156,6 +160,71 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
       reviewedCatalogEntryIds: [other!.id], access: "all_agents" }, { actorType: "user", actorId: "board" });
 
     expect(await entries()).toMatchObject({ get_issue: { status: "active" }, update_issue_status: { status: "quarantined", reason: "new_write_tool" } });
+  });
+
+  // The real managed reconnect (the Drive/Gmail case): a retained connection goes back to draft with quarantineNewEntries on, the callback refreshes with
+  // the managed-draft option and then activates what it held. A new write tool found on that retained catalog is held under BOTH rules; the new write
+  // tool reason must win, or the completion bulk-activates it as part of the setup.
+  describe("a managed reconnect of a retained connection", () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+    async function managedGmail(tools: () => unknown[]) {
+      const companyId = randomUUID();
+      const userId = `reconnect-${randomUUID()}`;
+      await db.insert(companies).values({ id: companyId, name: "Managed reconnect fixture", issuePrefix: `M${companyId.slice(0, 6)}` });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+      const service = toolAccessService(db, {
+        paperclipCloudConnector: fakeConnector(companyId, userId) as unknown as PaperclipCloudConnector,
+        remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+        remoteHttpRequest: async (url, init) => fetch(url, init),
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: body.method === "initialize" ? { protocolVersion: "2025-06-18" } : { tools: tools() } });
+      });
+      const actor = { actorType: "user" as const, actorId: userId };
+      const connected = await service.connectGalleryApp(companyId, { galleryKey: "gmail", connectionMethodKey: "paperclip-draft", grantKind: "user", name: "Gmail" }, actor);
+      const complete = async (claimId: string) => {
+        const started = await service.startOAuth(companyId, connected.connectionId, { redirectUri: "https://paperclip.example/api/tools/oauth/cloud-connector/callback", actor });
+        return await service.completePaperclipCloudConnectorCallback({ state: new URL(started.authorizationUrl).searchParams.get("state")!, claimId, actor });
+      };
+      return { companyId, connectionId: connected.connectionId, complete };
+    }
+    const rowsOf = async (connectionId: string) => Object.fromEntries((await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connectionId)))
+      .map(row => [row.toolName, { id: row.id, status: row.status, reason: row.quarantineReason }]));
+
+    it("leaves a new write tool quarantined as new_write_tool, out of the profile, and reports it quarantined", async () => {
+      let tools: unknown[] = [read("get_message")];
+      const { connectionId, complete } = await managedGmail(() => tools);
+      await complete("first-setup");
+      expect(await rowsOf(connectionId)).toMatchObject({ get_message: { status: "active" } });
+
+      // The retained connection goes back to draft with new entries quarantined.
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+      await db.update(toolConnections).set({ status: "draft", config: { ...connection!.config, quarantineNewEntries: true } }).where(eq(toolConnections.id, connectionId));
+      tools = [read("get_message"), write("create_draft")];
+      const reconnected = await complete("reconnect");
+
+      const rows = await rowsOf(connectionId);
+      expect(rows).toMatchObject({ get_message: { status: "active" }, create_draft: { status: "quarantined", reason: "new_write_tool" } });
+      expect(await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.catalogEntryId, rows.create_draft!.id))).toHaveLength(0);
+      expect(reconnected.catalog.find(entry => entry.toolName === "create_draft")).toMatchObject({ status: "quarantined" });
+    });
+
+    it("keeps the new_write_tool reason when the held tool's metadata changes at a later refresh", async () => {
+      let tools: unknown[] = [read("get_message")];
+      const { connectionId, complete } = await managedGmail(() => tools);
+      await complete("first-setup");
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+      await db.update(toolConnections).set({ status: "draft", config: { ...connection!.config, quarantineNewEntries: true } }).where(eq(toolConnections.id, connectionId));
+      tools = [read("get_message"), write("create_draft")];
+      await complete("reconnect");
+      await db.update(toolConnections).set({ status: "draft" }).where(eq(toolConnections.id, connectionId));
+      tools = [read("get_message"), { ...write("create_draft"), description: "Changes a record, now described differently" }];
+      await complete("reconnect-again");
+
+      expect(await rowsOf(connectionId)).toMatchObject({ create_draft: { status: "quarantined", reason: "new_write_tool" } });
+    });
   });
 
   it("control: a connection whose template quarantines new entries still quarantines a new read tool, as before", async () => {
