@@ -66,21 +66,26 @@ function verifiedRunId(request: IncomingMessage): string | null {
  * admitted only while it holds. Registered by the server with its database; without it, only the in-process proof
  * below decides.
  */
-let durableOwnership: ((runId: string) => Promise<boolean>) | null = null;
-export function setLiveRunDurableOwnership(check: ((runId: string) => Promise<boolean>) | null): void {
+let durableOwnership: ((runId: string, kind: "native" | "legacy") => Promise<boolean>) | null = null;
+export function setLiveRunDurableOwnership(check: ((runId: string, kind: "native" | "legacy") => Promise<boolean>) | null): void {
   durableOwnership = check;
 }
 
 /**
- * A run whose execution this process still owns: executing here, not handed to the next server, and (for a native run)
- * still holding its execution lease under this controller's boot. A failed proof refuses.
+ * A run whose execution this process still owns: not handed to the next server, executing here (a native execution,
+ * or a live, unaborted adapter execution), and still holding its lease under this controller's boot (the native
+ * execution lease, or the legacy controller lease). The hand-over fence and the in-process execution are read again
+ * after the lease proof, with nothing awaited between that read and the caller's dispatch. A failed proof refuses.
  */
 export async function runOwnedForDrain(runId: string): Promise<boolean> {
   if (isRunHandedOffForShutdown(runId)) return false;
-  if (adapterExecutionControls.has(runId)) return true;
-  if (!nativeExecutionOwnedHere(runId)) return false;
-  if (!durableOwnership) return true;
-  return durableOwnership(runId).catch(() => false);
+  const native = nativeExecutionOwnedHere(runId);
+  const control = native ? undefined : adapterExecutionControls.get(runId);
+  if (!native && (!control || control.controller.signal.aborted)) return false;
+  if (durableOwnership && !await durableOwnership(runId, native ? "native" : "legacy").catch(() => false)) return false;
+  if (isRunHandedOffForShutdown(runId)) return false;
+  return native ? nativeExecutionOwnedHere(runId)
+    : adapterExecutionControls.get(runId) === control && !control!.controller.signal.aborted;
 }
 
 function trackAdmitted(server: object, response: ServerResponse): void {
