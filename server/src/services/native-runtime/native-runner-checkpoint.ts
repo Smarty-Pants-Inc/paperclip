@@ -9,7 +9,7 @@ import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { assertNativeSourceCheckpointConsumer, lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from "./native-bootstrap-proof.js";
-import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 
@@ -187,6 +187,10 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
         sql`jsonb_array_length(${nativeRunFinalizations.recoveryHistory}) = 0`),
       and(eq(nativeRunFinalizations.phase, "retryable_failure"),
         eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT), isNull(nativeRunFinalizations.leaseOwner),
+        waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
+      // A same-run retry handed back after its preparation failed before provider work: it has not started either.
+      and(eq(nativeRunFinalizations.phase, "retryable_failure"),
+        eq(nativeRunFinalizations.failureCode, NATIVE_RESUME_PREPARATION_FAILED), isNull(nativeRunFinalizations.leaseOwner),
         waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
       and(eq(nativeRunFinalizations.phase, "observed"), isNotNull(nativeRunFinalizations.leaseOwner),
         gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
