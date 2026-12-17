@@ -2594,7 +2594,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ): Promise<ToolAccessDecision | null> {
     if (ctx.actorType !== "agent" || !ctx.heartbeatRunId || !ctx.connectionId) return null;
     const run = { companyId: ctx.companyId, agentId: input.runContext?.originatingAgentId ?? ctx.agentId ?? "", runId: ctx.heartbeatRunId };
-    const { trust, githubBotConnectionIds } = await cachedRead(cache, `low-trust:${run.runId}`, async () => {
+    const { trust, githubBotConnectionIds } = await cachedRead(cache, getDecisionCacheState(cache), `low-trust:${run.runId}`, async () => {
       const resolved = await loadRunTrust(db, run);
       return {
         trust: resolved,
@@ -2604,7 +2604,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     });
     if (trust.kind === "standard") return null;
     const connectionId = ctx.connectionId;
-    const [connection] = await cachedRead(cache, `low-trust-connection:${connectionId}`, async () =>
+    const [connection] = await cachedRead(cache, getDecisionCacheState(cache), `low-trust-connection:${connectionId}`, async () =>
       db.select({ config: toolConnections.config }).from(toolConnections)
         .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, ctx.companyId))));
     if (toolAllowedForTrust(trust, { id: connectionId, config: connection?.config }, githubBotConnectionIds, { riskLevel: ctx.riskLevel })) return null;
