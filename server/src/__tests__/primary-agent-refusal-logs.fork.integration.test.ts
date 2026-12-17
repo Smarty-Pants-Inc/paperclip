@@ -95,14 +95,14 @@ describePg("failure logs of refused writes for another person's primary agent", 
   });
 
   it.each([
-    ["a company import the safe route refuses (replace)", () => `/api/companies/${companyId}/imports/apply`, {
+    ["a company import the safe route refuses (replace)", (): string => `/api/companies/${companyId}/imports/apply`, {
       source: { type: "inline", files: { "COMPANY.md": `---\nname: Acme\n---\n${MARKER}` } },
       target: { mode: "existing_company", companyId }, collisionStrategy: "replace",
     }],
-    ["a board import with a body the route rejects", () => `/api/companies/import`, {
+    ["a board import with a body the route rejects", (): string => `/api/companies/import`, {
       source: { type: "inline", files: { "COMPANY.md": MARKER } }, target: { mode: "nowhere" },
     }],
-    ["an onboarding seed with a body the route rejects", () => `/api/companies/${companyId}/onboarding-seed`, {
+    ["an onboarding seed with a body the route rejects", (): string => `/api/companies/${companyId}/onboarding-seed`, {
       mission: MARKER, firstTask: { title: MARKER }, unexpected: true,
     }],
   ] as const)("keeps the mission and task text of %s out of the failure log", async (_label, path, body) => {
