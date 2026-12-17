@@ -13,7 +13,7 @@ type JsonRecord = Record<string, unknown>;
 
 export const LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH = 12;
 
-export type TrustPresetPolicySource = "agent" | "project" | "workspace_source_project" | "issue" | "run";
+export type TrustPresetPolicySource = "agent" | "project" | "admitted_project" | "workspace_source_project" | "issue" | "run";
 
 export type ResolveCoreTrustPresetInput = {
   companyId: string;
@@ -22,6 +22,14 @@ export type ResolveCoreTrustPresetInput = {
     permissions?: unknown;
   } | null;
   project?: {
+    companyId?: string | null;
+    executionWorkspacePolicy?: unknown;
+  } | null;
+  /**
+   * The project the run was admitted under, when it is not `project` (the task moved to another project afterwards).
+   * Every project the run has belonged to applies on its own: a move can tighten the boundary, never drop one.
+   */
+  admittedProject?: {
     companyId?: string | null;
     executionWorkspacePolicy?: unknown;
   } | null;
@@ -232,6 +240,18 @@ function intersectSets(left: string[] | undefined, right: string[] | undefined):
   return normalizedLeft.filter((value) => rightSet.has(value));
 }
 
+/**
+ * The secret-binding and tool-class lists of a low-trust boundary are default-deny: a boundary that omits one grants
+ * nothing from it (run-preparation and the tool-class checks read it as []). (The agent list keeps its own rule.) Two
+ * boundaries are therefore intersected on what each one EFFECTIVELY allows, never on the optional field: a list one
+ * boundary names and the other omits comes out empty, not as the one that was named. The scope lists (projects, issues)
+ * are different: omitting one leaves that dimension to the other boundary.
+ */
+function intersectEffective(left: string[] | undefined, right: string[] | undefined): string[] | undefined {
+  if (left === undefined && right === undefined) return undefined;
+  return intersectSets(left ?? [], right ?? []);
+}
+
 function mergeBoundary(
   current: (LowTrustBoundary & { companyId: string }) | null,
   next: LowTrustBoundary,
@@ -263,9 +283,10 @@ function mergeBoundary(
     projectIds: intersectSets(base.projectIds, next.projectIds),
     rootIssueId: base.rootIssueId ?? next.rootIssueId,
     issueIds: intersectSets(base.issueIds, next.issueIds),
+    // The first boundary is adopted as it is; each further one narrows what the earlier ones allow.
     allowedAgentIds: intersectSets(base.allowedAgentIds, next.allowedAgentIds),
-    allowedSecretBindingIds: intersectSets(base.allowedSecretBindingIds, next.allowedSecretBindingIds),
-    allowedToolClasses: intersectSets(base.allowedToolClasses, next.allowedToolClasses),
+    allowedSecretBindingIds: current === null ? normalizeSet(next.allowedSecretBindingIds) : intersectEffective(base.allowedSecretBindingIds, next.allowedSecretBindingIds),
+    allowedToolClasses: current === null ? normalizeSet(next.allowedToolClasses) : intersectEffective(base.allowedToolClasses, next.allowedToolClasses),
     outputPromotionTarget: next.outputPromotionTarget ?? base.outputPromotionTarget,
   };
 }
@@ -289,6 +310,12 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   const project = parseSource("project", input.project?.companyId, projectPolicy, projectPolicy?.authorizationPolicy, sourcePresets);
   if ("kind" in project) return project;
   sources.push(project);
+
+  const admittedPolicy = asRecord(input.admittedProject?.executionWorkspacePolicy);
+  const admittedProject = parseSource("admitted_project", input.admittedProject?.companyId, admittedPolicy,
+    admittedPolicy?.authorizationPolicy, sourcePresets);
+  if ("kind" in admittedProject) return admittedProject;
+  sources.push(admittedProject);
 
   const workspaceSourcePolicy = asRecord(input.workspaceSourceProject?.executionWorkspacePolicy);
   const workspaceSource = parseSource("workspace_source_project", input.workspaceSourceProject?.companyId,

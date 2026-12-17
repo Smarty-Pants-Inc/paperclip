@@ -2,7 +2,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { githubBotConnectionIdsForRun } from "./chat-github-tools.js";
-import { loadRunTrust, toolAllowedForTrust } from "./low-trust-mcp-connections.js";
+import { loadRunTrust, runnerActionAllowedForTrust, toolAllowedForTrust } from "./low-trust-mcp-connections.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -56,6 +56,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { ADMITTED_PROJECT_ID_KEY } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -85,6 +86,11 @@ export type ToolAccessContext = {
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
+  /**
+   * The task's current project when it moved after its run was admitted. The run keeps its admitted project for
+   * context and grants, but a block in the moved-to project refuses as well: a move can tighten, never loosen.
+   */
+  movedToProjectId?: string | null;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -163,6 +169,21 @@ export function runContextSnapshotString(key: "issueId" | "projectId" | "routine
     then ${heartbeatRuns.contextSnapshot} ->> ${field} end`;
 }
 
+/** The run's admitted project (admitted-project.ts) in SQL: the saved admission key, else the saved project of an older run. */
+export function runAdmittedProjectIdSql() {
+  const key = sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`);
+  // A saved admission key decides, even when it is null (admitted under no project); only a run without the key falls back.
+  return sql<string | null>`case
+    when (${heartbeatRuns.contextSnapshot} -> ${key}) is null then ${runContextSnapshotString("projectId")}
+    when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${key}) = 'string' then ${heartbeatRuns.contextSnapshot} ->> ${key}
+    else null end`;
+}
+
+/** True when the run was admitted under NO project (the admission key is saved as null), as opposed to a run with no key. */
+export function runAdmittedNoProjectSql() {
+  return sql<boolean>`coalesce((${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)}) = 'null'::jsonb, false)`;
+}
+
 /**
  * Memo for one batch of `decide` calls that share a company, actor and run
  * context, such as one tools/list response. A listing decides every tool
@@ -176,6 +197,8 @@ export type ToolAccessDecisionCache = Map<string, Promise<unknown>>;
 export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
   return new Map();
 }
+
+const ROUTINE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function cachedRead<T>(
   cache: ToolAccessDecisionCache | undefined,
@@ -239,6 +262,31 @@ function policyConfig(policy: typeof toolPolicies.$inferSelect): TrustRuleConfig
 function trustRuleConfig(policy: typeof toolPolicies.$inferSelect) {
   const config = policyConfig(policy).trustRule;
   return isRecord(config) ? config : null;
+}
+
+export type RunnerActionDecisionOptions = {
+  /** The call's input is one the action will refuse: conditions on it are not evaluated. */
+  argumentsInvalid?: boolean;
+  /** The call's final values are not known yet: conditions are not evaluated, and the caller decides again once they are. */
+  conditionsDeferred?: boolean;
+  /** Whether a dotted argument path names something the action has. */
+  knownArgumentPath?: (path: string) => boolean;
+};
+
+/** Every argument path a policy's conditions read. */
+function conditionArgumentPaths(conditions: unknown): string[] {
+  if (!isRecord(conditions)) return [];
+  const paths: string[] = [];
+  for (const group of [conditions.arguments, conditions.args]) {
+    if (!isRecord(group)) continue;
+    for (const key of ["fieldEquals", "fieldNotEquals", "fieldIn", "fieldMatches"] as const) {
+      if (isRecord(group[key])) paths.push(...Object.keys(group[key] as Record<string, unknown>));
+    }
+    for (const key of ["fieldExists", "fieldAbsent"] as const) {
+      if (Array.isArray(group[key])) paths.push(...(group[key] as unknown[]).filter((path): path is string => typeof path === "string"));
+    }
+  }
+  return paths;
 }
 
 function readPath(value: unknown, path: string): unknown {
@@ -1157,6 +1205,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    // The project and issue the run saved at admission, when the task has since moved to another project.
+    let movedAfterAdmission: { issueId: string; admittedProjectId: string } | null = null;
+    let movedToProjectId: string | null = null;
+    // The task the server bound to the run. A task id a caller supplied for a run that has none is not one.
+    let serverBoundIssueId: string | null = null;
+    let admittedNoProject = false;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       const [run] = await cachedRead(cache, `run:${runId}`, async () =>
@@ -1165,7 +1219,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             companyId: heartbeatRuns.companyId,
             agentId: heartbeatRuns.agentId,
             issueId: boundRunIssueIdSql(),
-            projectId: runContextSnapshotString("projectId"),
+            projectId: runAdmittedProjectIdSql(),
+            admittedNoProject: runAdmittedNoProjectSql(),
             routineId: runContextSnapshotString("routineId"),
           })
           .from(heartbeatRuns)
@@ -1175,29 +1230,59 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
+      serverBoundIssueId = runIssueId;
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
         || (projectId && runProjectId && projectId !== runProjectId)
+        || (projectId && run.admittedNoProject)
         || (routineId && runRoutineId && routineId !== runRoutineId)) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the stored heartbeat context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       issueId = runIssueId ?? issueId;
       projectId = runProjectId ?? projectId;
+      if (runIssueId && run.admittedNoProject && !runProjectId) {
+        // Admitted under no project: the task's project now is a move INTO that project. Its blocks apply; its grants do not.
+        const savedIssueId = runIssueId;
+        const [savedIssue] = await cachedRead(cache, `run-saved-issue:${savedIssueId}`, async () =>
+          db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
+        admittedNoProject = true;
+        if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId) movedToProjectId = savedIssue.projectId;
+      }
+      if (runIssueId && runProjectId) {
+        const savedIssueId = runIssueId;
+        const [savedIssue] = await cachedRead(cache, `run-saved-issue:${savedIssueId}`, async () =>
+          db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
+        if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId !== runProjectId) {
+          movedAfterAdmission = { issueId: savedIssueId, admittedProjectId: runProjectId };
+          movedToProjectId = savedIssue.projectId;
+        }
+      }
       routineId = runRoutineId ?? routineId;
     }
 
     if (issueId) {
       const contextIssueId = issueId;
       const [issue] = await cachedRead(cache, `issue:${contextIssueId}`, async () =>
-        db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, contextIssueId)));
+        db.select({ companyId: issues.companyId, projectId: issues.projectId, originKind: issues.originKind, originId: issues.originId }).from(issues).where(eq(issues.id, contextIssueId)));
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      if (projectId && projectId !== issue.projectId) {
+      // A task moved after its run was admitted: the run keeps the project it was admitted with (the moved-to
+      // project's blocks still apply, see movedToProjectId). Only the run's own saved issue and project qualify.
+      const keptAdmittedProject = movedAfterAdmission !== null && movedAfterAdmission.issueId === contextIssueId
+        && movedAfterAdmission.admittedProjectId === projectId;
+      if (projectId && projectId !== issue.projectId && !keptAdmittedProject) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      projectId = projectId ?? issue.projectId;
+      // A run admitted under no project stays in no project; the project its task has now only adds restrictions.
+      if (!admittedNoProject) projectId = projectId ?? issue.projectId;
+      // A routine's task names the routine on its origin. A run woken by assignment has no routine in its
+      // snapshot, so the task's origin is where the routine is found, but only for the task the server bound to
+      // the run: a routine's permissions never come from a task id a caller supplied.
+      if (!routineId && serverBoundIssueId === contextIssueId && issue.originKind === "routine_execution" && issue.originId && ROUTINE_ID_RE.test(issue.originId)) {
+        routineId = issue.originId;
+      }
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -1326,6 +1411,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         heartbeatRunId,
         issueId,
         projectId,
+        ...(movedToProjectId ? { movedToProjectId } : {}),
         routineId,
         gatewayId,
         applicationId,
@@ -1698,6 +1784,91 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       [], [], { redactionPlan: redaction.redactionPlan });
   }
 
+  /**
+   * Decides a first-party action of the Paperclip Runner (a card, a deliverable, a task's title or
+   * dependencies, feedback). These actions have no catalog entry and no profile, so only two things
+   * can refuse them: the run's trust, which allows the action only when the boundary names its class,
+   * and a block policy whose selectors (agent, project, routine, task, tool name) match the run.
+   * Anything else is allowed, as it was before this check.
+   */
+  async function decideRunnerAction(input: ToolAccessDecisionInput, options: RunnerActionDecisionOptions = {}): Promise<ToolAccessDecision> {
+    const loaded = await loadContext(input);
+    if (!loaded.ok) return loaded.decision;
+    const { ctx, redaction } = loaded;
+    if (ctx.actorType === "agent" && ctx.heartbeatRunId && ctx.agentId) {
+      const trust = await loadRunTrust(db, {
+        companyId: ctx.companyId, agentId: input.runContext?.originatingAgentId ?? ctx.agentId, runId: ctx.heartbeatRunId,
+      });
+      if (!runnerActionAllowedForTrust(trust, ctx.toolName)) {
+        return decision("deny", "deny_low_trust_boundary",
+          "This run is under a low-trust review boundary that does not allow this action.",
+          [], [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
+    const enabledPolicies = indexEnabledToolPolicies(
+      await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true)))
+        .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
+    // A task can move to another project while its run is live. The run keeps the project it was admitted with
+    // (ctx.projectId) and a block selected by the project it moved to refuses as well: a move tightens, never loosens.
+    const admitted = runnerActionPolicyDecision(input, ctx, redaction, enabledPolicies, options);
+    if (!admitted.allowed || !ctx.movedToProjectId) return admitted;
+    return runnerActionPolicyDecision(input, { ...ctx, projectId: ctx.movedToProjectId }, redaction, enabledPolicies, options);
+  }
+
+  /** The refusal the agent reads: fixed text and the policy's id. A policy's own name and description are the board's. */
+  function runnerActionBlocked(policyId: string, redaction: RedactionResult): ToolAccessDecision {
+    return decision("deny", "deny_policy_block", "This action is blocked by policy.",
+      [], [policyId], { redactionPlan: redaction.redactionPlan });
+  }
+
+  function runnerActionPolicyDecision(
+    input: ToolAccessDecisionInput,
+    ctx: ToolAccessContext,
+    redaction: RedactionResult,
+    enabledPolicies: ReturnType<typeof indexEnabledToolPolicies>,
+    options: RunnerActionDecisionOptions,
+  ): ToolAccessDecision {
+    // Input the action will refuse cannot run, so a condition on it has nothing to decide. The run's trust has been
+    // applied, a block without conditions still refuses, and the action reports its own input error.
+    if (options.argumentsInvalid || options.conditionsDeferred) {
+      const plain = enabledPolicies.candidates(ctx).find((entry) =>
+        entry.selector.matches(ctx) && !entry.conditions && entry.policy.policyType === "block");
+      return plain ? runnerActionBlocked(plain.policy.id, redaction)
+        : decision("allow", "allow_runner_action", "The action's own input check decides.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
+    // A condition reads the call's arguments and its risk. Without them it cannot be evaluated, and it is
+    // never evaluated on a placeholder: a selected policy with conditions refuses the call, with that reason.
+    if (input.request.arguments === undefined || !input.request.riskLevel) {
+      const unevaluable = enabledPolicies.candidates(ctx).find((entry) =>
+        entry.policy.policyType === "block" && entry.selector.matches(ctx) && entry.conditions);
+      if (unevaluable) {
+        return decision("deny", "deny_policy_block",
+          "This action is denied because a matching policy has conditions that cannot be evaluated without the call's arguments and risk level.",
+          [], [unevaluable.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+    }
+    // A condition on a path the action never has would silently never match. It cannot be evaluated, so it refuses.
+    if (options.knownArgumentPath) {
+      const unknownPath = enabledPolicies.candidates(ctx).find((entry) =>
+        entry.policy.policyType === "block" && entry.selector.matches(ctx) && conditionArgumentPaths(entry.conditions).some((path) => !options.knownArgumentPath!(path)));
+      if (unknownPath) {
+        return decision("deny", "deny_policy_block",
+          "This action is denied because a matching policy has a condition on an argument this action does not have, so it cannot be evaluated.",
+          [], [unknownPath.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+    }
+    const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
+    if ("unsupportedConditions" in policyMatch) {
+      return decision("deny", "deny_policy_block",
+        "This action is denied because a matching policy uses unsupported runtime conditions.",
+        [], [policyMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+    }
+    const block = policyMatch.matching.find(({ policy }) => policy.policyType === "block");
+    if (block) return runnerActionBlocked(block.policy.id, redaction);
+    return decision("allow", "allow_runner_action", "No block policy or low-trust boundary refuses this action.",
+      [], [], { redactionPlan: redaction.redactionPlan });
+  }
+
   async function decideInternal(
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
@@ -1766,6 +1937,37 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       );
     }
     const matchingPolicies = policyMatch.matching;
+    if (ctx.movedToProjectId) {
+      // A block of the project the task moved to refuses as well: the blocks of either project apply.
+      const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
+      const movedMatch = matchEnabledToolPolicies(enabledPolicies, movedCtx);
+      if ("unsupportedConditions" in movedMatch) {
+        return decision("deny", "deny_policy_block",
+          "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
+          [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+      // The union of both projects' blocks counts: those the moved-to project selects, those the admitted project selects
+      // and those that select both. The task is in the moved-to project now and was admitted under the other, and the
+      // blocks of either would refuse the call on their own. Only the audit ids are deduplicated.
+      const movedBlocks = [...matchingPolicies, ...movedMatch.matching].filter(({ policy }) => policy.policyType === "block");
+      // A move can only tighten. A matching block of either project refuses before ANY grant is read: priority orders
+      // the rules of one project among themselves, so an allow of an older age or a lower priority number must not be
+      // read first and win over it (the loop below returns the first match).
+      if (movedBlocks.length > 0) {
+        const [first] = movedBlocks;
+        // A fixed text: a policy's own description is a hidden note that must not reach the model.
+        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
+          effectiveProfileIds, [...new Set(movedBlocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
+            policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
+      }
+      // An explicit exclusion in a profile bound to the moved-to project refuses too.
+      const movedProfiles = await effectiveProfiles(movedCtx, cache);
+      const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));
+      if (excluded) {
+        return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
+          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
     for (const { policy, conditionEvaluation } of matchingPolicies) {
       const policyExplanation = {
@@ -1785,7 +1987,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         );
       }
       if (policy.policyType === "block") {
-        return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "rate_limit") {
         if (!rateLimitRule(policy)) {
@@ -1823,7 +2025,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
         // Remembered permissions cannot override an explicit block. Preserve
         // priority semantics for ordinary allow/require-approval policies.
-        if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+        if (explicitBlock) return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
         if (trustRuleNeedsReview(policy, ctx)) {
           return requireApproval(
@@ -1838,7 +2040,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (input.consumeRateLimit === true && !options.admittedInvocationId) {
           await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
         }
-        return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return decision("allow", "allow_trust_rule", "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "require_approval") {
         // The connection's Ask first control restricts an existing action grant;
@@ -1860,13 +2062,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         if (blockedByConnectionInstall) {
           if (explicitBlock) {
-            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+            return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
           return decision("deny", "deny_connection_not_installed",
             "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
         }
         if (policy.config?.source === "connection_intent" && explicitBlock) {
-          return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
         }
         return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
@@ -2554,6 +2756,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   return {
     decide,
+    decideRunnerAction,
     admitInvocation,
     writeAudit,
     recordInvocation,
