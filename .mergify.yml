@@ -70,6 +70,9 @@ queue_rules:
           - or:
               - check-success = @github-actions/ci / Runner support suite (2/2)
               - check-skipped ~= ^ci / Runner support suite
+          # The fork test layout check (scripts/ci/fork-test-layout.mjs, run from the base) is a step of the Migration
+          # snapshots kept job: an added test file must be e2e, integration, upstream's own or keep-listed.
+          - check-success = Migration snapshots kept
       # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
       - check-success = review
       - or:
