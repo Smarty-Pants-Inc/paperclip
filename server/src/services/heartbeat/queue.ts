@@ -1,6 +1,6 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
-import { WORKSPACE_BASE_PREPARATION_KEY } from "./workspace-base-preparation.js";
+import { assertWorkspaceBasePreparationTaskIdle, WORKSPACE_BASE_PREPARATION_KEY } from "./workspace-base-preparation.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -3376,6 +3376,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
         throw new HttpError(403, "A workspace base preparation requires an authenticated board user");
       }
+      // It starts its own run: never deferred behind, or merged with, other work on the task.
+      await assertWorkspaceBasePreparationTaskIdle(db, typeof payload?.issueId === "string" ? payload.issueId
+        : typeof contextSnapshot.issueId === "string" ? contextSnapshot.issueId : null);
       payload = { ...payload, [WORKSPACE_BASE_PREPARATION_KEY]: true };
     }
     if (opts.manualUserWake) {

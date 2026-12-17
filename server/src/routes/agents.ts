@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
@@ -6813,6 +6814,11 @@ export function agentRoutes(
     if (req.body.debug?.providerTrace === "raw") {
       assertInstanceAdmin(req);
     }
+    // Ours: only a board user asks for a workspace base preparation (heartbeat/workspace-base-preparation.ts).
+    if (req.body.workspaceBasePreparation === true && (req.actor.type !== "board" || req.body.failedRunId)) {
+      res.status(403).json({ error: "Only a board user can ask for a workspace base preparation" });
+      return;
+    }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
         error: agent.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before starting runs",
@@ -6990,6 +6996,7 @@ export function agentRoutes(
     const run = await heartbeat.wakeup(id, {
       failedRunId: req.body.failedRunId ?? null,
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
+      ...(req.body.workspaceBasePreparation === true ? { workspaceBasePreparation: true } : {}),
       onSkip: (skipReason) => {
         wakeSkipReason = skipReason;
       },
@@ -7063,7 +7070,9 @@ export function agentRoutes(
     res.status(202).json(withoutRunLogBookkeeping(run));
   };
 
-  router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
+  // Ours: the wake body, plus the board's workspace base preparation (validated here, not in the shared schema).
+  const wakeAgentRouteSchema = wakeAgentSchema.extend({ workspaceBasePreparation: z.literal(true).optional() });
+  router.post("/agents/:id/wakeup", validate(wakeAgentRouteSchema), async (req, res) => {
     await handleWakeupRoute(req, res, {
       source: req.body.source,
       skippedResponse: (agent, payload, skipReason) => buildSkippedWakeupResponse(agent, payload, skipReason),
@@ -7096,12 +7105,6 @@ export function agentRoutes(
     const providerTraceRequested = req.body?.debug?.providerTrace === "raw";
     if (providerTraceRequested) {
       assertInstanceAdmin(req);
-    }
-    // Ours: only the board asks for a workspace base preparation (heartbeat/workspace-base-preparation.ts).
-    const workspaceBasePreparation = req.body?.workspaceBasePreparation === true;
-    if (workspaceBasePreparation && req.actor.type !== "board") {
-      res.status(403).json({ error: "Only a board user can ask for a workspace base preparation" });
-      return;
     }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
@@ -7142,7 +7145,6 @@ export function agentRoutes(
       requestedByActorType: req.actor.type === "agent" ? "agent" : "user",
       requestedByActorId: req.actor.type === "agent" ? req.actor.agentId ?? null : req.actor.userId ?? null,
       contextSnapshot,
-      ...(workspaceBasePreparation ? { workspaceBasePreparation: true } : {}),
     };
     if (typeof body.reason === "string" && body.reason.length > 0) {
       wakeOpts.reason = body.reason;

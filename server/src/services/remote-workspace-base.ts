@@ -62,9 +62,11 @@ async function cleanPreparation(db: Reader, row: SnapshotRow, workspace: Workspa
     || !authority || authority.snapshotId !== row.id || authority.dirty || authority.writerRunId !== null) return null;
   const recovered = workspace.metadata?.remoteWorkspaceRecoveredFiles, recoverySources = workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
   if ((Array.isArray(recovered) && recovered.length) || (Array.isArray(recoverySources) && recoverySources.length)) return null;
+  // Every committed save records the repositories it saved: each must be one of the source's (none a task's own).
   const receipt = workspace.metadata?.remoteWorkspaceSnapshotRepositories as { snapshotId?: unknown; repositories?: unknown } | undefined;
-  if (receipt !== undefined && (receipt?.snapshotId !== row.id
-    || !isDeepStrictEqual(receipt.repositories ?? [], authority.source.repositories ?? []))) return null;
+  const sourceRepositories = authority.source.repositories ?? [];
+  if (receipt?.snapshotId !== row.id || !Array.isArray(receipt.repositories)
+    || !receipt.repositories.every(saved => sourceRepositories.some(repository => isDeepStrictEqual(saved, repository)))) return null;
   const [save] = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.id, row.sourceOperationId),
     eq(workspaceOperations.companyId, row.companyId), eq(workspaceOperations.executionWorkspaceId, row.executionWorkspaceId)));
   if (!save || save.phase !== "remote_workspace_snapshot" || save.status !== "succeeded" || save.metadata?.boundary !== "initial") return null;
