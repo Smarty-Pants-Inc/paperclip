@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agentApiKeys, agentWakeupRequests, agents, authUsers, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -99,6 +99,24 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     // controls: the owner can still pause and resume it
     expect(await status(owner, "POST", `/agents/${agentId}/pause`, {})).toBe(200);
     expect(await status(owner, "POST", `/agents/${agentId}/resume`, {})).toBe(200);
+  });
+
+  it("(1c) refuses a non-owner setting its budget or deciding its budget stop; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    expect.soft(await status(member, "PATCH", `/agents/${agentId}/budgets`, { budgetMonthlyCents: 1 }), "set its budget").toBe(403);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/budgets/policies`, { scopeType: "agent", scopeId: agentId, amount: 1 }),
+      "set its budget policy").toBe(403);
+    expect(await status(owner, "PATCH", `/agents/${agentId}/budgets`, { budgetMonthlyCents: 5000 }), "control: the owner sets it").toBe(200);
+    const [policy] = await server.db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId), eq(budgetPolicies.scopeId, agentId)));
+    expect(policy?.amount, "the owner's budget stands").toBe(5000);
+    const now = new Date();
+    const [incident] = await server.db.insert(budgetIncidents).values({ companyId, policyId: policy!.id, scopeType: "agent", scopeId: agentId,
+      metric: policy!.metric, windowKind: policy!.windowKind, windowStart: now, windowEnd: new Date(now.getTime() + 86_400_000),
+      thresholdType: "hard", amountLimit: 5000, amountObserved: "5000" }).returning();
+    expect.soft(await status(member, "POST", `/companies/${companyId}/budget-incidents/${incident.id}/resolve`, { action: "keep_paused" }),
+      "decide its budget stop").toBe(403);
+    expect(await status(owner, "POST", `/companies/${companyId}/budget-incidents/${incident.id}/resolve`, { action: "keep_paused" }),
+      "control: the owner decides it").not.toBe(403);
   });
 
   it("(1b) refuses a non-owner stopping its run; the owner may", async () => {
