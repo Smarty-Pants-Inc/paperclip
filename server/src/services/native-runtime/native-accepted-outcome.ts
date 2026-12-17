@@ -97,6 +97,13 @@ export function nativeRetainsWarmSession(input: {
 
 /** A person's Stop asks whether the run already ended well. Neither read is a stored result: the saved
  * prpRunTerminalState is written effective at acceptance, and the other is the control plane's own terminal event. */
+/** The runner's OWN terminal event, in flight and in memory (never a stored result): did the run and the turn end in the named states with the named reported disposition? A reader of an
+ * event that is judged before it is kept asks this here instead of reading the terminal's fields itself. */
+export function nativeInFlightTerminalIs(terminal: unknown, expected: { run: "succeeded" | "failed" | "cancelled"; turn: "completed" | "failed" | "interrupted" | "cancelled"; disposition: string }): boolean {
+  const value = record(terminal);
+  return value.runTerminalState === expected.run && value.turnTerminalState === expected.turn && value.reportedWorkDisposition === expected.disposition;
+}
+
 export const nativeRunSavedSucceeded = (resultJson: unknown) => record(resultJson).prpRunTerminalState === "succeeded";
 export const nativeTerminalEventSucceededSql = (payload: AnyColumn | SQL) =>
   sql`${payload}#>>'{prpEvent,payload,runTerminalState}' = 'succeeded'`;
