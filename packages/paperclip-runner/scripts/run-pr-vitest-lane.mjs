@@ -146,8 +146,8 @@ for (const planned of plannedCommands) {
     cwd: planned.cwd,
     stdio: "inherit",
     env: planned.args[0] === "exec" && planned.args[1] === "vitest" ? invocationEnv("vitest") : planned.args.includes("general-server-native-runner")
-      // This lane builds the Runner (build:rust above), so a suite that needs it fails here instead of skipping. The tree id is the lane's statement of what it built.
-      ? { ...process.env, PAPERCLIP_REQUIRE_RUNNERD: "1", PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE: runnerSourceTree() } : process.env,
+      // This lane builds the Runner (build:rust above): the fork's native suites join it (scripts/run-vitest-stable.mjs), and a suite that needs the Runner fails here instead of skipping. The tree id is the lane's statement of what it built.
+      ? { ...process.env, PAPERCLIP_CI_NATIVE_RUNNER_LANE: "1", PAPERCLIP_REQUIRE_RUNNERD: "1", PAPERCLIP_RUNNERD_BUILD_RUNNER_TREE: runnerSourceTree() } : process.env,
   });
   if (result.status !== 0) {
     process.exit(result.status ?? 1);
