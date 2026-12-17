@@ -11,6 +11,7 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import { conflict, unprocessable } from "../errors.js";
+import { logActivity } from "./activity-log.js";
 
 export const INBOX_READ_PERMISSION = "inbox:read";
 
@@ -113,4 +114,34 @@ export function stripInboxReadFromDefaults<T>(defaults: T): { defaults: T; dropp
   };
   const result = walk(defaults, 0) as T;
   return { defaults: dropped ? result : defaults, dropped };
+}
+
+/**
+ * A membership that returns to active must not bring a stored inbox:read grant back to life: the grant
+ * was a person's decision about an agent that was then suspended, archived or paused out, and only a
+ * person re-grants it (PATCH /agents/:id/permission-grants). Call inside the transaction that makes the
+ * membership active, for every path that does so. Returns whether a grant was dropped.
+ */
+export async function dropInboxReadOnReactivation(
+  tx: Db,
+  input: { companyId: string; principalType: string; principalId: string; previousStatus: string; nextStatus: string },
+): Promise<boolean> {
+  if (input.principalType !== "agent" || input.nextStatus !== "active" || input.previousStatus === "active") return false;
+  const removed = await tx.delete(principalPermissionGrants).where(and(
+    eq(principalPermissionGrants.companyId, input.companyId),
+    eq(principalPermissionGrants.principalType, "agent"),
+    eq(principalPermissionGrants.principalId, input.principalId),
+    eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
+  )).returning({ scope: principalPermissionGrants.scope });
+  if (removed.length === 0) return false;
+  await logActivity(tx, {
+    companyId: input.companyId,
+    actorType: "system",
+    actorId: "membership_reactivation",
+    action: "agent.inbox_read_grant_dropped_on_reactivation",
+    entityType: "agent",
+    entityId: input.principalId,
+    details: { reason: "retained_inbox_read_not_restored_on_reactivation", previousStatus: input.previousStatus, hadScope: removed[0]!.scope !== null },
+  });
+  return true;
 }

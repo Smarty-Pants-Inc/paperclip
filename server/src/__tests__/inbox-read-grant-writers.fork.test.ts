@@ -67,6 +67,9 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
   const inboxGrants = (agentId: string) => ctx.db.select().from(principalPermissionGrants).where(and(
     eq(principalPermissionGrants.principalId, agentId), eq(principalPermissionGrants.permissionKey, "inbox:read")));
 
+  const putGrantFor = (f: Fixture, agentId: string, scope: unknown) => ctx.db.insert(principalPermissionGrants).values({
+    companyId: f.companyId, principalType: "agent", principalId: agentId, permissionKey: "inbox:read", scope: scope as never,
+  });
   const putGrant = (f: Fixture, scope: unknown) => ctx.db.insert(principalPermissionGrants).values({
     companyId: f.companyId, principalType: "agent", principalId: f.target.id, permissionKey: "inbox:read", scope: scope as never,
   });
@@ -351,6 +354,83 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     expect(await joinedAgents(f)).toHaveLength(1);
     expect((await ctx.db.select().from(principalPermissionGrants).where(and(
       eq(principalPermissionGrants.principalId, hired!.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length).toBe(1);
+  });
+
+  // ---- no re-activation restores a retained inbox:read grant ----
+
+  const canReadInbox = async (f: Fixture, agentId: string, targetUserId: string) => (await accessService(ctx.db).decide({
+    actor: { type: "agent", agentId, companyId: f.companyId, source: "agent_key" },
+    action: "inbox:read", resource: { type: "company", companyId: f.companyId }, scope: { userId: targetUserId },
+  })).allowed;
+  const suspend = (f: Fixture, agentId: string) => ctx.db.update(companyMemberships).set({ status: "suspended" }).where(and(
+    eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, agentId)));
+  const droppedOnReactivation = (companyId: string) => ctx.db.select().from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.action, "agent.inbox_read_grant_dropped_on_reactivation")));
+
+  it("a Replace import over a suspended reader drops the retained inbox:read grant instead of reviving it", async () => {
+    const f = await seed();
+    // Replace pairs an existing agent with the package's agent by slug: "reader".
+    const reader = await addAgent(f.companyId, { name: "reader" });
+    await putGrantFor(f, reader.id, null);
+    await suspend(f, reader.id);
+    expect(await canReadInbox(f, reader.id, f.userId)).toBe(false);
+    const grants = "      - permissionKey: tasks:assign\n        scope: null\n";
+
+    const result = await companyPortabilityService(ctx.db).importBundle(
+      { ...importInput(f, importFiles(grants)), collisionStrategy: "replace" }, f.userId);
+
+    expect(result.agents.map((agent) => agent.action)).toContain("updated");
+    const [membership] = await ctx.db.select().from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, reader.id)));
+    expect(membership!.status).toBe("active");
+    expect(await inboxGrants(reader.id)).toEqual([]);
+    expect(await canReadInbox(f, reader.id, f.userId)).toBe(false);
+    expect(await droppedOnReactivation(f.companyId)).toEqual([expect.objectContaining({
+      entityId: reader.id, details: expect.objectContaining({ reason: "retained_inbox_read_not_restored_on_reactivation" }) })]);
+    expect(result.warnings.join("\n")).toContain("inbox:read");
+  });
+
+  it("a Replace import carrying inbox:read drops that entry exactly as Create does", async () => {
+    const f = await seed();
+    // Replace pairs an existing agent with the package's agent by slug: "reader".
+    const reader = await addAgent(f.companyId, { name: "reader" });
+    const grants = "      - permissionKey: inbox:read\n        scope: null\n      - permissionKey: tasks:assign\n        scope: null\n";
+
+    const result = await companyPortabilityService(ctx.db).importBundle(
+      { ...importInput(f, importFiles(grants)), collisionStrategy: "replace" }, f.userId);
+
+    expect(result.agents.map((agent) => agent.action)).toContain("updated");
+    expect(await inboxGrants(reader.id)).toEqual([]);
+    expect(result.warnings.join("\n")).toContain("inbox:read");
+    expect((await ctx.db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId), eq(activityLog.action, "company.import_inbox_read_dropped")))).length).toBe(1);
+  });
+
+  it("every membership re-activation path drops a retained inbox:read grant, and an agent that stays active keeps it", async () => {
+    const f = await seed();
+    const access = accessService(ctx.db);
+    const membershipOf = async (agentId: string) => (await ctx.db.select().from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, agentId))))[0]!;
+    // updateMemberAndPermissions replaces the whole grant set, so while the agent stays active the request
+    // names the inbox:read grant it keeps; on re-activation it names nothing.
+    const paths: Array<[string, (agentId: string, membershipId: string, stays: boolean) => Promise<unknown>]> = [
+      ["ensureMembership", (agentId) => access.ensureMembership(f.companyId, "agent", agentId, "member", "active")],
+      ["updateMember", (_agentId, membershipId) => access.updateMember(f.companyId, membershipId, { status: "active" })],
+      ["updateMemberAndPermissions", (_agentId, membershipId, stays) => access.updateMemberAndPermissions(f.companyId, membershipId,
+        { status: "active", grants: stays ? [{ permissionKey: "inbox:read", scope: null }] : [] }, f.userId)],
+    ];
+    for (const [label, reactivate] of paths) {
+      const reader = await addAgent(f.companyId, { name: `Retained ${label}` });
+      await putGrantFor(f, reader.id, null);
+      expect(await reactivate(reader.id, (await membershipOf(reader.id)).id, true).then(() => "ok"), `${label}: already active`).toBe("ok");
+      expect(await inboxGrants(reader.id), `${label}: stays active, keeps it`).toHaveLength(1);
+      await suspend(f, reader.id);
+      await reactivate(reader.id, (await membershipOf(reader.id)).id, false);
+      expect((await membershipOf(reader.id)).status, label).toBe("active");
+      expect(await inboxGrants(reader.id), label).toEqual([]);
+      expect(await canReadInbox(f, reader.id, f.userId), label).toBe(false);
+    }
+    expect((await droppedOnReactivation(f.companyId)).length).toBe(3);
   });
 
   // ---- plugin grants ----
