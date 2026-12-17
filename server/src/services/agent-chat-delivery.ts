@@ -28,7 +28,10 @@ export function chatDeliveryForSend(input: {
   if (input.requested) {
     return input.requested.mode === "steer" ? undefined : { mode: input.requested.mode, runId: input.requested.runId };
   }
-  if (input.agentDefault === "queue" || input.agentDefault === "interrupt") {
+  // TEMPORARY, until an Interrupt keeps the chat's session: a SAVED default of 'interrupt' is read as 'steer' for a
+  // plain Send, because an Interrupt that ends the session is not what a saved default should do. A person's explicit
+  // Interrupt (the `requested` branch above) is unchanged. Remove this branch, and the default 'interrupt' applies again, once it does.
+  if (input.agentDefault === "queue") {
     return input.liveRunId ? { mode: input.agentDefault, runId: input.liveRunId } : undefined;
   }
   return undefined;
