@@ -1138,7 +1138,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * run saved at dispatch does not. A task can move to another project while its run is live; the saved project then
    * differs from the task's, and that is not a mismatch for a call about the task as it is.
    */
-  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache, options: { liveTask?: boolean } = {}): Promise<
+  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache, contextMode: { liveTask?: boolean } = {}): Promise<
     | { ok: true; ctx: ToolAccessContext; redaction: RedactionResult }
     | { ok: false; decision: ToolAccessDecision; redaction: RedactionResult }
   > {
@@ -1182,7 +1182,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
-      const runProjectId = options.liveTask ? null : nonBlankString(run.projectId);
+      const runProjectId = contextMode.liveTask ? null : nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
         || (projectId && runProjectId && projectId !== runProjectId)
