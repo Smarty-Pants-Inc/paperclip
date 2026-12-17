@@ -1,4 +1,5 @@
 import { PERMISSION_KEYS } from "@paperclipai/shared";
+import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
 import type { HumanCompanyMembershipRole } from "@paperclipai/shared";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { grantsForHumanRole } from "./company-member-roles.js";
@@ -25,6 +26,9 @@ export function grantsFromDefaults(
     const record = item as Record<string, unknown>;
     if (typeof record.permissionKey !== "string") continue;
     if (!validPermissionKeys.has(record.permissionKey)) continue;
+    // A scope this loop cannot read would be stored as no scope, i.e. every member: drop the grant instead.
+    if (record.permissionKey === INBOX_READ_PERMISSION && record.scope !== undefined &&
+        parseInboxReadScope(record.scope).kind === "malformed") continue;
     result.push({
       permissionKey: record.permissionKey as (typeof PERMISSION_KEYS)[number],
       scope:

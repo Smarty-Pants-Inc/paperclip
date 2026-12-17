@@ -11,7 +11,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   activityLog,
@@ -19,6 +19,10 @@ import {
   authUsers,
   companies,
   companyMemberships,
+  heartbeatRuns,
+  instanceUserRoles,
+  issueRecoveryActions,
+  issueComments,
   issues,
   principalPermissionGrants,
   userCompanyPreferences,
@@ -27,6 +31,9 @@ import { LOW_TRUST_REVIEW_PRESET, type CompactIssue } from "@paperclipai/shared"
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
+import { accessService } from "../services/access.js";
+import { agentJoinGrantsFromDefaults } from "../services/invite-grants.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -276,16 +283,6 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     expect(await rows()).toHaveLength(2);
   });
 
-  it("a refused read writes no audit row", async () => {
-    const f = await seedCompany();
-    const other = await addReader(f.companyId, {}, false);
-
-    await request(appFor(agentActor(f, other.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(403);
-
-    expect(await ctx.db.select().from(activityLog).where(and(
-      eq(activityLog.companyId, f.companyId), eq(activityLog.action, "inbox.read_by_agent")))).toEqual([]);
-  });
-
   it("the response carries nothing from another person's private task", async () => {
     const f = await seedCompany();
     const hiddenId = randomUUID();
@@ -297,5 +294,215 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
 
     expect(JSON.stringify(res.body)).not.toContain("K_PRIVATE");
+  });
+
+  // ---- review repair (scope, read-only, denials, membership, cloud parity) ----
+
+  const readRows = (companyId: string, action: string) => ctx.db.select().from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.action, action)));
+
+  it("B2: a stored grant whose scope is not exactly {userId: <member>} covers nobody, not everybody", async () => {
+    const f = await seedCompany();
+    const malformed: Array<Record<string, unknown>> = [
+      { userId: "" }, { userId: "   " }, { userID: f.userId }, { user: f.userId }, { userId: f.userId, extra: true },
+      {}, { userId: [f.userId] }, { userId: 7 }, { userIds: [f.userId] }, { projectId: randomUUID() },
+    ];
+    for (const scope of malformed) {
+      const reader = await addReader(f.companyId, {}, scope);
+      for (const target of [f.userId, f.otherUserId]) {
+        const res = await request(appFor(agentActor(f, reader.id))).get(`/api/agents/me/inboxes/${target}`);
+        expect(res.status, JSON.stringify(scope)).toBe(403);
+      }
+    }
+  });
+
+  it("B2: a grant scoped to a person who is no longer an active member covers nobody", async () => {
+    const f = await seedCompany();
+    const reader = await addReader(f.companyId, {}, { userId: f.otherUserId });
+    await request(appFor(agentActor(f, reader.id))).get(`/api/agents/me/inboxes/${f.otherUserId}`).expect(200);
+    await ctx.db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.otherUserId)));
+
+    expect((await request(appFor(agentActor(f, reader.id))).get(`/api/agents/me/inboxes/${f.otherUserId}`)).status).toBe(403);
+  });
+
+  it("B2: ingestion refuses a malformed or non-member inbox:read scope and stores nothing", async () => {
+    const f = await seedCompany();
+    const access = accessService(ctx.db);
+    const target = await addReader(f.companyId, {}, false);
+    const stored = () => ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, target.id), eq(principalPermissionGrants.permissionKey, "inbox:read")));
+    const bad: Array<Record<string, unknown>> = [{ userId: "" }, { userID: f.userId }, { userId: f.userId, extra: 1 }, {}, { userId: `user-${randomUUID()}` }];
+    for (const scope of bad) {
+      await expect(access.setPrincipalPermission(f.companyId, "agent", target.id, "inbox:read", true, f.userId, scope), JSON.stringify(scope))
+        .rejects.toMatchObject({ status: 422 });
+      await expect(access.setPrincipalGrants(f.companyId, "agent", target.id, [{ permissionKey: "inbox:read", scope }], f.userId), JSON.stringify(scope))
+        .rejects.toMatchObject({ status: 422 });
+    }
+    expect(await stored()).toEqual([]);
+
+    await access.setPrincipalPermission(f.companyId, "agent", target.id, "inbox:read", true, f.userId, { userId: f.userId });
+    expect(await stored()).toEqual([expect.objectContaining({ scope: { userId: f.userId } })]);
+    await access.setPrincipalGrants(f.companyId, "agent", target.id, [{ permissionKey: "inbox:read", scope: null }], f.userId);
+    expect(await stored()).toEqual([expect.objectContaining({ scope: null })]);
+  });
+
+  it("B2: invite defaults drop a malformed inbox:read scope instead of widening it", () => {
+    const defaults = { agent: { grants: [
+      { permissionKey: "inbox:read", scope: { userID: "x" } },
+      { permissionKey: "inbox:read", scope: { userId: "" } },
+      { permissionKey: "tasks:assign", scope: null },
+    ] } };
+    const grants = agentJoinGrantsFromDefaults(defaults, randomUUID());
+    expect(grants.filter((grant) => grant.permissionKey === "inbox:read")).toEqual([]);
+    expect(grants.map((grant) => grant.permissionKey)).toContain("tasks:assign");
+  });
+
+  it("B2: enabling the grant again never widens a scoped one: 409 and the scope is unchanged", async () => {
+    const f = await seedCompany();
+    const target = await addReader(f.companyId, {}, { userId: f.userId });
+
+    const res = await request(appFor(f.actor)).patch(`/api/agents/${target.id}/permission-grants`)
+      .send({ permissionKey: "inbox:read", enabled: true });
+
+    expect(res.status).toBe(409);
+    expect(await ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, target.id), eq(principalPermissionGrants.permissionKey, "inbox:read"))))
+      .toEqual([expect.objectContaining({ scope: { userId: f.userId } })]);
+  });
+
+  it("(a) a hiring manager agent cannot grant inbox:read to its report, even holding it unscoped", async () => {
+    const f = await seedCompany();
+    const manager = f.reader;
+    const report = await addReader(f.companyId, { reportsTo: manager.id }, false);
+    await ctx.db.insert(activityLog).values({
+      companyId: f.companyId, actorType: "agent", actorId: manager.id, agentId: manager.id, action: "agent.hire_created",
+      entityType: "agent", entityId: report.id, details: {},
+    });
+
+    const res = await request(appFor(agentActor(f, manager.id))).patch(`/api/agents/${report.id}/permission-grants`)
+      .send({ permissionKey: "inbox:read", enabled: true });
+
+    expect(res.status, res.text).toBe(403);
+    expect(await ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, report.id), eq(principalPermissionGrants.permissionKey, "inbox:read")))).toEqual([]);
+  });
+
+  /** Row content hash per table, so any write anywhere shows. activity_log is read separately. */
+  async function snapshotDatabase() {
+    const tables = await ctx.db.execute<{ table_name: string }>(sql`
+      select table_name from information_schema.tables
+      where table_schema = 'public' and table_type = 'BASE TABLE' and table_name <> 'activity_log' order by table_name`);
+    const out: Record<string, string> = {};
+    for (const { table_name } of tables) {
+      const rows = await ctx.db.execute<{ h: string }>(sql.raw(
+        `select coalesce(md5(string_agg(t::text, '|' order by t::text)), '') as h from "${table_name}" t`));
+      out[table_name] = rows[0]!.h;
+    }
+    return out;
+  }
+
+  it("B1: a delegated read writes nothing: stale recovery, read state and cursors stay byte-unchanged", async () => {
+    const f = await seedCompany();
+    const done = await addTask(f.companyId, f.userId, "Finished with recovery", new Date());
+    await ctx.db.update(issues).set({ status: "done", assigneeAgentId: f.reader.id }).where(eq(issues.id, done.id));
+    const action = await issueRecoveryActionService(ctx.db).upsertSourceScoped({
+      companyId: f.companyId, sourceIssueId: done.id, kind: "issue_graph_liveness", ownerType: "agent", ownerAgentId: f.reader.id,
+      cause: "issue_graph_liveness", fingerprint: "inbox-read-no-write", evidence: { latestIssueStatus: "in_progress" },
+      nextAction: "Restore a live execution path.", wakePolicy: { type: "manual" },
+    });
+    await ctx.db.update(issues).set({ status: "done" }).where(eq(issues.id, done.id));
+    await ctx.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.reader.id, issueId: done.id, status: "failed", responsibleUserId: f.userId,
+      contextSnapshot: { issueId: done.id },
+    });
+    const before = await snapshotDatabase();
+    const activityBefore = (await ctx.db.select({ id: activityLog.id }).from(activityLog)).map((row) => row.id).sort();
+
+    const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+
+    expect(JSON.stringify(res.body)).toContain(done.id);
+    const [row] = await ctx.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(row).toMatchObject({ status: "active", resolvedAt: null });
+    expect(await snapshotDatabase()).toEqual(before);
+    const activityAfter = await ctx.db.select().from(activityLog);
+    expect(activityAfter.filter((entry) => !activityBefore.includes(entry.id)).map((entry) => entry.action))
+      .toEqual(["inbox.read_by_agent"]);
+    // The same stale action is omitted from the projection, as the person's own read would omit it.
+    const shown = res.body.contextIssues.find((issue: { id: string }) => issue.id === done.id);
+    expect(shown?.activeRecoveryAction ?? null).toBeNull();
+  });
+
+  it("(b) a refused read writes one inbox.read_by_agent_denied row with the reason and no contents", async () => {
+    const f = await seedCompany();
+    const other = await addReader(f.companyId, {}, false);
+    const before = (await readRows(f.companyId, "inbox.read_by_agent")).length;
+
+    await request(appFor(agentActor(f, other.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(403);
+
+    const denied = await readRows(f.companyId, "inbox.read_by_agent_denied");
+    expect(denied).toHaveLength(1);
+    expect(denied[0]).toMatchObject({ actorType: "agent", actorId: other.id, entityType: "user", entityId: f.userId });
+    expect(denied[0]!.details).toMatchObject({ reason: "deny_missing_grant" });
+    expect(JSON.stringify(denied[0])).not.toContain("P first");
+    expect((await readRows(f.companyId, "inbox.read_by_agent")).length).toBe(before);
+  });
+
+  it("(c) an agent whose company membership is not active is refused even with the grant", async () => {
+    const f = await seedCompany();
+    const reader = await addReader(f.companyId);
+    await ctx.db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, reader.id)));
+    expect((await request(appFor(agentActor(f, reader.id))).get(`/api/agents/me/inboxes/${f.userId}`)).status).toBe(403);
+
+    const stray = await addAgent(f.companyId);
+    await ctx.db.insert(principalPermissionGrants).values({
+      companyId: f.companyId, principalType: "agent", principalId: stray.id, permissionKey: "inbox:read", scope: null });
+    expect((await request(appFor(agentActor(f, stray.id))).get(`/api/agents/me/inboxes/${f.userId}`)).status).toBe(403);
+  });
+
+  async function adminWithHiddenTask() {
+    const f = await seedCompany();
+    await ctx.db.insert(instanceUserRoles).values({ userId: f.userId, role: "instance_admin" });
+    const hiddenId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: hiddenId, companyId: f.companyId, title: "ADMIN_ONLY_VISIBLE", status: "todo", createdByUserId: f.otherUserId,
+      visibility: "private", privacyRootIssueId: hiddenId, responsibleUserId: f.otherUserId, updatedAt: new Date(),
+    });
+    // The admin touched it (a comment), so it is a Mine candidate; only admin rights let the admin read it.
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: hiddenId, authorUserId: f.userId, body: "noted" });
+    return { f, hiddenId };
+  }
+
+  it("(d) control: without admin rights the same person's own inbox does not show the task", async () => {
+    const { f, hiddenId } = await adminWithHiddenTask();
+    await ctx.db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, f.userId));
+
+    expect(ids((await personsOwnInbox(f, f.userId)).issues)).not.toContain(hiddenId);
+    const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+    expect(ids(res.body.issues)).not.toContain(hiddenId);
+  });
+
+  it("(d) an instance admin's inbox read through an agent matches the admin's own read", async () => {
+    const { f, hiddenId } = await adminWithHiddenTask();
+    const own = await personsOwnInbox(f, f.userId);
+
+    const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+
+    expect(ids(own.issues)).toContain(hiddenId);
+    expect(ids(res.body.issues)).toEqual(ids(own.issues));
+  });
+
+  it("(d) on a cloud-managed instance the delegated view never carries admin elevation", async () => {
+    const { f, hiddenId } = await adminWithHiddenTask();
+    const previous = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "test-cloud-token";
+    try {
+      const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+      expect(ids(res.body.issues)).not.toContain(hiddenId);
+      expect(JSON.stringify(res.body)).not.toContain("ADMIN_ONLY_VISIBLE");
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN; else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = previous;
+    }
   });
 });
