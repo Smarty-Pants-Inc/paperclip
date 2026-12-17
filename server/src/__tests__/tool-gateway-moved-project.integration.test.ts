@@ -136,6 +136,21 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     expect(await succeeded()).toHaveLength(0);
   });
 
+  it.each([
+    ["an allow at priority 10 against a block at 100", { allow: 10, block: 100 }],
+    ["an older allow at the same priority", { allow: 100, block: 100 }],
+  ])("(2f) a block that selects only the ADMITTED project still refuses after the move, before any grant: %s", async (_label, priority) => {
+    const f = await movedTask();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow everywhere", policyType: "allow", priority: priority.allow,
+      selectors: { toolName: "fixture:read_status" } });
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Block in the admitted project", policyType: "block", priority: priority.block,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.admitted.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
   it("(2d) without the move, the same admitted-project allow still lets the call through (guard)", async () => {
     const f = await movedTask();
     await h.db.update(issues).set({ projectId: f.admitted.id }).where(eq(issues.id, f.issue.id));
