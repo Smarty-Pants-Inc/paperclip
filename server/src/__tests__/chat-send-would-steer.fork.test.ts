@@ -72,7 +72,10 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
   }, 60_000);
 
-  it("the reply still owes its first answer to the message that woke it: false, and the Send is not steered", async () => {
+  // Whether a reply that still owes its first answer takes a steer depends on the line: with the first-reply hold it
+  // does not; where the hold is gone (the steer carries a note that the opening is unanswered) it does. Either way the
+  // read says what the Send then does.
+  it("the reply still owes its first answer to the message that woke it: the read and the Send agree", async () => {
     const f = await seed();
     const openingId = randomUUID();
     await ctx.db.insert(issueComments).values({ id: openingId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
@@ -80,7 +83,8 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     await ctx.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
       wakeCommentId: openingId, wakeCommentIds: [openingId] } }).where(eq(heartbeatRuns.id, f.runId));
     const observed = await readThenSend(f);
-    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+    expect({ readStatus: observed.readStatus, sendStatus: observed.sendStatus, agree: observed.sendWouldSteer === observed.steered })
+      .toEqual({ readStatus: 200, sendStatus: 201, agree: true });
   }, 60_000);
 
   it("a carried opening of several messages: false, and the Send is not steered", async () => {
