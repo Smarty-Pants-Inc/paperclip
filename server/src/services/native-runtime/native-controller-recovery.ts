@@ -167,7 +167,10 @@ export async function deferNativeControllerRecovery(db: Db, input: {
         isNull(heartbeatRunEvents.sourceEventId),
         inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))).limit(1)).length;
     if (!run || run.runtimeMode !== "native" || run.status !== "running" || task?.executionRunId !== input.runId
-      || !owner || owner.phase !== "observed" || owner.resultId || owner.attempt !== 0
+      || !owner || owner.phase !== "observed" || owner.resultId
+      // A run past its first provider attempt waits only on its own exact same-run claim, and (below) only with no
+      // provider evidence and no checkpoint authority of its own: it carries its predecessor's session untouched.
+      || (owner.attempt !== 0 && !(resumeClaim && input.leaseOwner !== undefined && owner.leaseOwner === input.leaseOwner))
       || (owner.controllerGeneration !== 0 && !currentResumeClaimant) || owner.leaseOwner !== (input.leaseOwner ?? null)
       || (input.leaseOwner && (!owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)))
       || (hasProcessIdentity && !inheritedProcessIdentity) || authority || progress.size
