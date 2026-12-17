@@ -135,7 +135,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       // executor's event sink writes it. H is the continuation on a new lease of the same box.
       const { configDigest } = nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc"));
       const nativeControllerRecovery = createNativeControllerRecovery(snapshot, { configDigest, processConfigDigest: null }, { runId: ownerId, runnerInstanceId, normalizedSessionId });
-      const keptId = randomUUID(), keptLeaseId = randomUUID(), leaseOwner = randomUUID(), now = Date.now(), at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000);
+      const keptId = randomUUID(), keptLeaseId = randomUUID(), leaseOwner = randomUUID(), now = Date.now(), at = (ago: number) => new Date(now - ago * 60_000);
       await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed", createdAt: at(180), startedAt: at(180), finishedAt: at(120),
         nativeSessionId: normalizedSessionId, runnerInstanceId, responsibleUserId: "person-a", contextSnapshot: { issueId },
         runnerProfileJson: { nativeExecutionInput: prior, sessionCheckpoint: snapshot, nativeControllerRecovery } }).where(eq(heartbeatRuns.id, ownerId));
