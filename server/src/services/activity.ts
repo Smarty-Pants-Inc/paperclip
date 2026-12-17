@@ -723,8 +723,6 @@ export function activityService(db: Db) {
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
           // A person's Task Retry links its saved request here instead of retryOfRunId.
           taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
-          // A /swarm run sends its provider only this request; other comments of its wake wait for another run.
-          antigravitySwarmCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'antigravitySwarmCommentId'`,
         })
         .from(heartbeatRuns)
         .innerJoin(

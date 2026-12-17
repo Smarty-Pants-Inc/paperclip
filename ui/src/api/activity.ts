@@ -53,8 +53,6 @@ export interface RunForIssue {
   wakeCommentIds?: string[] | null;
   /** Queued messages this run's first provider turn took while it was starting. */
   firstTurnCommentIds?: string[] | null;
-  /** The request comment a /swarm run serves; the run sends its provider only that comment. */
-  antigravitySwarmCommentId?: string | null;
   wakeCommentId?: string | null;
   contextCommentId?: string | null;
   contextIssueId?: string | null;

@@ -2466,7 +2466,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs]);
 
   const openingInputsByRun = useMemo(() => {
-    const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number; read?: boolean; swarmCommentId?: string }>();
+    const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number; read?: boolean }>();
     for (const run of runs) {
       const meta = linkedRunMetaById.get(run.id);
       const readMs = deliveryPointsByRun.get(run.id)?.opening?.atMs;
@@ -2474,27 +2474,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // before a later comment joins its starting input; admission is too early.
       // Older packs retain their original placement, never an ACK boundary.
       const atMs = readMs && Number.isFinite(readMs) ? readMs : toMs(meta?.createdAt ?? run.createdAt);
-      // A wake can carry several messages, and every attempt at it (a retry copies its context) starts with the
-      // whole batch, so its members are judged together. A scalar id names only the newest one. A message folded
-      // into the run after it started is not part of its opening.
-      const startedMs = toMs(meta?.startedAt);
-      const batch = (meta?.wakeCommentIds ?? []).filter(id => !startedMs || toMs(commentsById.get(id)?.createdAt) <= startedMs);
-      // A /swarm run sends its provider only its own request; the server requeues the other messages of its wake.
-      const swarmCommentId = meta?.antigravitySwarmCommentId;
       inputs.set(run.id, {
         atMs,
         placementMs: atMs,
         ...(readMs && Number.isFinite(readMs) ? { read: true } : {}),
-        questionIds: new Set([requestCommentByRun.get(run.id), ...(meta?.firstTurnCommentIds ?? []), ...batch]
-          .filter((id): id is string => Boolean(id) && (!swarmCommentId || id === swarmCommentId))),
-        ...(swarmCommentId ? { swarmCommentId } : {}),
+        questionIds: new Set([requestCommentByRun.get(run.id), ...(meta?.firstTurnCommentIds ?? [])]
+          .filter((id): id is string => Boolean(id))),
       });
     }
     // IssueDetail also exposes the structured first-turn/starting-request
     // provenance on comments before the polled run receipt catches up.
     for (const comment of comments) if (comment.consumedByRunId && !comment.steeredIntoRunId) {
-      const input = inputs.get(comment.consumedByRunId);
-      if (input && (!input.swarmCommentId || input.swarmCommentId === comment.id)) input.questionIds.add(comment.id);
+      inputs.get(comment.consumedByRunId)?.questionIds.add(comment.id);
     }
     // A retained session's first read (or admission) can predate this request.
     // Bound only opening placement by every loaded starting input's send time;
