@@ -24,7 +24,7 @@ import { dashboardOwner } from "./responsibility-owner.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
+import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -581,11 +581,20 @@ export function routineRoutes(
     // hand the routine to another agent.)
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
-    const result = await svc.restoreRevision(routine.id, req.params.revisionId as string, {
+    const restoreActor = {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
-    });
+    };
+    const revisionId = req.params.revisionId as string;
+    // The restored revision may assign another agent: decided inside the restore transaction, for an actor
+    // the primary agent rule could refuse (the rule lets the others through).
+    const result = primaryAgentRuleAlwaysAllows(req.actor)
+      ? await svc.restoreRevision(routine.id, revisionId, restoreActor)
+      : await svc.restoreRevision(routine.id, revisionId, restoreActor, {
+        assertMayRestoreAssignee: (agentId: string | null, txDb: Db) =>
+          assertMayControlPrimaryAgent(txDb, req, { companyId: routine.companyId, agentId }, "tasks:assign"),
+      });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: routine.companyId,

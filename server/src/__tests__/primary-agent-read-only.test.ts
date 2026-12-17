@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -258,6 +258,25 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     } finally {
       await instanceSettingsService(server.db).updateExperimental({ enableResponsibilities: false });
     }
+  });
+
+  it("(2f) refuses a non-owner restoring a routine revision that assigns it; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const shared = await agent(admin);
+    const created = await call(owner, "POST", `/companies/${companyId}/routines`, { title: "Owner's digest", assigneeAgentId: agentId, status: "paused" });
+    expect(created.status).toBe(201);
+    const routine = (await created.json()) as { id: string; latestRevisionId: string };
+    const firstRevision = routine.latestRevisionId;
+    // the owner hands it to a shared agent: now the current assignee is nobody's primary agent
+    expect(await status(owner, "PATCH", `/routines/${routine.id}`, { assigneeAgentId: shared })).toBe(200);
+    const assigneeOf = () => server.db.select({ id: routines.assigneeAgentId }).from(routines).where(eq(routines.id, routine.id)).then(rows => rows[0]?.id);
+    expect(await assigneeOf()).toBe(shared);
+    const [revision] = await server.db.select({ snapshot: routineRevisions.snapshot }).from(routineRevisions).where(eq(routineRevisions.id, firstRevision));
+    expect((revision?.snapshot as { routine: { assigneeAgentId: string } }).routine.assigneeAgentId, "the first revision assigns the owner's agent").toBe(agentId);
+    expect.soft(await status(member, "POST", `/routines/${routine.id}/revisions/${firstRevision}/restore`, {}), "restore it back onto the owner's agent").toBe(403);
+    expect(await assigneeOf(), "still the shared agent").toBe(shared);
+    expect(await status(owner, "POST", `/routines/${routine.id}/revisions/${firstRevision}/restore`, {}), "control: the owner restores it").toBe(200);
+    expect(await assigneeOf()).toBe(agentId);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
