@@ -308,13 +308,17 @@ describe("control plane allocation", () => {
       && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
     expect(serialized / COMMANDS).toBeLessThanOrEqual(1.2 * 2_400);
   }, 60_000);
+  it("keeps the event it hands its consumers as the journal's copy, not a clone of it", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
+    expect(chars(rows, (name, at) => at === "event" && name.startsWith("clone "))).toBe(0);
+  }, 60_000);
   it("costs about half the characters it cloned and serialized per event and per command", async () => {
     const events = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
     const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
-    // Counting only the work of each event or command (not the handshake). Before: X characters per event (a 1.1 KB event,
-    // acknowledged one at a time) and X per command (a 2.4 KB command). Half is X and X; what remains
-    // per event is the clone the journal keeps, its checkpoint record and the acknowledgement, and per command its clone, record and frame.
-    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(3_100);
+    // Counting only the work of each event or command (not the handshake). Before: 6,008 characters per event (a 1.1 KB event,
+    // acknowledged one at a time) and 21,317 per command (a 2.4 KB command). Half is 3,004 and 10,659; what remains
+    // per event is its checkpoint record and the acknowledgement, and per command its clone, record and frame.
+    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(2_000);
     expect(chars(commands.rows, (_, at) => at === "command") / COMMANDS).toBeLessThanOrEqual(10_659);
   }, 120_000);
 });
@@ -373,6 +377,50 @@ describe("control plane outputs", () => {
       runner.close();
     } finally {
       await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+  it("runs events, a replay and a restart on a journal whose events its consumer has frozen", async () => {
+    // The journal and the consumer share the event: a consumer that writes to it would corrupt the journal. Here the consumer
+    // deep-freezes it, so a write by the plane (or by anything else holding it) throws instead of passing silently.
+    const freeze = (value: unknown): void => {
+      if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
+      Object.freeze(value);
+      for (const child of Object.values(value)) freeze(child);
+    };
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-frozen-"));
+    const committed: string[] = [];
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onCommittedEvent: async (event: { sourceEventId: string }) => { freeze(event); committed.push(event.sourceEventId); } };
+    const core = new DurablePrpControlPlane(options);
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket());
+      for (let seq = 1; seq <= 12; seq += 1) {
+        runner.send(eventFrame(seq, "harness.diagnostic", { text: `event ${seq}`, nested: { list: [seq] } }));
+        expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: seq } });
+      }
+      // The same event again: the plane compares it with the frozen journal copy, tells its consumer again and journals nothing new.
+      runner.send(eventFrame(5, "harness.diagnostic", { text: "event 5", nested: { list: [5] } }));
+      expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 12 } });
+      expect(committed).toHaveLength(13);
+      expect(core.store.state.committedEvents).toHaveLength(12);
+      expect(core.store.state.committedEvents.every(entry => Object.isFrozen(entry.envelope.payload))).toBe(true);
+      runner.close();
+    } finally {
+      await core.stop();
+    }
+    // A restarted plane reads the same journal back and takes the next event.
+    const reopened = new DurablePrpControlPlane(options);
+    try {
+      await reopened.start();
+      expect(reopened.store.state.committedEvents).toHaveLength(12);
+      const runner = await connectRunner(reopened, reopened.issueBootstrapTicket(), 12);
+      runner.send(eventFrame(13, "harness.diagnostic", { text: "event 13" }));
+      expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 13 } });
+      runner.close();
+    } finally {
+      await reopened.stop();
       rmSync(root, { recursive: true, force: true });
     }
   }, 60_000);
