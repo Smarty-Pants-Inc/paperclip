@@ -8,6 +8,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
+import { isKeptContinuationCandidate } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -185,6 +186,16 @@ describe("the journal of a run cut mid-turn", () => {
   ])("refuses %s", (_name, control) => {
     expect(isCutRemoteWarmControlState(control as never, identity)).toBe(false);
   });
+});
+
+describe("a continuation that may need its preimages kept", () => {
+  it("is a candidate only with the keep stamp that retries a run", async () => {
+    const stamped = await world();
+    expect(await isKeptContinuationCandidate(db as never, { companyId: stamped.companyId, issueId: stamped.issueId, runId: stamped.keptId })).toBe(true);
+    const plain = await world({ stamp: false });
+    expect(await isKeptContinuationCandidate(db as never, { companyId: plain.companyId, issueId: plain.issueId, runId: plain.keptId })).toBe(false);
+    expect(await isKeptContinuationCandidate(db as never, { companyId: stamped.companyId, issueId: stamped.issueId, runId: randomUUID() })).toBe(false);
+  }, 60_000);
 });
 
 describe("the dispatch fence of the settle's one Runner spawn", () => {

@@ -31,3 +31,12 @@ export async function lostBoxOwnerAdmitted(db: Db, input: { companyId: string; i
     or(isNull(environmentLeases.heartbeatRunId), and(ne(environmentLeases.heartbeatRunId, input.priorRunId), ne(environmentLeases.heartbeatRunId, input.keptRunId))))).limit(1);
   return !claimed;
 }
+
+/** A cheap look at the continuation's own row: it carries the keep stamp, retries a run, and is not forced fresh. Only such a run can be admitted as the settler of a stopped
+ * box's owner (the full predicate is `lostBoxOwnerAdmitted`); anything else needs nothing kept ahead of time. */
+export async function isKeptContinuationCandidate(db: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+  const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
+  const context = (row?.context ?? {}) as Record<string, unknown>;
+  return context.keptSessionContinuation === true && context.forceFreshSession !== true && typeof context.retryOfRunId === "string" && context.retryOfRunId.length > 0;
+}

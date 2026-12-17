@@ -1,8 +1,9 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream executor suite so upstream syncs merge cleanly
 import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase,
@@ -82,7 +83,7 @@ vi.mock("../issue-recovery-actions.js", () => ({
   issueRecoveryActionService: () => ({ upsertSourceScoped: async () => ({}) }),
 }));
 
-import { createRunnerdBackend, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { createRunnerdBackend, nativeSessionCheckpointPath, readLostBoxPreimages, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -365,5 +366,24 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
     };
     expect((await transportOf({ lostBoxPredecessor: { runId: c.ownerId, providerTurnId: "provider-turn-b" } })).lostBoxPredecessor).toEqual({ runId: c.ownerId, providerTurnId: "provider-turn-b" });
     expect((await transportOf({})).lostBoxPredecessor).toBeUndefined();
+  }, 120_000);
+
+  // What the server held locally before the warm restore replaced it is part of the original: read ahead of the restore, handed to the settle backend, and kept with the rest.
+  it("keeps the local journal and supervisor file as they were before the warm restore, with the original", async () => {
+    const c = await cutTurnChain();
+    const root = scopedRunnerdStateRoot(c.current as never);
+    mkdirSync(resolve(root, "control-plane"), { recursive: true });
+    writeFileSync(resolve(root, "control-plane", "control-plane-state.json"), '{"local":"journal before the restore"}');
+    writeFileSync(nativeSessionCheckpointPath(c.current as never), '{"local":"supervisor before the restore"}');
+    const preimages = readLostBoxPreimages(c.current as never);
+    expect(preimages.map(file => [file.name, Buffer.from(file.bytes).toString("utf8")])).toEqual([
+      ["preimage-control-plane-state.json", '{"local":"journal before the restore"}'], ["preimage-supervisor-checkpoint.json", '{"local":"supervisor before the restore"}']]);
+    let kept: { directory: string } | undefined;
+    await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
+      runnerExecutionTarget: c.target as never, lostBoxPreimages: preimages,
+      remoteWarmRecovery: { ...recoveryHandedTo(c), onLostBoxCustody: (capture: { directory: string }) => { kept = capture; } }, onLog: async () => undefined } as never);
+    expect(readFileSync(resolve(kept!.directory, "preimage-control-plane-state.json"), "utf8")).toBe('{"local":"journal before the restore"}');
+    expect(readFileSync(resolve(kept!.directory, "preimage-supervisor-checkpoint.json"), "utf8")).toBe('{"local":"supervisor before the restore"}');
+    expect(verifyLostBoxCustody(kept!.directory)).toMatchObject({ ok: true });
   }, 120_000);
 });
