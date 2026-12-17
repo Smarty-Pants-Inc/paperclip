@@ -137,7 +137,7 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
     const execution = selected.nativeExecution;
     const turn = await startTurnText(execution, selected.getNativeFreshSessionHandoff);
     return JSON.stringify([turn, buildNativeModelEnvelope(execution), buildNativeModelEnvelope(execution, { resumedSession: true }),
-      execution.task, execution.completionContract.contract, execution.interactionResponses, execution.planningContext ?? null]);
+      execution.task, execution.completionContract.contract, execution.interactionResponses, ("planningContext" in execution ? execution.planningContext : null)]);
   }
 
   it("(G1) the task brief's title and description", async () => {
