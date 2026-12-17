@@ -348,6 +348,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       if (!state || state.closed) throw new Error("Object run log writer is closed");
       if (!state.coverageEligible) throw new Error("native_log_source_prefix_changed");
       await flush(state);
+      // Ours: a flush can start again while the one above settles (its timer, or admission pressure). Wait for each, so this
+      // head write never runs beside a byte flush on the same head; nothing below awaits before it takes the flush slot.
+      while (state.flushing) await state.flushing.catch(() => undefined);
+      if (state.failure) throw state.failure;
       if (!state.coverageEligible) throw new Error("native_log_source_prefix_changed");
       // Serialize metadata publication with byte flushes, including diagnostics
       // admitted while the one-time source proof is being recorded. A failure
