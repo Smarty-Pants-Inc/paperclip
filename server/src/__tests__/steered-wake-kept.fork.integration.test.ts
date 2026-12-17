@@ -17,6 +17,7 @@ import { settleConversationTurn } from "../services/agent-conversations.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { withOnlyKeptRunKeys } from "../services/tool-access/connections/content-cleaning.js";
+import { readSteeredChatReplies } from "../services/native-runtime/native-steered-chat-replies.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A person's message steered into a running chat turn is ACKNOWLEDGED by the provider, and the message's own wake is cancelled at the ACK. If the run then ends with no reply that
@@ -222,6 +223,54 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(cleaned).toHaveProperty("queuedSteeringAcknowledgements");
     expect(await entryFor(f.runId), "the decided run stays out of the release work's load").toBeUndefined();
     expect(owners(await f.deliveries()), "the answered message is not delivered again").toBe(0);
+  }, 60_000);
+
+  // The Pi driver lists, on each final text block, the steered messages that block answers (drained per block): an answer can be [B], then a tail with [].
+  it("a final whose answer list is empty does not answer the message: only a list that names it does", async () => {
+    const f = await ended({ status: "succeeded", reply: "none" });
+    // The block that answers KIWI, then a tail block with an empty list; the presentation takes the last final (the tail).
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 3, eventType: "item.completed",
+      sourceEventId: `${f.runId}:3`, createdAt: f.at(62), payload: { prpEvent: { turnId: "turn-1", itemId: "turn-1:final-1", payload: { kind: "agentMessage", channel: "final", answers: [f.kiwiId] } } } });
+    await withReply(f, { body: "And one more thing about the report.", savedAt: 90, final: { seq: 4, turnId: "turn-1", itemSuffix: "final-2", at: 63, answers: [] },
+      decision: { chosenSource: "final_agent_message" } });
+    await f.end();
+    expect(owners(await f.deliveries()), "the empty tail does not retire the message").toBe(1);
+  }, 60_000);
+
+  it("a chat turn's blocks [opening], [KIWI], then an empty tail keep KIWI's block: the tail continues the block before it", async () => {
+    const f = await ended({ status: "succeeded", reply: "none" });
+    const sessionId = randomUUID();
+    const prp = (seq: number, itemId: string, payload: Record<string, unknown>) => ({ prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1,
+      sourceEventId: `${f.runId}:${seq}`, runId: f.runId, normalizedSessionId: sessionId, turnId: "turn-1", sourceKind: "runner", eventType: "item.completed",
+      itemId, payload: { ...payload, item: { id: itemId } } } });
+    const rows = [
+      { seq: 3, itemId: "turn-1:final-1", payload: { kind: "agentMessage", channel: "final", text: "Here is the summary you asked for.", answers: [] } },
+      { seq: 62, itemId: `turn-1:input:${f.kiwiId}`, payload: { kind: "userMessage" } },
+      { seq: 63, itemId: "turn-1:final-2", payload: { kind: "agentMessage", channel: "final", text: "KIWI: yes, the numbers are final.", answers: [f.kiwiId] } },
+      { seq: 64, itemId: "turn-1:final-3", payload: { kind: "agentMessage", channel: "final", text: "I also attached the source table.", answers: [] } },
+    ];
+    // The fixture's own event rows stay; these are the run's native PRP rows for the same turn, after them.
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1, eventType: "turn.started", sourceEventId: `${f.runId}:1`,
+      protocolSchemaVersion: 1, payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceEventId: `${f.runId}:1`, runId: f.runId,
+        normalizedSessionId: sessionId, turnId: "turn-1", sourceKind: "runner", eventType: "turn.started", payload: {} } } });
+    for (const row of rows) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: row.seq, eventType: "item.completed",
+      sourceEventId: `${f.runId}:${row.seq}`, protocolSchemaVersion: 1, payload: prp(row.seq, row.itemId, row.payload) });
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [f.kiwiId]: { status: "acknowledged", queueId: f.wakeId, turnId: "turn-1",
+      acknowledgedAt: f.at(60).toISOString(), afterEventSeq: 50 } } } }).where(eq(heartbeatRuns.id, f.runId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const finals = await db.select({ seq: heartbeatRunEvents.seq, sourceEventId: heartbeatRunEvents.sourceEventId, protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion,
+      payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "item.completed"),
+      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`));
+    const replies = await db.transaction(async tx => readSteeredChatReplies(tx as never, {
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, userId: f.userId, boundaryId: null, runId: f.runId, sessionId, turnId: "turn-1",
+      contextSnapshot: run!.contextSnapshot, resultJson: run!.resultJson, terminalSourceEventId: `${f.runId}:64`, finals, proposedItemIds: new Set(),
+      responseInput: { resultJson: {}, nativeFinalAnswer: true } as never }));
+    expect(replies?.map(reply => [reply.text, reply.questionCommentIds])).toEqual([
+      ["Here is the summary you asked for.", [(run!.contextSnapshot as { wakeCommentId: string }).wakeCommentId]],
+      ["KIWI: yes, the numbers are final.", [f.kiwiId]],
+      ["I also attached the source table.", [f.kiwiId]],
+    ]);
   }, 60_000);
 
   it("a covered message is decided once and the run leaves the work's load", async () => {
