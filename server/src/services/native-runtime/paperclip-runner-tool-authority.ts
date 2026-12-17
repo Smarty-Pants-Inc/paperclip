@@ -1478,7 +1478,7 @@ export class PaperclipRunnerToolAuthority {
       companyId: this.binding.companyId,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },
       // The routine, if any, is found by the decision from the run's snapshot or the task's origin.
-      runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id, projectId: issue.projectId },
+      runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id },
       request: { toolName: tool, providerType: "paperclip_runner_action", arguments: effective?.arguments, riskLevel, sideEffecting: riskLevel !== "read" },
     }, { argumentsInvalid: effective === undefined, knownArgumentPath: effective?.knownArgumentPath });
     if (!decision.allowed) throw forbidden(`This action does not run here: ${decision.explanation}`, { reason: decision.reasonCode });

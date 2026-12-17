@@ -1764,16 +1764,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return entry.companyId === companyId ? entry : null;
   }
 
-  /**
-   * `contextMode.liveTask`: the run's task is read from the database now, so its current project counts and the project
-   * the run saved at dispatch does not. A task can move to another project while its run is live; the saved project then
-   * differs from the task's, and that is not a mismatch for a call about the task as it is.
-   */
   async function loadContext(
     input: ToolAccessDecisionInput,
     cache?: ToolAccessDecisionCache,
     cacheState?: DecisionCacheState,
-    contextMode: { liveTask?: boolean } = {},
   ): Promise<
     | { ok: true; ctx: ToolAccessContext; redaction: RedactionResult }
     | { ok: false; decision: ToolAccessDecision; redaction: RedactionResult }
@@ -1856,7 +1850,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
-      const runProjectId = contextMode.liveTask ? null : nonBlankString(run.projectId);
+      const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
         || (projectId && runProjectId && projectId !== runProjectId)
