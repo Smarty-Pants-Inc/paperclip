@@ -13332,6 +13332,8 @@ describe("native warm session supervision", () => {
       await Promise.all(sessions.map(session => session.close()));
       vi.useRealTimers();
     }
+  });
+
   it("puts a plugin dispatch made while the run executes, after task.prepare, into the run log", async () => {
     const name = `exec-dispatch-${randomUUID()}`;
     const current = { ...execution, binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
@@ -13341,7 +13343,8 @@ describe("native warm session supervision", () => {
       nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
     state.execute.mockReset().mockImplementationOnce(async () => {
       // What the plugin worker manager does for every RPC, made here while the provider starts.
-      await preparationTiming.measureRunPhase("execution.plugin_dispatch", () => new Promise<void>(resolve => setTimeout(resolve, 80)));
+      await preparationTiming.measureRunPhase("execution.plugin_dispatch", () => new Promise<void>(resolve => setTimeout(resolve, 80)),
+        { plugin: "test.plugin", method: "environmentExecute" });
       return result;
     });
     const events: AdapterRuntimeEvent[] = [];
@@ -13349,7 +13352,8 @@ describe("native warm session supervision", () => {
     await preparationTiming.withRunExecutionTiming(name, () => executePaperclipNativeSession({ db: leaseDb(current), execution: current,
       runnerInstanceId: name, onEvent: async event => { events.push(event); } }));
     const dispatch = events.find(event => event.payload?.span === "execution.plugin_dispatch");
-    expect(dispatch?.payload).toMatchObject({ span: "execution.plugin_dispatch", parentSpan: "task.provider_session" });
+    expect(dispatch?.payload).toMatchObject({ span: "execution.plugin_dispatch", parentSpan: "task.provider_session",
+      plugin: "test.plugin", method: "environmentExecute", enclosingPhase: "task.execution_attempt" });
   });
 
   it.each([
