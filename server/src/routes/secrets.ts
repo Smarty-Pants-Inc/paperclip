@@ -343,6 +343,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     res.json(await proposals.updateBindingPolicy(companyId, {
       mode: parsed.data.mode,
       personApprovalSecretIds: parsed.data.personApprovalSecretIds,
+      expectedRevision: parsed.data.expectedRevision,
       actor: { ...actor, userId: req.actor.userId ?? null },
     }));
   });

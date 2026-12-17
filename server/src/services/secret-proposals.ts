@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { withAgentAppearance } from "@paperclipai/shared";
-import { and, count, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentTaskSessions,
@@ -143,6 +144,19 @@ export const WAITS_FOR_TARGET_CONVERSATIONS = "target_conversations";
 /** How often a waiting binding is checked again when no run of its target has ended meanwhile. */
 const WAITING_BINDING_RECHECK_MS = 10 * 60 * 1000;
 const WAITING_BINDING_SETTLE_LIMIT = 50;
+
+/**
+ * Whether a run of a waiting binding's target has finished since the binding
+ * was last checked (its updated_at): then it is due at once. Written with
+ * explicit names, so the run is matched to the proposal's own company and
+ * target, and with no bound on when the run started, so a long run that ends
+ * now still counts.
+ */
+const targetRunEndedSinceCheck = sql<boolean>`exists (
+  select 1 from "heartbeat_runs" as "target_run"
+   where "target_run"."company_id" = "company_secret_proposals"."company_id"
+     and "target_run"."agent_id" = "company_secret_proposals"."target_id"
+     and "target_run"."finished_at" > "company_secret_proposals"."updated_at")`;
 
 type PolicyDecision =
   | { kind: "card" }
@@ -566,7 +580,8 @@ export function createSecretProposalsService(db: Db) {
           // same share lock orders this request after a company admin's
           // concurrent mark of the secret (updateBindingPolicy).
           liveSecret = await txDb.select({ status: companySecrets.status, scope: companySecrets.scope }).from(companySecrets)
-            .where(eq(companySecrets.id, resolvedSecretId)).for("share").then((rows) => rows[0] ?? null);
+            .where(and(eq(companySecrets.id, resolvedSecretId), eq(companySecrets.companyId, context.companyId)))
+            .for("share").then((rows) => rows[0] ?? null);
           if (!liveSecret || liveSecret.status === "deleted") throw notFound("Secret not found");
         }
         if (input.secretProposalId) {
@@ -792,34 +807,41 @@ export function createSecretProposalsService(db: Db) {
         return "skipped" as const;
       }
       if (proposal.expiresAt.getTime() <= Date.now() || !proposal.secretId || !proposal.targetId) return "skipped" as const;
+      // Only a secret of the proposal's own company: an id that names another
+      // company's secret reads as no secret, and the request is rejected
+      // without reading, showing or applying anything of that secret.
       const live = await txDb.select({ status: companySecrets.status, scope: companySecrets.scope, name: companySecrets.name })
-        .from(companySecrets).where(eq(companySecrets.id, proposal.secretId)).for("share").then((rows) => rows[0] ?? null);
-      const decision: PolicyDecision = live
-        ? await (async () => {
-            const sourceBinding = await proposerSourceBinding(txDb, {
-              companyId, proposerAgentId: proposal.proposedByAgentId, secretId: proposal.secretId!,
-              ownSourceBindingId: null, anyOwnBinding: true,
-            });
-            return sourceBinding
-              ? policyDecision(txDb, {
-                  companyId,
-                  proposerAgentId: proposal.proposedByAgentId,
-                  targetAgentId: proposal.targetId!,
-                  secretId: proposal.secretId!,
-                  secret: live,
-                  ownSourceBindingId: sourceBinding.id,
-                })
-              : { kind: "card" as const };
-          })()
+        .from(companySecrets)
+        .where(and(eq(companySecrets.id, proposal.secretId), eq(companySecrets.companyId, companyId)))
+        .for("share").then((rows) => rows[0] ?? null);
+      if (!live) {
+        failure = "The binding could not be applied: its secret is not a secret of this company";
+        return "rejected" as const;
+      }
+      const sourceBinding = await proposerSourceBinding(txDb, {
+        companyId, proposerAgentId: proposal.proposedByAgentId, secretId: proposal.secretId,
+        ownSourceBindingId: null, anyOwnBinding: true,
+      });
+      const decision: PolicyDecision = sourceBinding
+        ? await policyDecision(txDb, {
+            companyId,
+            proposerAgentId: proposal.proposedByAgentId,
+            targetAgentId: proposal.targetId,
+            secretId: proposal.secretId,
+            secret: live,
+            ownSourceBindingId: sourceBinding.id,
+          })
         : { kind: "card" };
+      const thisProposal = and(eq(companySecretProposals.id, proposal.id), eq(companySecretProposals.companyId, companyId));
       if (decision.kind === "wait") {
-        await txDb.update(companySecretProposals).set({ updatedAt: new Date() })
-          .where(eq(companySecretProposals.id, proposal.id));
+        // Stamping the check moves it behind every other due binding (settleWaitingBindings).
+        await txDb.update(companySecretProposals).set({ updatedAt: new Date() }).where(thisProposal);
         return "waiting" as const;
       }
       if (decision.kind === "card") {
         const [stopped] = await txDb.update(companySecretProposals).set({ waitsFor: null, updatedAt: new Date() })
-          .where(eq(companySecretProposals.id, proposal.id)).returning();
+          .where(thisProposal).returning();
+        if (!stopped) return "skipped" as const;
         await logActivity(txDb, {
           companyId,
           actorType: "system",
@@ -831,7 +853,7 @@ export function createSecretProposalsService(db: Db) {
           runId: proposal.originRunId,
           details: { issueId: proposal.originIssueId, outcome: "person_card" },
         }, publications);
-        if (live) await createBindingInteraction(txDb, stopped, live.name);
+        await createBindingInteraction(txDb, stopped, live.name);
         return "card" as const;
       }
       const published = publications.length;
@@ -844,15 +866,13 @@ export function createSecretProposalsService(db: Db) {
         if (!(error instanceof HttpError)) throw error;
         // The savepoint rolled back what the failed write logged; announce none of it.
         publications.length = published;
-        failure = error.message;
+        failure = `The binding could not be applied when the target's conversations ended: ${error.message}`;
         return "rejected" as const;
       }
     });
     if (outcome === "rejected" && failure) {
       try {
-        await transition(companyId, proposalId, "rejected", {
-          reason: `The binding could not be applied when the target's conversations ended: ${failure}`,
-        });
+        await transition(companyId, proposalId, "rejected", { reason: failure });
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 409) throw error;
       }
@@ -861,13 +881,26 @@ export function createSecretProposalsService(db: Db) {
     return outcome;
   }
 
-  /** Settles a company's waiting bindings; called by the proposal deadline work and when a run ends. */
-  async function settleWaitingBindings(companyId: string) {
+  /**
+   * Settles up to 50 of a company's waiting bindings; called by the proposal
+   * deadline work, which a run's end also starts. Due ones come first (a run
+   * of the target ended since the last check, or the ten minutes passed), then
+   * the ones checked longest ago. A check that leaves a binding waiting stamps
+   * it, which moves it behind the others, so a binding beyond the first 50 is
+   * reached on the next pass instead of never.
+   */
+  async function settleWaitingBindings(companyId: string, now = new Date()) {
+    const recheckBefore = new Date(now.getTime() - WAITING_BINDING_RECHECK_MS);
+    const due = sql`(${lte(companySecretProposals.updatedAt, recheckBefore)} or ${targetRunEndedSinceCheck})`;
     const waiting = await db.select({ id: companySecretProposals.id }).from(companySecretProposals).where(and(
       eq(companySecretProposals.companyId, companyId),
       eq(companySecretProposals.status, "pending"),
       eq(companySecretProposals.waitsFor, WAITS_FOR_TARGET_CONVERSATIONS),
-    )).orderBy(companySecretProposals.createdAt).limit(WAITING_BINDING_SETTLE_LIMIT);
+    )).orderBy(
+      sql`case when ${due} then 0 else 1 end`,
+      companySecretProposals.updatedAt,
+      companySecretProposals.id,
+    ).limit(WAITING_BINDING_SETTLE_LIMIT);
     const outcomes: Record<SettleOutcome, number> = { applied: 0, waiting: 0, card: 0, rejected: 0, skipped: 0 };
     for (const row of waiting) {
       try {
@@ -1042,6 +1075,8 @@ export function createSecretProposalsService(db: Db) {
       status: "approved",
       resolvedByUserId,
       resolvedByPolicy: approver.kind === "policy" ? approver.mode : null,
+      // A settled proposal waits for nothing (the shared view's contract).
+      waitsFor: null,
       resolvedAt: now,
       createdSecretId: input.createdSecretId ?? null,
       appliedBindingConfigPath: input.appliedBindingConfigPath ?? null,
@@ -1262,6 +1297,7 @@ export function createSecretProposalsService(db: Db) {
         resolvedByUserId: input.resolvedByUserId ?? null,
         resolvedAt: now,
         resolutionReason: input.reason ?? null,
+        waitsFor: null,
         valueCiphertext: null,
         ciphertextScrubbedAt: now,
         updatedAt: now,
@@ -1274,6 +1310,7 @@ export function createSecretProposalsService(db: Db) {
             resolvedByUserId: input.resolvedByUserId ?? null,
             resolvedAt: now,
             resolutionReason: `Dependent secret proposal ${proposal.id} was ${status}`,
+            waitsFor: null,
             valueCiphertext: null,
             ciphertextScrubbedAt: now,
             updatedAt: now,
@@ -1373,12 +1410,7 @@ export function createSecretProposalsService(db: Db) {
       db.select({
         companyId: companySecretProposals.companyId,
         checkedAt: companySecretProposals.updatedAt,
-        targetRunEnded: sql<boolean>`exists (
-          select 1 from ${heartbeatRuns}
-           where ${heartbeatRuns.companyId} = ${companySecretProposals.companyId}
-             and ${heartbeatRuns.agentId} = ${companySecretProposals.targetId}
-             and ${heartbeatRuns.createdAt} > ${companySecretProposals.createdAt} - interval '1 day'
-             and ${heartbeatRuns.finishedAt} > ${companySecretProposals.updatedAt})`,
+        targetRunEnded: targetRunEndedSinceCheck,
       })
         .from(companySecretProposals)
         .where(and(
@@ -1437,8 +1469,9 @@ export function createSecretProposalsService(db: Db) {
   }
 
   /**
-   * The company's agent secret binding policy, for a company admin: the mode
-   * and the live company secrets marked as needing a person. Null when the
+   * The company's agent secret binding policy, for a company admin: the mode,
+   * the live company secrets marked as needing a person, and a revision of
+   * both that a change names to say what it was based on. Null when the
    * company does not exist.
    */
   async function getBindingPolicy(companyId: string, dbClient: Db = db): Promise<AgentSecretBindingPolicyView | null> {
@@ -1455,32 +1488,43 @@ export function createSecretProposalsService(db: Db) {
         ne(companySecrets.status, "deleted"),
       ))
       .orderBy(companySecrets.name);
-    return { companyId, mode: company.mode, personApprovalSecrets };
+    const markedIds = personApprovalSecrets.map((secret) => secret.id.toLowerCase()).sort();
+    const revision = createHash("sha256").update(JSON.stringify([company.mode, markedIds])).digest("hex").slice(0, 32);
+    return { companyId, mode: company.mode, personApprovalSecrets, revision };
   }
 
   /**
    * A company admin's change to the policy. `personApprovalSecretIds`, when
    * given, replaces the marks: each id must be a live company-scope secret of
-   * this company. The marked secret rows are locked against an in-flight
-   * binding of them (createBinding holds them for share), so a binding either
-   * commits before the mark or sees it.
+   * this company. With `expectedRevision` (required with a replacement), the
+   * change applies only if the policy is still the one that revision names, so
+   * a save from a view read before another admin's change is refused (409)
+   * instead of undoing it. Changes are serialized per company. The marked
+   * secret rows are locked against an in-flight binding of them (createBinding
+   * holds them for share), so a binding either commits before the mark or
+   * sees it.
+   *
+   * The mode and the marks are for company admins only. The company activity
+   * that every member and agent reads, and its live event, say only that the
+   * policy changed, who changed it and when; what changed stays with the
+   * policy, which only company admins read (each mark keeps who made it and
+   * when).
    */
   async function updateBindingPolicy(companyId: string, input: {
     mode?: AgentSecretBindingPolicyMode;
     personApprovalSecretIds?: string[];
+    expectedRevision?: string;
     actor: { actorType: "user" | "system"; actorId: string; userId: string | null };
   }) {
     const publications: ActivityPublication[] = [];
     await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('agent_secret_binding_policy'), hashtext(${companyId}))`);
       const before = await getBindingPolicy(companyId, txDb);
       if (!before) throw notFound("Company not found");
-      const previousIds = await txDb
-        .select({ secretId: companySecretBindingApprovalRequirements.secretId })
-        .from(companySecretBindingApprovalRequirements)
-        .where(eq(companySecretBindingApprovalRequirements.companyId, companyId))
-        .then((rows) => rows.map((row) => row.secretId));
-      let nextIds = previousIds;
+      if (input.expectedRevision !== undefined && input.expectedRevision !== before.revision) {
+        throw conflict("The agent secret binding policy changed since it was read; read it again and retry");
+      }
       if (input.personApprovalSecretIds) {
         const ids = input.personApprovalSecretIds;
         const live = ids.length === 0 ? [] : await txDb.select({ id: companySecrets.id }).from(companySecrets)
@@ -1506,7 +1550,6 @@ export function createSecretProposalsService(db: Db) {
             .values(ids.map((secretId) => ({ secretId, companyId, createdByUserId: input.actor.userId })))
             .onConflictDoNothing();
         }
-        nextIds = ids;
       }
       const mode = input.mode ?? before.mode;
       if (mode !== before.mode) {
@@ -1520,12 +1563,7 @@ export function createSecretProposalsService(db: Db) {
         action: "company.agent_secret_binding_policy_updated",
         entityType: "company",
         entityId: companyId,
-        details: {
-          previousMode: before.mode,
-          mode,
-          previousPersonApprovalSecretIds: [...previousIds].sort(),
-          personApprovalSecretIds: [...nextIds].sort(),
-        },
+        details: null,
       }, publications);
     });
     for (const publication of publications) publishActivity(publication);

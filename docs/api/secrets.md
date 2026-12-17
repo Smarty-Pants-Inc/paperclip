@@ -160,17 +160,25 @@ changes the policy; other members and every agent get `403`:
 ```
 GET /api/companies/{companyId}/agent-secret-binding-policy
 PUT /api/companies/{companyId}/agent-secret-binding-policy
-{ "mode": "approval", "personApprovalSecretIds": ["<secret id>"] }
+{ "mode": "approval", "personApprovalSecretIds": ["<secret id>"], "expectedRevision": "<revision>" }
 ```
 
-Both return `{ companyId, mode, personApprovalSecrets: [{ id, name, key }] }`.
-`personApprovalSecretIds`, when sent, replaces the set of marked secrets; each
-must be a live company secret of the company (`422` otherwise). The mark is for
-secrets that hold a client's or another party's data. The admin decides it, for
-the secrets the company has and each one it adds; agents never classify them,
-and an empty list does not mean none exist. Each change is logged as
-`company.agent_secret_binding_policy_updated`. Settings, Secrets, Requests shows
-the same setting to company admins.
+Both return `{ companyId, mode, personApprovalSecrets: [{ id, name, key }], revision }`.
+Send only what changes. `personApprovalSecretIds`, when sent, replaces the set
+of marked secrets; each must be a live company secret of the company (`422`
+otherwise), and it needs `expectedRevision`, the `revision` of the policy the
+change was based on (`422` without it). With `expectedRevision`, a change is
+refused with `409` if another admin changed the policy since that read, so a
+stale view never undoes their change: read the policy again and retry. The mark
+is for secrets that hold a client's or another party's data. The admin decides
+it, for the secrets the company has and each one it adds; agents never classify
+them, and an empty list does not mean none exist.
+
+Each change is logged as `company.agent_secret_binding_policy_updated` with no
+details: the company activity that every member and agent reads, and its live
+event, show only who changed the policy and when. The mode and the marks are
+read only through this route. Settings, Secrets, Requests shows the same
+setting to company admins.
 
 ### Waiting proposals
 

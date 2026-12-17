@@ -7,17 +7,12 @@ import { NativeSelect } from "@/components/ui/select";
 import { ApiError } from "../../api/client";
 import { secretsApi } from "../../api/secrets";
 import { queryKeys } from "../../lib/queryKeys";
+import { agentAccessPolicyChange } from "./agent-access-policy-change";
 
 const MODE_LABELS: Record<AgentSecretBindingPolicyMode, string> = {
   automatic: "It applies with no person (after the target’s open conversations end)",
   approval: "A person approves each one",
 };
-
-function sameIds(left: string[], right: string[]) {
-  if (left.length !== right.length) return false;
-  const set = new Set(left);
-  return right.every((id) => set.has(id));
-}
 
 /**
  * The company's agent secret binding policy, for company admins: whether an
@@ -52,18 +47,27 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
 
   const currentMode = mode ?? saved?.mode ?? "automatic";
   const currentIds = markedIds ?? savedIds;
-  const dirty = Boolean(saved) && (currentMode !== saved?.mode || !sameIds(currentIds, savedIds));
+  const change = saved ? agentAccessPolicyChange(saved, currentMode, currentIds) : null;
+  const dirty = change !== null;
 
+  // Sends only what this admin changed, with the revision it was read at. If
+  // another admin changed the policy meanwhile, the server refuses (409) and
+  // the setting is read again, so this view never undoes their change.
   const save = useMutation({
-    mutationFn: () =>
-      secretsApi.updateAgentSecretBindingPolicy(companyId, {
-        mode: currentMode,
-        personApprovalSecretIds: currentIds,
-      }),
+    mutationFn: () => {
+      if (!change) throw new Error("Nothing to save.");
+      return secretsApi.updateAgentSecretBindingPolicy(companyId, change);
+    },
     onSuccess: (next: AgentSecretBindingPolicyView) => {
       queryClient.setQueryData(queryKeys.secrets.agentBindingPolicy(companyId), next);
     },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.secrets.agentBindingPolicy(companyId) });
+      }
+    },
   });
+  const staleSave = save.error instanceof ApiError && save.error.status === 409;
 
   if (!saved) return null;
 
@@ -122,7 +126,11 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
       </div>
       {save.error ? (
         <p className="text-xs text-destructive" role="alert">
-          {save.error instanceof Error ? save.error.message : "The setting couldn’t be saved. Try again."}
+          {staleSave
+            ? "Another admin changed this setting, so yours wasn’t saved. It now shows their change; make yours again."
+            : save.error instanceof Error
+              ? save.error.message
+              : "The setting couldn’t be saved. Try again."}
         </p>
       ) : null}
       <div>

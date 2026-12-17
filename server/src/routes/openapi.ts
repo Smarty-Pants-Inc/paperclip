@@ -6167,7 +6167,7 @@ registry.registerPath({
   tags: ["secrets"],
   summary: "Change the company's agent secret binding policy (company admins only)",
   description:
-    "Sets mode and, when personApprovalSecretIds is sent, replaces the set of secrets marked as needing a person; each must be a live company secret of the company. The company admin decides which secrets hold another party's data; agents never do. Agents and members who are not company admins get 403.",
+    "Sets mode and, when personApprovalSecretIds is sent, replaces the set of secrets marked as needing a person; each must be a live company secret of the company. A replacement needs expectedRevision, the revision of the policy the change was based on; with it, a change made after another admin's change is refused with 409 instead of undoing it. The company admin decides which secrets hold another party's data; agents never do. The company activity records only that the policy changed. Agents and members who are not company admins get 403.",
   request: {
     params: z.object({ companyId: z.string().guid() }),
     body: jsonBody(updateAgentSecretBindingPolicySchema),
@@ -6177,6 +6177,7 @@ registry.registerPath({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+    409: r.conflict,
     422: r.unprocessable,
   },
 });

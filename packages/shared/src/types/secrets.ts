@@ -470,6 +470,12 @@ export interface AgentSecretBindingPolicyView {
   companyId: string;
   mode: AgentSecretBindingPolicyMode;
   personApprovalSecrets: Array<{ id: string; name: string; key: string }>;
+  /**
+   * Names this mode and set of marks. A change sends it back as
+   * `expectedRevision`; if another admin changed the policy meanwhile, the
+   * change is refused with 409 instead of undoing theirs.
+   */
+  revision: string;
 }
 
 export interface ApproveSecretProposalInput {
