@@ -199,12 +199,15 @@ function isRunnerFallbackClosure(event: PrpEvent): boolean {
  */
 export function createLostBoxEventSink(input: { file: string; ownerRunId: string;
   /** The provider turn the cut left open (the debt check requires one): the owner's turn.failed must name exactly it. Read when an event arrives. */
-  vanishedTurnId: () => string | undefined; onRecorded?: (event: PrpEvent, count: number) => void;
+  vanishedTurnId: () => string | undefined;
+  /** Present only after the executor proved a HELD RESULT on the kept original: the owner's closure is then the Runner's own recovered terminal (no turn failure, no fallback proposal),
+   * judged against the filed proposal's disposition. Absent, the fallback closure above is the only closure admitted. */
+  heldResult?: () => { proposalDisposition: string } | undefined; onRecorded?: (event: PrpEvent, count: number) => void;
   /** Runs once per new event, after it is validated and before it is recorded: the owner's own accounting disposition. If it throws, nothing is recorded and a replay retries it. */
   beforeRecord?: (event: PrpEvent) => Promise<void> }) {
   let seen: Map<string, string> | undefined;
   // The owner's event types in the order they were kept (the log's own order, so a restart sees what an earlier attempt kept).
-  let order: string[] | undefined;
+  let order: Array<{ type: string; body: Record<string, unknown> }> | undefined;
   const digest = (text: string) => createHash("sha256").update(text).digest("hex");
   const loaded = () => {
     if (seen) return seen;
@@ -213,10 +216,11 @@ export function createLostBoxEventSink(input: { file: string; ownerRunId: string
     if (existsSync(input.file)) for (const line of readFileSync(input.file, "utf8").split("\n")) {
       if (!line.trim()) continue;
       try {
-        const parsed = JSON.parse(line) as { sourceEventId?: unknown; frameDigest?: unknown; envelope?: { payload?: { eventType?: unknown } } };
+        const parsed = JSON.parse(line) as { sourceEventId?: unknown; frameDigest?: unknown; envelope?: { payload?: { eventType?: unknown; payload?: unknown } } };
         if (typeof parsed.sourceEventId === "string" && typeof parsed.frameDigest === "string") {
           seen.set(parsed.sourceEventId, parsed.frameDigest);
-          order.push(String(parsed.envelope?.payload?.eventType ?? ""));
+          const body = parsed.envelope?.payload?.payload;
+          order.push({ type: String(parsed.envelope?.payload?.eventType ?? ""), body: body && typeof body === "object" ? body as Record<string, unknown> : {} });
         }
       } catch { /* a torn last line is not an event */ }
     }
@@ -244,21 +248,31 @@ export function createLostBoxEventSink(input: { file: string; ownerRunId: string
       // The closure is the vanished turn's and only it: judged against what was kept before it, in order.
       const turnId = input.vanishedTurnId();
       const before = kept();
-      const last = before[before.length - 1], beforeLast = before[before.length - 2];
-      const closureSeen = before.some(kind => LOST_BOX_CLOSURE_TYPES.has(kind));
+      const kinds = before.map(entry => entry.type);
+      const last = kinds[kinds.length - 1], beforeLast = kinds[kinds.length - 2];
+      const closureSeen = kinds.some(kind => LOST_BOX_CLOSURE_TYPES.has(kind));
+      const held = input.heldResult?.();
       const unexpected = () => { throw new Error("lost_box_settle_unexpected_event"); };
       if (!turnId) unexpected();
+      if (held) {
+        // A held result's closure is the Runner's own recovered terminal, right after it reconciled the vanished turn: no turn failure, no fallback proposal, once.
+        const reconciled = before[before.length - 1]?.body ?? {};
+        const body = (event.payload ?? {}) as Record<string, unknown>;
+        if (!(type === "run.terminal" && !closureSeen && last === "session.reconciled" && reconciled.previousProviderTurnId === turnId && reconciled.activeProviderTurnId == null
+          && body.provider === "pi_rpc" && nativeInFlightTerminalIs(body, { run: "succeeded", turn: "completed", disposition: held.proposalDisposition }))) unexpected();
+      } else {
       if (type === "run.result.proposed" && !(isRunnerFallbackClosure(event) && !closureSeen)) unexpected();
       // the proposal, when there is one, is immediately before the failure; without a completion contract there is none
-      if (type === "turn.failed" && !((event.payload as { providerTurnId?: unknown } | undefined)?.providerTurnId === turnId && !before.includes("turn.failed")
-        && (before.includes("run.result.proposed") ? last === "run.result.proposed" : !closureSeen))) unexpected();
-      if (type === "run.terminal" && !(isRunnerFallbackClosure(event) && last === "turn.failed" && beforeLast === "run.result.proposed" && !before.includes("run.terminal"))) unexpected();
+      if (type === "turn.failed" && !((event.payload as { providerTurnId?: unknown } | undefined)?.providerTurnId === turnId && !kinds.includes("turn.failed")
+        && (kinds.includes("run.result.proposed") ? last === "run.result.proposed" : !closureSeen))) unexpected();
+      if (type === "run.terminal" && !(isRunnerFallbackClosure(event) && last === "turn.failed" && beforeLast === "run.result.proposed" && !kinds.includes("run.terminal"))) unexpected();
+      }
     }
     await input.beforeRecord?.(event);
     // Durable before this resolves: the control plane awaits this handler before it commits and acknowledges the event.
     appendLostBoxLineDurably(input.file, JSON.stringify({ sourceEventId: event.sourceEventId, sourceSeq: event.sourceSeq, frameDigest, envelope }));
     known.set(event.sourceEventId, frameDigest);
-    kept().push(type);
+    kept().push({ type, body: event.payload && typeof event.payload === "object" ? event.payload as Record<string, unknown> : {} });
     input.onRecorded?.(event, known.size);
   };
 }
