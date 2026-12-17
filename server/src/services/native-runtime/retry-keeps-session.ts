@@ -105,8 +105,9 @@ export async function retryKeepsSession(tx: Db, input: {
 }
 
 /** Ours. The caller holds the issue lock and has already admitted a person's queued-comment INTERRUPT of this task
- * (explicitContinuation.queuedCommentInterruptId). True only when the interrupted run is the assignee's own CANCELLED native Pi run of
- * this task that a person stopped (errorCode operator_interrupted), its own checkpoint names its own session with nothing active
+ * (explicitContinuation.queuedCommentInterruptId). True only in the owner's own Agent Chat with this agent, for the owner's own Interrupt
+ * (that person's click on that queue item, recorded on the run and on the queue item) and the owner's own messages, when the interrupted
+ * run is the assignee's own CANCELLED native Pi run of this task that the owner stopped (errorCode operator_interrupted), its own checkpoint names its own session with nothing active
  * (no active turn, no pending runtime request), the task's saved session pointer names that same session (the pointer's run may be
  * the interrupted run or the last run that saved it: only the session id has to match), no exact resume was refused, nothing in
  * SESSION_CANNOT_CONTINUE_CODES, and the task has no external chat. It only withdraws the interrupt's own reset: stock preparation
@@ -139,11 +140,13 @@ export async function interruptKeepsSession(tx: Db, input: {
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId))).limit(1);
   const intent = record(record(queued?.payload).queuedCommentInterrupt);
   if (intent.targetRunId !== source.id || intent.actorId !== input.actorId) return false;
-  // The session is that writer's own: the owner's Agent Chat, or a run this same person launched.
+  // The session is that writer's own: only the owner's Agent Chat with this agent, where no other person can write (the comment route refuses
+  // any other user, routes/issues.ts "Only the conversation owner"), so neither the interrupted run's messages nor any message that joins the
+  // successor, now or later, can be another person's. An ordinary task is not: a run one person launched can carry another person's message
+  // (Send on their waiting message makes the run the sender's), and admission adopts every waiting message of the task, whoever wrote it.
   const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId }).from(issues)
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
-  const ownersChat = issue?.conversationAgentId === input.agentId && issue?.conversationUserId === input.actorId;
-  if (!ownersChat && source.responsibleUserId !== input.actorId) return false;
+  if (issue?.conversationAgentId !== input.agentId || issue?.conversationUserId !== input.actorId) return false;
   // Every message the wake adopts (the ones it carries and the ones its queue item holds) is that writer's own comment.
   const queuedIds = (Array.isArray(record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds) ? record(record(queued?.payload)._paperclipWakeContext).wakeCommentIds as unknown[] : [])
     .concat(record(queued?.payload).commentId).filter((id): id is string => typeof id === "string");
