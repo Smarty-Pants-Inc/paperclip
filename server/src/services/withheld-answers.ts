@@ -152,3 +152,21 @@ export async function agentVisibleQueue<Q extends { entries: readonly object[] }
   const { kept } = maskEachLeavingOutRefused(mask, listed, entry => String(cardOf(entry) ?? ""));
   return { ...queue, entries: kept } as unknown as Q;
 }
+
+/**
+ * After the run's environment resolved and its values were registered (heartbeat.ts): an answer whose id holds a value
+ * this run's environment resolved to is left out now too, as the task context leaves out one whose value was registered
+ * before, rather than the masking that follows refusing the whole run. The continuation, its copy in the run's context
+ * and the wake payload's copy (in the context and returned) all carry the kept continuation and its marker; the answers
+ * this run was carrying for those cards fail, and the person is told once.
+ */
+export async function withholdAfterEnvironment<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
+  input: { continuation: ExecutionContinuationEnvelope | null; context: Record<string, unknown>; wakePayload: Payload }) {
+  const kept = await withholdUnsendableAnswers(db, input.continuation, scope);
+  if (!kept || kept === input.continuation) return { continuation: input.continuation, wakePayload: input.wakePayload };
+  const carrying = <T>(holder: T): T => holder && typeof holder === "object" && "executionContinuation" in holder
+    ? { ...holder, executionContinuation: kept } : holder;
+  if (input.context.executionContinuation) input.context.executionContinuation = kept;
+  if (input.context.paperclipWake) input.context.paperclipWake = carrying(input.context.paperclipWake);
+  return { continuation: kept, wakePayload: carrying(input.wakePayload) };
+}
