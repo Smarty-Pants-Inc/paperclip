@@ -4165,6 +4165,12 @@ function authorizedToolSet(
   };
 }
 
+/** The first 12 hex of a tool set's catalog digest, for the run log. */
+function catalogDigestOf(set: Record<string, unknown> | null): string | undefined {
+  const digest = set?.catalogDigest;
+  return typeof digest === "string" && digest.length > 0 ? digest.replace(/^sha256:/, "").slice(0, 12) : undefined;
+}
+
 export function authorizedToolSetForProvider(
   _provider: CapabilityRunnerdCodexTransportOptions["provider"],
   tools: readonly Readonly<Record<string, unknown>>[],
@@ -5825,6 +5831,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
+      // What this attach tells the provider about its tools, set against what it was started with (read before the
+      // transport remembers the new set). Diagnostics only.
+      const sentCatalog = catalogDigestOf(authorizedTools), startedCatalog = catalogDigestOf(this.#authorizedTools);
       if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
@@ -5843,7 +5852,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
       const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
-      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now(), sentCatalog
+        ? { catalogDigest: sentCatalog, ...(startedCatalog ? { toolsUnchanged: startedCatalog === sentCatalog } : {}) } : undefined)); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
