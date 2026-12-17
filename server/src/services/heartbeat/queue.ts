@@ -252,6 +252,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { ADMITTED_PROJECT_ID_KEY } from "../admitted-project.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -4160,7 +4161,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.livenessContinuationAttempt,
     );
 
+    // Minted below from the stored task and nowhere else (admitted-project.ts); nothing a caller sent is trusted.
+    delete enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY];
     let projectId = readNonEmptyString(enrichedContextSnapshot.projectId);
+    const callerProjectId = projectId;
     if (!projectId && issueId) {
       const resolvedIssue =
         issueId === initialIssueId && !initialProjectId
@@ -4214,6 +4218,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (projectId && !readNonEmptyString(enrichedContextSnapshot.projectId)) {
       enrichedContextSnapshot.projectId = projectId;
     }
+    // The admission project. A task's own project is what its run is admitted under, even when the caller sent a
+    // different projectId in the wake context; a run with no task has only what its caller sent.
+    let admittedProjectId = projectId;
+    if (callerProjectId && issueId && isUuidLike(issueId)) {
+      const [stored] = await db
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId)));
+      if (stored) admittedProjectId = stored.projectId ?? null;
+    }
+    if (admittedProjectId) enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
     const experimentalSettings = issueId
       ? initialIssueId
         ? prefetchedExperimentalSettings

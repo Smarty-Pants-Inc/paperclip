@@ -1,0 +1,181 @@
+/**
+ * #2350: a run keeps the project it was ADMITTED under through heartbeat preparation.
+ *
+ * A task moved to another project while its run waits is honored at the next admission for the workspace
+ * (execution-workspaces.ts), so preparation re-reads the task's LIVE project into context.projectId. That live value
+ * used to replace the admitted one everywhere: the project environment and secrets, the managed gateways and, once the
+ * snapshot was written back, the tool gateway's own decision (the moved-to project's grants applied and the admitted
+ * project's blocks vanished). The admission project is its own saved key (admitted-project.ts).
+ *
+ * Real wake, real admission, real preparation, a real adapter dispatch and the real tool gateway on the persisted
+ * snapshot; the only seam is a hook that moves the task at the point preparation applies a pending workspace move.
+ */
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolPolicies } from "@paperclipai/db";
+import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
+import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
+
+/** Called (by issue) with the run id each time a pending workspace move is applied: at admission and again in preparation. */
+const beforePreparation = vi.hoisted(() => new Map<string, (runId: string | null) => Promise<void>>());
+vi.mock("../services/execution-workspaces.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/execution-workspaces.js")>();
+  return { ...actual, executionWorkspaceService: (...args: Parameters<typeof actual.executionWorkspaceService>) => {
+    const service = actual.executionWorkspaceService(...args);
+    return { ...service, applyPendingTaskWorkspaceSelection: async (...input: Parameters<typeof service.applyPendingTaskWorkspaceSelection>) => {
+      await beforePreparation.get(input[0].issueId)?.(input[0].runId ?? null);
+      return service.applyPendingTaskWorkspaceSelection(...input);
+    } };
+  } };
+});
+
+function fixtureDispatcher(): PluginToolDispatcher {
+  return {
+    initialize: async () => {}, teardown: () => {},
+    listToolsForAgent: () => [{ name: "fixture:read_status", displayName: "Read status", description: "Returns status.",
+      parametersSchema: { type: "object" }, pluginId: "fixture-plugin" }],
+    getTool: () => null,
+    executeTool: async () => ({ pluginId: "fixture-plugin", toolName: "read_status", result: { data: { ok: true } } }),
+    registerPluginTools: () => {}, unregisterPluginTools: () => {}, toolCount: () => 1,
+    getRegistry: () => ({}) as never,
+  } as unknown as PluginToolDispatcher;
+}
+
+const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
+
+describePostgres("a run keeps its admitted project through heartbeat preparation", () => {
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
+  let db: ReturnType<typeof createDb>;
+  let heartbeat: ReturnType<typeof heartbeatService>;
+  const adapterType = "codex_local";
+  const oldHome = process.env.PAPERCLIP_HOME;
+  let home: string;
+  const during = new Map<string, (input: AdapterExecutionContext) => Promise<void>>();
+  const seen = new Map<string, AdapterExecutionContext>();
+
+  beforeAll(async () => {
+    temporary = await startRecoveryPostgres("heartbeat-admitted-project-");
+    db = createDb(temporary.connectionString);
+    home = await mkdtemp(path.join(tmpdir(), "paperclip-admitted-project-"));
+    process.env.PAPERCLIP_HOME = home;
+    heartbeat = heartbeatService(db);
+    registerServerAdapter({
+      type: adapterType, supportsLocalAgentJwt: false,
+      execute: async input => {
+        seen.set(input.runId, input);
+        await during.get(input.agent.id)?.(input);
+        await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, String(input.context.issueId)));
+        return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+      },
+      testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
+    });
+  }, 60_000);
+  afterAll(async () => {
+    await heartbeat?.drainActiveRunExecutions();
+    unregisterServerAdapter(adapterType);
+    await db?.$client.end({ timeout: 0 });
+    await temporary?.cleanup();
+    if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
+    if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  /** A task in project P1, one agent, and a second project P2 with its own environment. */
+  async function seed() {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const [p1, p2] = [randomUUID(), randomUUID()];
+    const userId = `admitted-project-user-${companyId}`;
+    await db.insert(authUsers).values({ id: userId, name: "Admitted project user", email: `${userId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Admitted project fixture", issuePrefix: `A${companyId.slice(0, 6)}` });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+    await db.insert(projects).values([
+      { id: p1, companyId, name: "Admitted project", env: { ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" } },
+      { id: p2, companyId, name: "Moved-to project", env: { MOVED_TO_ONLY: "moved-to", SHARED_VALUE: "moved-to" } },
+    ]);
+    await db.insert(agents).values({ id: agentId, companyId, name: "Admitted project reader", adapterType, status: "idle",
+      adapterConfig: { model: "agent-model" }, runtimeConfig: {} });
+    await db.insert(issues).values({ id: issueId, companyId, projectId: p1, title: "Admitted project fixture", status: "todo",
+      assigneeAgentId: agentId, responsibleUserId: userId, issueNumber: 1 });
+    const moveTask = () => db.update(issues).set({ projectId: p2 }).where(eq(issues.id, issueId));
+    return { companyId, agentId, issueId, p1, p2, moveTask };
+  }
+  const snapshotOf = async (runId: string) =>
+    ((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.contextSnapshot ?? {}) as Record<string, unknown>;
+
+  it("stores the project of the task at admission, whatever project the wake's caller sent", async () => {
+    const f = await seed();
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, projectId: f.p2, admittedProjectId: f.p2 } });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p1 });
+    expect(seen.get(run!.id)?.config).toMatchObject({ env: { ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" } });
+  });
+
+  it("keeps the admitted project's environment, snapshot and tool decisions after the task moved before preparation", async () => {
+    const f = await seed();
+    await grantLegacyPluginTools(db, f.companyId, "fixture");
+    await db.insert(toolPolicies).values([
+      { companyId: f.companyId, name: "Allow read fixture", policyType: "allow", selectors: { toolName: "fixture:read_status" } },
+      { companyId: f.companyId, name: "Blocked in the admitted project", policyType: "block", priority: 0,
+        selectors: { toolName: "fixture:read_status", projectIds: [f.p1] } },
+    ]);
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: fixtureDispatcher() });
+    let moved = false;
+    // Move the task only once its run is admitted (its snapshot already holds the admission project): that is preparation.
+    beforePreparation.set(f.issueId, async runId => {
+      if (moved || !runId || !("admittedProjectId" in await snapshotOf(runId))) return;
+      moved = true; await f.moveTask();
+    });
+    let decision: unknown, snapshotDuringRun: Record<string, unknown> = {};
+    // Only the admitted run: the task's follow-up run is admitted after the move, under the moved-to project.
+    during.set(f.agentId, async input => {
+      if (decision !== undefined) return;
+      snapshotDuringRun = await snapshotOf(input.runId);
+      decision = await gateway.executePluginTool({ actor: { type: "agent", companyId: f.companyId, agentId: f.agentId, runId: input.runId },
+        tool: "fixture:read_status", parameters: {},
+        runContext: { companyId: f.companyId, agentId: f.agentId, runId: input.runId, projectId: "" } }).catch((error: unknown) => error);
+    });
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    beforePreparation.delete(f.issueId); during.delete(f.agentId);
+
+    expect(moved, "the task moved at preparation").toBe(true);
+    // Workspace and placement follow the live project; the admission project is kept beside it.
+    expect(snapshotDuringRun).toMatchObject({ projectId: f.p2, admittedProjectId: f.p1 });
+    expect(await snapshotOf(run!.id)).toMatchObject({ projectId: f.p2, admittedProjectId: f.p1 });
+    // Environment and secrets follow the admitted project.
+    const env = (seen.get(run!.id)?.config as { env?: Record<string, unknown> } | undefined)?.env ?? {};
+    expect(env).toMatchObject({ ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" });
+    expect(env).not.toHaveProperty("MOVED_TO_ONLY");
+    // The tool gateway decides on the persisted snapshot: the admitted project's block still holds.
+    expect(decision).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+  }, 60_000);
+
+  it("is not changed by a later wake that coalesces into the running run after the task moved", async () => {
+    const f = await seed();
+    let second: Awaited<ReturnType<typeof heartbeat.wakeup>> | undefined;
+    during.set(f.agentId, async input => {
+      await f.moveTask();
+      second = await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, projectId: f.p2 } });
+      expect(second?.id, "the second wake joined the running run").toBe(input.runId);
+    });
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    await heartbeat.drainActiveRunExecutions();
+    during.delete(f.agentId);
+    expect(second).toBeDefined();
+    expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p1 });
+  }, 60_000);
+});

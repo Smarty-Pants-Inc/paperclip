@@ -125,6 +125,43 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     expect(await h.db.select().from(toolInvocations)).toEqual([]);
   });
 
+  /**
+   * What preparation persists after a move: heartbeat.ts re-reads the task's LIVE project into context.projectId so the
+   * run works in the moved-to project's workspace, while the run keeps the project it was admitted under in
+   * admittedProjectId (admitted-project.ts). The gateway must decide on the admitted one.
+   */
+  async function preparedAfterMove() {
+    const f = await movedTask();
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issue.id, projectId: f.moved.id, admittedProjectId: f.admitted.id } })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    return f;
+  }
+
+  it("(5) after preparation re-read the live project, still refuses a tool the ADMITTED project blocks", async () => {
+    const f = await preparedAfterMove();
+    const gateway = await allowedFixtureTool(f);
+    await blockIn(f, f.admitted.id);
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(6) after preparation, a grant that only the project the task moved INTO has does not apply", async () => {
+    const f = await preparedAfterMove();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow only in the moved-to project", policyType: "allow",
+      selectors: { toolName: "fixture:read_status", projectIds: [f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403 });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(7) after preparation, a caller naming the live project is still refused; the admitted project is accepted", async () => {
+    const f = await preparedAfterMove();
+    const gateway = await allowedFixtureTool(f);
+    await expect(callTool(gateway, f, f.moved.id)).rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" });
+    await expect(callTool(gateway, f, f.admitted.id)).resolves.toMatchObject({ toolName: "read_status" });
+  });
+
   it("still refuses a caller-supplied project that is not the issue's when the run saved none (guard)", async () => {
     const fixture = await createRunFixture(h.db);
     const [issueProject, other] = await h.db.insert(projects).values([

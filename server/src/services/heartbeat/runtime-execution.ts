@@ -1,5 +1,6 @@
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
+import { admittedProjectIdOf } from "../admitted-project.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
@@ -1025,7 +1026,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         agent,
         runId: run.id,
         config: runtimeConfig,
-        projectId: issueRef?.projectId ?? null,
+        // The managed gateways follow the project the run was admitted under, not the task's live project.
+        projectId: admittedProjectIdOf(context) ?? issueRef?.projectId ?? null,
         issueId: issueRef?.id ?? null,
       }));
       if (managedMcpConfig) {

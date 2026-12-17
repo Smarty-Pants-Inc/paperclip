@@ -282,7 +282,7 @@ import {
 } from "./remote-url-credentials.js";
 import {
   createToolAccessDecisionCache,
-  runContextSnapshotString,
+  runAdmittedProjectIdSql,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
@@ -2709,7 +2709,7 @@ export function createToolGatewayService(
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.runId))
@@ -10757,7 +10757,7 @@ export function createToolGatewayService(
           status: heartbeatRuns.status,
           responsibleUserId: heartbeatRuns.responsibleUserId,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, tokenRunId))
