@@ -203,6 +203,15 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     }
   });
 
+  it("(2d) refuses a non-owner starting an onboarding chat with it or its greeting; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/chats/${agentId}/onboarding`, {}), "onboarding chat").toBe(403);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/chats/${agentId}/onboarding/greeting`, {}), "greeting").toBe(403);
+    expect(await server.db.select({ id: issues.id }).from(issues).where(and(eq(issues.conversationAgentId, agentId), eq(issues.conversationUserId, member))),
+      "no conversation opened for the member").toHaveLength(0);
+    expect(await status(owner, "POST", `/companies/${companyId}/chats/${agentId}/onboarding`, {}), "control: the owner").toBe(200);
+  });
+
   it("(3) lets a member read the owner's conversation with it, and refuses every write; the owner and an instance admin may write", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
