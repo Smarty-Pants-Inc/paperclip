@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream executor suite so upstream syncs merge cleanly
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -114,7 +114,12 @@ const RUNNER_INSTANCE = "00000000-0000-4000-8000-00000000b0c6";
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64");
 
 /** Run B (cut mid-turn, box stopped by the product) and H, the continuation on the same box, with B's real row shapes. */
-async function cutTurnChain(options: { processAlive?: boolean } = {}) {
+/** What a held-result cut leaves, in the parts the executor reads: the filed proposal (kept journal and database), the filed reply (the Pi session file) and the fingerprint in the provider state. */
+type HeldVariant = "ok" | "no_reply" | "no_database_proposal" | "no_journal_proposal" | "another_debt";
+const HELD_PROPOSAL = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.",
+  completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [] }], remainingWork: [] },
+  evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+async function cutTurnChain(options: { processAlive?: boolean; held?: HeldVariant } = {}) {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sessionId = randomUUID(), workspaceId = randomUUID();
   const predecessorId = randomUUID(), ownerId = randomUUID(), keptId = randomUUID();
   await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `R${companyId.replaceAll("-", "").slice(0, 12)}` });
@@ -154,6 +159,8 @@ async function cutTurnChain(options: { processAlive?: boolean } = {}) {
     responsibleUserId: "person-a", contextSnapshot: { issueId },
     runnerProfileJson: { sessionCheckpoint: checkpoint, nativeControllerRecovery, nativeExecutionInput: ownerExecution } });
   await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: ownerId, eventType: "turn.started", seq: 1 });
+  if (options.held && options.held !== "no_database_proposal") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: ownerId, eventType: "run.result.proposed", seq: 5,
+    stream: "system", level: "info", payload: { prpEvent: { eventType: "run.result.proposed", runId: ownerId, payload: HELD_PROPOSAL } } as never, sourceInstanceId: "runner-1", sourceEventId: "held-5", sourceSeq: 5 });
   await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: ownerId, eventType: "session.failed", seq: 10,
     payload: { error: { code: "notification_transport_failed", message: "Notification transport failed closed" } } });
   // B's finalization row as the product left it: terminal_failure, no result, no lease owner, the controller that ran it (this same process).
@@ -195,6 +202,8 @@ async function cutTurnChain(options: { processAlive?: boolean } = {}) {
     // The read of the real cut box (mid-tool: the shell call was running when the process was killed; nothing pending at the bridge, nothing queued):
     toolBridge: { authorized: 71, catalogOperations: 71, pending: 0, turnClosed: false, completed: 0, settledResults: 0, settledCallIds: 0, settledCallFilter: 1 },
     pendingEvents: [], queuedEvents: [],
+    ...(options.held ? { activeProviderResultFingerprint: `sha256:${"a".repeat(64)}`, activeProviderResultDisposition: "done" } : {}),
+    ...(options.held === "another_debt" ? { goal: { status: "active" } } : {}),
   };
   const root = scopedRunnerdStateRoot(current as never);
   await mkdir(join(root, "control-plane"), { recursive: true, mode: 0o700 });
@@ -211,12 +220,29 @@ async function cutTurnChain(options: { processAlive?: boolean } = {}) {
     core.queueCommand("run.attach", template);
     await core.flushCheckpoint();
   } finally { await core.stop(); }
+  // A held-result cut's saved journal holds the proposal B's controller committed (a stored PRP event frame, as the real journal does): added to the checkpoint's records.
+  if (options.held && options.held !== "no_journal_proposal") {
+    const checkpointRecords = (saved as { records: Map<string, string>; changedRecords?: Map<string, string> }).records;
+    const cursor = JSON.parse(checkpointRecords.get("cursor")!) as { eventCount: number };
+    const stored = { sourceSeq: 8, sourceEventId: "held-5", eventType: "run.result.proposed", priority: 0, deliveryCount: 1, logicalEffectCount: 1,
+      envelope: { kind: "event", runId: ownerId, normalizedSessionId: sessionId, protocol: "paperclip.runner", version: 3, runnerInstanceId: RUNNER_INSTANCE, environmentLeaseId: workspaceId,
+        turnId: "turn_attachment_b", itemId: "item_attachment_b", payload: { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "run.result.proposed", runId: ownerId, normalizedSessionId: sessionId,
+          sourceSeq: 8, sourceEventId: "held-5", sourceInstanceId: RUNNER_INSTANCE, sourceKind: "runner", priority: 0, generation: 2, emittedAt: at(5).toISOString(), turnId: "turn_attachment_b", itemId: "item_attachment_b", payload: HELD_PROPOSAL } } };
+    for (const map of [checkpointRecords, (saved as { changedRecords?: Map<string, string> }).changedRecords]) {
+      map?.set("event:8", JSON.stringify(stored));
+      map?.set("cursor", JSON.stringify({ ...cursor, eventCount: cursor.eventCount + 1 }));
+    }
+  }
   await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: ownerId }, saved as never));
   // B's process marker, as the stopped box leaves it: nonce, pid, start time, runner instance, and the start fingerprint the check compares. The check script
   // answers "process not running" (exit 45): the product stopped the box, so B's Runner is gone while its state files remain.
   const marker = ["nonce_lost_box", "4242", at(0).toISOString(), RUNNER_INSTANCE, "linux:00000000-0000-4000-8000-000000000001:123456"].join("\n") + "\n";
   // The Pi session file of the cut turn: a version-3 header and one message, the last line cut mid-write by the kill.
-  const piSession = Buffer.from(`${JSON.stringify({ type: "session", version: 3, id: "provider-thread-1" })}\n${JSON.stringify({ type: "message", text: "hello" })}\n{"type":"message","te`);
+  const piHeld = options.held ? Buffer.from(`${[{ type: "session", version: 3, id: "provider-thread-1" },
+    { type: "message", id: "u1", parentId: null, message: { role: "user", content: "Run the long command, then reply TAG-B.", timestamp: 1 } },
+    ...(options.held === "no_reply" ? [] : [{ type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: [{ type: "text", text: "TAG-B" }], stopReason: "stop", timestamp: 2 }}])]
+    .map(entry => JSON.stringify(entry)).join("\n")}\n`) : null;
+  const piSession = piHeld ?? Buffer.from(`${JSON.stringify({ type: "session", version: 3, id: "provider-thread-1" })}\n${JSON.stringify({ type: "message", text: "hello" })}\n{"type":"message","te`);
   const piSessionSha = createHash("sha256").update(piSession).digest("hex");
   const execute = vi.fn(async (request: { command?: string; args: string[] }) => {
     const script = request.args[1] ?? "";
@@ -463,4 +489,47 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
     captured.backends.at(-1)!.codexTransportFactory!();
     expect(captured.transports.at(-1)).toMatchObject({ recoveryPurpose: "settle_only", lostBoxOwnerRunId: c.ownerId, lostBoxVanishedTurnId: "provider-turn-b" });
   }, 120_000);
+
+  // A HELD RESULT (the cut turn filed its result before the cut): proven on the kept original BEFORE the relaunch, or refused with the original kept and the ordinary recovery running.
+  describe("a held-result cut", () => {
+    const build = async (c: Awaited<ReturnType<typeof cutTurnChain>>, extra: Record<string, unknown> = {}) => {
+      const logs: string[] = [];
+      let proof: unknown;
+      const settle = { ownerRunId: c.ownerId, eventsFile: resolve(scopedRunnerdStateRoot(c.current as never), "lost-box-custody", `events-${c.ownerId}.jsonl`) } as { ownerRunId: string; eventsFile: string; heldResult?: { proposalDisposition: string } };
+      const outcome = await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
+        runnerExecutionTarget: c.target as never, lostBoxSettle: settle, remoteWarmRecovery: { ...recoveryHandedTo(c), onLostBoxHeldResult: (value: unknown) => { proof = value; } },
+        onLog: async (_stream: string, line: string) => { logs.push(line); }, ...extra } as never).then(() => "built", (error: Error) => error.message);
+      const sent = c.execute.mock.calls.map(call => (call[0] as { args: string[] }).args[2] ?? "");
+      return { outcome, logs: logs.join("\n"), sent, proof, settle };
+    };
+    it("is let through, proven (the proposal in the kept journal and the database, the reply in the kept Pi file) and named to the settle and its transport", async () => {
+      const c = await cutTurnChain({ held: "ok" });
+      const r = await build(c);
+      expect(r.outcome, r.logs).toBe("built");
+      expect(r.proof).toMatchObject({ ok: true, proposal: { summary: "Done." }, reply: { text: "TAG-B", entryId: "a1" } });
+      expect(r.settle.heldResult).toEqual({ proposalDisposition: "done" });
+      captured.backends.at(-1)!.codexTransportFactory!();
+      expect(captured.transports.at(-1)).toMatchObject({ recoveryPurpose: "settle_only", lostBoxHeldResult: { proposalDisposition: "done" } });
+    }, 120_000);
+    it.each([
+      ["the filed reply is not in the kept Pi file", "no_reply", "lost_box_held_result_held_reply_pi_session_last_message_is_not_an_assistant_reply"],
+      ["the database holds no filed proposal", "no_database_proposal", "lost_box_held_result_held_proposal_not_in_run_events"],
+      ["the kept journal holds no filed proposal", "no_journal_proposal", "lost_box_held_result_held_proposal_not_in_journal"],
+    ] as Array<[string, HeldVariant, string]>)("refuses when %s: the original is kept, nothing is relaunched, the settle is not told of a held result", async (_name, held, reason) => {
+      const c = await cutTurnChain({ held });
+      const r = await build(c);
+      expect(r.logs).toContain(reason);
+      expect(r.sent).toContain("paperclip-lost-box-custody");
+      expect(r.sent).not.toContain("paperclip-runner-predecessor-reap");
+      expect(r.settle.heldResult).toBeUndefined();
+      expect(r.proof).toBeUndefined();
+    }, 120_000);
+    it("refuses before anything is copied when a held result comes with another debt", async () => {
+      const c = await cutTurnChain({ held: "another_debt" });
+      const r = await build(c);
+      expect(r.logs).toContain("lost_box_work_debt_active_goal");
+      expect(r.sent).not.toContain("paperclip-lost-box-custody");
+      expect(r.settle.heldResult).toBeUndefined();
+    }, 120_000);
+  });
 });
