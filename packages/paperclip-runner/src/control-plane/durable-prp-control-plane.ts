@@ -479,10 +479,30 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-function evictionCandidate(state: StoredCoreState): number {
+/** Work the event window costs per inbound event, counted so a test can hold it flat as the window grows. */
+export const durablePrpWorkCounters = { eventIndexBuilds: 0, evictionScanSteps: 0 };
+
+/** The latest event of each anchor type in the window: those are never evicted. */
+function latestAnchorEvents(events: readonly DurableRecoveryCommittedEvent[]): Map<string, DurableRecoveryCommittedEvent> {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
-  for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  durablePrpWorkCounters.evictionScanSteps += events.length;
+  for (const event of events) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
+  return latest;
+}
+
+/** The oldest event that is neither the latest of its anchor type nor an unsettled semantic input, or -1. */
+function firstEvictableEvent(state: StoredCoreState, latest: ReadonlyMap<string, DurableRecoveryCommittedEvent>): number {
+  const events = state.committedEvents;
+  for (let index = 0; index < events.length; index += 1) {
+    durablePrpWorkCounters.evictionScanSteps += 1;
+    const event = events[index]!;
+    if (latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state)) return index;
+  }
+  return -1;
+}
+
+function evictionCandidate(state: StoredCoreState): number {
+  return firstEvictableEvent(state, latestAnchorEvents(state.committedEvents));
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -801,6 +821,13 @@ class CheckpointRecordCache {
     const created: CheckpointRecord = { key: `${prefix}${sequence}`, json: JSON.stringify(value), fields };
     this.#entries.set(value, created);
     return created;
+  }
+
+  /** Records `value`'s text when the caller has already serialized it (and only then), so it is not serialized a second time. */
+  seed(prefix: "command:" | "event:", sequence: number, value: object, json: string): void {
+    const fields: unknown[] = [];
+    for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    this.#entries.set(value, { key: `${prefix}${sequence}`, json, fields });
   }
 }
 
@@ -1305,10 +1332,49 @@ function canonicalJson(
 export const durableRecoveryInternals = Object.freeze({
   canonicalJson,
   controllerJson: (value: unknown) => controllerJson(value),
+  canonicalJsonEqual,
   captureCheckpoint: (state: DurablePrpControlPlaneStore["state"], runnerVersion: string, runnerDigest: string,
     cache?: CheckpointRecordCache) => captureCheckpoint(state, runnerVersion, runnerDigest, cache),
   createCheckpointRecordCache: () => new CheckpointRecordCache(),
 });
+
+/**
+ * `canonicalJson(left) === canonicalJson(right)` without building either string: the same key-order-insensitive deep
+ * comparison, for the checks that run on every frame. Anything canonicalJson would refuse (undefined, a class instance, a hole in
+ * an array, a cycle) goes through canonicalJson itself, so it refuses it the same way; so does a value deeper than its limit or
+ * larger than its node limit. (A pair of values that differ early and are also over the node limit answers false here where
+ * canonicalJson would throw: the values compared are leases and identities, a few dozen nodes.)
+ */
+function canonicalJsonEqual(left: unknown, right: unknown, state = { nodes: 0 }, depth = 0): boolean {
+  state.nodes += 1;
+  if (depth > MAX_CANONICAL_JSON_DEPTH) throw new Error("durable_prp_canonical_json_too_large");
+  if (state.nodes > MAX_RUNNER_INPUT_JSON_NODES) return canonicalJson(left) === canonicalJson(right);
+  if (typeof left === "string" || typeof left === "boolean" || left === null) return left === right;
+  if (typeof left === "number" && Number.isFinite(left)) {
+    return typeof right === "number" && !Number.isFinite(right) ? canonicalJson(left) === canonicalJson(right) : left === right;
+  }
+  if (typeof left === "object" && typeof right === "object" && right !== null) {
+    const plain = (value: object) => { const prototype = Object.getPrototypeOf(value); return prototype === Object.prototype || prototype === null; };
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (left.length !== right.length) return canonicalJson(left) === canonicalJson(right);
+      for (let index = 0; index < left.length; index += 1) {
+        if (!Object.hasOwn(left, index) || !Object.hasOwn(right, index)) return canonicalJson(left) === canonicalJson(right);
+        if (!canonicalJsonEqual(left[index], right[index], state, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (!Array.isArray(left) && !Array.isArray(right) && plain(left) && plain(right)) {
+      const leftKeys = Object.keys(left), rightKeys = Object.keys(right);
+      if (leftKeys.length !== rightKeys.length) return canonicalJson(left) === canonicalJson(right);
+      for (const key of leftKeys) {
+        if (!Object.hasOwn(right, key)) return canonicalJson(left) === canonicalJson(right);
+        if (!canonicalJsonEqual((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key], state, depth + 1)) return false;
+      }
+      return true;
+    }
+  }
+  return canonicalJson(left) === canonicalJson(right);
+}
 
 function canonicalDigest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -2361,10 +2427,11 @@ function secureAad(
   );
 }
 
-function encryptSecureJson(
-  channel: SecureChannel,
-  value: unknown,
-): Record<string, unknown> {
+/**
+ * The secure frame as the text `JSON.stringify` writes for `{ schema, counter, ciphertext }`, without building the frame object
+ * and stringifying it: the hex ciphertext needs no escaping, so it is placed in the text directly.
+ */
+function encryptSecureText(channel: SecureChannel, value: unknown): string {
   const counter = channel.sendCounter;
   const cipher = createCipheriv(
     "aes-256-gcm",
@@ -2378,11 +2445,7 @@ function encryptSecureJson(
     cipher.getAuthTag(),
   ]);
   channel.sendCounter += 1n;
-  return {
-    schema: secureFrameSchema,
-    counter: Number(counter),
-    ciphertext: ciphertext.toString("hex"),
-  };
+  return `{"schema":${JSON.stringify(secureFrameSchema)},"counter":${Number(counter)},"ciphertext":"${ciphertext.toString("hex")}"}`;
 }
 
 function decryptSecureJson(
@@ -2558,6 +2621,9 @@ class DurableCoreStore {
   #eventDeltas: StoreEventDelta[] = [];
   #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
   #committedEventsIndexedRef: readonly DurableRecoveryCommittedEvent[] | null = null;
+  #latestAnchors: Map<string, DurableRecoveryCommittedEvent> | null = null;
+  #latestAnchorsRef: readonly DurableRecoveryCommittedEvent[] | null = null;
+  #latestAnchorsCount = 0;
   revision = 0;
   onChange: (() => void) | null = null;
   #pendingEvent: {
@@ -2606,6 +2672,40 @@ class DurableCoreStore {
   #invalidateCommittedEventIndex(): void {
     this.#committedEventsById = null;
     this.#committedEventsIndexedRef = null;
+    this.#latestAnchors = null;
+    this.#latestAnchorsRef = null;
+  }
+
+  /** Which event the full window would give up next: the same answer as evictionCandidate(this.state), without a pass over the window per event. */
+  evictionCandidate(): number {
+    const events = this.#state.committedEvents;
+    if (this.#latestAnchors === null || this.#latestAnchorsRef !== events) {
+      this.#latestAnchors = latestAnchorEvents(events);
+      this.#latestAnchorsRef = events;
+      this.#latestAnchorsCount = events.length;
+    }
+    return firstEvictableEvent(this.#state, this.#latestAnchors);
+  }
+
+  /** Carry the anchor index across one committed event, like the id index. The evicted event is never a latest anchor. */
+  #syncLatestAnchors(events: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): void {
+    const latest = this.#latestAnchors;
+    if (latest === null) return;
+    // A window that is not exactly one delta past the indexed one was changed some other way: index it again on demand.
+    const expectedCount = this.#latestAnchorsCount + (delta.kind === "append" && delta.evicted === undefined ? 1 : 0);
+    if (events.length !== expectedCount || (delta.kind === "append" && events[events.length - 1] !== delta.added)) {
+      this.#latestAnchors = null;
+      this.#latestAnchorsRef = null;
+      return;
+    }
+    if (delta.kind === "append") {
+      if (delta.evicted !== undefined && latest.get(delta.evicted.eventType) === delta.evicted) latest.delete(delta.evicted.eventType);
+      if (evictionAnchorEventTypes.has(delta.added.eventType)) latest.set(delta.added.eventType, delta.added);
+    } else if (latest.get(delta.previous.eventType) === delta.previous) {
+      latest.set(delta.updated.eventType, delta.updated);
+    }
+    this.#latestAnchorsRef = events;
+    this.#latestAnchorsCount = events.length;
   }
 
   #syncCommittedEventIndex(events: readonly DurableRecoveryCommittedEvent[], delta?: StoreEventDelta): void {
@@ -2616,11 +2716,13 @@ class DurableCoreStore {
         }
         this.#committedEventsById.set(delta.added.sourceEventId, delta.added);
         this.#committedEventsIndexedRef = events;
+        this.#syncLatestAnchors(events, delta);
         return;
       }
       if (delta.kind === "replay") {
         this.#committedEventsById.set(delta.updated.sourceEventId, delta.updated);
         this.#committedEventsIndexedRef = events;
+        this.#syncLatestAnchors(events, delta);
         return;
       }
     }
@@ -2631,6 +2733,7 @@ class DurableCoreStore {
     const events = this.#state.committedEvents;
     if (this.#committedEventsById === null || this.#committedEventsIndexedRef !== events) {
       const map = new Map<string, DurableRecoveryCommittedEvent>();
+      durablePrpWorkCounters.eventIndexBuilds += 1;
       for (let i = 0; i < events.length; i += 1) {
         const entry = events[i]!;
         map.set(entry.sourceEventId, entry);
@@ -2846,6 +2949,8 @@ export interface TransportCloseReason {
 /** A transport-neutral JSON peer used by hosted PRP integrations. */
 export interface PrpWireConnection {
   sendJson(value: unknown): void;
+  /** Sends text that is already the JSON of the value; a wire without it is sent the parsed value. */
+  sendText?(text: string): void;
   close(code?: number): void;
   onJson(listener: (value: unknown) => void): void;
   onClose(listener: (reason: TransportCloseReason) => void): void;
@@ -2923,20 +3028,24 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     if (this.#closed) {
       return;
     }
-    const payload = Buffer.from(text);
+    const length = Buffer.byteLength(text);
     const header: number[] = [0x81];
-    if (payload.length <= 125) {
-      header.push(payload.length);
-    } else if (payload.length <= 0xffff) {
-      header.push(126, (payload.length >>> 8) & 0xff, payload.length & 0xff);
+    if (length <= 125) {
+      header.push(length);
+    } else if (length <= 0xffff) {
+      header.push(126, (length >>> 8) & 0xff, length & 0xff);
     } else {
-      const length = BigInt(payload.length);
+      const wide = BigInt(length);
       header.push(127);
       for (let shift = 56n; shift >= 0n; shift -= 8n) {
-        header.push(Number((length >> shift) & 0xffn));
+        header.push(Number((wide >> shift) & 0xffn));
       }
     }
-    this.socket.write(Buffer.concat([Buffer.from(header), payload]));
+    // One buffer: the header, then the text written into place (not copied to a payload buffer and again beside the header).
+    const frame = Buffer.allocUnsafe(header.length + length);
+    for (let index = 0; index < header.length; index += 1) frame[index] = header[index]!;
+    frame.write(text, header.length);
+    this.socket.write(frame);
   }
 
   close(_code?: number): void {
@@ -3060,11 +3169,10 @@ class AuthorityConnection {
 
   sendJson(value: unknown): void {
     if (this.#closed) return;
-    this.wire.sendJson(
-      this.secureChannel === null
-        ? value
-        : encryptSecureJson(this.secureChannel, value),
-    );
+    if (this.secureChannel === null) { this.wire.sendJson(value); return; }
+    const text = encryptSecureText(this.secureChannel, value);
+    if (this.wire.sendText !== undefined) this.wire.sendText(text);
+    else this.wire.sendJson(JSON.parse(text));
   }
 
   close(code?: number): void {
@@ -3592,7 +3700,7 @@ export class DurablePrpControlPlane {
     if (cached?.working === working && cached.published === published && cached.revision === this.#store.revision) {
       return cached.state;
     }
-    if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
+    if (!canonicalJsonEqual(working.identity, published.identity)) return published;
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
     const commands = barrier < 0 && this.#persistedRevision !== this.#store.revision && working.warmTransition === undefined
@@ -3681,14 +3789,16 @@ export class DurablePrpControlPlane {
     return pending;
   }
 
-  #sendJson(connection: AuthorityConnection, value: unknown): void {
+  /** `owned`: the caller built `value` for this send and shares nothing the plane changes later (the journal's command payload is
+   * immutable once queued), so it is not cloned before the checkpoint wait. */
+  #sendJson(connection: AuthorityConnection, value: unknown, owned = false): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
       this.#noteCommandSent(value);
       return;
     }
     const checkpoint = this.flushCheckpoint();
-    const frame = structuredClone(value);
+    const frame = owned ? value : structuredClone(value);
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
@@ -4476,8 +4586,11 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
+    const commandJson = JSON.stringify(command);
+    if (Buffer.byteLength(commandJson) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
+    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are.
+    this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
@@ -4812,8 +4925,7 @@ export class DurablePrpControlPlane {
     if (
       connection.secureChannel === null ||
       connection.lease === null ||
-      canonicalJson(this.#store.state.leases[connection.lease.credentialId]) !==
-        canonicalJson(connection.lease) ||
+      !canonicalJsonEqual(this.#store.state.leases[connection.lease.credentialId], connection.lease) ||
       connection.lease.revokedAt !== null ||
       connection.lease.expiresAtUnixMs <= Date.now()
     ) {
@@ -5690,6 +5802,7 @@ export class DurablePrpControlPlane {
         "command",
         this.#wireCommand(command),
       ),
+      true,
     );
     return true;
   }
@@ -5939,7 +6052,7 @@ export class DurablePrpControlPlane {
     }
     if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null || connection.replayOnly) return;
     this.#sendJson(connection, this.#controlEnvelope(connection, `ack_${this.#store.state.ackedSourceSeq}`, "ack",
-      { ackedSourceSeq: this.#store.state.ackedSourceSeq }));
+      { ackedSourceSeq: this.#store.state.ackedSourceSeq }), true);
   }
 
   #eventCommitFailed(connection: AuthorityConnection, cause: string, sourceSeq?: number, now = Date.now()): void {
@@ -6096,7 +6209,7 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? this.#store.evictionCandidate()
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -6151,7 +6264,7 @@ export class DurablePrpControlPlane {
       const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = state === this.#store.state ? this.#store.evictionCandidate() : evictionCandidate(state);
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
@@ -6307,6 +6420,7 @@ export class DurablePrpControlPlane {
             ackedSourceSeq: this.#store.state.ackedSourceSeq,
           },
         ),
+        true,
       );
     } finally {
       if (ownsLiveDispatch && !dispatched) this.#pendingSemanticCalls.delete(liveCommandId!);
