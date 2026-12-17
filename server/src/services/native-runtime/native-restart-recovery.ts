@@ -239,6 +239,16 @@ export async function predecessorWarmOwnerRetryAt(
   providerSessionId: unknown,
   now: Date,
 ): Promise<Date | null> {
+  return (await predecessorWarmOwner(tx, run, providerSessionId, now))?.retryAt ?? null;
+}
+
+/** `predecessorWarmOwnerRetryAt`, naming the predecessor run and the controller that holds its session warm. */
+export async function predecessorWarmOwner(
+  tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "createdAt" | "runnerProfileJson">,
+  providerSessionId: unknown,
+  now: Date,
+): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   if (
     !run.nativeIssueId
     || !run.nativeSessionId
@@ -251,6 +261,7 @@ export async function predecessorWarmOwnerRetryAt(
   const [prior] = await tx
     .select({
       run: {
+        id: heartbeatRuns.id,
         finishedAt: heartbeatRuns.finishedAt,
         runnerProfileJson: heartbeatRuns.runnerProfileJson,
       },
@@ -284,17 +295,18 @@ export async function predecessorWarmOwnerRetryAt(
     .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
     .limit(1);
   if (!prior) return null;
+  const named = (retryAt: Date | null) => retryAt ? { retryAt, runId: prior.run.id, controllerBootId: prior.owner.controllerBootId } : null;
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > now) {
-    return prior.owner.leaseExpiresAt;
+    return named(prior.owner.leaseExpiresAt);
   }
   const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
   if (!priorWarm) return null;
-  return liveWarmSessionOwnerRetryAt({
+  return named(await liveWarmSessionOwnerRetryAt({
     owner: prior.owner,
     finishedAt: prior.run.finishedAt,
     idleTimeoutMs: priorWarm.idleTimeoutMs,
     now,
-  });
+  }));
 }
 
 export function nextNativeProviderAttempt(
