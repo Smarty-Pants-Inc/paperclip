@@ -3018,6 +3018,8 @@ describe("PaperclipRunnerToolAuthority", () => {
             mode: "low_trust_review",
             companyId,
             projectIds: [projectId],
+            // A card is a low-trust run's way to ask a person: its boundary names that class.
+            allowedToolClasses: ["runner.human_input"],
           },
         },
       },
