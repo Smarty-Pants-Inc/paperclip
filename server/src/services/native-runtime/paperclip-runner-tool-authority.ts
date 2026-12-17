@@ -4379,7 +4379,10 @@ export class PaperclipRunnerToolAuthority {
             } : {}),
           },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay });
+        { replayAcceptedInteractionIds, requireAcceptedReplay,
+          // A run's questions on a task each stay answerable, as the other question paths keep them; a newer card
+          // never expires an older one. A confirmation still replaces its own earlier draft.
+          ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,
