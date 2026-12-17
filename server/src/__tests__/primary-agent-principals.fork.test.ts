@@ -1,0 +1,115 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, agentConfigRevisions, authUsers, companies, companyMemberships, createDb, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/index.js";
+import { primaryAgentRoutes } from "../routes/primary-agent.js";
+import { agentRoutes } from "../routes/agents.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+if (!support.supported) console.warn(`Primary agent principals tests unavailable: ${support.reason}`);
+
+/**
+ * The sidebar list shows only people's primary agents, and an agent that is someone's primary keeps its name.
+ * Real routes, real database.
+ */
+(support.supported ? describe : describe.skip)("primary agents: people only, fixed name", () => {
+  let db: ReturnType<typeof createDb>;
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  beforeAll(async () => {
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-primary-agent-principals-");
+    db = createDb(temp.connectionString);
+  }, 60_000);
+  afterAll(async () => { await temp?.cleanup(); });
+
+  const now = new Date();
+  const person = (id: string, name: string) =>
+    db.insert(authUsers).values({ id, name, email: `${id}@example.test`, createdAt: now, updatedAt: now }).onConflictDoNothing();
+  const actor = (companyId: string, userId: string, extra: Record<string, unknown> = {}): Express.Request["actor"] => ({
+    type: "board", source: "session", userId, companyIds: [companyId],
+    memberships: [{ companyId, membershipRole: "admin", status: "active" }], ...extra,
+  } as Express.Request["actor"]);
+  const app = (identity: Express.Request["actor"]) => {
+    const result = express(); result.use(express.json());
+    result.use((req, _res, next) => { req.actor = identity; next(); });
+    result.use("/api", primaryAgentRoutes(db));
+    result.use("/api", agentRoutes(db));
+    result.use(errorHandler);
+    return result;
+  };
+  async function company(members: string[]) {
+    const id = randomUUID();
+    await db.insert(companies).values({ id, name: "People test", issuePrefix: `P${id.slice(0, 7)}` });
+    await db.insert(companyMemberships).values(members.map(principalId => ({
+      companyId: id, principalType: "user", principalId, status: "active", membershipRole: "admin" })));
+    // Every member may configure agents, so only the name rule can refuse a rename.
+    await db.insert(principalPermissionGrants).values(members.map(principalId => ({
+      companyId: id, principalType: "user", principalId, permissionKey: "agents:configure" })));
+    return id;
+  }
+  const hire = (companyId: string, name: string, userId: string) => createAgentLifecycle(db).requestHire(companyId, {
+    name, adapterType: "process", status: "idle",
+  }, { createdByUserId: userId });
+  const plainAgent = async (companyId: string, name: string) =>
+    (await db.insert(agents).values({ companyId, name, adapterType: "process" }).returning())[0]!;
+  const nameOf = async (id: string) => (await db.select({ name: agents.name }).from(agents).where(eq(agents.id, id)))[0]!.name;
+
+  it("lists only people: the local board account's primary is left out, a person's is listed, even when someone else created it", async () => {
+    const c = await company(["viewer-v", "kay-k", "local-board"]);
+    await person("viewer-v", "Vic Viewer"); await person("kay-k", "Kay K"); await person("local-board", "Local user");
+    // The setup-like account hires an agent, which makes it that account's primary on hire.
+    const setupMade = await hire(c, "Sync helper", "local-board");
+    // A person's Smarty is created by the setup-like account; the person then picks it as their own.
+    const kates = await plainAgent(c, "Kay's main agent");
+    await request(app(actor(c, "kay-k"))).put(`/api/companies/${c}/primary-agent/me`).send({ primaryAgentId: kates.id }).expect(200);
+    const listed = await request(app(actor(c, "viewer-v"))).get(`/api/companies/${c}/primary-agents`).expect(200);
+    expect(listed.body.map((entry: { agentId: string }) => entry.agentId)).toEqual([kates.id]);
+    expect(JSON.stringify(listed.body)).not.toContain(setupMade.id);
+  });
+
+  it("refuses a rename of a primary agent for its owner and for another member, allows an instance admin, and leaves a non-primary agent alone", async () => {
+    const c = await company(["owner-o", "member-m"]);
+    await person("owner-o", "Olive Owner"); await person("member-m", "Max Member");
+    const primary = await hire(c, "Olive's main agent", "owner-o");
+    const other = await plainAgent(c, "Side agent");
+    const patch = (identity: Express.Request["actor"], id: string, name: string) =>
+      request(app(identity)).patch(`/api/agents/${id}`).send({ name });
+
+    const owner = await patch(actor(c, "owner-o"), primary.id, "Renamed by owner");
+    expect(owner.status, JSON.stringify(owner.body)).toBe(403);
+    expect(JSON.stringify(owner.body)).toContain("name is fixed");
+    expect((await patch(actor(c, "member-m"), primary.id, "Renamed by member")).status).toBe(403);
+    expect(await nameOf(primary.id)).toBe("Olive's main agent");
+    // The same value is not a rename.
+    expect((await patch(actor(c, "owner-o"), primary.id, "Olive's main agent")).status).toBe(200);
+    // An instance admin may.
+    const admin = await patch(actor(c, "root-r", { isInstanceAdmin: true, memberships: [] }), primary.id, "Renamed by admin");
+    expect(admin.status, JSON.stringify(admin.body)).toBe(200);
+    expect(await nameOf(primary.id)).toBe("Renamed by admin");
+    // An agent nobody has as primary is renamed as before.
+    expect((await patch(actor(c, "member-m"), other.id, "Side agent 2")).status).toBe(200);
+    expect(await nameOf(other.id)).toBe("Side agent 2");
+  });
+
+  it("refuses a config rollback that would rename a primary agent", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const agent = await plainAgent(c, "Rollback A");
+    const route = (identity: Express.Request["actor"]) => request(app(identity));
+    await route(actor(c, "owner-o")).patch(`/api/agents/${agent.id}`).send({ name: "Rollback B" }).expect(200);
+    await route(actor(c, "owner-o")).patch(`/api/agents/${agent.id}`).send({ name: "Rollback C" }).expect(200);
+    const revisions = await db.select().from(agentConfigRevisions).where(eq(agentConfigRevisions.agentId, agent.id)).orderBy(agentConfigRevisions.createdAt);
+    const toB = revisions.find(revision => (revision.afterConfig as { name?: string }).name === "Rollback B")!;
+    await db.insert(userCompanyPreferences).values({ companyId: c, userId: "owner-o", primaryAgentId: agent.id, primaryAgentInitialized: true });
+    const refused = await route(actor(c, "owner-o")).post(`/api/agents/${agent.id}/config-revisions/${toB.id}/rollback`).send({});
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(await nameOf(agent.id)).toBe("Rollback C");
+    // Unique key: one preference row per person per organization.
+    await expect(db.insert(userCompanyPreferences).values({ companyId: c, userId: "owner-o", primaryAgentId: agent.id })).rejects.toThrow();
+    expect(await db.select().from(userCompanyPreferences).where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, "owner-o")))).toHaveLength(1);
+  });
+});

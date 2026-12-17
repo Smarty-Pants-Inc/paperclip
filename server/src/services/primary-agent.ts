@@ -25,6 +25,13 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
   });
 }
 
+/** True when any person in the company has this agent as their primary. Used to keep its name fixed. */
+export async function isSomeonesPrimaryAgent(db: Db, companyId: string, agentId: string): Promise<boolean> {
+  const [row] = await db.select({ id: userCompanyPreferences.id }).from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId))).limit(1);
+  return Boolean(row);
+}
+
 /** Keep initialization sticky when the primary leaves or is terminated. */
 export async function clearPrimaryAgent(db: Db, companyId: string, agentId: string, userId?: string) {
   const rows = await db.update(userCompanyPreferences).set({

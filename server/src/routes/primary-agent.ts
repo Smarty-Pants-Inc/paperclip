@@ -16,6 +16,9 @@ function displayNameOrNull(name: string | null, email: string | null): string | 
   return trimmed;
 }
 
+/** The implicit account of a local-trusted deployment (server/src/index.ts, board-claim.ts): never a person. */
+const LOCAL_BOARD_USER_ID = "local-board";
+
 export function primaryAgentRoutes(db: Db) {
   const router = Router();
   const svc = primaryAgentService(db);
@@ -46,8 +49,9 @@ export function primaryAgentRoutes(db: Db) {
     res.json(preference);
   });
   // Other people's main agents, for the sidebar's read-only list: the agent and its owner's display name only.
-  // The owner must be an ACTIVE member of this company with a user record (a former member's preference outlives
-  // their membership), an email is never returned as a name, and an agent the actor may not read is left out.
+  // People only: the owner must be an ACTIVE 'user' member of this company with a user record (a former member's
+  // preference outlives their membership), and not the implicit local board account (the product marks no other
+  // setup or service account). An email is never returned as a name, and an agent the actor may not read is left out.
   // Same audience as the company user directory: assertCompanyAccess also refuses a restricted integration key.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
     assertBoard(req);
@@ -65,6 +69,7 @@ export function primaryAgentRoutes(db: Db) {
       .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
       .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
         ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? ""),
+        ne(userCompanyPreferences.userId, LOCAL_BOARD_USER_ID),
         mine?.primaryAgentId ? ne(agents.id, mine.primaryAgentId) : undefined))
       .orderBy(agents.name, userCompanyPreferences.userId);
     const visible: Array<{ userId: string; userName: string | null; agentId: string }> = [];
