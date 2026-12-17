@@ -110,21 +110,31 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     }
   });
 
-  it("stops after bounded attempts with a short SQL-free answer that delivery is unconfirmed, and the same key then posts once", async () => {
+  it("answers that delivery is unconfirmed when the attempts run out, before and after an earlier same-key commit, and the key posts at most once", async () => {
     const f = await fixture();
-    let attempts = 0;
-    const failure = await sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
-      attempts += 1;
-      await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'injected deadlock'; end $$`);
-    } }).then(() => null, (error: unknown) => error as Error & { status?: number; details?: unknown });
-    expect(attempts).toBe(CHAT_MESSAGE_TRANSACTION_ATTEMPTS);
-    expect(failure).toMatchObject({ status: 503, message: CHAT_MESSAGE_CONTENTION_MESSAGE,
-      details: { code: "chat_message_unconfirmed", sqlState: "40P01", attempts: CHAT_MESSAGE_TRANSACTION_ATTEMPTS, delivery: "unconfirmed" } });
-    expect(failure?.message).toMatch(/could not be confirmed.*same idempotencyKey/);
-    expect(failure?.message).not.toMatch(/select|query|heartbeat_runs|deadlock|Morning review/i);
+    const exhausted = async () => {
+      let attempts = 0;
+      const failure = await sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
+        attempts += 1;
+        await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'injected deadlock'; end $$`);
+      } }).then(() => null, (error: unknown) => error as Error & { status?: number; details?: unknown });
+      expect(attempts).toBe(CHAT_MESSAGE_TRANSACTION_ATTEMPTS);
+      expect(failure).toMatchObject({ status: 503, message: CHAT_MESSAGE_CONTENTION_MESSAGE,
+        details: { code: "chat_message_unconfirmed", sqlState: "40P01", attempts: CHAT_MESSAGE_TRANSACTION_ATTEMPTS, delivery: "unconfirmed" } });
+      expect(failure?.message).toMatch(/could not be confirmed.*same idempotencyKey/);
+      expect(failure?.message).not.toMatch(/select|query|heartbeat_runs|deadlock|Morning review|nothing was posted|not saved/i);
+    };
+    // Nothing sent yet: the exhausted send saves nothing at all.
+    await exhausted();
     expect((await f.snapshot()).comments).toHaveLength(0);
     expect((await f.snapshot()).issues.filter(issue => issue.conversationAgentId)).toHaveLength(0);
     expect(await send(f)).toMatchObject({ replayed: false });
+    expect((await f.snapshot()).comments).toHaveLength(1);
+    // An earlier send with the same key committed: the exhausted send cannot
+    // see it, so it must not say nothing was posted, and the retry replays.
+    await exhausted();
+    expect((await f.snapshot()).comments).toHaveLength(1);
+    expect(await send(f)).toMatchObject({ replayed: true });
     expect((await f.snapshot()).comments).toHaveLength(1);
   });
 });
