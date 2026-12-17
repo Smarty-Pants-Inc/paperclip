@@ -132,7 +132,7 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: input.runId, now: input.now }); }
       catch (error) {
         logger.error({ error, runId: input.runId }, "could not release uncovered steered wakes");
-        await recordSteeredWakeReleaseFailure(db, { companyId: input.companyId, runId: input.runId, error }).catch(() => undefined);
+        await recordSteeredWakeReleaseFailure(db, { companyId: input.companyId, runId: input.runId, error }).catch(markError => logger.error({ error: markError, runId: input.runId }, "could not record a steered wake release failure"));
       }
       // An earlier run's release that failed is retried at every run end, so a transient failure leaves the message without an owner only until the next one.
       await retryFailedSteeredWakeReleases(db, { companyId: input.companyId, now: input.now }).catch(error => logger.error({ error }, "could not retry failed steered wake releases"));
