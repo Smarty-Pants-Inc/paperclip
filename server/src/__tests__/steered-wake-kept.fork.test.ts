@@ -5,6 +5,7 @@ import {
   agents, agentWakeupRequests, agentTaskSessions, companies, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { settleConversationTurn } from "../services/agent-conversations.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -41,7 +42,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const ackAt = at(60);
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: input.status, runtimeMode: "native", nativeIssueId: issue!.id,
       invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: at(120),
-      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: [alphaId] },
+      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: [alphaId], conversationSessionGeneration: issue!.conversationSessionGeneration },
       resultJson: {} });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: "committed" });
@@ -76,7 +77,15 @@ const support = await getEmbeddedPostgresTestSupport();
         sql`${heartbeatRuns.id} <> ${runId}`, sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${kiwiId} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${kiwiId}`));
       return { live: live.length, runs: startedRuns.length, all: wakes.length, wakeId: wake!.id };
     };
-    return { end, deliveries, kiwiId, runId, companyId, issueId: issue!.id };
+    /** The chat's own settlement of the turn (what the run's end does for the conversation state). */
+    const settle = async () => {
+      const [row] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      await settleConversationTurn(db, row!);
+      const [state] = await db.select({ status: issues.status, conversationState: issues.conversationState }).from(issues).where(eq(issues.id, issue!.id));
+      return state!;
+    };
+    return { end, deliveries, settle, kiwiId, runId, companyId, issueId: issue!.id };
   }
 
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
@@ -105,5 +114,17 @@ const support = await getEmbeddedPostgresTestSupport();
     await f.end();
     await f.end();
     expect(owners(await f.deliveries())).toBe(1);
+  }, 60_000);
+
+  // The chat's state after the turn: a later message stays 'pending' (the chat keeps working) unless the run saved an exact reply to it. One reply saved AFTER the acknowledgement answers every
+  // message acknowledged before it, so the chat waits for the person; a reply saved BEFORE the acknowledgement answers nothing new.
+  it("one reply saved after the acknowledgement settles the chat to waiting: the steered message is not left pending", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack" });
+    expect(await f.settle()).toMatchObject({ status: "in_review", conversationState: "waiting" });
+  }, 60_000);
+
+  it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
+    const f = await ended({ status: "succeeded", reply: "before_ack" });
+    expect(await f.settle()).toMatchObject({ status: "in_progress", conversationState: "active" });
   }, 60_000);
 });
