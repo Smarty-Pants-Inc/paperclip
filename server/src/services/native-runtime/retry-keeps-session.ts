@@ -103,3 +103,38 @@ export async function retryKeepsSession(tx: Db, input: {
       eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
   return saved?.lastRunId === source.id && record(saved.params).sessionId === sessionId;
 }
+
+/** Ours. The caller holds the issue lock and has already admitted a person's queued-comment INTERRUPT of this task
+ * (explicitContinuation.queuedCommentInterruptId). True only when the interrupted run is the assignee's own CANCELLED native Pi run of
+ * this task that a person stopped (errorCode operator_interrupted), its own checkpoint names its own session with nothing active
+ * (no active turn, no pending runtime request), the task's saved session pointer names that same session (the pointer's run may be
+ * the interrupted run or the last run that saved it: only the session id has to match), no exact resume was refused, nothing in
+ * SESSION_CANNOT_CONTINUE_CODES, and the task has no external chat. It only withdraws the interrupt's own reset: stock preparation
+ * (workspace, configuration, credential identity, deleted content), checkpoint selection, the sandbox and the provider still decide.
+ * RISK: an interrupt that cut a turn mid tool call. The provider must resume a session whose last turn ended turn.cancelled; the
+ * checkpoint's activeTurnId must be null (the stopped turn is settled), which is what is checked, but whether the provider's own
+ * saved state is consistent after a cut tool call is not proven here (Pi: the session file ends at the last durable entry; Codex: unproven). */
+export async function interruptKeepsSession(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
+}): Promise<boolean> {
+  if (input.adapterType !== "paperclip_runner") return false;
+  const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
+  const sessionId = source?.nativeSessionId;
+  if (!source || !sessionId || source.status !== "cancelled" || source.errorCode !== "operator_interrupted"
+      || source.driverKind !== "pi_rpc" || (source.nativeIssueId ?? source.issueId) !== input.issueId
+      || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
+      || record(source.resultJson).nativeExactResumeRefusal !== undefined) return false;
+  const checkpoint = record(record(source.runnerProfileJson).sessionCheckpoint);
+  const identity = record(checkpoint.identity);
+  if (identity.runId !== source.id || identity.sessionId !== sessionId || checkpoint.activeTurnId != null
+      || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
+    eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId))).limit(1);
+  if (connected) return false;
+  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson })
+    .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
+      eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
+      eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
+  return record(saved?.params).sessionId === sessionId;
+}
