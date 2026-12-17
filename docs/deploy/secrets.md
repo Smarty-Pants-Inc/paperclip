@@ -449,9 +449,13 @@ compared by SHA-256 so that neither is shown.
 default field is `credential` for API Credential items and `password` for
 Password and Login items; any other field is linked by its ids.
 
-**Live test.** The provider's tests use SDK fakes. A live test against a real
-account runs only with `PAPERCLIP_ONEPASSWORD_LIVE=1`; see the header of
-`server/src/secrets/onepassword/onepassword-provider.live.test.ts`.
+**Tests.** `server/src/__tests__/onepassword-secrets-provider.integration.test.ts`
+drives the server's routes and database, with nothing replaced, for what needs no
+call to 1Password: readiness, the mapping, refused items, `latest` only, link only
+and company scope only. The calls are tested against a real account by
+`server/src/__tests__/onepassword-secrets-provider.live.integration.test.ts`, which
+runs only with `PAPERCLIP_ONEPASSWORD_LIVE=1`; see its header. The typecheck holds
+the SDK 0.5.0 contract in `server/src/secrets/onepassword/sdk-contract.ts`.
 
 ### Remote Import From AWS Vaults
 

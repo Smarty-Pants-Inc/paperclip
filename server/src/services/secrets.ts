@@ -2369,7 +2369,8 @@ function createSecretService(db: Db | DbTransaction) {
       if (errorCode === "binding_missing" || errorCode === "secret_scope_invalid") {
         throw forbidden("Secret access is not granted for this agent");
       }
-      throw error;
+      // A 1Password refusal or failure answers with its status, its fixed message and its safe code.
+      throw onePasswordHttpError(error);
     }
   }
 
