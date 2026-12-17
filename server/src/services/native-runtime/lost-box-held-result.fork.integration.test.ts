@@ -194,6 +194,9 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
         process.stdout.write(`CASE5 FAULT ${fault}: H error=${ended?.error?.message.slice(0, 300)} runner diagnostics=${JSON.stringify((refusedRunnerState.diagnostics ?? []).slice(-6))}\n`);
         expect(ended?.error?.message, "H's start fails").toContain("remote_warm_session_unproven");
         expect(JSON.stringify(refusedRunnerState.diagnostics ?? []), "the Runner's listener refused the upgrade").toContain("runner ingress WebSocket upgrade failed: HTTP error: 400 Bad Request");
+        // It says which test refused it, so one read of the box decides an incident.
+        const cause = { other_path: "path_mismatch", query: "query", extensions: "extensions" }[fault];
+        expect(JSON.stringify(refusedRunnerState.diagnostics ?? [])).toContain(`(refused: ${cause})`);
         const refusedEvents = resolve(scopedRunnerdStateRoot(h.execution), LOST_BOX_CUSTODY_ENTRY, `events-${ownerId}.jsonl`);
         expect(existsSync(refusedEvents), "no owner event ever reached the custody log").toBe(false);
         expect((await box.calls("turn/start"))["B-turn"]).toBe(1);
