@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { logger } from "../../middleware/logger.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { companies, heartbeatRuns as heartbeatRunsTable, issues as issuesTable } from "@paperclipai/db";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
@@ -12,7 +13,8 @@ import { getConversationConfirmationContext } from "../conversation-confirmation
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { maskProviderContext } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -268,6 +270,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     taskPlanResult,
     standingChecksResult,
     issueRedactionValuesResult,
+    heldElsewhereResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -393,6 +396,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
     issueRedactionValuesPromise,
+    tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null }),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -466,6 +470,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
+  // Ours: the tasks another run of this agent holds are advice, read in the same wave. A failed read leaves the advice
+  // out of this run's prompt (and out of its prompt sections) rather than failing the run's preparation.
+  let heldElsewhere: string | null = null;
+  if (heldElsewhereResult.status === "fulfilled") heldElsewhere = heldElsewhereResult.value;
+  else logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
   if (paperclipWakePayload) {
     context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
@@ -616,7 +625,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
-  const heldElsewhere = await tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null });
   // Ours (a shared AI connection): the task prompt's sections beyond the run's own task, named as the prompt is assembled
   // (managed-ai-session-personal-use.ts TASK_OWN_PROMPT_SECTIONS, default-deny: a section added later counts too). Runtime selection marks the
   // run with them before the prompt is built (recordPromptSourcesBeyondTask).
@@ -673,40 +681,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
-    const redactedWakeContext = redactRegisteredSecretValues(
-      {
-        paperclipIssue: context.paperclipIssue,
-        paperclipWakeComment: context.paperclipWakeComment,
-        paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
-        paperclipTaskMarkdown: context.paperclipTaskMarkdown,
-        paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
-        paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
-        paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
-      },
-      issueRedactionValues,
-    );
-    context.paperclipIssue = redactedWakeContext.paperclipIssue;
-    context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
-    if (redactedWakeContext.paperclipWakeComment) {
-      context.paperclipWakeComment =
-        redactedWakeContext.paperclipWakeComment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdown) {
-      context.paperclipTaskMarkdown =
-        redactedWakeContext.paperclipTaskMarkdown;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownCompact) {
-      context.paperclipTaskMarkdownCompact =
-        redactedWakeContext.paperclipTaskMarkdownCompact;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignment) {
-      context.paperclipTaskMarkdownAssignment =
-        redactedWakeContext.paperclipTaskMarkdownAssignment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignmentCompact) {
-      context.paperclipTaskMarkdownAssignmentCompact =
-        redactedWakeContext.paperclipTaskMarkdownAssignmentCompact;
-    }
+    // Ours: one longest-first pass over the union of the issue's values read above (in the same wave as the other reads)
+    // and both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts). The full wake
+    // comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask as the
+    // preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
+    await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id,
+      extraValues: issueRedactionValues }, context);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>

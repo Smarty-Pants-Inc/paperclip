@@ -325,7 +325,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       const unavailablePasses = error && options?.environmentUnavailable ? (typeof previousUnavailable === "number" ? previousUnavailable : 0) + 1 : undefined;
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && ["verifying", "resuming"].includes(agent.lifecycleState)
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (unavailablePasses ? lifecycleUnavailableRetryDelayMs(unavailablePasses) : error ? 60_000 : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + (unavailablePasses ? lifecycleUnavailableRetryDelayMs(unavailablePasses) : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : error ? 60_000 : 2_000)).toISOString() };
       if (error && options?.failureCode) retry.failureCode = options.failureCode;
       if (error && options?.environmentCheck) retry.environmentCheck = options.environmentCheck;
       if (error && options?.failureReason) retry.failureReason = options.failureReason;

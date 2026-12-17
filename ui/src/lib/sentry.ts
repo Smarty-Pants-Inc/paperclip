@@ -66,6 +66,7 @@ import {
 import { readChunkLoadRecoveryOutcome } from "./chunk-load-recovery";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
+import { browserBuildCommit } from "./build-commit";
 
 let queue: Promise<void> = Promise.resolve();
 
@@ -348,10 +349,7 @@ export function buildBrowserSentryInitOptions(
     dsn,
     environment: environment ?? undefined,
     // Use the loaded bundle's build, even when the server has since deployed.
-    release:
-      typeof __PAPERCLIP_BUILD_COMMIT__ === "string"
-        ? __PAPERCLIP_BUILD_COMMIT__
-        : undefined,
+    release: browserBuildCommit() ?? undefined,
     tracesSampleRate: 0,
     sendDefaultPii: false,
     ignoreErrors: ["__firefox__"],

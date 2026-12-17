@@ -96,6 +96,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
+import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
@@ -115,7 +116,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -1521,8 +1522,7 @@ export async function createManagedMcpRunConfig(input: {
           select 1 from ${toolProfiles}
           where ${toolProfiles.id} = ${toolMcpGateways.profileId}
             and ${toolProfiles.companyId} = ${toolMcpGateways.companyId}
-            and (${toolProfiles.profileKey} like 'native:%'
-              or ${toolProfiles.metadata}->>'source' = 'paperclip_runner')
+            and ${isNativeRuntimeAssignmentProfile}
         )`,
       ),
     )
@@ -2541,6 +2541,12 @@ export async function buildPaperclipWakePayload(input: {
     ? { type: "user", id: annotationReactionUserId }
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
+  // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly. Full
+  // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
+  // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
+  const maskForProvider = issueId || input.runId
+    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
+    : <T>(value: T): T => value;
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
@@ -2588,7 +2594,7 @@ export async function buildPaperclipWakePayload(input: {
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
       .catch(() => new Set<string>())
     : Promise.resolve(new Set<string>());
-  const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
+  const issueDescription = conversationMode ? null : maskForProvider(issueSummary?.description ?? null);
   const issueDescriptionTruncated =
     issueDescription !== null &&
     issueDescription.length > maxDescriptionChars;
@@ -2611,7 +2617,8 @@ export async function buildPaperclipWakePayload(input: {
   const inlineBody = (row: (typeof commentRows)[number]) => {
     if (row.deletedAt) return "";
     const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
-    return row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody;
+    // Masked BEFORE any clip below, so a preview never keeps part of a value.
+    return maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody);
   };
   // A carried message is still owed an answer. The newest board chat message
   // may take the rest of the budget, but not the room each carried message
@@ -2875,7 +2882,7 @@ export async function buildPaperclipWakePayload(input: {
   for (const comment of comments) {
     const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
     if (!row) continue;
-    const full = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
+    const full = maskForProvider((input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
     const limit = Math.min(16_000, parkedRoom);
     if (full.length > limit && limit < 16_000) {
       parkedWithheld.push(row.id);
@@ -3218,13 +3225,8 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  return issueId
-    ? createRunSecretRedactionRegistry(input.db).redactForIssue(
-        input.companyId,
-        issueId,
-        payload,
-      )
-    : payload;
+  // The whole payload once more (annotations and anything not clipped above), with the same values.
+  return maskForProvider(payload);
 }
 
 function readNonEmptyString(value: unknown): string | null {
