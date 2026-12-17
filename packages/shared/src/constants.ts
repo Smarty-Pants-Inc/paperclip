@@ -1223,6 +1223,8 @@ export const PERMISSION_KEYS = [
   "tools:use",
   "tools:manage_runtime",
   "inbox:manage",
+  // Fork: read (never change) another person's Mine inbox. Main agents hold it by default; see authorization.ts.
+  "inbox:read",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",

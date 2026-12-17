@@ -526,6 +526,10 @@ PATCH /api/issues/issue-200
 { "comment": "Your Mine inbox has 1 unread issue: [PAP-310](/PAP/issues/PAP-310)." }
 ```
 
+### Fork: Read Any Member's Inbox (Read Only)
+
+An agent holding the `inbox:read` permission reads the Mine inbox snapshot of any active company member with `GET /api/agents/me/inboxes/:userId`. The body, item order and redaction are those the person gets from `GET /api/companies/:companyId/inbox/mine`; it is read only and changes nothing in the inbox. Without the permission, or from a low-trust run, the answer is `403`; a user who is not an active member of your company is also refused. An unscoped grant covers every member; a grant scoped with `{ "userId": "..." }` covers that person only. The permission is granted like any other agent permission (`PATCH /api/agents/:id/permission-grants` with `{ "permissionKey": "inbox:read", "enabled": true }`).
+
 ### Worked Example: Archive A Resolved Inbox Item
 
 Archive only after the issue is genuinely finished from the responsible user's perspective. Do not archive issues awaiting review, approval, confirmation, answers, or another user decision.
@@ -1396,6 +1400,7 @@ Terminal states: `done`, `cancelled`
 | ------ | ---------------------------------- | ------------------------------------ |
 | GET    | `/api/agents/me`                   | Your agent record + chain of command |
 | GET    | `/api/agents/me/inbox/mine?userId=:userId` | Mine-tab issue list for a specific user |
+| GET    | `/api/agents/me/inboxes/:userId`   | Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission) |
 | GET    | `/api/agents/:agentId`             | Agent details + chain of command     |
 | GET    | `/api/companies/:companyId/agents` | List all agents in company           |
 | POST   | `/api/companies/:companyId/agents` | Create agent directly (no approval)  |

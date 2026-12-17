@@ -422,6 +422,7 @@ import {
 import {
   authorizationDeniedDetails,
   issueReadSqlCondition,
+  readInstanceAdmin,
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
@@ -9226,20 +9227,31 @@ export function issueRoutes(
     };
   }
 
-  async function handleInboxMineSnapshot(req: Request, res: Response, companyId: string) {
+  /**
+   * `viewAs` (fork): build the snapshot as the named person would read it. The caller has already
+   * authorized the reading agent (action inbox:read). Request coordination, throttling and logging
+   * stay on the real request; every read, filter and redaction runs as the person.
+   */
+  async function handleInboxMineSnapshot(
+    req: Request,
+    res: Response,
+    companyId: string,
+    viewAs?: { userId: string; actor: Request["actor"] },
+  ) {
     const startedAt = Date.now();
     const timing = createInboxMineTiming();
-    assertBoard(req);
+    if (!viewAs) assertBoard(req);
     assertCompanyAccess(req, companyId);
     if (Object.keys(req.query).length > 0) {
       res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
       return;
     }
-    const userId = req.actor.userId;
+    const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
+    const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
     const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, req.actor),
-      actorCanReadCompanyScope(req, companyId),
+      issueReadSqlCondition(db, readerReq.actor),
+      actorCanReadCompanyScope(readerReq, companyId),
     ]));
     const listFilters: IssueFilters = {
       readCondition, touchedByUserId: userId, touchedCandidates: "participation", inboxArchivedByUserId: userId,
@@ -9248,7 +9260,7 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, {
+      const prepared = await prepareIssueListForActor(readerReq, companyId, filters, projection, {
         listOptions,
         canReadCompanyScope,
         deferAttention: true,
@@ -9257,7 +9269,7 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: { view: "mine-snapshot" }, route: "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -9273,8 +9285,8 @@ export function issueRoutes(
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
             if (runs.length === 0) return [];
             const [decisions, redact] = await Promise.all([
-              getHeartbeatRunReadDecisions(db, access, req.actor, runs),
-              runRedactions.prepareRedactorForRuns(companyId, runs.map((run) => run.id), getActorInfo(req).actorId),
+              getHeartbeatRunReadDecisions(db, access, readerReq.actor, runs),
+              runRedactions.prepareRedactorForRuns(companyId, runs.map((run) => run.id), getActorInfo(readerReq).actorId),
             ]);
             return redact(runs.map((run, index) => decisions[index] ? run : redactHeartbeatRunListRow(run)));
           }),
@@ -9292,7 +9304,7 @@ export function issueRoutes(
         }) };
         // One attention authorization batch for the entire response, including failed-run context.
         // No ETag or response cache is built from the deferred, unredacted projections.
-        const safeRows = await attentionVisibility.redactRows(req.actor, companyId, [...body.issues, ...body.contextIssues]);
+        const safeRows = await attentionVisibility.redactRows(readerReq.actor, companyId, [...body.issues, ...body.contextIssues]);
         const safeBody = {
           ...body,
           issues: safeRows.slice(0, body.issues.length),
@@ -9345,6 +9357,36 @@ export function issueRoutes(
 
   router.get("/companies/:companyId/inbox/mine", async (req, res) => {
     await handleInboxMineSnapshot(req, res, req.params.companyId as string);
+  });
+
+  // Fork: read-only. A person's main agent (or an agent granted inbox:read) reads a person's Mine
+  // snapshot, the same body and order that person gets from the route above.
+  router.get("/agents/me/inboxes/:userId", async (req, res) => {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.companyId) {
+      throw new HttpError(401, "Agent authentication required");
+    }
+    if (isTaskBridgeKeyActor(req) || isSkillTestScopedActor(req)) {
+      throw forbidden("This key cannot read inboxes");
+    }
+    const companyId = req.actor.companyId;
+    const targetUserId = String(req.params.userId ?? "").trim();
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "inbox:read",
+      resource: { type: "company", companyId },
+      scope: { userId: targetUserId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    const membership = await access.getMembership(companyId, "user", targetUserId);
+    const viewer: Request["actor"] = {
+      type: "board",
+      source: "session",
+      userId: targetUserId,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: membership?.membershipRole ?? null, status: "active" }],
+      isInstanceAdmin: await readInstanceAdmin(db, targetUserId),
+    };
+    await handleInboxMineSnapshot(req, res, companyId, { userId: targetUserId, actor: viewer });
   });
 
   router.get("/companies/:companyId/issues", async (req, res) => {

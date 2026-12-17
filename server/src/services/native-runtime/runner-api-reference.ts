@@ -8,6 +8,10 @@ export const runnerApiReference: Record<string, { section: string; description?:
     "section": "Agents",
     "description": "Mine-tab issue list for a specific user"
   },
+  "GET /api/agents/me/inboxes/{}": {
+    "section": "Agents",
+    "description": "Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission)"
+  },
   "GET /api/agents/{}": {
     "section": "Agents",
     "description": "Agent details + chain of command"

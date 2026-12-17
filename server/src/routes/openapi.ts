@@ -4060,6 +4060,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/agents/me/inboxes/{userId}",
+  tags: ["agents"],
+  summary: "Read a person's Mine inbox (read only)",
+  description: "Agent read of any active company member's Mine inbox snapshot: the same body and order that person gets from GET /api/companies/{companyId}/inbox/mine, built with that person's read rights. Requires the inbox:read permission (an unscoped grant covers every member); low-trust runs are refused. Read only: it changes nothing in the inbox.",
+  request: { params: z.object({ userId: z.string().min(1).describe("The person's user id. They must be an active member of your company.") }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",

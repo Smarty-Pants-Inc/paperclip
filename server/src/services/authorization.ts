@@ -1487,6 +1487,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "agent_config:update" ||
       input.action === "skill_config:update" ||
       input.action === "inbox:manage" ||
+      input.action === "inbox:read" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
       input.action === "secrets:propose"
@@ -2537,6 +2538,52 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
 
+    if (input.action === "inbox:read") {
+      // Read only. A grantable permission, decided like inbox:manage's grant: an agent holding an
+      // inbox:read grant may read the inbox of every active member the grant's scope covers (an
+      // unscoped grant covers every member). There is no default-allow rule here; the default is
+      // written as data, by granting the permission. Low-trust runs are denied above.
+      if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active in the target company.",
+        });
+      }
+      const targetUserId = typeof input.scope?.userId === "string" ? input.scope.userId.trim() : "";
+      if (!targetUserId) {
+        return deny({
+          action: input.action,
+          reason: "inbox_target_user_unresolved",
+          explanation: "Inbox target user could not be resolved from the request.",
+        });
+      }
+      const targetMembership = await getActiveMembership(companyId, "user", targetUserId);
+      if (!targetMembership) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "The person whose inbox was requested is not an active member of this company.",
+        });
+      }
+      const readGrant = await findGrant(companyId, "agent", actorAgentId, "inbox:read");
+      if (readGrant && (await scopeAllows(db, companyId, readGrant.scope, { userId: targetUserId }))) {
+        return allow({
+          action: input.action,
+          reason: "allow_explicit_grant",
+          explanation: "Allowed by explicit grant inbox:read.",
+          grant: { principalType: "agent", principalId: actorAgentId, permissionKey: "inbox:read", scope: readGrant.scope ?? null },
+        });
+      }
+      return deny({
+        action: input.action,
+        reason: readGrant ? "deny_scope" : "deny_missing_grant",
+        explanation: readGrant
+          ? "Permission inbox:read does not cover the requested user."
+          : "Missing permission: inbox:read.",
+      });
+    }
+
     if (input.action === "inbox:manage") {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({
@@ -2902,6 +2949,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (
       input.actor.type !== "agent" ||
       input.action === "inbox:manage" ||
+      input.action === "inbox:read" ||
       !responsibleUserId ||
       !agentDecision.allowed
     ) {
