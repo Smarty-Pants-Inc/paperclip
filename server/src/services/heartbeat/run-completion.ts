@@ -57,7 +57,8 @@ import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorag
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
-import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
+import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
+import { nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
@@ -2063,8 +2064,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           },
         );
 
+        // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
+        // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
+        // run's own wake asked for a fresh session.
+        const sessionUntouched = taskKey && !goalCheckpointSession.current
+          && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
+          && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false);
         if (
-          taskKey &&
+          taskKey && !sessionUntouched &&
           (goalCheckpointSession.current ||
             previousSessionParams ||
             previousSessionDisplayId ||
