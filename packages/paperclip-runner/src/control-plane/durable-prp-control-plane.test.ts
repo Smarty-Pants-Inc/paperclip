@@ -45,6 +45,7 @@ import {
   type DurablePrpControlPlaneStore,
   type RunnerProcessHandle,
   durableRecoveryInternals,
+  durablePrpWorkCounters,
   runAttachToolCatalogFits,
   SemanticToolNotDispatchedError,
   inspectWarmRunTransition,
@@ -4443,6 +4444,48 @@ it("refuses a processing-drain absence claim while local or remote ingress remai
 });
 
 describe("DurablePrpControlPlane", () => {
+  it("does work per inbound event that stays flat when the event window is full, and evicts the same events", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-window-work-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    const eventAt = (sourceSeq: number) => {
+      const envelope = semanticInputEvent(sourceSeq);
+      const event = envelope.payload as Record<string, unknown>;
+      event.eventType = sourceSeq === 1 ? "harness.ready" : "harness.diagnostic";
+      event.payload = {};
+      return {
+        sourceSeq, sourceEventId: String(event.sourceEventId), eventType: String(event.eventType), priority: 0 as const,
+        envelope, deliveryCount: 1, logicalEffectCount: 1 as const,
+      };
+    };
+    core.store.state.committedEvents = Array.from({ length: 4096 }, (_, index) => eventAt(index + 1));
+    core.store.state.ackedSourceSeq = 4096;
+    writeFileSync(core.store.path, JSON.stringify(core.store.state), { mode: 0o600 });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const send = async (sourceSeq: number) => {
+        sendSecure(client, eventAt(sourceSeq).envelope);
+        await expect(receiveSecure(client)).resolves.toMatchObject({ kind: "ack", payload: { ackedSourceSeq: sourceSeq } });
+      };
+      await send(4097);
+      durablePrpWorkCounters.eventIndexBuilds = 0;
+      durablePrpWorkCounters.evictionScanSteps = 0;
+      for (let sourceSeq = 4098; sourceSeq <= 4296; sourceSeq += 1) await send(sourceSeq);
+      // The window is full: the oldest event that is not the latest of an anchor type goes first, so the first
+      // event (the only harness.ready) stays and the second to 200th are gone.
+      const kept = core.store.state.committedEvents;
+      expect(kept).toHaveLength(4096);
+      expect(kept[0]!.sourceSeq).toBe(1);
+      expect(kept[1]!.sourceSeq).toBe(202);
+      expect(kept.at(-1)!.sourceSeq).toBe(4296);
+      // 199 events at a window of 4,096: an index rebuild or a scan of the window per event would be ~800,000 steps.
+      expect(durablePrpWorkCounters.eventIndexBuilds).toBe(0);
+      expect(durablePrpWorkCounters.evictionScanSteps).toBeLessThanOrEqual(199 * 16);
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
   it.each(["pending_first", "all_pending", "completed_first"] as const)(
     "retains unanswered semantic input across the bounded event window (%s)",
     async (mode) => {
