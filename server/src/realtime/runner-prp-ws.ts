@@ -297,6 +297,18 @@ export function queueRunnerPrpRuntimeRequestResolution(input: {
   return { commandId: command.commandId };
 }
 
+/** What the controller holds for live Runners: registered routes, and the committed events their control planes keep in memory. */
+export function runnerPrpAuthorityCounts() {
+  let eventsTotal = 0, eventsMax = 0;
+  for (const { authority } of registrations.values()) {
+    let events = 0;
+    try { events = authority.store.state.committedEvents.length; } catch { /* A sample never fails the controller. */ }
+    eventsTotal += events;
+    if (events > eventsMax) eventsMax = events;
+  }
+  return { registrations: registrations.size, currentLiveAuthorities: currentLiveAuthorities.size, eventsTotal, eventsMax };
+}
+
 export const runnerPrpWebSocketInternals = {
   connectPathPrefix: CONNECT_PATH_PREFIX,
   activeRegistration(input: {

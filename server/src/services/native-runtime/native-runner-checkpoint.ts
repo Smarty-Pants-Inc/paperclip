@@ -280,6 +280,18 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
 
 const authorities = new WeakMap<DurablePrpControlPlane, Map<string, { fence: string; owner: NativeRunnerCheckpointOwner;
   write: ReturnType<typeof nativeRunnerCheckpointWriter> }>>();
+const writerMaps = new Set<WeakRef<Map<string, unknown>>>();
+
+/** How many authorities still hold journal writers, and how many writers (one per run id) they hold between them. */
+export function nativeRunnerCheckpointWriterCounts(): { maps: number; writers: number } {
+  let maps = 0, writers = 0;
+  for (const ref of writerMaps) {
+    const map = ref.deref();
+    if (!map) { writerMaps.delete(ref); continue; }
+    maps += 1; writers += map.size;
+  }
+  return { maps, writers };
+}
 
 /** The exact owner this authority's journal writer was registered under for a run. */
 export function registeredNativeRunnerCheckpointOwner(authority: DurablePrpControlPlane, runId: string): NativeRunnerCheckpointOwner | null {
@@ -326,6 +338,7 @@ export async function registerNativeRunnerCheckpoint(input: {
   if (!writers) {
     writers = new Map();
     const boundWriters = writers;
+    writerMaps.add(new WeakRef(boundWriters));
     input.authority.setCheckpointPersistence(async snapshot => {
       const writer = boundWriters.get(snapshot.runId);
       if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
