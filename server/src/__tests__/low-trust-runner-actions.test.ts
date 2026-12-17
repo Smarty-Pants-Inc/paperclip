@@ -216,6 +216,36 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  it("RED 9: a trusted run whose task moved to another project mid-run still raises its card, and the block follows the task's current project", async () => {
+    const policyOnNew = await block("Block the new project", { projectIds: [otherProjectId] });
+    const policyOnOld = await block("Block the old project", { projectIds: [mailProjectId] });
+    try {
+      // The run started on a task in the intake project, so its saved context names that project; the task then moved.
+      const moved = await startTask({ projectId: mailProjectId });
+      await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, moved.issueId));
+      await expect(moved.authority.execute(card("moved-new"))).rejects.toMatchObject({ status: 403, details: { reason: "deny_policy_block" } });
+      await removePolicy(policyOnNew.id);
+      expect(await moved.authority.execute(card("moved-old"))).toMatchObject({ disposition: "applied" });
+      expect(await cardsOn(moved.issueId)).toHaveLength(1);
+    } finally {
+      await removePolicy(policyOnNew.id).catch(() => undefined);
+      await removePolicy(policyOnOld.id);
+    }
+  });
+
+  it("a block policy selected by agent or by task refuses a card", async () => {
+    for (const selectors of [{ agentIds: [agentId] }, { issueIds: ["task"] }]) {
+      const { issueId, authority } = await startTask({ projectId: otherProjectId });
+      const policy = await block("Block by agent or task", "issueIds" in selectors ? { issueIds: [issueId] } : selectors);
+      try {
+        await expect(authority.execute(card("selector"))).rejects.toMatchObject({ status: 403 });
+        expect(await cardsOn(issueId)).toEqual([]);
+      } finally {
+        await removePolicy(policy.id);
+      }
+    }
+  });
+
   it("RED 2: a trusted run elsewhere raises its card as before, with the block in force", async () => {
     const policy = await block("Block the intake project", { projectIds: [mailProjectId] });
     try {
@@ -339,6 +369,8 @@ const support = await getEmbeddedPostgresTestSupport();
     { tool: "set_dependencies", arguments: { blockedByTaskIds: [], idempotencyKey: "deps" }, toolClass: "runner.task_metadata",
       effect: async (issueId) => (await db.select({ version: issues.statusVersion }).from(issues).where(eq(issues.id, issueId)))[0]!.version },
     { tool: "submit_complaint", arguments: { body: "Not working", idempotencyKey: "feedback" }, toolClass: "runner.feedback",
+      effect: async () => null },
+    { tool: "submit_suggestion", arguments: { body: "Try this", idempotencyKey: "suggestion" }, toolClass: "runner.feedback",
       effect: async () => null },
     { tool: "register_deliverable", arguments: { idempotencyKey: "deliverable" }, toolClass: "runner.deliverable",
       effect: async () => null },
