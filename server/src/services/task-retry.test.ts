@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentTaskSessions, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, companies, budgetPolicies, costEvents, createDb, type Db, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, workspaceOperations, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, approvals, issueApprovals, issueRecoveryActions, nativeRunFinalizations, toolApplications, toolConnections, toolInvocations, applyPendingMigrations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { priorRecoveryApiReceipt, unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
-import { recordRunnerApiOutcome, runnerCallOutcomeMiddleware } from "../middleware/runner-call-outcome.js";
+import { recordRunnerApiArrival, recordRunnerApiOutcome, runnerCallOutcomeMiddleware } from "../middleware/runner-call-outcome.js";
 import { RUNNER_API_CALL_HEADER } from "./native-runtime/runner-api-client.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
@@ -1274,6 +1274,111 @@ describe("durable task Retry admission", () => {
         expect(await priorRecoveryApiReceipt(db, another)).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
       }
     });
+
+  describe("an uncertain API receipt of a cut run", () => {
+    const comment = "POST /api/issues/{id}/comments";
+    const transportFailure = { ok: false, status: null, error: "api_transport_failure", outcome: "unknown", transportError: "ECONNREFUSED" };
+    async function cutRun(options: { arrival?: "marked"; pathParams?: Record<string, string>; finished?: boolean; digest?: string } = {}) {
+      const scene = await automaticSuccessorOfTaskRetry();
+      const callKey = randomUUID().replaceAll("-", "").repeat(2);
+      const digest = options.digest ?? "comment-a";
+      const receipt = { digest, operationId: comment, state: "completed", result: transportFailure,
+        ...(options.pathParams ? { pathParams: options.pathParams } : {}), ...(options.arrival ? { arrival: options.arrival } : {}) };
+      await db.update(heartbeatRuns).set({ resultJson: { apiToolReceipts: { [callKey]: receipt } },
+        ...(options.finished === false ? {} : { finishedAt: new Date(Date.now() + 10_000) }) }).where(eq(heartbeatRuns.id, scene.retry.id));
+      const next = (pathParams: Record<string, string> | undefined, digest = "comment-next") => ({ companyId: scene.input.companyId,
+        issueId: scene.input.issueId, runId: scene.automatic.id, operationId: comment, digest, pathParams });
+      return { ...scene, callKey, receipt, next };
+    }
+    const outcome = (scene: { input: { companyId: string }; retry: { id: string; agentId: string } }, callKey: string) =>
+      ({ companyId: scene.input.companyId, agentId: scene.retry.agentId, runId: scene.retry.id, callKey });
+
+    it("does not fence a later call when the cut request never reached the server", async () => {
+      const scene = await cutRun({ arrival: "marked", pathParams: { id: "task-a" } });
+      // A real request to a server that is already stopped: refused at connect, so no route and no marker.
+      const app = express();
+      app.use((req, _res, next) => {
+        req.actor = { type: "agent", source: "agent_jwt", agentId: scene.retry.agentId, companyId: scene.input.companyId, runId: scene.retry.id };
+        next();
+      });
+      app.use(runnerCallOutcomeMiddleware(db));
+      app.post("/comments", (_req, res) => { res.status(201).json({ ok: true }); });
+      const server = app.listen(0, "127.0.0.1");
+      await new Promise<void>(resolve => server.once("listening", () => resolve()));
+      const { port } = server.address() as AddressInfo;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      const refused = await fetch(`http://127.0.0.1:${port}/comments`, { method: "POST",
+        headers: { [RUNNER_API_CALL_HEADER]: scene.callKey }, body: "{}" }).catch((error: unknown) => error);
+      expect((refused as { cause?: { code?: string } }).cause?.code).toBe("ECONNREFUSED");
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.runId, scene.retry.id),
+        eq(activityLog.action, "runner.api_received")))).toEqual([]);
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toBeNull();
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-b" }))).toBeNull();
+    });
+
+    it("keeps the fence when the arrival was marked and the server recorded no result", async () => {
+      const scene = await cutRun({ arrival: "marked", pathParams: { id: "task-a" } });
+      await recordRunnerApiArrival(db, outcome(scene, scene.callKey));
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+      // The server's own record of the result still lifts it.
+      await recordRunnerApiOutcome(db, { ...outcome(scene, scene.callKey), status: 422 });
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toBeNull();
+    });
+
+    it("keeps the fence while the source run is unfinished, even with no marker yet", async () => {
+      const scene = await cutRun({ arrival: "marked", pathParams: { id: "task-a" }, finished: false });
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+    });
+
+    it("fences only a call to the same target", async () => {
+      const scene = await cutRun({ arrival: "marked", pathParams: { id: "task-a" } });
+      await recordRunnerApiArrival(db, outcome(scene, scene.callKey));
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-b" }))).toBeNull();
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+    });
+
+    it("takes the target of an older receipt from the run's recorded call, and fences the whole operation when there is none", async () => {
+      const scene = await cutRun({ digest: "older" });
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-b" }))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+      await db.insert(activityLog).values({ companyId: scene.input.companyId, actorType: "agent", actorId: scene.retry.agentId,
+        agentId: scene.retry.agentId, runId: scene.retry.id, action: "runner.api_called", entityType: "issue", entityId: scene.input.issueId,
+        details: { operationId: comment, requestFingerprint: "older", pathParams: { id: "task-a" }, status: null, outcome: "unknown" } });
+      await db.insert(activityLog).values({ companyId: scene.input.companyId, actorType: "agent", actorId: scene.retry.agentId,
+        agentId: scene.retry.agentId, runId: scene.retry.id, action: "runner.api_called", entityType: "issue", entityId: scene.input.issueId,
+        details: { operationId: comment, requestFingerprint: "another", pathParams: { id: "task-b" }, status: 201, outcome: "succeeded" } });
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-b" }))).toBeNull();
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+    });
+
+    it("keeps today's results for a receipt without the arrival field", async () => {
+      const scene = await cutRun({ pathParams: { id: "task-a" } });
+      // The run is finished and no arrival row exists, which settles only a marked receipt.
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+      expect(await priorRecoveryApiReceipt(db, scene.next(undefined))).toMatchObject({ state: "pending", result: { outcome: "unknown" } });
+      await db.insert(activityLog).values({ companyId: scene.input.companyId, actorType: "user", actorId: "board",
+        action: "issue.comment_added", entityType: "issue", entityId: scene.input.issueId, createdAt: new Date(Date.now() + 20_000) });
+      expect(await priorRecoveryApiReceipt(db, scene.next({ id: "task-a" }))).toBeNull();
+    });
+
+    it("names the earlier run, its operation and target, and what lifts the fence", async () => {
+      const marked = await cutRun({ arrival: "marked", pathParams: { id: "task-a" } });
+      await recordRunnerApiArrival(db, outcome(marked, marked.callKey));
+      const refusal = (await priorRecoveryApiReceipt(db, marked.next({ id: "task-a" })))?.result as Record<string, unknown>;
+      expect(refusal).toMatchObject({ ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown",
+        priorRunId: marked.retry.id, priorOperationId: comment, priorTarget: { id: "task-a" } });
+      const text = String(refusal.guidance);
+      for (const part of [marked.retry.id, comment, '{"id":"task-a"}', "ends with no record that the call reached the server",
+        "the server records the call's result", "a board user comments on or changes this task", "Reading the current state does not lift it"])
+        expect(text).toContain(part);
+      // An older receipt cannot be lifted by the run ending, and its target may be unknown.
+      const older = await cutRun({ digest: "older-text" });
+      const olderText = String(((await priorRecoveryApiReceipt(db, older.next({ id: "task-a" })))?.result as Record<string, unknown>).guidance);
+      expect(olderText).toContain(older.retry.id);
+      expect(olderText).toContain("its target was not recorded");
+      expect(olderText).not.toContain("ends with no record");
+      expect(olderText).toContain("the server records the call's result");
+    });
+  });
 
   it("records the final status of a mutation whose client disconnected and settles its receipt without repeating it", async () => {
     const { input, retry, automatic } = await automaticSuccessorOfTaskRetry();

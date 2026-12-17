@@ -499,6 +499,11 @@ describe("runner API request boundary", () => {
     expect(save).not.toHaveBeenCalled();
     expect(reserve).not.toHaveBeenCalled();
   });
+  it.each([["ECONNREFUSED"], ["UND_ERR_SOCKET"]])("keeps the transport error code %s of a failed mutation without changing its outcome", async (code) => {
+    const request = vi.fn<typeof fetch>(async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) }); });
+    const result = await executeRunnerApi({ operationId: createProject, pathParams: { companyId: "company-a" }, body: emptyRequestBody({}) }, context, io(request));
+    expect(result).toMatchObject({ ok: false, status: null, error: "api_transport_failure", outcome: "unknown", transportError: code });
+  });
   it("withholds a credential response when the run is revoked during HTTP", async () => {
     let authorized = true;
     const request = vi.fn<typeof fetch>(async () => {

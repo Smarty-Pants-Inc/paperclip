@@ -1570,12 +1570,14 @@ export class PaperclipRunnerToolAuthority {
     // outcome rather than replaying a possibly committed external mutation.
     const key = toolCallKey(callId);
     const digest = toolInputDigest(input);
+    const reservedApiReceiptScope = { pathParams: input.pathParams ?? {}, arrival: "marked" } as const;
     const prior = await this.db.transaction(async (tx) => {
       const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       const resultJson = record(locked.run.resultJson);
       const receipts = record(resultJson.apiToolReceipts);
       const inherited = await priorRecoveryApiReceipt(tx as unknown as Db, { companyId: this.binding.companyId,
-        issueId: this.binding.issueId, runId: this.binding.runId, operationId: operation.operationId, digest });
+        issueId: this.binding.issueId, runId: this.binding.runId, operationId: operation.operationId, digest,
+        pathParams: input.pathParams ?? {} });
       if (inherited) return { result: await this.#apiReceiptResult(inherited) };
       const existing = record(receipts[key]);
       if (receipts[key]) {
@@ -1587,7 +1589,9 @@ export class PaperclipRunnerToolAuthority {
       // pending receipt; that would make its callId report an unknown outcome.
       assertRunnerApiDispatchable(operation, input, record(value));
       if (Object.keys(receipts).length >= 512) throw badRequest("Run API mutation limit reached");
-      receipts[key] = { digest, operationId: operation.operationId, state: "pending" };
+      // `arrival: "marked"`: the server writes a runner.api_received row for this call key before
+      // its route runs (middleware/runner-call-outcome.ts), so a finished run with no such row never sent it.
+      receipts[key] = { digest, operationId: operation.operationId, state: "pending", ...reservedApiReceiptScope };
       await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
       return null;
     });
@@ -1609,7 +1613,7 @@ export class PaperclipRunnerToolAuthority {
       const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId)).for("update");
       const resultJson = record(run?.resultJson);
       const receipts = record(resultJson.apiToolReceipts);
-      receipts[key] = { digest, operationId: operation.operationId, state: "completed", ...storedResult };
+      receipts[key] = { digest, operationId: operation.operationId, state: "completed", ...reservedApiReceiptScope, ...storedResult };
       await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
     });
     return result;
