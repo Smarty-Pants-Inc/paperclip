@@ -218,9 +218,14 @@ export function hasAssignedMcpGateway(db: Db): boolean {
   return assignedMcpGateways.has(db);
 }
 
-export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+/** The run's standing connection instructions; connections its identity cannot use are added to `unavailable`. */
+export async function resolveAssignedConnectionInstructionsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string },
+  unavailable?: Array<{ id: string; name: string; reason: string }>,
+) {
   const gateway = assignedMcpGateways.get(db);
-  return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
+  return gateway ? gateway.resolveConnectionInstructionsForRun(binding, unavailable) : null;
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
