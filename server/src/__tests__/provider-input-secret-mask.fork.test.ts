@@ -58,6 +58,8 @@ const providerInputRedaction = await import("../services/provider-input-redactio
 const { nativeCompletionRequestsWithSources } = await import("../services/native-runtime/completion-contracts.js");
 const { questionResponseDeliveryService, questionResponseDeliveryValues } = await import("../services/question-response-delivery.js");
 const { hasConsumedInteractionResponse, INTERACTION_RESPONSE_READ_EVENT } = await import("../services/queued-interaction-response.js");
+const { maskProviderInputAfterEnvironment } = await import("../services/provider-input-redaction.js");
+const { withholdAfterEnvironment } = await import("../services/withheld-answers.js");
 
 // A value registered for the task's run, and one its environment resolved to (the run's output registry only).
 const REGISTERED = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
@@ -572,5 +574,50 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/queued-comments`);
     expect({ boardSeesTheCard: JSON.stringify(board.body).includes(card.id), status: res.status, raw: JSON.stringify(res.body).includes(OUTPUT_ONLY) })
       .toEqual({ boardSeesTheCard: true, status: 200, raw: false });
+  }, 60_000);
+
+  // An answer left out before the run's environment resolved, and one left out after (a value its environment resolved to):
+  // the marker counts both.
+  it("(B) the marker counts the answers left out before and after the environment resolved", async () => {
+    const f = await task();
+    const late = "LATEMIXEDVALUEQWRTZPLMNB";
+    await answeredCard(f, REGISTERED);
+    await answeredCard(f, late);
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId,
+      body: "Use the first one, please." }).returning();
+    const early = (await taskContext(f, comment!.id)).prepared.executionContinuation;
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [late]);
+    const after = await withholdAfterEnvironment(ctx.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId },
+      { continuation: early, context: {}, wakePayload: null });
+    expect({ early: early?.withheldAnswers?.count, after: after.continuation?.withheldAnswers?.count }).toEqual({ early: 1, after: 2 });
+  }, 60_000);
+
+  // A checkbox confirmation's wake carries the selected options beside the card (checkboxSelection, issues.ts). When the card is
+  // left out, so is its selection: the run starts, and nothing it is sent names the refused option id.
+  it("(B) a checkbox confirmation whose selected option id holds a registered value: the run starts and is sent no selection", async () => {
+    const f = await task();
+    const [card] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "request_checkbox_confirmation", sourceRunId: f.runId, status: "accepted", continuationPolicy: "wake_assignee",
+      createdByAgentId: f.agentId, resolvedByUserId: f.userId, resolvedAt: new Date(),
+      payload: { version: 1, prompt: "Which keys may it use?", options: [{ id: `key-${REGISTERED}`, label: "The first" },
+        { id: "key-plain", label: "The plain one" }] },
+      result: { version: 1, outcome: "accepted", selectedOptionIds: [`key-${REGISTERED}`] } }).returning();
+    const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const [agent] = await ctx.db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issue] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    // The wake the confirmation sends (issues.ts), with its selection beside the card.
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented",
+      source: "issue.interaction", interactionId: card!.id, interactionKind: "request_checkbox_confirmation", interactionStatus: "accepted",
+      checkboxSelection: { prompt: "Which keys may it use?", selectedOptionIds: [`key-${REGISTERED}`],
+        selectedOptions: [{ id: `key-${REGISTERED}`, label: "The first", description: null }] } };
+    const sent = await prepareHeartbeatTaskContext(ctx.db, { run: run!, agent: agent!,
+      task: { issueRef: issue as never, issueContext: issue as never, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} as never, recovering: false },
+      services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } })
+      .then(prepared => maskProviderInputAfterEnvironment(ctx.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId }, context,
+        { paperclipWakePayload: prepared.paperclipWakePayload, safeWakeComments: prepared.safeWakeComments,
+          safeWakeCommentContext: prepared.safeWakeCommentContext, executionContinuation: prepared.executionContinuation }))
+      .then(masked => ({ started: true, sent: JSON.stringify([masked, context]) }), (error: Error) => ({ started: false, sent: error.message }));
+    expect({ started: sent.started, carriesId: sent.sent.includes(REGISTERED) }).toEqual({ started: true, carriesId: false });
   }, 60_000);
 });
