@@ -84,7 +84,13 @@ export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     eq(issueComments.authorAgentId, issue.conversationAgentId),
     or(eq(issueComments.createdByRunId, input.runId), eq(issueComments.derivedCreatedByRunId, input.runId)),
-    sql`btrim(${issueComments.body}) <> ''`)).limit(1);
+    sql`btrim(${issueComments.body}) <> ''`,
+    // A progress note (the report_progress receipt names it) is a status line, not a reply to the opening.
+    sql`not exists (select 1 from ${heartbeatRuns} progress_run
+      cross join lateral jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
+        then progress_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
+      where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
+        and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1);
   if (replied) return null;
   const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
