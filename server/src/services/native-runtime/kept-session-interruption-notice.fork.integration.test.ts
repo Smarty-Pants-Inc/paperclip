@@ -57,7 +57,11 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
     const scratch = await mkdtemp(join(tmpdir(), "interruption-notice-"));
     const turnInputs = join(scratch, "turn-inputs.jsonl");
     // The first provider process (B's) holds its turn open; any later one (the settle, H's) completes its turns. Every turn/start's input is logged.
-    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--linger-first-process-only", "--turn-input-log", turnInputs] });
+    // Case 1's first turn also runs a real long command in the box (a shell tool's call: its item starts and never completes); the cut kills it.
+    const remoteCwd = join(runtimeRoot, ownerId);
+    const commandMarker = join(remoteCwd, "provider-command.log");
+    const box = await createLocalSandboxPiBox({ remoteCwd, providerFlags: ["--linger-first-process-only",
+      ...(withNotice ? ["--start-provider-command-on-first-turn", commandMarker] : []), "--turn-input-log", turnInputs] });
     const aliceId = randomUUID();
     const aliceMessage = `Please publish the March numbers ${aliceId.slice(0, 8)}`;
     const logs: string[] = [];
@@ -109,18 +113,32 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
       await box.phase("B-turn");
       const bSession = await bBackend.openSession({ identity, workingDirectory: box.remoteCwd });
       await bSession.startTurn({ message: { role: "user", text: aliceMessage } });
-      const bEvents: Array<{ eventType: string }> = [];
+      const bEvents: Array<{ eventType: string; payload?: unknown }> = [];
+      /** The Runner's events of the in-flight command, by type. */
+      const commandEvents = () => bEvents.filter(event => JSON.stringify(event.payload ?? null).includes("command-cut-1")).map(event => event.eventType);
       void (async () => { for await (const event of bSession.events()) bEvents.push(event); })().catch(() => undefined);
       await vi.waitFor(() => expect(bEvents.map(event => event.eventType)).toContain("turn.started"), { timeout: 20_000, interval: 100 });
+      // Case 1's turn is cut with a tool call in flight: the provider asked for it, and no answer reached the provider before the cut.
+      if (withNotice) {
+        await vi.waitFor(async () => expect(await readFile(commandMarker, "utf8").catch(() => "")).toBe("started\n"), { timeout: 20_000, interval: 100 });
+        await vi.waitFor(() => expect(commandEvents()).toContain("tool.execution.started"), { timeout: 20_000, interval: 100 }).catch(error => {
+          process.stdout.write(`NOTICE B events: ${JSON.stringify(bEvents.slice(9)).slice(0, 4000)}\n`); throw error; });
+      }
       const committedTypes = bEvents.map(event => event.eventType).filter(type => ["session.started", "session.capabilities.updated", "session.goal.snapshot",
-        "harness.diagnostic", "turn.accepted", "turn.started"].includes(type));
+        "harness.diagnostic", "turn.accepted", "turn.started", "tool.execution.started"].includes(type));
       await vi.waitFor(async () => {
         const rows = await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, ownerId));
         expect(rows.filter(row => row.part.startsWith("event:")).length).toBe(committedTypes.length);
       }, { timeout: 20_000, interval: 200 });
       const snapshot = await bSession.snapshot();
       process.stdout.write(`NOTICE B committed ${committedTypes.join(",")}; snapshot activeTurnId=${String(snapshot.activeTurnId)} sessionId=${String(snapshot.sessionId)}\n`);
+      process.stdout.write(`NOTICE B events at the cut: ${bEvents.map(event => event.eventType).join(",")}\n`);
       await box.cut();
+      // The command was still running when the box was lost: it never finished, and no completion of its item was ever sent.
+      if (withNotice) {
+        expect(await readFile(commandMarker, "utf8"), "the command was cut mid-run").toBe("started\n");
+        expect(commandEvents(), "the Runner saw the command start and never end").toEqual(["tool.execution.started"]);
+      }
 
       // The product's rows over B: failed with no result, its box stopped (stop receipt, lease expired), its persisted recovery. H is the kept-session
       // continuation (retry of B) on a new lease of the same box.
@@ -208,6 +226,10 @@ suite("a kept Pi session continued after its turn was cut before any result: wha
       }
     } catch (error) {
       process.stdout.write(`NOTICE_FAILED ${(error as Error).message.slice(0, 1500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nlogs=${logs.join("").slice(-3000)}\n`);
+      try {
+        const state = JSON.parse(await readFile(join(box.runtime, "sessions", hash(normalizedSessionId), "runner", "runner-state.json"), "utf8")) as { diagnostics?: unknown[] };
+        process.stdout.write(`NOTICE_RUNNER_DIAGNOSTICS ${JSON.stringify((state.diagnostics ?? []).slice(-8)).slice(0, 3000)}\n`);
+      } catch { /* none */ }
       try { process.stdout.write(`NOTICE_CALLLOG ${(await box.callLog()).join(" | ").slice(-1500)}\n`); } catch { /* box closed */ }
       throw error;
     } finally { await box.close(); }
