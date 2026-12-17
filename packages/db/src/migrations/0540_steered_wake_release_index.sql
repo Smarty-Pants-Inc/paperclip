@@ -1,3 +1,0 @@
--- paperclip:migration-compat online_compatible: one concurrent partial index build on heartbeat_runs; no table or column change, so the previous release reads and writes as before and no long lock is held.
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_steered_wake_release_idx" ON "heartbeat_runs" USING btree ("id") WHERE "heartbeat_runs"."runtime_mode" = 'native' and "heartbeat_runs"."status" in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
-        and "heartbeat_runs"."result_json" ? 'queuedSteeringAcknowledgements' and not ("heartbeat_runs"."result_json" ? 'steeredWakeReviewed');

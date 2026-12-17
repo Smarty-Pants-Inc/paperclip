@@ -1,4 +1,3 @@
-import { registerSteeredWakeReleaseWork } from "./services/steered-wake-release-work.js";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -2064,8 +2063,6 @@ async function startServerWithDatabaseTeardown(
       });
       await pass("DeferredReceipt", () => heartbeat.registerDeferredReceiptWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
-      await pass("SteeredWakeRelease", () => registerSteeredWakeReleaseWork(db as any, deliveryWork,
-        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // A connected conversation's Retry needs the chat callback createApp registered.
       await pass("ProviderLimitResume", () => heartbeat.registerProviderLimitResumeWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,

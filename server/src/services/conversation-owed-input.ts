@@ -51,9 +51,7 @@ function runReceived(id: ReturnType<typeof sql> | null) {
     : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
   const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
   const steered = id
-    ? sql`(coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)
-        /* A message the run's end released back to its wake was not answered by this run: it is still owed. */
-        and not coalesce(${result}->'steeredWakeReleases' ? (${id}), false))`
+    ? sql`coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)`
     : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
         and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
   return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
