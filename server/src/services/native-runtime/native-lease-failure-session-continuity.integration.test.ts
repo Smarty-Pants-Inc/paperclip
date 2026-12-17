@@ -191,4 +191,32 @@ describe("a run that ended on a controller lease before any provider turn", () =
     expect({ sessionIdBefore: next!.sessionIdBefore, forceFreshSession: next!.contextSnapshot?.forceFreshSession ?? false })
       .toEqual({ sessionIdBefore: sessionId, forceFreshSession: false });
   }, 60_000);
+
+  // The recorded continuation is not always the next run: a person's message admitted before its delivery becomes the
+  // continuation itself. It carries the same keep, so it resumes the task's session too. A person's own reset (here a
+  // "/new" wake that asks for a fresh session) still wins.
+  it.each([
+    { wake: "a person's message", fresh: false },
+    { wake: "a person's reset", fresh: true },
+  ])("keeps the task's session when $wake arrives before the continuation is delivered", async ({ fresh }) => {
+    const { issueId, runId, sessionId } = await leaseFailedTask({ code: NO_REPLAY,
+      error: "native_remote_recovery_lease_mismatch: stage=runner_verification field=identity_run_id" });
+    expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
+      body: fresh ? "/new" : "Did it finish?" }).returning();
+    const heartbeat = noProviderWork();
+    const run = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, source: "issue.comment",
+        wakeReason: "issue_commented", ...(fresh ? { forceFreshSession: true } : {}) } });
+    await heartbeat.drainActiveRunExecutions();
+    expect(run, "the person's run").toBeTruthy();
+    const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    // It is the recorded continuation, not a second run.
+    expect(next!.contextSnapshot).toMatchObject({ retryOfRunId: runId });
+    if (fresh) expect(next!.contextSnapshot?.forceFreshSession).toBe(true);
+    else expect({ sessionIdBefore: next!.sessionIdBefore, forceFreshSession: next!.contextSnapshot?.forceFreshSession ?? false })
+      .toEqual({ sessionIdBefore: sessionId, forceFreshSession: false });
+  }, 60_000);
 });
