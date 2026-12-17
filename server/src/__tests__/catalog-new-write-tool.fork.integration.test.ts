@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, createDb, toolApplications, toolCatalogEntries, toolConnections, toolProfileEntries, type Db } from "@paperclipai/db";
 import { fakeConnector } from "./helpers/managed-google-connection.js";
@@ -225,6 +225,40 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
 
       expect(await rowsOf(connectionId)).toMatchObject({ create_draft: { status: "quarantined", reason: "new_write_tool" } });
     });
+  });
+
+  // A refresh reads the catalog, then publishes under the connection lock. A person's review that commits in between (the finish step releases the held tool)
+  // must not be written back as the old hold: the publish reconciles against the locked rows, as the base's active result for a released entry.
+  it("a review that commits while a refresh waits for the publish lock is not undone by that refresh", async () => {
+    const service = serviceWithTools([read("get_issue")]);
+    await service.refreshCatalog(connectionId);
+    const racing = serviceWithTools([read("get_issue"), write("update_issue_status")]);
+    await racing.refreshCatalog(connectionId);
+    expect(await entries()).toMatchObject({ update_issue_status: { status: "quarantined", reason: "new_write_tool" } });
+    const [held] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "update_issue_status")));
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+
+    let refresh: Promise<unknown> | null = null;
+    await db.transaction(async tx => {
+      // The same lock order as the publish: the application, then the connection.
+      await tx.select({ id: toolApplications.id }).from(toolApplications).where(eq(toolApplications.id, connection!.applicationId)).for("update");
+      await tx.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.id, connectionId)).for("update");
+      refresh = racing.refreshCatalog(connectionId);
+      // Wait until the refresh has read the catalog and is blocked on the lock.
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const waiting = await tx.execute(sql`select count(*)::int as n from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()`);
+        if (Number((waiting as unknown as Array<{ n: number }>)[0]?.n ?? 0) > 0) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      // The review commits first: what the finish step writes for a reviewed tool.
+      await tx.update(toolCatalogEntries).set({ status: "active", quarantineReason: null, quarantinedAt: null, reviewedAt: new Date(), reviewedByUserId: "board" })
+        .where(eq(toolCatalogEntries.id, held!.id));
+    });
+    await refresh;
+
+    expect(await entries()).toMatchObject({ update_issue_status: { status: "active", reason: null } });
+    await racing.refreshCatalog(connectionId);
+    expect(await entries()).toMatchObject({ update_issue_status: { status: "active", reason: null } });
   });
 
   it("control: a connection whose template quarantines new entries still quarantines a new read tool, as before", async () => {
