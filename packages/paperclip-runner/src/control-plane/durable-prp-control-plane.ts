@@ -2923,6 +2923,9 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   }
 }
 
+/** The raw WebSocket peer, for the framing cases that cannot be reached through a plane's own traffic. */
+export const durableWireInternals = Object.freeze({ RawWebSocketWireConnection });
+
 class AuthorityConnection {
   pendingChallenge: PendingChallenge | null = null;
   secureChannel: SecureChannel | null = null;
