@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { companyMemberships, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, companyMemberships, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { logger } from "../middleware/logger.js";
-import { prepareConnectionInstructionDelivery } from "../services/connection-instructions.js";
+import { prepareConnectionInstructionDelivery, verifiedLegacyNoticeOmissions } from "../services/connection-instructions.js";
 import { priorConnectionInstructionComposition } from "../services/heartbeat/session-preparation.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
@@ -167,5 +167,61 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     expect(changedUnavailable).toEqual(unavailable);
     expect(await freshness(previous, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
     expect(await freshness(standing, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+  });
+
+  // A legacy saved notice names connections by name only; Paperclip keeps no per-run record of the omitted ids. A saved session is
+  // kept only when the name verifiably means the same connection: the only connection of the company with that name (any status;
+  // an archived one keeps its name), created before the saved run, and no logged write since that can rename it (an edit, a
+  // reconnect). Otherwise it is not kept, as before this change. A silent health write, or another connection's edit, keeps it.
+  it("keeps a legacy session only when its notice's name is verified to mean the same connection, by id", async () => {
+    const cell = async (kind: "verified" | "same label, different id" | "updated since the save" | "reconnected since the save"
+      | "another connector updated" | "silent health write") => {
+      const { db, run, texts, names, connections, gateway, binding } = await twoGitHubConnections();
+      const unavailable: Omission[] = [];
+      const standing = await gateway.resolveConnectionInstructionsForRun(binding, unavailable);
+      const dropped = 1 - texts.findIndex((text) => standing?.text.includes(text));
+      const previousText = `${standing!.text}\n\n## Unavailable connection instructions\n\n- ${JSON.stringify(names[dropped])}: ${OMISSION_REASON}`;
+      const previous = { text: previousText, digest: createHash("sha256").update(previousText).digest("hex") };
+      const [saved] = await db.insert(heartbeatRuns).values({ companyId: run.company.id, agentId: run.agent.id, invocationSource: "on_demand",
+        status: "succeeded" }).returning();
+      if (kind === "same label, different id") {
+        const other = await createRemoteMcpToolFixture(db, run.company.id);
+        await db.update(toolConnections).set({ name: names[dropped]!, status: "archived" }).where(eq(toolConnections.id, other.connection.id));
+      }
+      if (kind === "updated since the save") await db.insert(activityLog).values({ companyId: run.company.id, actorType: "user",
+        actorId: "instruction-owner", action: "tool_connection.updated", entityType: "tool_connection", entityId: connections[dropped]!.id, details: {} });
+      if (kind === "reconnected since the save") await db.insert(activityLog).values({ companyId: run.company.id, actorType: "user",
+        actorId: "instruction-owner", action: "tool_app.reconnected", entityType: "tool_connection", entityId: connections[dropped]!.id, details: {} });
+      if (kind === "silent health write") await db.update(toolConnections).set({ healthStatus: "ok", updatedAt: new Date() })
+        .where(eq(toolConnections.id, connections[dropped]!.id));
+      if (kind === "another connector updated") {
+        const unrelated = await createRemoteMcpToolFixture(db, run.company.id);
+        await db.insert(activityLog).values({ companyId: run.company.id, actorType: "user", actorId: "instruction-owner",
+          action: "tool_connection.updated", entityType: "tool_connection", entityId: unrelated.connection.id, details: {} });
+      }
+      const verified = await verifiedLegacyNoticeOmissions(db, { companyId: run.company.id, omissions: unavailable, savedRunId: saved!.id });
+      const input = (instructions: unknown) => ({
+        adapterType: "paperclip_runner",
+        effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", paperclipConnectionInstructions: instructions } as Record<string, unknown>,
+        agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: {}, environment: null,
+        environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [],
+      });
+      const prior = priorConnectionInstructionComposition(input(standing), verified);
+      return { verified: verified.map(({ id }) => id), kept: !resolveTaskSessionConfigFreshness({
+        hasTaskSession: true, configuredModel: null,
+        taskSessionParams: attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session" }, null, await buildEffectiveRunSessionConfigMetadata(input(previous))),
+        configMetadata: await buildEffectiveRunSessionConfigMetadata(input(standing)),
+        compatibleConfigMetadata: prior ? [await buildEffectiveRunSessionConfigMetadata(prior)] : [],
+      }).reset, dropped: connections[dropped]!.id };
+    };
+    const verified = await cell("verified"), sameLabel = await cell("same label, different id"), updated = await cell("updated since the save");
+    const reconnected = await cell("reconnected since the save"), unrelated = await cell("another connector updated");
+    const silent = await cell("silent health write");
+    expect({ verified: verified.verified, sameLabel: sameLabel.verified, updated: updated.verified, reconnected: reconnected.verified,
+      unrelated: unrelated.verified, silent: silent.verified }).toEqual({ verified: [verified.dropped], sameLabel: [], updated: [],
+      reconnected: [], unrelated: [unrelated.dropped], silent: [silent.dropped] });
+    expect({ verified: verified.kept, sameLabel: sameLabel.kept, updated: updated.kept, reconnected: reconnected.kept,
+      unrelated: unrelated.kept, silent: silent.kept }).toEqual({ verified: true, sameLabel: false, updated: false, reconnected: false,
+      unrelated: true, silent: true });
   });
 });
