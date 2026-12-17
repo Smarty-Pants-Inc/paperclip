@@ -131,6 +131,28 @@ describePg("failure logs of refused writes for another person's primary agent", 
     expect(failures[0].reqBody).toBe("[REDACTED]");
   });
 
+  it("keeps from a stack only lines shaped as frames, whatever follows the exact message", async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.post("/api/issues/:id/comments", () => {
+      // An error whose stack carries more than frames after its exact header: an indented line of what was written.
+      const error = new Error("Insert failed");
+      error.stack = `Error: Insert failed\n    at ${MARKER} the note a person wrote\n    at handler (/srv/app/routes.js:10:5)`;
+      throw error;
+    });
+    app.use(errorHandler);
+
+    const response = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: "anything" });
+
+    expect(response.status).toBe(500);
+    const output = chunks.join("");
+    expect(output, "the written line").not.toContain(MARKER);
+    expect(output, "control: a real frame stays").toContain("at handler (/srv/app/routes.js:10:5)");
+  });
+
   it("keeps a real database failure's text out of every log line, even a multiline text that looks like a stack frame", async () => {
     // A real Drizzle failure on the real database: its message quotes the bound parameters, here a comment's text.
     const written = `first line\n    at forged (${MARKER}:1:1)\nlast line ${MARKER}`;

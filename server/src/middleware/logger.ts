@@ -138,6 +138,9 @@ function abortedRequestMessage(req: IncomingMessage, res: ServerResponse) {
   return `${req.method} ${requestLogUrl(req)} — request aborted${res.headersSent ? " during response" : " before response"}`;
 }
 
+/** A V8 stack frame line: "at <function> (<file>:<line>:<column>)" or "at <file>:<line>:<column>". */
+const STACK_FRAME = /^\s+at (?:[^\s()][^()]* \([^()]+:\d+:\d+\)|[^\s()][^()]*:\d+:\d+)$/;
+
 /**
  * An error's root cause without its message: its type, its code and its stack frames (the stack's first line, which
  * repeats the message, is dropped). For failures whose message may quote what a person wrote.
@@ -156,7 +159,7 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   if (typeof record.stack === "string" && record.stack.startsWith(header)) {
     const rest = record.stack.slice(header.length);
     if (rest.startsWith("\n")) {
-      frames = rest.slice(1).split("\n").filter((line) => /^\s+at /.test(line)).slice(0, 25).join("\n");
+      frames = rest.slice(1).split("\n").filter((line) => STACK_FRAME.test(line)).slice(0, 25).join("\n");
     }
   }
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
