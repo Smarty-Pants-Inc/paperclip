@@ -461,6 +461,24 @@ function unwrapSchema(schema: z.ZodTypeAny): z.ZodTypeAny {
   return schema;
 }
 
+// `z.preprocess(fn, schema)` runs `fn` on the value a client sends before
+// `schema` checks it, so `fn` may fill in a field that `schema` requires: the
+// create-issue schemas fill in `status` from the assignee. The converter cannot
+// see which fields `fn` fills, so an object that a preprocess feeds lists none
+// of its fields as required. Listing one would tell a client to send a value
+// the server chooses for it.
+function isFedByPreprocess(schema: z.ZodTypeAny): boolean {
+  const def = zodDef(schema);
+  if (isFallbackWrapper(def.type) || def.type === "nonoptional") {
+    return isFedByPreprocess(def.innerType as z.ZodTypeAny);
+  }
+  if (def.type !== "pipe") return false;
+  return (
+    zodTypeName(def.in as z.ZodTypeAny) === "transform" ||
+    isFedByPreprocess(pipeDescribedSchema(def))
+  );
+}
+
 function isOptionalSchema(schema: z.ZodTypeAny): boolean {
   const def = zodDef(schema);
   if (isFallbackWrapper(def.type)) return true;
@@ -623,7 +641,9 @@ function zodToOpenApiSchema(schema: z.ZodTypeAny): JsonSchema {
       if (!isOptionalSchema(value)) required.push(key);
     }
     const jsonSchema: JsonSchema = { type: "object", properties };
-    if (required.length > 0) jsonSchema.required = required;
+    if (required.length > 0 && !isFedByPreprocess(schema)) {
+      jsonSchema.required = required;
+    }
     // A `.strict()` Zod object forbids an unknown key. Zod 4 records that as a
     // `never` catchall. Publish the constraint as `additionalProperties: false`,
     // so a client, a gateway, or a handler that treats the contract as
@@ -704,12 +724,16 @@ function parametersFromSchema(
   const objectSchema = unwrapSchema(schema);
   if (zodTypeName(objectSchema) !== "object") return [];
   const shape = zodDef(objectSchema).shape as Record<string, z.ZodTypeAny>;
+  const fedByPreprocess = isFedByPreprocess(schema);
   return Object.entries(shape).map(([name, value]) => {
     const description = describedSchemaText(value);
     return {
       name,
       in: location,
-      required: location === "path" ? true : !isOptionalSchema(value),
+      required:
+        location === "path"
+          ? true
+          : !fedByPreprocess && !isOptionalSchema(value),
       ...(description ? { description } : {}),
       schema: zodToOpenApiSchema(value),
     };
