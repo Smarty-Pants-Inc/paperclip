@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
+import { accessApi } from "@/api/access";
+import { authApi } from "@/api/auth";
 import { primaryAgentApi } from "@/api/primaryAgent";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { useSidebar } from "@/context/SidebarContext";
@@ -62,9 +64,6 @@ function ReadOnlyAgentRow({ agent, owner }: { agent: Agent; owner: string | null
         className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left font-medium transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring">
         <span data-slot="sidebar-nav-icon" className="relative flex size-4 shrink-0 items-center justify-center"><AgentAvatar agent={agent} size={16} /></span>
         <TruncatedText className="min-w-0 flex-1 truncate">{agent.name}</TruncatedText>
-        <span className="ml-auto flex shrink-0 items-center gap-1 text-(length:--text-nano) text-muted-foreground">
-          <Eye className="size-3" aria-hidden />{owner ? <span className="max-w-16 truncate">{owner}</span> : <span className="sr-only">Read only</span>}
-        </span>
       </button>
     </FlyoutTrigger>
     <FlyoutContent side={isMobile ? "bottom" : "right"} align="start" className="w-auto p-0" aria-label={`${agent.name}, read only`}>
@@ -82,6 +81,26 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
   });
   // After a refusal or failure, rows kept from an earlier success could be people the server no longer lists: show none.
   return query.isError ? { ...query, data: undefined } : query;
+}
+
+/** The reason shown where a rename control is replaced. */
+export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
+
+/**
+ * True when the agent is someone's main agent, so its name cannot be changed here (an instance admin can).
+ * It knows the viewer's own main agent and the listed ones; the server refuses a rename of any other
+ * main agent with the same reason.
+ */
+export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null | undefined): boolean {
+  const companyId = agent?.companyId ?? null;
+  const own = usePrimaryAgentPresentation(companyId);
+  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
+  const others = useOtherPrimaryAgents(companyId, userId);
+  const access = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
+  if (!agent) return false;
+  if (access.data?.source === "local_implicit" || access.data?.isInstanceAdmin) return false;
+  return own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
 }
 
 /**
