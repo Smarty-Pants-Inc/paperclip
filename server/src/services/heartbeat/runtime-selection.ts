@@ -38,6 +38,7 @@ import type { Db } from "@paperclipai/db";
 import { agentHarnessType, CHAT_PROVIDERS } from "@paperclipai/shared";
 import {
   type agents,
+  type executionWorkspaces,
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -95,6 +96,7 @@ import { buildPlanReviewContext } from "../plan-review-context.js";
 import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
+import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
@@ -137,7 +139,8 @@ export interface HeartbeatRuntimeSelectionInput {
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
   workspace: {
-    persistedExecutionWorkspace: { id: string; companyId?: string; metadata?: Record<string, unknown> | null } | null;
+    persistedExecutionWorkspace: Pick<typeof executionWorkspaces.$inferSelect,
+      "id" | "companyId" | "mode" | "strategyType" | "providerType" | "metadata"> | null;
     executionWorkspace: Omit<Parameters<typeof buildNativeExecutionInput>[0]["workspace"], "id">;
     executionTarget: Parameters<typeof prepareNativeWorkspaceSync>[0]["target"];
     activeEnvironmentLease: (Pick<Parameters<typeof prepareNativeWorkspaceSync>[0], "lease"> & {
@@ -290,6 +293,19 @@ function unwrapSettled<T>(result: PromiseSettledResult<T>): T {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function worktreeGuidance(workspace: HeartbeatRuntimeSelectionInput["workspace"]["persistedExecutionWorkspace"]): string | null {
+  if (workspace?.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree") return null;
+  const canChangeBranch = workspace.providerType === "plugin" && !isPinnedPluginWorkspaceBranch(workspace.metadata);
+  return [
+    "## Task workspace",
+    "Your working directory is already an isolated Git worktree for this task. Use it directly for dependency installs, edits, tests, and commits. Preserve existing changes.",
+    canChangeBranch
+      ? "You can switch or rename branches here. End each turn on a named branch."
+      : "Keep the assigned branch checked out.",
+    "Create another worktree or clone only if you need multiple revisions checked out at once.",
+  ].join("\n");
 }
 
 function resolveRuntimeLifecyclePolicy(input: HeartbeatRuntimeSelectionInput): NativeLifecyclePolicy | null {
@@ -691,7 +707,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           })
         : Promise.resolve(null),
       persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
-        ? readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId })
+        ? measureRunPhase("runtime_selection.workspace_migration", () =>
+            readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }),
+          )
         : Promise.resolve(null),
       precomputedCodexModel
         ? measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
@@ -701,6 +719,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
           }))
         : Promise.resolve(null),
+      nativeRuntimeResolution.profile.backend === "muse_external"
+        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
+        : Promise.resolve(undefined),
+      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
+        ? dotRunnerBroker(db).snapshot(
+            agent.companyId,
+            agent.id,
+            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
+            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+          )
+        : Promise.resolve(undefined),
     ]);
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
@@ -757,22 +786,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       })),
       agent.adapterType === "paperclip_runner"
-        ? resolveAntigravitySwarmRun(db, {
-            companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
-            context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
-          })
-        : Promise.resolve(false as const),
-      nativeRuntimeResolution.profile.backend === "muse_external"
-        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
-        : Promise.resolve(undefined),
-      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
-        ? dotRunnerBroker(db).snapshot(
-            agent.companyId,
-            agent.id,
-            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
-            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+        ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
+            resolveAntigravitySwarmRun(db, {
+              companyId: agent.companyId, issueId: issueRef.id, runId: run.id, retryOfRunId: run.retryOfRunId, agent,
+              context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
+            }),
           )
-        : Promise.resolve(undefined),
+        : Promise.resolve(false as const),
     ]);
     const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
       resumeStatePromise,
@@ -892,13 +912,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         pinnedReviewContextResult,
         workspaceMigrationResult,
         codexCliVersionResult,
+        museBindingResult,
+        dotBindingResult,
       ] = readOnlyInputsResult.value!;
       const [
         interactionResponsesResult,
         nativeRuntimeContextResult,
         antigravitySwarmResult,
-        museBindingResult,
-        dotBindingResult,
       ] = postInstructionInputsResult.value!;
       const interactionResponses = unwrapSettled(interactionResponsesResult);
       const managedProfile = unwrapSettled(managedProfileResult);
@@ -1018,6 +1038,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   }),
                 ) ??
                 `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`,
+                !nativeReviewRequest && executionMode !== "plan" && issueRef.workMode !== "ask" &&
+                ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
+                  ? worktreeGuidance(persistedExecutionWorkspace)
+                  : null,
                 !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
@@ -1252,17 +1276,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
-      const runtimeSkillPreservation = await bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
-        companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
-        execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
-      });
-      const persistedNativeSessionId =
-        await measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
+      const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
+        bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
+          companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
+          execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
+        }),
+        measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
           run: lockedRun,
           selectedSessionId: nativeSessionId,
           execution: nativeExecution!,
           restoringCheckpoint: nativeResumeCheckpoint !== null,
-        }));
+        })),
+      ]);
       freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
       // TEST build only (tracker #4605): display IDs never become resume inputs.
       try {
@@ -1286,142 +1311,146 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           }
         }
       } catch { /* measuring only */ }
-      const [selectionWrite] = await measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
-        .update(heartbeatRuns)
-        .set({
-          runtimeMode: "native",
-          // Full renders save their bounded projection; delta renders keep
-          // the full baseline of messages already held by the same session.
-          ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
-          legacyProcessSettlement: null,
-          controllerBootId: null,
-          controllerLeaseExpiresAt: null,
-          executionStage: null,
-          runtimeModeResolverVersion:
-            lockedRun.runtimeModeResolverVersion ??
-            nativeRuntimeResolution.resolverVersion,
-          runtimeModeReason:
-            lockedRun.runtimeModeReason ?? nativeRuntimeResolution.reason,
-          runtimeModeResolvedAt:
-            lockedRun.runtimeModeResolvedAt ?? new Date(),
-          runnerProfileJson: {
-            ...nativeRuntimeResolution.profile,
-            ...lockedProfile,
-            ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
-            ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
-            nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
-              ? NATIVE_PREPARATION_FENCING_VERSION
-              : lockedProfile.nativePreparationFencingVersion,
-            ...(lockedProfile.nativeExecutionInput
-              ? {}
-              : { recoveryEventInventoryVersion: 1 }),
-            ...(providerTraceRequested
-              ? {
-                  providerTrace: {
-                    mode: "raw",
-                    traceId: providerTraceCapture?.metadata.id ?? null,
-                    maxBytes: PROVIDER_TRACE_MAX_BYTES,
-                  },
-                }
-              : {}),
-            nativeExecutionInput:
-              lockedProfile.nativeExecutionInput ?? nativeExecution,
-            // The continuation messages this turn delivered whole, as the input
-            // builder reported them from the structures it submits (the resume
-            // delta or the bounded bootstrap history). Queued-comment delivery
-            // trusts only these for a retry.
-            nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeDeliveredContinuationMessages ?? null
-              : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},
-            // A failed resume can fall back to the bootstrap envelope in the
-            // runner; delivery then follows the turn it actually submitted.
-            nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
-              : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
-            nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeOpeningHumanResponses ?? null
-              : openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null,
-            nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
-            ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
-              ? { inheritedProcessIdentityRunId: lockedProfile.inheritedProcessIdentityRunId }
-              : lockedRun.processPid == null && lockedRun.processGroupId == null && lockedRun.processStartedAt == null
-                && previousNativeRun?.nativeSessionId === nativeSessionId
-                && (previousNativeRun.processPid != null || previousNativeRun.processGroupId != null)
-                ? { inheritedProcessIdentityRunId: previousNativeRun.id }
-                : {}),
-            nativeResourceDisposition: providerResourceDispositionForRun,
-            nativeToolContractFingerprint:
-              nativeToolContractFingerprintForTarget(
-                executionTarget?.kind ?? "local",
-                nativeExecution!.provider.kind,
-              ),
-            ...(lockedProfile.sessionCheckpoint != null
-              ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
-              : nativeResumeCheckpoint
+      // Upstream (ffdc74d8): the run write and the finalization write run in parallel. Fork: the run
+      // write keeps its fresh-session statement timing and its recorded selection.
+      const [[selectionWrite]] = await Promise.all([
+        measureRunPhase("runtime_selection.run_write", () => freshSelection.returningStatementTime((fields) => tx
+          .update(heartbeatRuns)
+          .set({
+            runtimeMode: "native",
+            // Full renders save their bounded projection; delta renders keep
+            // the full baseline of messages already held by the same session.
+            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: context.executionContinuation })}::jsonb` } : {}),
+            legacyProcessSettlement: null,
+            controllerBootId: null,
+            controllerLeaseExpiresAt: null,
+            executionStage: null,
+            runtimeModeResolverVersion:
+              lockedRun.runtimeModeResolverVersion ??
+              nativeRuntimeResolution.resolverVersion,
+            runtimeModeReason:
+              lockedRun.runtimeModeReason ?? nativeRuntimeResolution.reason,
+            runtimeModeResolvedAt:
+              lockedRun.runtimeModeResolvedAt ?? new Date(),
+            runnerProfileJson: {
+              ...nativeRuntimeResolution.profile,
+              ...lockedProfile,
+              ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
+              ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
+              nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
+                ? NATIVE_PREPARATION_FENCING_VERSION
+                : lockedProfile.nativePreparationFencingVersion,
+              ...(lockedProfile.nativeExecutionInput
+                ? {}
+                : { recoveryEventInventoryVersion: 1 }),
+              ...(providerTraceRequested
                 ? {
-                    sessionCheckpoint:
-                      nativeResumeCheckpoint as unknown as Record<
-                        string,
-                        unknown
-                      >,
+                    providerTrace: {
+                      mode: "raw",
+                      traceId: providerTraceCapture?.metadata.id ?? null,
+                      maxBytes: PROVIDER_TRACE_MAX_BYTES,
+                    },
                   }
                 : {}),
-          },
-          runnerInstanceId:
-            previousNativeRun?.runnerInstanceId &&
-            persistedNativeSessionId === previousNativeRun.nativeSessionId
-              ? previousNativeRun.runnerInstanceId
-              : lockedRun.nativeSessionId !== persistedNativeSessionId
-                ? nativeRunnerInstanceId
-                : (lockedRun.runnerInstanceId ?? nativeRunnerInstanceId),
-          nativeSessionId: persistedNativeSessionId,
-          processPid:
-            lockedRun.processPid ??
-            (previousNativeRun?.nativeSessionId === nativeSessionId
-              ? previousNativeRun.processPid
-              : null),
-          processGroupId:
-            lockedRun.processGroupId ??
-            (previousNativeRun?.nativeSessionId === nativeSessionId
-              ? previousNativeRun.processGroupId
-              : null),
-          processStartedAt:
-            lockedRun.processStartedAt ??
-            (previousNativeRun?.nativeSessionId === nativeSessionId
-              ? previousNativeRun.processStartedAt
-              : null),
-          ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
-            && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
-            ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
-              where predecessor.id = ${previousNativeRun.id})` } : {}),
-          nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
-          driverKind:
-            lockedRun.driverKind ??
-            nativeExecution?.session.driverKind ??
-            "codex_app_server",
-          driverVersion: lockedRun.driverVersion ?? "phase6-v1",
-          completionContractId:
-            lockedRun.completionContractId ?? completionContract.row.id,
-          completionContractSha256:
-            lockedRun.completionContractSha256 ??
-            completionContract.row.canonicalSha256,
-          nativePhase: lockedRun.nativePhase ?? "observed",
-          nativePhaseUpdatedAt:
-            lockedRun.nativePhaseUpdatedAt ?? new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, run.id)).returning(fields)));
+              nativeExecutionInput:
+                lockedProfile.nativeExecutionInput ?? nativeExecution,
+              // The continuation messages this turn delivered whole, as the input
+              // builder reported them from the structures it submits (the resume
+              // delta or the bounded bootstrap history). Queued-comment delivery
+              // trusts only these for a retry.
+              nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeDeliveredContinuationMessages ?? null
+                : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},
+              // A failed resume can fall back to the bootstrap envelope in the
+              // runner; delivery then follows the turn it actually submitted.
+              nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
+                : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
+              nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeOpeningHumanResponses ?? null
+                : openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null,
+              nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
+                ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
+              ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
+                ? { inheritedProcessIdentityRunId: lockedProfile.inheritedProcessIdentityRunId }
+                : lockedRun.processPid == null && lockedRun.processGroupId == null && lockedRun.processStartedAt == null
+                  && previousNativeRun?.nativeSessionId === nativeSessionId
+                  && (previousNativeRun.processPid != null || previousNativeRun.processGroupId != null)
+                  ? { inheritedProcessIdentityRunId: previousNativeRun.id }
+                  : {}),
+              nativeResourceDisposition: providerResourceDispositionForRun,
+              nativeToolContractFingerprint:
+                nativeToolContractFingerprintForTarget(
+                  executionTarget?.kind ?? "local",
+                  nativeExecution!.provider.kind,
+                ),
+              ...(lockedProfile.sessionCheckpoint != null
+                ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
+                : nativeResumeCheckpoint
+                  ? {
+                      sessionCheckpoint:
+                        nativeResumeCheckpoint as unknown as Record<
+                          string,
+                          unknown
+                        >,
+                    }
+                  : {}),
+            },
+            runnerInstanceId:
+              previousNativeRun?.runnerInstanceId &&
+              persistedNativeSessionId === previousNativeRun.nativeSessionId
+                ? previousNativeRun.runnerInstanceId
+                : lockedRun.nativeSessionId !== persistedNativeSessionId
+                  ? nativeRunnerInstanceId
+                  : (lockedRun.runnerInstanceId ?? nativeRunnerInstanceId),
+            nativeSessionId: persistedNativeSessionId,
+            processPid:
+              lockedRun.processPid ??
+              (previousNativeRun?.nativeSessionId === nativeSessionId
+                ? previousNativeRun.processPid
+                : null),
+            processGroupId:
+              lockedRun.processGroupId ??
+              (previousNativeRun?.nativeSessionId === nativeSessionId
+                ? previousNativeRun.processGroupId
+                : null),
+            processStartedAt:
+              lockedRun.processStartedAt ??
+              (previousNativeRun?.nativeSessionId === nativeSessionId
+                ? previousNativeRun.processStartedAt
+                : null),
+            ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
+              && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
+              ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
+                where predecessor.id = ${previousNativeRun.id})` } : {}),
+            nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
+            driverKind:
+              lockedRun.driverKind ??
+              nativeExecution?.session.driverKind ??
+              "codex_app_server",
+            driverVersion: lockedRun.driverVersion ?? "phase6-v1",
+            completionContractId:
+              lockedRun.completionContractId ?? completionContract.row.id,
+            completionContractSha256:
+              lockedRun.completionContractSha256 ??
+              completionContract.row.canonicalSha256,
+            nativePhase: lockedRun.nativePhase ?? "observed",
+            nativePhaseUpdatedAt:
+              lockedRun.nativePhaseUpdatedAt ?? new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, run.id)).returning(fields))),
+        measureRunPhase("runtime_selection.finalization_write", () => tx
+          .insert(nativeRunFinalizations)
+          .values({
+            runId: run.id,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            phase: "observed",
+          })
+          .onConflictDoNothing()),
+      ]);
       freshSelection.recordedAt(selectionWrite!);
-      await measureRunPhase("runtime_selection.finalization_write", () => tx
-        .insert(nativeRunFinalizations)
-        .values({
-          runId: run.id,
-          companyId: agent.companyId,
-          issueId: issueRef.id,
-          phase: "observed",
-        })
-        .onConflictDoNothing());
       return true;
     });
     if (!nativeSelected) return { selected: false };

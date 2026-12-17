@@ -6,7 +6,8 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { createDb, agents, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues, projectWorkspaces, projects,
   runIdentityContexts } from "@paperclipai/db";
-import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
+import { applyConcurrentWorkspaceNoteToContext, selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput }
+  from "../services/heartbeat/environment-selection.js";
 import { queryExecutionWorkspaceHolder, querySharedWorkspaceHolder } from "../services/heartbeat/retries.js";
 import { environmentService } from "../services/environments.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
@@ -376,8 +377,8 @@ describe("shared AI connection: the whole native session decides, not the task r
     expect(observed).toEqual({ daveContinues: true, carolContinues: true });
   }, 60_000);
 
-  // S works in a shared project folder; while carol's turn of S is placed there, another task's run already holds that folder. Placement adds a
-  // note naming that run and task to the task prompt, after task preparation named the prompt's sections.
+  // S works in a shared project folder; while carol's turn of S is placed there, another task's run already holds that folder. Placement finds
+  // it, and heartbeat adds a note naming that run and task to the task prompt, after task preparation named the prompt's sections.
   it("RED: the shared-folder note naming another task's run, added at placement, marks carol's run; dave is refused", async () => {
     const f = await company();
     const projectId = randomUUID(), projectWorkspaceId = randomUUID();
@@ -406,7 +407,10 @@ describe("shared AI connection: the whole native session decides, not the task r
       services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db), instanceSettings: instanceSettingsService(db),
         findSharedWorkspaceHolder: input => querySharedWorkspaceHolder(db, input), findExecutionWorkspaceHolder: input => queryExecutionWorkspaceHolder(db, input) },
     };
-    await selectHeartbeatEnvironment(db, selection);
+    // Placement finds the holder; heartbeat then adds its note to the task prompt once task preparation is done (heartbeat.ts,
+    // executeParallelTaskAndEnvironmentPreparation).
+    const selected = await selectHeartbeatEnvironment(db, selection);
+    applyConcurrentWorkspaceNoteToContext(context, selected.concurrentWorkspaceNote);
     // Runtime selection marks the run, before the prompt is built, with what the prompt carries beyond its own task.
     await (await personalUse()).recordRunPromptSources?.(db as never, { companyId: f.companyId, runId: run.id, context } as never);
     await f.finish(run.id, "succeeded");
