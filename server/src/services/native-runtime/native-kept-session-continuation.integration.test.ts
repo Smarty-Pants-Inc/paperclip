@@ -5,7 +5,9 @@ import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
+import { previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // A KEPT native session already holds the task's history. Its next turn opens with only what the session lacks (the
@@ -282,4 +284,47 @@ describe("the opening of a kept native session's next turn", () => {
       expect(deltas[1]).toContain(postedIds[2]![0]);
       expect(deltas[1]).not.toContain(postedIds[0]![0]);
     }, 60_000);
+
+  // Compact now prepares the task as it stands but submits only the compaction: the session never received an edit made
+  // before it. The next compact turn (here a monitor-due wake) measures the brief against what the session last
+  // received, so it carries the edited title.
+  it("carries a title edited before a Compact now in the next monitor wake's compact turn", async () => {
+    const issue = await task();
+    const sessionId = randomUUID(), providerSessionId = randomUUID();
+    const brief = (title: string) => ({ id: issue.id, identifier: issue.identifier, title, description: issue.description, workMode: "standard" });
+    const inputFor = (turnRunId: string, title: string, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
+      buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: brief(title), taskPrompt: `Task: ${title}`,
+        workspace: { id: turnRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId,
+        provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
+        ...extra });
+    const saveRun = (turnRunId: string, minutesAgo: number, context: Record<string, unknown>, built: unknown) =>
+      db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
+        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation",
+        createdAt: new Date(Date.now() - minutesAgo * 60_000), contextSnapshot: { issueId: issue.id, ...context },
+        runnerProfileJson: { nativeExecutionInput: built, sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } });
+    // A task run delivered the brief.
+    const taskRunId = randomUUID();
+    await saveRun(taskRunId, 30, { wakeReason: "issue_commented" }, inputFor(taskRunId, "Publish the report"));
+    // The title is edited without a wake; Compact now prepares the edited brief and submits only the compaction.
+    const compactRunId = randomUUID();
+    await saveRun(compactRunId, 20, { wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() },
+      inputFor(compactRunId, "Draft only, do not publish", { resumedSession: true,
+        previousTurn: { runId: taskRunId, task: brief("Publish the report") }, wakePayload: { reason: "context_compaction" } }));
+    // The monitor wakes the same session: runtime selection resumes from the compaction run's checkpoint.
+    const runId = randomUUID();
+    const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
+      currentRunId: runId, beforeCreatedAt: new Date() });
+    expect(previousRun?.id).toBe(compactRunId);
+    const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false });
+    // On this line the wake input takes the continuation run preparation stored in the run's context snapshot.
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId,
+      contextSnapshot: { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor",
+        executionContinuation: { version: 1, objective: "Keep the bridge running.", messages: [],
+          resumeDelta: { baseRunId: compactRunId, messages: [] } } } });
+    const input = inputFor(runId, "Draft only, do not publish", { resumedSession: true, previousTurn, wakePayload: wake });
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(JSON.parse(input.continuationPrompt!).taskChanges).toMatchObject({ title: "Draft only, do not publish" });
+  }, 60_000);
 });
