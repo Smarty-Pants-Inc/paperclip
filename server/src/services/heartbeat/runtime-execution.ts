@@ -21,6 +21,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { ConfigurationSupersededFailure } from "./execution-configuration-fence.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -1267,6 +1268,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
+    if (thrown instanceof ConfigurationSupersededFailure && thrown.beforeRunnerLaunch) {
+      // Refused before any Runner was spawned: no provider work, no output. Ownership is decided only by the
+      // heartbeat's owner-checked park, and another controller may already hold the run. Until then nothing
+      // run-wide is written or revoked here; the heartbeat revokes the run's tokens once the park proves it owned them.
+      preserveRunGatewayTokens = true;
+      throw thrown;
+    }
     // Control-only signals hand the run to another owner and publish nothing; keep them as they are.
     // Any other error's text can hold the run's output: without the masks keep only the fixed one.
     const controlOnly = [NativeCancellationPendingRecoveryError, NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError,

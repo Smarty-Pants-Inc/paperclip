@@ -202,6 +202,7 @@ import {
   MANAGED_GITHUB_TOKEN_KEYS,
   configuredPaperclipApiBaseUrl,
   createHeartbeatRunPreparation,
+  revokeHeartbeatRunGatewayTokens,
 } from "./heartbeat/run-preparation.js";
 export {
   ConfigurationIncompleteFailure,
@@ -4604,6 +4605,14 @@ export function heartbeatService(
         configurationSuperseded = park === "parked";
         // Another controller owns the run now: this loser detaches and writes no failure over it.
         configurationSupersessionClaimLost = park === "claim_lost";
+        // The loser tears down as a detached controller: the run, its lease, Runner resources and gateway tokens
+        // stay with the winner, and no terminal status is written over the run it now owns.
+        if (configurationSupersessionClaimLost) nativeSessionResumeScheduled = true;
+        // A refused launch kept its run tokens until ownership was decided. Parked, the run is still this
+        // executor's and its next preparation issues new ones; a run left to another controller keeps them.
+        if (beforeRunnerLaunch && configurationSuperseded)
+          await revokeHeartbeatRunGatewayTokens({ db, companyId: run.companyId, runId: run.id }).catch(error =>
+            logger.warn({ err: error, runId: run.id }, "failed to revoke heartbeat-run MCP gateway tokens"));
         configurationSupersessionClaimReleased = claim !== undefined && park === "refused";
         if (!configurationSuperseded) outerErr = new ConfigurationIncompleteFailure(
           "Configuration changed before launch, but execution ownership no longer permits an automatic restart. Review the task before retrying.", {
