@@ -990,7 +990,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       ] = postInstructionInputsResult.value!;
       // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
       const interactionResponses = await sendableInteractionResponses(db, maskForProvider, unwrapSettled(interactionResponsesResult),
-        { companyId: agent.companyId, runId: run.id });
+        { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
       const managedProfile = unwrapSettled(managedProfileResult);
       const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
       const pinnedPlan = unwrapSettled(pinnedPlanResult);

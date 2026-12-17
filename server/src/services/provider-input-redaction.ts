@@ -190,6 +190,9 @@ export function providerInputFailureCode(error: unknown) {
  * one that records the delivery's terminal failure), so the failure and the notice commit together; the caller publishes
  * the returned activity after its commit.
  */
+/** The reason of a notice about an answer a later run leaves out (withheld-answers.ts): it may have been sent before. */
+export const PROVIDER_INPUT_ANSWER_WITHHELD = "provider_input_answer_withheld";
+
 export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
   /** Why it was not sent: its values could not be read (the default), or the masked answer was too long. */
   reason?: string }, publications: ActivityPublication[]) {
@@ -202,6 +205,9 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
     ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
       "hidden. It stays on its card. Send a shorter answer as a message."
+    : input.reason === PROVIDER_INPUT_ANSWER_WITHHELD
+    ? "This answer isn't passed to the agent any more: one of its question or choice ids holds one of this task's secret " +
+      "values. If the agent still needs it, send it as a plain message."
     : input.reason === PROVIDER_INPUT_ID_HOLDS_VALUE
     ? "Your answer was not sent to the agent: its question or one of its choices is named with one of this task's secret " +
       "values, which would reach the agent with it. It stays on its card, and the agent is told only that an answer was " +
@@ -211,7 +217,8 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
       "once an admin has repaired the record.";
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
-    presentation: { kind: "system_notice", tone: "warning", title: "Answer not sent", detailsDefaultOpen: true, density: "compact" },
+    presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true, density: "compact",
+      title: input.reason === PROVIDER_INPUT_ANSWER_WITHHELD ? "Answer not passed to the agent" : "Answer not sent" },
   }, tx);
   await logActivity(tx, {
     companyId: input.companyId, actorType: "system", actorId: "question-response-delivery", action: "issue.comment_added",
