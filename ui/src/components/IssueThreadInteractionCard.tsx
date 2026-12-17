@@ -254,23 +254,6 @@ function sameAsk(a: string | null | undefined, b: string | null | undefined): bo
   return left.length > 0 && left === key(b);
 }
 
-function askWords(text: string): Set<string> {
-  return new Set(text.replace(/^\s*(?:decision|question|q)\s*:\s*/i, "").toLowerCase().replace(/['’]/g, "")
-    .split(/[^\p{L}\p{N}]+/u).filter(Boolean));
-}
-
-/**
- * Whether a card's title adds nothing to its one question, so the question can head the card alone: the same ask, or
- * every word of the title is in the question. No word is ignored: a short title such as "May", "IT" or "Plan A" may
- * be the very thing decided. The title is drawn nowhere else on the card, so a title with any word of its own
- * ("Deploy to production" over "Should we deploy?") keeps heading the card.
- */
-function titleRestatesAsk(title: string, prompt: string): boolean {
-  if (sameAsk(title, prompt)) return true;
-  const asked = askWords(prompt);
-  return [...askWords(title)].every(word => asked.has(word));
-}
-
 function CompactDecisionNote({ note }: { note: string | null }) {
   return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{note}</PromptText></div> : null;
 }
@@ -1365,10 +1348,11 @@ function AskUserQuestionsCard({
   const onlyPrompt = (questionSet ? questionSet.questions : questions).length === 1
     ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt)?.trim() || null
     : null;
-  // With one question whose title only restates it, the question is the heading and the panel does not repeat it.
-  // A title that adds context heads the card above the question, as does the title of a card with several questions.
+  // With one question whose title is the same ask, the question is the heading and the panel does not repeat it. A
+  // title that differs in any word or symbol ("€500" against "$500") heads the card above the question, as does the
+  // title of a card with several questions: no word comparison can prove that a different title adds nothing.
   const title = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? null;
-  const promptStated = onlyPrompt != null && (title == null || titleRestatesAsk(title, onlyPrompt));
+  const promptStated = onlyPrompt != null && (title == null || sameAsk(title, onlyPrompt));
   const compactAsk = (promptStated ? onlyPrompt : title ?? onlyPrompt) ?? "Answer these questions";
   // The note is dropped only when it repeats text the card draws: a question's header is never drawn here.
   const drawnTexts = questionSet
