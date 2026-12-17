@@ -13,7 +13,7 @@ import { resolve } from "node:path";
 
 import { expect, it, vi, describe } from "vitest";
 
-import { DurablePrpControlPlane, durablePrpWorkCounters, durableRecoveryInternals, durableWireInternals } from "./durable-prp-control-plane.js";
+import { DurablePrpControlPlane, decodeDurablePrpCheckpoint, durablePrpWorkCounters, durableRecoveryInternals, durableWireInternals } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 const identity: DurableRecoveryIdentity = {
@@ -578,6 +578,20 @@ describe("completed tool results", () => {
     });
   }, 60_000);
 
+  it("writes records the checkpoint decoder accepts and reads back unchanged, and leaves a small answer as it is", async () => {
+    const big = { text: "r".repeat(BIG) }, small = { ok: true };
+    await withPlane({ "call-decode-big": big, "call-decode-small": small }, async (core, runner, records) => {
+      const bigCall = await answeredCall(core, runner, { callId: "call-decode-big", operationId: "get_task_context", sourceSeq: 1, result: big }, true);
+      const smallCall = await answeredCall(core, runner, { callId: "call-decode-small", operationId: "get_task_context", sourceSeq: 2, result: small }, true);
+      await core.flushCheckpoint();
+      // What the database holds decodes (the server restores controller state from it) and re-captures the same records.
+      const decoded = decodeDurablePrpCheckpoint(new Map(records));
+      for (const [key, text] of records) expect(decoded.records.get(key), key).toBe(text);
+      expect(core.store.state.commands.find(entry => entry.commandId === smallCall.command.commandId)!.payload.result).toEqual(small);
+      expect(JSON.stringify(core.store.state.commands.find(entry => entry.commandId === bigCall.command.commandId)!.payload).length).toBeLessThan(4_096);
+    });
+  }, 60_000);
+
   it("never compacts a result the runner has not acknowledged, or a terminal paperclip_finish / paperclip_block result", async () => {
     const finish = { success: true, summary: "s".repeat(BIG) };
     const pending = { text: "p".repeat(BIG) };
@@ -599,7 +613,7 @@ describe("completed tool results", () => {
     await withPlane({ "call-replay": result }, async (core, runner) => {
       const { command } = await answeredCall(core, runner, { callId: "call-replay", operationId: "get_task_context", sourceSeq: 1, result }, true);
       expect(core.semanticToolResultsSettled()).toBe(true);
-      const { result: _body, ...metadata } = command.payload;
+      const { result: _body, payloadDigest: _digest, ...metadata } = command.payload;
       const again = core.queueCommand("semantic_tool.result", { ...metadata, result }, command.commandId, true);
       expect(again.commandId).toBe(command.commandId);
       expect(core.store.state.commands.filter(entry => entry.commandId === command.commandId)).toHaveLength(1);
