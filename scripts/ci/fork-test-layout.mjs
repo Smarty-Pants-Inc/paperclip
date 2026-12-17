@@ -94,8 +94,28 @@ for (const path of added) {
   lines.push(`${verdict}\t${path}`);
 }
 
+// New cases in unit-shaped test files that already exist: reported, not refused, until the rule for them is decided.
+// Only the pull request's own (non-upstream, non-merge) commits count.
+const CASE_LINE = /^\+\s*(it|test)(\.(only|each\([^)]*\)|concurrent|sequential))?\s*\(/;
+const modified = git("diff", "--diff-filter=M", "--name-only", "-z", mergeBase, head)
+  .split("\0")
+  .filter((path) => path && TEST_FILE.test(path) && classify(path) === "unit-shaped");
+let newCases = 0;
+for (const path of modified) {
+  const commits = git("log", "--no-merges", "--format=%H", `${mergeBase}..${head}`, "--", path).trim().split("\n").filter(Boolean)
+    .filter((commit) => !(upstreamRef && gitOk("merge-base", "--is-ancestor", commit, upstreamRef)));
+  let count = 0;
+  for (const commit of commits) {
+    count += git("show", "-U0", "--format=", commit, "--", path).split("\n").filter((line) => CASE_LINE.test(line)).length;
+  }
+  if (count > 0) {
+    newCases += count;
+    lines.push(`CASES +${count}\t${path}`);
+  }
+}
+
 for (const line of lines) console.log(line);
-console.log(`RESULT added_test_files=${added.length} refused=${refused}${reportOnly ? " (report-only)" : ""}`);
+console.log(`RESULT added_test_files=${added.length} refused=${refused} new_cases_in_existing_unit_files=${newCases}${reportOnly ? " (report-only)" : ""}`);
 if (refused > 0) {
   console.log(
     "A refused file is a new unit-shaped test. Prove the change end to end (tests/e2e/) or with a black-box " +
