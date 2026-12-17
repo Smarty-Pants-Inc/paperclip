@@ -48,12 +48,19 @@ export function steeredWakeReleaseWork(db: Db) {
       if (!run || run.reviewed || !TERMINAL.includes(run.status)) return null;
       const graceEnds = (run.finishedAt?.getTime() ?? 0) + PRESENTATION_GRACE_MS;
       if (run.status === "succeeded" && !run.presented && graceEnds > Date.now()) return { ...entry, dueAt: graceEnds, immediate: false };
-      try { await releaseUncoveredSteeredWakes(db, { companyId: entry.companyId, runId: entry.id, final: true }); }
+      try { await releaseUncoveredSteeredWakes(db, { companyId: entry.companyId, runId: entry.id, graceMs: PRESENTATION_GRACE_MS }); }
       catch (error) {
         logger.error({ error, runId: entry.id }, "could not release uncovered steered wakes");
         await recordSteeredWakeReleaseFailure(db, { companyId: entry.companyId, runId: entry.id, error, notify: false })
           .catch(markError => logger.error({ error: markError, runId: entry.id }, "could not record a steered wake release failure"));
         throw error;
+      }
+      // The release decides the grace under the run's lock: a run re-finished after this read is still waiting, so it keeps its entry until its own grace ends.
+      const [after] = await db.select({ finishedAt: heartbeatRuns.finishedAt, reviewed: sql<boolean>`${heartbeatRuns.resultJson} ? 'steeredWakeReviewed'` }).from(heartbeatRuns)
+        .where(and(sql`${heartbeatRuns.id} = ${entry.id}`, sql`${heartbeatRuns.companyId} = ${entry.companyId}`));
+      if (after && !after.reviewed) {
+        const dueAt = (after.finishedAt?.getTime() ?? Date.now()) + PRESENTATION_GRACE_MS;
+        if (dueAt > Date.now()) return { ...entry, dueAt, immediate: false };
       }
       return null;
     },

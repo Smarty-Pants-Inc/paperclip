@@ -29,10 +29,13 @@ function stopOwns(result: Record<string, unknown>, commentId: string): boolean {
  * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). The run records the release
  * (`steeredWakeReleases`), so a second end of the same run releases nothing. Returns the comment ids released.
  */
-export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date; final?: boolean }): Promise<string[]> {
+export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date;
+  /** The presentation grace: a succeeded run with no presentation decision is decided once this long has passed since it finished, read under the run's lock. */
+  graceMs?: number }): Promise<string[]> {
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
-    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+      finishedAt: heartbeatRuns.finishedAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
     if (!run) return [];
     const result = record(run.resultJson);
@@ -47,10 +50,12 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     if (acknowledgements.length === 0) { await settleFailureMark(); return []; }
     if (result.steeredWakeReviewed) return [];
     // One eligibility rule, read under the run's lock before any wake changes: a succeeded run is decided only after its reply is presented (its presentation decision is recorded), or when the
-    // caller says this is the last word (`final`). Until then nothing is released: a reply still being written, or one whose decision write failed, would otherwise be answered a second
-    // time by the released wake. The scheduler's work decides it when the decision is recorded or after the grace.
+    // caller's grace has passed since the run finished, as read HERE under the lock (a caller's earlier read may be stale: the run's end can be recorded again in between). Until then
+    // nothing is released: a reply still being written, or one whose decision write failed, would otherwise be answered a second time by the released wake. The scheduler's work decides
+    // it when the decision is recorded or after the grace.
     const terminal = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
-    const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || input.final === true);
+    const graceOver = input.graceMs !== undefined && run.finishedAt != null && run.finishedAt.getTime() + input.graceMs <= now.getTime();
+    const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || graceOver);
     if (run.status === "succeeded" && !decided) return [];
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
