@@ -52,12 +52,6 @@ function words(text: string, options: { expandSynonyms?: boolean } = {}): string
     .map(stem);
 }
 
-const SHORT_DESCRIPTION_LIMIT = 240;
-
-function trimDescription(text: string): string {
-  return text.length > SHORT_DESCRIPTION_LIMIT ? `${text.slice(0, SHORT_DESCRIPTION_LIMIT - 1).trimEnd()}\u2026` : text;
-}
-
 function requestBodyFieldNames(requestBody: Json | undefined): string[] {
   const names = new Set<string>();
   function collect(schema: any, depth = 0): void {
@@ -69,17 +63,66 @@ function requestBodyFieldNames(requestBody: Json | undefined): string[] {
   return [...names];
 }
 
-/** A search hit: enough to pick an operation. The full schemas come from an exact operationId search. */
-export function runnerApiShortHit(entry: RunnerApiOperation) {
+/** A parameter as a short hit lists it. Its schema comes from an exact operationId search. */
+export interface RunnerApiSearchHitParameter {
+  name: string;
+  in: string;
+  required: boolean;
+}
+
+/**
+ * A plain-search hit: enough to choose an operation and to see who may call it
+ * and on what terms. It is not a full operation. It carries the operation's own
+ * description, authorization and restrictions, but no request, response or
+ * parameter schemas and no skill examples: search the exact operationId for
+ * those. The schema fields are declared absent so that a caller reading them
+ * gets undefined from the type as well as at run time.
+ */
+export interface RunnerApiShortHit {
+  detail: "short";
+  operationId: string;
+  method: string;
+  path: string;
+  summary: string;
+  description: string;
+  authorization: Json;
+  transport: RunnerApiOperation["transport"];
+  allowedModes: string[];
+  dedicatedTools: string[];
+  runnerRestrictions?: string[];
+  skillReference?: { section: string; description?: string; examples?: never };
+  parameters: RunnerApiSearchHitParameter[];
+  requestBodyFields: string[];
+  requestBody?: never;
+  responses?: never;
+}
+
+/** An exact operationId search: the whole operation. */
+export type RunnerApiFullHit = RunnerApiOperation & { detail: "full" };
+
+export type RunnerApiSearchHit = RunnerApiShortHit | RunnerApiFullHit;
+
+export function runnerApiShortHit(entry: RunnerApiOperation): RunnerApiShortHit {
   return {
+    detail: "short",
     operationId: entry.operationId,
     method: entry.method,
     path: entry.path,
     summary: entry.summary,
-    description: trimDescription(entry.description),
-    dedicatedTools: entry.dedicatedTools,
+    description: entry.description,
+    authorization: entry.authorization,
+    transport: entry.transport,
     allowedModes: entry.allowedModes,
-    parameterNames: entry.parameters.map((parameter) => parameter?.name).filter((name): name is string => typeof name === "string"),
+    dedicatedTools: entry.dedicatedTools,
+    ...(entry.runnerRestrictions ? { runnerRestrictions: entry.runnerRestrictions } : {}),
+    ...(entry.skillReference ? {
+      skillReference: {
+        section: entry.skillReference.section,
+        ...(entry.skillReference.description ? { description: entry.skillReference.description } : {}),
+      },
+    } : {}),
+    parameters: entry.parameters.filter((parameter) => typeof parameter?.name === "string")
+      .map((parameter) => ({ name: parameter.name, in: String(parameter.in ?? ""), required: parameter.required === true })),
     requestBodyFields: requestBodyFieldNames(entry.requestBody),
   };
 }
@@ -218,10 +261,8 @@ export function withCompanyPagePaths<T>(value: T, prefix: string | null | undefi
 }
 
 export const runnerApiSearchSchema = z.object({ query: z.string().trim().min(1).max(500), limit: z.number().int().min(1).max(10).default(5), cursor: z.string().max(200).optional() }).strict();
-// A plain search returns short hits and an exact operationId returns the full
-// operation. Callers and the existing tests read an exact result's schemas
-// through this type, so it stays the full operation type.
-export type RunnerApiSearchHit = RunnerApiOperation & { detail?: "full" };
+// A plain search returns short hits; an exact operationId returns the full
+// operation. `detail` tells them apart.
 export interface RunnerApiSearchResult {
   results: RunnerApiSearchHit[];
   total: number;
@@ -250,7 +291,9 @@ export function searchRunnerApi(value: unknown): RunnerApiSearchResult {
     const description = new Set(words(`${entry.description} ${entry.skillReference?.description ?? ""} ${entry.skillReference?.section ?? ""}`));
     return { entry, score: terms.reduce((sum, word) => sum + (title.has(word) ? 5 : description.has(word) ? 1 : 0), 0) };
   }).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || a.entry.operationId.localeCompare(b.entry.operationId)).map(({ entry }) => entry);
-  const results = (exact ? [{ ...exact, detail: "full" as const }] : matches.slice(offset, offset + limit).map(runnerApiShortHit)) as RunnerApiSearchHit[];
+  const results: RunnerApiSearchHit[] = exact
+    ? [{ ...exact, detail: "full" }]
+    : matches.slice(offset, offset + limit).map(runnerApiShortHit);
   return {
     results, total: matches.length,
     nextCursor: offset + limit < matches.length ? `${fingerprint}:${offset + limit}` : null,

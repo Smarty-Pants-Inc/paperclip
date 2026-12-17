@@ -3,6 +3,9 @@ import {
   runnerApiCatalog,
   runnerApiOperation,
   searchRunnerApi,
+  type RunnerApiFullHit,
+  type RunnerApiSearchHit,
+  type RunnerApiShortHit,
 } from "./runner-api-catalog.js";
 import { updateIssueSchema } from "@paperclipai/shared";
 import {
@@ -32,6 +35,18 @@ const projects = "GET /api/companies/{companyId}/projects";
 const emptyRequestBody = (operation: { requestBody?: unknown }) =>
   (operation.requestBody as { content?: Record<string, { schema?: { type?: string } }> } | undefined)?.content?.["application/json"]?.schema?.type === "array" ? [] : {};
 const createProject = "POST /api/companies/{companyId}/projects";
+// A plain search returns short hits; the exact operationId returns the full operation.
+function shortSearchHit(hit: RunnerApiSearchHit | undefined): RunnerApiShortHit {
+  if (hit?.detail !== "short") throw new Error(`Expected a short search hit, got ${hit?.detail}`);
+  return hit;
+}
+function exactSearchHit(operationId: string): RunnerApiFullHit {
+  const { results } = searchRunnerApi({ query: operationId });
+  expect(results.map(row => row.operationId)).toEqual([operationId]);
+  const hit = results[0];
+  if (hit?.detail !== "full") throw new Error(`Expected the full operation for ${operationId}`);
+  return hit;
+}
 const io = (fetcher: typeof fetch): RunnerApiIo => ({
   apiUrl: "http://127.0.0.1:3100",
   token: "private-agent-token",
@@ -222,10 +237,14 @@ describe("runner API catalog", () => {
 
   it("exposes team preview and install bodies through the actual adapter override search", () => {
     const results = searchRunnerApi({ query: "adapterOverrides install team under manager parentAgentId", limit: 10 }).results;
-    const preview = results.find(row => row.operationId === "POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview")!;
-    const install = results.find(row => row.operationId === "POST /api/companies/{companyId}/teams/catalog/{catalogId}/install")!;
-    const previewBody = preview.requestBody?.content["application/json"].schema;
-    const installBody = install.requestBody?.content["application/json"].schema;
+    const preview = shortSearchHit(results.find(row => row.operationId === "POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview"));
+    const install = shortSearchHit(results.find(row => row.operationId === "POST /api/companies/{companyId}/teams/catalog/{catalogId}/install"));
+    // A plain search lists each body's field names; the exact operationId returns the body schema.
+    expect(preview.requestBodyFields).toEqual(expect.arrayContaining(["targetManagerAgentId", "nameOverrides"]));
+    expect(preview.requestBodyFields).not.toContain("adapterOverrides");
+    expect(install.requestBodyFields).toEqual(expect.arrayContaining(["targetManagerAgentId", "adapterOverrides", "secretValues"]));
+    const previewBody = exactSearchHit(preview.operationId).requestBody?.content["application/json"].schema;
+    const installBody = exactSearchHit(install.operationId).requestBody?.content["application/json"].schema;
     expect(previewBody).toMatchObject({ additionalProperties: false, properties: { targetManagerAgentId: expect.any(Object), nameOverrides: expect.any(Object) } });
     expect(installBody).toMatchObject({ additionalProperties: false, properties: { targetManagerAgentId: expect.any(Object), adapterOverrides: expect.any(Object), secretValues: expect.any(Object) } });
     expect(previewBody.properties).not.toHaveProperty("adapterOverrides");
@@ -300,12 +319,13 @@ describe("runner API catalog", () => {
     expect(install.description).toMatch(/permission to create agents/i);
   });
   it("discovers where to save project defaults without rewriting existing tasks", () => {
-    const operation = searchRunnerApi({ query: "save project defaults", limit: 1 }).results[0]!;
+    const operation = shortSearchHit(searchRunnerApi({ query: "save project defaults", limit: 1 }).results[0]);
     expect(operation.operationId).toBe("PATCH /api/projects/{id}");
     expect(operation.description).toContain("goalIds");
     expect(operation.description).toContain("description");
     expect(operation.description).toMatch(/existing tasks/i);
-    expect(operation.requestBody?.content["application/json"].schema.properties).toHaveProperty("goalIds");
+    expect(operation.requestBodyFields).toContain("goalIds");
+    expect(exactSearchHit(operation.operationId).requestBody?.content["application/json"].schema.properties).toHaveProperty("goalIds");
   });
   it("paginates without duplicates and rejects stale or mismatched cursors", () => {
     const first = searchRunnerApi({ query: "project", limit: 1 });

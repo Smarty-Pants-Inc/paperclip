@@ -16,32 +16,41 @@ it("surfaces existing source import on the first discovery page and delivers its
   });
   const body = JSON.stringify({ jsonrpc: "2.0", id: "source-import-discovery", method: "tools/call",
     params: { name: "paperclip_search_api", arguments: { query: "import skill from source SKILL.md", limit: 10 } } });
-  try {
-    const denied = await fetch(bridge.url, { method: "POST", headers: { Authorization: "Bearer wrong-synthetic-bridge-token", "Content-Type": "application/json" }, body });
-    expect(denied.status).toBe(401); expect(calls).toBe(0);
-    await denied.body?.cancel();
+  const search = async (requestBody: string) => {
     const response = await fetch(bridge.url, { method: "POST", headers: {
       Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
-    }, body });
+    }, body: requestBody });
     expect(response.status).toBe(200);
     const wire = await response.json() as { result: { isError?: boolean; content: Array<{ type: string; text: string }> } };
     expect(wire.result.isError).not.toBe(true);
     const controller = JSON.parse(wire.result.content[0]!.text) as { type: string; text: string };
     expect(controller.type).toBe("inputText");
     expect(Buffer.byteLength(JSON.stringify(controller))).toBeLessThan(500_000);
-    const discovered = JSON.parse(controller.text) as ReturnType<typeof searchRunnerApi>;
+    return JSON.parse(controller.text) as ReturnType<typeof searchRunnerApi>;
+  };
+  try {
+    const denied = await fetch(bridge.url, { method: "POST", headers: { Authorization: "Bearer wrong-synthetic-bridge-token", "Content-Type": "application/json" }, body });
+    expect(denied.status).toBe(401); expect(calls).toBe(0);
+    await denied.body?.cancel();
+    const discovered = await search(body);
     const operation = discovered.results.find(row => row.operationId === operationId);
     expect(operation).toBeDefined();
+    expect(operation!.detail).toBe("short");
     expect(operation!.description).toMatch(/SKILL\.md/i);
     expect(operation!.description).toMatch(/local.*director/i);
     expect(operation!.description).toMatch(/workspace.*managed/i);
     expect(operation!.description).toMatch(/source provenance/i);
     expect(operation!.authorization.actor).toBe("board_or_agent");
     expect(operation!.transport).toBe("rest");
-    expect(operation!.requestBody?.content["application/json"].schema).toMatchObject({
+    // A plain search hit is short; the exact operationId delivers the request contract through the same bridge.
+    const exact = await search(JSON.stringify({ jsonrpc: "2.0", id: "source-import-contract", method: "tools/call",
+      params: { name: "paperclip_search_api", arguments: { query: operationId } } }));
+    expect(exact.results.map(row => row.operationId)).toEqual([operationId]);
+    expect(exact.results[0]!.detail).toBe("full");
+    expect(exact.results[0]!.requestBody?.content["application/json"].schema).toMatchObject({
       type: "object", required: ["source"], properties: { source: { type: "string", minLength: 1 } },
     });
-    expect(calls).toBe(1);
+    expect(calls).toBe(2);
   } finally { await bridge.close(); }
 });
 
