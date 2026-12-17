@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
+import { activityLog, agentTaskSessions, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -36,7 +36,7 @@ describe("a first native provider process crash", () => {
 
   /** One agent with a task in progress and a native run that crashes at provider start. */
   async function crashedRun(failure: Error = new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null),
-    options: { beforeRun?: (f: { companyId: string; issueId: string }) => Promise<void> | void } = {}) {
+    options: { beforeRun?: (f: { companyId: string; issueId: string }) => Promise<void> | void; pi?: boolean } = { pi: true }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), boardUserId = `board-${companyId}`;
     await db.insert(companies).values({ id: companyId, name: "Crash hold", issuePrefix: `C${companyId.slice(0, 6).toUpperCase().replace(/-/g, "")}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", permissions: {},
@@ -55,15 +55,20 @@ describe("a first native provider process crash", () => {
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
     const execution: NativeExecutionInputV1 = {
       schema: "paperclip.native-execution-input.v1", binding: { companyId, runId, issueId, agentId, executionWorkspaceId: runId },
-      provider: { kind: "codex", model: "test-model" },
+      provider: options.pi ? { kind: "pi_rpc", model: "test/model" } as never : { kind: "codex", model: "test-model" },
       task: { identifier: issueId, title: issue!.title, description: null, prompt: "Continue the task using its history.", workMode: "standard" },
       workspace: { cwd: "/tmp", repoUrl: null, repoRef: null, branchName: null },
-      session: { normalizedSessionId: native.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      session: { normalizedSessionId: native.normalizedSessionId, driverKind: options.pi ? "pi_rpc" : "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
       interactionResponses: [], credentialBindings: [],
     };
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution,
+      ...(options.pi ? { sessionCheckpoint: { identity: { runId, sessionId: native.normalizedSessionId } } } : {}) },
+      ...(options.pi ? { driverKind: "pi_rpc", nativeSessionId: native.normalizedSessionId } : {}) }).where(eq(heartbeatRuns.id, runId));
+    // A Pi run's saved task session, as the run's own write leaves it: it names this run and this session.
+    if (options.pi) await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+      sessionParamsJson: { sessionId: native.normalizedSessionId }, sessionDisplayId: native.normalizedSessionId, lastRunId: runId });
     await options.beforeRun?.({ companyId, issueId });
     provider.execute.mockReset().mockRejectedValue(failure);
     const unexpected = async () => { throw new Error("Unexpected provider call"); };
@@ -99,6 +104,24 @@ describe("a first native provider process crash", () => {
     const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId)));
     expect(next.filter(run => run.id !== f.runId), "a next run exists for the task").not.toEqual([]);
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).not.toBe("blocked");
+  }, 120_000);
+
+  it("continues a Pi run's crash on the SAME saved session, not a new one", async () => {
+    const f = await crashedRun();
+    const [crashed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    const next = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
+      .filter(run => run.id !== f.runId);
+    expect(next, "a next run exists for the task").toHaveLength(1);
+    expect(next[0]!.contextSnapshot).not.toMatchObject({ forceFreshSession: true });
+    expect(next[0]!.sessionIdBefore, "the next run starts from the crashed run's saved session").toBe(crashed!.nativeSessionId);
+  }, 120_000);
+
+  it("leaves a driver whose session this continuation cannot keep with the board, as before (guard)", async () => {
+    const f = await crashedRun(undefined, { pi: false });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("blocked");
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active" });
   }, 120_000);
 
   it("hands the hold to the board once it is older than the hand-off bound", async () => {
