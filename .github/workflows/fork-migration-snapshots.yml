@@ -5,6 +5,7 @@ name: Fork migration snapshots
 # Verified fork renumbers must also pass the migration snapshot chain check and the schema/snapshot drift test.
 # The label events re-run it when `upstream-merge` is added or removed.
 # Pull requests: it runs only after review marks the exact head ready (see pr.yml).
+# It also runs the fork test-layout check (scripts/ci/fork-test-layout.mjs): an existing hosted job, so no new runner lane.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
@@ -39,6 +40,23 @@ jobs:
 
       - name: Fetch upstream master
         run: git fetch --no-tags --quiet https://github.com/paperclipai/paperclip.git master
+
+      - name: Fork test layout (no new unit-shaped test files)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The check runs from the base, so a pull request cannot change the check that judges it.
+        # It does not touch FETCH_HEAD, which the preservation step below reads. Report-only until it becomes required.
+        run: |
+          set -o pipefail
+          if git cat-file -e "$BASE_SHA:scripts/ci/fork-test-layout.mjs" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/ci/fork-test-layout.mjs" > "$RUNNER_TEMP/fork-test-layout.mjs"
+          else
+            cp scripts/ci/fork-test-layout.mjs "$RUNNER_TEMP/fork-test-layout.mjs"
+          fi
+          node "$RUNNER_TEMP/fork-test-layout.mjs" --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --upstream-ref FETCH_HEAD --report-only | tee "$RUNNER_TEMP/test-layout.txt"
+          { echo '### Fork test layout'; echo '```'; cat "$RUNNER_TEMP/test-layout.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check migration snapshot preservation
         id: preservation
