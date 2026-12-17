@@ -8,6 +8,7 @@ import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPluginWorkerHandle } from "../services/plugin-worker-manager.js";
+import { readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { decisionService } from "../services/decisions.js";
 import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
@@ -552,6 +553,9 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     try {
       await handle.start();
       await expect.soft(actionBy(member), "the member's action writes in the owner's chat").rejects.toThrow(/primary agent/);
+      // The refusal crosses the worker bridge typed, so the bridge routes can answer the person 403.
+      const refused = await actionBy(member).then(() => null, (error: unknown) => error);
+      expect.soft(readHostCallPolicyRefusal(refused), "a typed policy refusal").toBe("primary_agent_owner");
       expect(await comments(), "nothing written").toBe(0);
       await actionBy(owner);
       expect(await comments(), "control: the owner's action").toBe(1);
