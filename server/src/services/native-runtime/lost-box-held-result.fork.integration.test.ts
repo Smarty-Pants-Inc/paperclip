@@ -38,7 +38,10 @@ vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
  * that result, completes it under H without a turn, and suspends. Synthetic ids only.
  */
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const REPLY = "The output is ready: the long command finished.";
+// The reply holds a plain secret no pattern would catch: only the run's own values (outputSecrets) know it.
+const SECRET = "plainsecret-9f3a-not-a-key-shape";
+const REPLY = `The output is ready: the long command finished. The password I used was ${SECRET}.`;
+
 
 const runnerdBinary = LOCAL_BOX_RUNNERD;
 const headRunnerTree = (() => {
@@ -176,7 +179,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       const events: string[] = [];
       let ended: { error?: Error; result?: { exitCode?: number } } | undefined;
       transportOptions.built.length = 0;
-      void executePaperclipNativeSession({ db, execution: h.execution, runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true, leaseOwner,
+      void executePaperclipNativeSession({ db, execution: h.execution, runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true, leaseOwner, outputSecrets: [SECRET],
         runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
         runnerEnvironment: { PATH: "/usr/local/bin:/usr/bin:/bin" },
         onEvent: async (event: { eventType?: string }) => { events.push(String(event.eventType)); },
@@ -234,7 +237,10 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       const results = await db.select().from(nativeRunResults).where(eq(nativeRunResults.issueId, issueId));
       expect(results.map(row => [row.runId === keptId ? "H" : row.runId === ownerId ? "B" : "other", row.callerDedupeKey])).toEqual([["H", `lost-box-recovered:${ownerId}`]]);
       const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, agentId)));
-      expect(comments.filter(comment => comment.body === REPLY).map(comment => [comment.clientRequestId, comment.createdByRunId])).toEqual([[`lost-box-recovered:${ownerId}`, keptId]]);
+      const replies = comments.filter(comment => comment.clientRequestId === `lost-box-recovered:${ownerId}`);
+      expect(replies.map(comment => comment.createdByRunId)).toEqual([keptId]);
+      expect(replies[0]!.body, "the plain secret the run knows is masked in the posted reply").not.toContain(SECRET);
+      expect(replies[0]!.body).toContain("The output is ready: the long command finished.");
       const recovered = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, keptId), eq(heartbeatRunEvents.eventType, "lost_box.result_recovered")));
       expect(recovered).toHaveLength(1);
 

@@ -15213,7 +15213,9 @@ async function executePaperclipNativeSessionAttempt(
       await attached.session.close({ reason: "the filed result of the stopped box's run was delivered; this run runs no turn" });
       // Accepted through THIS run's own control plane (its owner fence and finalization row), with the provenance and the masked reply committed in the same transaction: all or nothing.
       const completed = await completeRecoveredHeldResult(input.db, { controlPlane: controlPlane as never, binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory),
-        proposal: held.proof.proposal, proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256, replyText: held.proof.reply.text, signal });
+        proposal: held.proof.proposal, proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256,
+        // The run's own value redactor first (its secrets, its identity key: what the ordinary path masks), then the shape rule the comment writer applies; the proven text stays raw in custody.
+        replyText: redactOutputText(held.proof.reply.text), signal });
       if (!completed.ok) throw new Error(`lost_box_held_result_not_completed: ${completed.reason}`);
       lostBoxRecoveredFrom = { recoveredFromRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposalSha256: held.proof.proposalSha256, replySha256: held.proof.reply.sha256 };
       const [counts] = await input.db.select({ count: sql<number>`count(*)::int`, highest: sql<number>`coalesce(max(${heartbeatRunEvents.sourceSeq}), 0)::int` }).from(heartbeatRunEvents)
