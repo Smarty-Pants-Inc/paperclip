@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions } from "@paperclipai/db";
 
 // The live runner boundary: its command queue is observed where the text is queued (no runner in a database test).
 const queued = vi.hoisted(() => [] as Array<{ type: string; payload: Record<string, unknown> }>);
@@ -55,6 +55,7 @@ const { prepareHeartbeatTaskContext } = await import("../services/heartbeat/task
 const { steerCommittedQueuedComment } = await import("../modules/wake-queue/adapters/automatic-comment-steering.js");
 const providerInputRedaction = await import("../services/provider-input-redaction.js") as Record<string, unknown>;
 const { nativeCompletionRequestsWithSources } = await import("../services/native-runtime/completion-contracts.js");
+const { questionResponseDeliveryService, questionResponseDeliveryValues } = await import("../services/question-response-delivery.js");
 
 // A value registered for the task's run, and one its environment resolved to (the run's output registry only).
 const REGISTERED = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
@@ -253,5 +254,26 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const text = JSON.stringify({ requests, wake: locals.paperclipWakePayload, comment: locals.safeWakeCommentContext });
     expect({ requests: requests.length > 0, newValue: text.includes(NEW_TO_RUN), keepsTheRest: requests.join(" ").includes("deploy with ") })
       .toEqual({ requests: true, newValue: false, keepsTheRest: true });
+  }, 60_000);
+
+  it("(b) an answer that cannot be masked stops retrying after a bounded number of tries, and the person is told", async () => {
+    const f = await task();
+    const q = await answeredQuestion(f, `the key is ${OUTPUT_ONLY}`);
+    // The answer's durable delivery, as the answer route saves it (issue-thread-interactions.ts).
+    const [hydrated] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, q.interaction.id));
+    await ctx.db.insert(issueQuestionResponseDeliveries).values(questionResponseDeliveryValues(hydrated as never));
+    await f.breakRegistry();
+    const service = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn(async () => null) } as never,
+      resolveNativeQuestion: (candidate) => deliverNativeQuestionResponse(ctx.db, candidate as never) });
+    try {
+      for (let attempt = 0; attempt < 8; attempt += 1) await service.deliver(q.interaction.id);
+    } finally { q.unregister(); }
+    const [delivery] = await ctx.db.select({ status: issueQuestionResponseDeliveries.status, errorCount: issueQuestionResponseDeliveries.errorCount })
+      .from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, q.interaction.id));
+    const notices = await ctx.db.select({ body: issueComments.body }).from(issueComments)
+      .where(eq(issueComments.issueId, f.issueId));
+    const told = notices.filter(row => row.body.includes("not sent to the agent"));
+    expect({ sent: q.sent.length, status: delivery?.status, told: told.length,
+      leaks: told.some(row => row.body.includes(OUTPUT_ONLY)) }).toEqual({ sent: 0, status: "failed", told: 1, leaks: false });
   }, 60_000);
 });
