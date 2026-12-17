@@ -15206,6 +15206,10 @@ async function executePaperclipNativeSessionAttempt(
       const signal = executionContext?.signal ?? new AbortController().signal;
       const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });
       if (!attached.recovered || !attached.session) throw new Error("runner_state_identity_mismatch: lost_box_held_result_attach_unproven");
+      // This run's own resume record, written by the product the way any run's end writes it: its saved session (no turn open: the thread the kept session holds) and, for a remote Runner, its controller recovery
+      // metadata (the port builds it from the same snapshot). The next run of this session resumes from it; without it the next run finds no snapshot of this run.
+      await controlPlane.openRun({ identity: attached.session.identity(), backendKind: "runner", sourceInstanceId: effectiveRunnerInstanceId });
+      await controlPlane.checkpointSession(await attached.session.snapshot(), { signal });
       await attached.session.close({ reason: "the filed result of the stopped box's run was delivered; this run runs no turn" });
       // Accepted through THIS run's own control plane (its owner fence and finalization row), with the provenance and the masked reply committed in the same transaction: all or nothing.
       const completed = await completeRecoveredHeldResult(input.db, { controlPlane: controlPlane as never, binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory),
