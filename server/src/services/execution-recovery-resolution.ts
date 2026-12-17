@@ -58,6 +58,7 @@ import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQ
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldNativeTerminalHoldCondition }
   from "./native-runtime/native-terminal-hold.js";
+import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -790,6 +791,66 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
   });
 }
 
+/** Open native terminal holds whose run's status decision the finalizer has since committed and let go of. */
+export function committedResultNativeTerminalHolds(db: Db, limit: number) {
+  return db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+      // A settled finalization, as workspace expiry reads it.
+      eq(nativeRunFinalizations.phase, "committed"),
+      isNull(nativeRunFinalizations.leaseOwner),
+    ))
+    .limit(limit);
+}
+
+/**
+ * The finalizer committed the stopped run's status decision after the release held the task: that
+ * decision owns the task, and nothing is left to reconcile. Settle the hold; a Blocked status this failure set
+ * goes back to todo, so the task continues through its normal path, as when the result commits first.
+ */
+export async function settleCommittedResultNativeTerminalHolds(db: Db, now: Date) {
+  for (const { id } of await committedResultNativeTerminalHolds(db, 25)) {
+    await db.transaction(async tx => {
+      const [action] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id));
+      if (!action || !["active", "escalated"].includes(action.status) || typeof action.evidence.runId !== "string") return;
+      // Same issue -> coordinator -> run order as the disposition pass.
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, action.companyId),
+        eq(issues.id, action.sourceIssueId))).for("update");
+      const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId)))
+        .for("update");
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId),
+        eq(heartbeatRuns.id, action.evidence.runId))).for("update");
+      const [held] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)).for("update");
+      if (!task || !run || !held || !["active", "escalated"].includes(held.status)
+        || coordinator?.phase !== "committed" || coordinator.leaseOwner) return;
+      const note = "The run's result was committed; its status decision stands.";
+      await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: now,
+        updatedAt: now, nextAction: note, resolutionNote: note, wakePolicy: null, monitorPolicy: null })
+        .where(eq(issueRecoveryActions.id, held.id));
+      // A Blocked status a newer decision owns (for example the arbiter's own block) stays.
+      if (holdOwnsBlockedStatus(held, task, run)) {
+        await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
+          .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
+        await persistActivity(tx as unknown as Db, { companyId: task.companyId, actorType: "system",
+          actorId: "execution-recovery", action: "issue.updated", entityType: "issue", entityId: task.id, runId: run.id,
+          details: { status: "todo", previousStatus: "blocked", reason: "native_result_committed",
+            _previous: { status: "blocked" } } });
+      }
+      await persistActivity(tx as unknown as Db, { companyId: task.companyId, actorType: "system",
+        actorId: "execution-recovery", action: "issue.execution_recovery_settled", entityType: "issue",
+        entityId: task.id, runId: run.id,
+        details: { recoveryActionId: held.id, outcome: "false_positive", reason: "native_result_committed" } });
+    });
+  }
+}
+
 export function obsoleteExecutionConversationHold() {
   return and(
     conversationRecoveryActionPredicate(),
@@ -848,6 +909,7 @@ export async function settleUnrecoverableExecutions(
       });
     }
   });
+  await settleCommittedResultNativeTerminalHolds(db, now);
   await handOffAgedNativeTerminalHolds(db, now);
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
