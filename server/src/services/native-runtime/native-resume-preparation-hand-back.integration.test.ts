@@ -18,7 +18,7 @@ import { dueHandedBackResumeAfterRetirement, handBackFailedResumePreparation, RE
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
-import { deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
+import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, NativeControllerRecoveryWaitingError, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
 import { predecessorWarmOwner } from "./native-restart-recovery.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
@@ -197,8 +197,10 @@ describe("a same-run retry whose preparation fails before provider work", () => 
   it("keeps a handed-back retry unclaimable until its attempt confirms the predecessor's retirement, and keeps whom it waited on", async () => {
     const { companyId, runId } = await waitingRetry();
     const leaseOwner = `resume:${randomUUID()}`, waitingForOwner = { runId: randomUUID(), controllerBootId: randomUUID() };
+    const claimBootId = randomUUID();
     await db.update(nativeRunFinalizations).set({ phase: "observed", leaseOwner, leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
-      nextAttemptAt: null, recoveryHistory: [{ disposition: "same_run_resume", at: new Date().toISOString(),
+      controllerBootId: claimBootId,
+      nextAttemptAt: null, recoveryHistory: [{ disposition: "same_run_resume", at: new Date().toISOString(), controllerBootId: claimBootId,
         evidence: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false,
           waitingForOwner: { ...waitingForOwner, since: new Date(Date.now() - 30_000).toISOString() } } }] })
       .where(eq(nativeRunFinalizations.runId, runId));
@@ -330,5 +332,48 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     } finally {
       warned.mockRestore();
     }
+  }, 60_000);
+
+  // An attempt that holds a same-run claim made after an owner wait, and leaves before provider work, keeps that wait:
+  // the same owner and the same clock, read from its own claim even after restart recovery appended an entry of its own.
+  // Its retry is never due past the wait's bound. Both exits: a failed preparation handed back, and a busy agent directory.
+  async function claimedAfterOwnerWait(waitedMs: number) {
+    const { companyId, runId } = await waitingRetry();
+    const leaseOwner = `host:resume:${randomUUID()}`, claimBootId = randomUUID();
+    const waitingForOwner = { runId: randomUUID(), controllerBootId: randomUUID(), since: new Date(Date.now() - waitedMs).toISOString() };
+    await db.update(nativeRunFinalizations).set({ phase: "observed", leaseOwner, leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+      controllerBootId: claimBootId, nextAttemptAt: null, failureCode: null, failureDetail: null, recoveryHistory: [
+        { disposition: "same_run_resume", at: new Date().toISOString(), controllerBootId: claimBootId,
+          evidence: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false, waitingForOwner } },
+        { disposition: "awaiting_evidence", reason: "controller_alive", at: new Date().toISOString(), controllerBootId: randomUUID() },
+      ] }).where(eq(nativeRunFinalizations.runId, runId));
+    const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
+    return { companyId, runId, leaseOwner, waitingForOwner, readOwner, bound: Date.parse(waitingForOwner.since) + WARM_OWNER_HANDOVER_TIMEOUT_MS };
+  }
+
+  it("keeps the claim's owner wait and clock when a preparation fails after restart recovery appended its entry", async () => {
+    const { companyId, runId, leaseOwner, waitingForOwner, readOwner, bound } = await claimedAfterOwnerWait(WARM_OWNER_HANDOVER_TIMEOUT_MS - 2_000);
+    expect(await handBackFailedResumePreparation({ db, companyId, runId, leaseOwner,
+      failure: describeReattachPreparationFailure(new Error("agent_files_copy_insert_failed"), "instructions"),
+      nextAttemptAt: new Date(Date.now() + 5_000) })).toMatchObject({ outcome: "handed_back" });
+    const handedBack = await readOwner();
+    expect(handedBack.failureDetail).toMatchObject({ recoveryMode: "bootstrap_retry", waitingForOwner });
+    expect(handedBack.nextAttemptAt!.getTime()).toBe(bound);
+    // The next claim carries the same wait, so its attempt waits on the same owner on the same clock.
+    const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper", runIds: [runId], now: new Date(bound + 1) });
+    expect(claim).toBeDefined();
+    const history = (await readOwner()).recoveryHistory as Array<Record<string, unknown>>;
+    expect(history.at(-1)).toMatchObject({ disposition: "same_run_resume", evidence: { waitingForOwner } });
+  }, 60_000);
+
+  it("keeps the claim's owner wait and clock when a busy agent directory defers the attempt near the bound", async () => {
+    const { companyId, runId, leaseOwner, waitingForOwner, readOwner, bound } = await claimedAfterOwnerWait(WARM_OWNER_HANDOVER_TIMEOUT_MS - 10_000);
+    let dueAt: Date | undefined;
+    expect(await deferNativeRunForBusyAgentDirectory(db, { companyId, runId, leaseOwner, retryAt: new Date(Date.now() + 30_000),
+      maxDeferrals: 5, onDeferred: due => { dueAt = due; } })).toBe("deferred");
+    const deferred = await readOwner();
+    expect(deferred.failureDetail).toMatchObject({ recoveryMode: "bootstrap_retry", waitingForOwner });
+    expect(deferred.nextAttemptAt!.getTime()).toBe(bound);
+    expect(dueAt?.getTime()).toBe(bound);
   }, 60_000);
 });
