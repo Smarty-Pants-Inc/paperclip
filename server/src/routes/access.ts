@@ -107,9 +107,8 @@ import {
   normalizeHumanRole,
   resolveHumanInviteRole,
 } from "../services/company-member-roles.js";
-import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
-import { actorMayConferInboxRead } from "../services/inbox-read-grant-authority.js";
-import { assertInboxReadGrantScopes, INBOX_READ_PERMISSION, mentionsInboxReadGrant } from "../services/inbox-read-grant-scope.js";
+import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
+import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -3231,18 +3230,27 @@ export function accessRoutes(
         }
       }
     }
-    // Fork: reading other people's inboxes is conferred by a person who manages permissions, never by an
-    // agent holding users:invite or by a person who only invites.
-    if (mentionsInboxReadGrant(input.defaultsPayload) &&
-        !(await actorMayConferInboxRead(db, input.req.actor, input.companyId))) {
-      throw forbidden("Board access required: only a person who manages permissions can put inbox:read in an invite");
+    // Fork: an invitation never carries inbox:read, whoever creates it; one duplicate key would fail after
+    // the hire, so it is refused here too.
+    assertNoDuplicateInviteGrantKeys(input.defaultsPayload);
+    const stripped = stripInboxReadFromDefaults(input.defaultsPayload ?? null);
+    if (stripped.dropped) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: input.req.actor.type === "agent" ? "agent" : "user",
+        actorId: input.req.actor.type === "agent" ? input.req.actor.agentId ?? "unknown-agent" : input.req.actor.userId ?? "board",
+        action: "invite.inbox_read_grant_dropped",
+        entityType: "company",
+        entityId: input.companyId,
+        details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "create" },
+      });
     }
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
       defaultsPayload: mergeInviteDefaults(
-        input.defaultsPayload ?? null,
+        stripped.defaults,
         normalizedAgentMessage,
         effectiveHumanRole,
       ),
@@ -3276,7 +3284,12 @@ export function accessRoutes(
       throw conflict("Failed to generate a unique invite token. Please retry.");
     }
 
-    return { token, created, normalizedAgentMessage };
+    return {
+      token,
+      created,
+      normalizedAgentMessage,
+      warnings: stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : [],
+    };
   }
 
   async function approveHumanJoinRequestFromInvite(input: {
@@ -3479,7 +3492,7 @@ export function accessRoutes(
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
       assertSupportSessionMayMintCredentials(req.actor);
-      const { token, created, normalizedAgentMessage } =
+      const { token, created, normalizedAgentMessage, warnings } =
         await createCompanyInviteForCompany({
           req,
           companyId,
@@ -3524,7 +3537,8 @@ export function accessRoutes(
         companyName: companyBranding.name,
         onboardingTextPath: inviteSummary.onboardingTextPath,
         onboardingTextUrl: inviteSummary.onboardingTextUrl,
-        inviteMessage: inviteSummary.inviteMessage
+        inviteMessage: inviteSummary.inviteMessage,
+        ...(warnings.length > 0 ? { warnings } : {})
       });
     }
   );
@@ -4383,6 +4397,11 @@ export function accessRoutes(
       if (!invite) throw notFound("Invite not found");
 
       let createdAgentId: string | null = existing.createdAgentId ?? null;
+      // Fork: settle the invite's grants before anything is written. A duplicate permission key would meet
+      // the unique grant key only after the hire and membership commit, so it is refused now (422); and an
+      // invite never confers inbox:read: dropped, logged, and said in the answer.
+      assertNoDuplicateInviteGrantKeys(invite.defaultsPayload as Record<string, unknown> | null);
+      const inviteStripped = stripInboxReadFromDefaults(invite.defaultsPayload as Record<string, unknown> | null);
       if (existing.requestType === "human") {
         if (!existing.requestingUserId)
           throw conflict("Join request missing user identity");
@@ -4409,82 +4428,85 @@ export function accessRoutes(
         );
       } else {
         assertLegacyAgentInviteAdapterType(existing.adapterType);
-        // Fork: settle the invite's inbox:read entries before the hire is written. A stale or malformed
-        // scope is refused cleanly (422): no agent, no membership, the request stays pending, and a
-        // retry gets the same answer instead of hiring again. An approver who cannot confer it
-        // (an agent, or a person without permission management) gets the hire without it.
-        const inviteHasInboxRead = mentionsInboxReadGrant(invite.defaultsPayload);
-        const approverMayConferInboxRead = !inviteHasInboxRead || await actorMayConferInboxRead(db, req.actor, companyId);
-        const grantsForJoin = (agentId: string) => {
-          const all = agentJoinGrantsFromDefaults(invite.defaultsPayload as Record<string, unknown> | null, agentId);
-          return approverMayConferInboxRead ? all : all.filter((grant) => grant.permissionKey !== INBOX_READ_PERMISSION);
-        };
-        const droppedInboxRead = !approverMayConferInboxRead
-          && agentJoinGrantsFromDefaults(invite.defaultsPayload as Record<string, unknown> | null, requestId)
-            .some((grant) => grant.permissionKey === INBOX_READ_PERMISSION);
-        await assertInboxReadGrantScopes(db, companyId, grantsForJoin(requestId));
-        const existingAgents = await agents.list(companyId);
-        const managerId = resolveJoinRequestAgentManagerId(existingAgents);
-        if (!managerId) {
-          throw conflict(
-            "Join request cannot be approved because this company has no active CEO"
+        const inviteDefaults = invite.defaultsPayload as Record<string, unknown> | null;
+        // A retry after a failure past the hire finds the agent the first attempt wrote and settles it,
+        // instead of hiring another.
+        const resumedAgent = existing.createdAgentId ? await agents.getById(existing.createdAgentId) : null;
+        let hiredAgentId: string;
+        if (resumedAgent && resumedAgent.companyId === companyId) {
+          hiredAgentId = resumedAgent.id;
+        } else {
+          const existingAgents = await agents.list(companyId);
+          const managerId = resolveJoinRequestAgentManagerId(existingAgents);
+          if (!managerId) {
+            throw conflict(
+              "Join request cannot be approved because this company has no active CEO"
+            );
+          }
+
+          const agentName = deduplicateAgentName(
+            existing.agentName ?? "New Agent",
+            existingAgents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              status: a.status
+            }))
           );
+
+          const created = await agentsLifecycle.requestHire(companyId, {
+            name: agentName,
+            role: "general",
+            title: null,
+            status: "idle",
+            reportsTo: managerId,
+            capabilities: existing.capabilities ?? null,
+            adapterType: existing.adapterType ?? "process",
+            adapterConfig:
+              existing.agentDefaultsPayload &&
+              typeof existing.agentDefaultsPayload === "object"
+                ? (existing.agentDefaultsPayload as Record<string, unknown>)
+                : {},
+            runtimeConfig: {},
+            budgetMonthlyCents: 0,
+            spentMonthlyCents: 0,
+            permissions: {},
+            lastHeartbeatAt: null,
+            metadata: null
+          });
+          hiredAgentId = created.id;
+          // Recorded at once, so a retry reuses this agent.
+          await writeJoinRequestChange(db, tx => tx
+            .update(joinRequests)
+            .set({ createdAgentId: hiredAgentId, updatedAt: new Date() })
+            .where(eq(joinRequests.id, requestId))
+            .returning()
+            .then((rows) => rows[0]));
         }
-
-        const agentName = deduplicateAgentName(
-          existing.agentName ?? "New Agent",
-          existingAgents.map((a) => ({
-            id: a.id,
-            name: a.name,
-            status: a.status
-          }))
-        );
-
-        const created = await agentsLifecycle.requestHire(companyId, {
-          name: agentName,
-          role: "general",
-          title: null,
-          status: "idle",
-          reportsTo: managerId,
-          capabilities: existing.capabilities ?? null,
-          adapterType: existing.adapterType ?? "process",
-          adapterConfig:
-            existing.agentDefaultsPayload &&
-            typeof existing.agentDefaultsPayload === "object"
-              ? (existing.agentDefaultsPayload as Record<string, unknown>)
-              : {},
-          runtimeConfig: {},
-          budgetMonthlyCents: 0,
-          spentMonthlyCents: 0,
-          permissions: {},
-          lastHeartbeatAt: null,
-          metadata: null
-        });
-        createdAgentId = created.id;
+        createdAgentId = hiredAgentId;
         await access.ensureMembership(
           companyId,
           "agent",
-          created.id,
+          hiredAgentId,
           "member",
           "active"
         );
-        const grants = grantsForJoin(created.id);
+        const grants = agentJoinGrantsFromDefaults(inviteStripped.defaults, hiredAgentId);
         await access.setPrincipalGrants(
           companyId,
           "agent",
-          created.id,
+          hiredAgentId,
           grants,
           req.actor.userId ?? null
         );
-        if (droppedInboxRead) {
+        if (inviteStripped.dropped) {
           await logActivity(db, {
             companyId,
             actorType: req.actor.type === "agent" ? "agent" : "user",
             actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
             action: "invite.inbox_read_grant_dropped",
             entityType: "agent",
-            entityId: created.id,
-            details: { reason: "approver_cannot_confer_inbox_read", inviteId: invite.id, joinRequestId: requestId },
+            entityId: hiredAgentId,
+            details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
           });
         }
       }
@@ -4523,7 +4545,10 @@ export function accessRoutes(
         }).catch(() => {});
       }
 
-      res.json(toJoinRequestResponse(approved));
+      res.json({
+        ...toJoinRequestResponse(approved),
+        ...(inviteStripped.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {})
+      });
     }
   );
 

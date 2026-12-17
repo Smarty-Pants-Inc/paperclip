@@ -250,13 +250,13 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     const reader = appFor(agentActor(f, target.id));
     expect((await request(reader).get(`/api/agents/me/inboxes/${f.userId}`)).status).toBe(403);
 
-    const granted = await request(appFor(f.actor)).patch(`/api/agents/${target.id}/permission-grants`)
+    const granted = await request(appFor(f.actor as Express.Request["actor"])).patch(`/api/agents/${target.id}/permission-grants`)
       .send({ permissionKey: "inbox:read", enabled: true });
     expect(granted.status, granted.text).toBe(200);
     expect(granted.body).toEqual({ agentId: target.id, companyId: f.companyId, permissionKey: "inbox:read", enabled: true });
     expect((await request(reader).get(`/api/agents/me/inboxes/${f.userId}`)).status).toBe(200);
 
-    const revoked = await request(appFor(f.actor)).patch(`/api/agents/${target.id}/permission-grants`)
+    const revoked = await request(appFor(f.actor as Express.Request["actor"])).patch(`/api/agents/${target.id}/permission-grants`)
       .send({ permissionKey: "inbox:read", enabled: false });
     expect(revoked.status, revoked.text).toBe(200);
     expect((await request(reader).get(`/api/agents/me/inboxes/${f.userId}`)).status).toBe(403);
@@ -364,7 +364,7 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     const f = await seedCompany();
     const target = await addReader(f.companyId, {}, { userId: f.userId });
 
-    const res = await request(appFor(f.actor)).patch(`/api/agents/${target.id}/permission-grants`)
+    const res = await request(appFor(f.actor as Express.Request["actor"])).patch(`/api/agents/${target.id}/permission-grants`)
       .send({ permissionKey: "inbox:read", enabled: true });
 
     expect(res.status).toBe(409);

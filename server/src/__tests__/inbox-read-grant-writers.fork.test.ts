@@ -1,7 +1,8 @@
 // Fork-only suite: every writer of an inbox:read grant. The grant lets an agent read other people's
 // inboxes, so (1) the RAW scope is checked before any normalization and "everyone" must be an explicit
-// null, (2) no writer widens an existing narrower grant, and (3) only an authorized person confers it,
-// on every channel: import, invite creation and invite approval, plugin grants, the hire routes.
+// null, (2) no writer widens an existing narrower grant, and (3) it is conferred ONLY by a person with
+// permission management through the permission-grants route: invitation defaults (any creator, plugins
+// included) and package imports never carry it, they drop it with a visible warning and a logged reason.
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -21,6 +22,7 @@ import { accessRoutes } from "../routes/access.js";
 import { companyRoutes } from "../routes/companies.js";
 import { accessService } from "../services/access.js";
 import { companyPortabilityService } from "../services/company-portability.js";
+import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { AGENT_CHAT_DIRECTIVE } from "../services/agent-conversations.js";
 import { agentJoinGrantsFromDefaults, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
@@ -37,6 +39,7 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     await ctx.db.insert(companyMemberships).values({
       companyId, principalType: "user", principalId: userId, status: "active", membershipRole: role, updatedAt: new Date(),
     });
+    await ensureHumanRoleDefaultGrants(ctx.db, { companyId, principalId: userId, membershipRole: role, grantedByUserId: null });
     return userId;
   }
 
@@ -110,7 +113,7 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     expect(await inboxGrants(f.target.id)).toEqual([]);
   });
 
-  // ---- (1) company import and export ----
+  // ---- packages never carry inbox:read ----
 
   const importFiles = (permissionGrants: string) => ({
     "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
@@ -123,65 +126,49 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     target: { mode: "existing_company" as const, companyId: f.companyId },
     collisionStrategy: "rename" as const,
   });
-  const agentCount = async (f: Fixture) => (await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).length;
   const importedReader = async (f: Fixture) =>
     (await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).find((agent) => agent.name.startsWith("Imported Reader"));
+  const droppedImportLog = (companyId: string) => ctx.db.select().from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.action, "company.import_inbox_read_dropped")));
 
-  it("a malformed or absent inbox:read scope in a package refuses the whole import before any write", async () => {
-    const f = await seed();
-    const before = await agentCount(f);
-    const bad = [
-      "      - permissionKey: inbox:read\n        scope: not-an-object\n",
-      "      - permissionKey: inbox:read\n        scope:\n          - one\n          - two\n",
-      "      - permissionKey: inbox:read\n        scope: 7\n",
-      "      - permissionKey: inbox:read\n",
-      "      - permissionKey: inbox:read\n        scope:\n          userID: someone\n",
-      "      - permissionKey: inbox:read\n        scope: {}\n",
-    ];
-    for (const grants of bad) {
-      await expect(companyPortabilityService(ctx.db).importBundle(importInput(f, importFiles(grants)), f.userId, { mayConferInboxRead: true }), grants)
-        .rejects.toMatchObject({ status: 422 });
-    }
-    expect(await agentCount(f)).toBe(before);
-  });
-
-  it("an authorized import keeps an explicit null and an exact {userId} scope; a non-member's scope is dropped with a warning", async () => {
-    const f = await seed();
-    const service = () => companyPortabilityService(ctx.db);
-    await service().importBundle(importInput(f, importFiles("      - permissionKey: inbox:read\n        scope: null\n")), f.userId);
-    expect(await inboxGrants((await importedReader(f))!.id)).toEqual([expect.objectContaining({ scope: null })]);
-
-    const g = await seed();
-    await service().importBundle(importInput(g, importFiles(`      - permissionKey: inbox:read\n        scope:\n          userId: ${g.memberUserId}\n`)), g.userId);
-    expect(await inboxGrants((await importedReader(g))!.id)).toEqual([expect.objectContaining({ scope: { userId: g.memberUserId } })]);
-
-    const h = await seed();
-    const result = await service().importBundle(importInput(h, importFiles("      - permissionKey: inbox:read\n        scope:\n          userId: user-from-another-company\n")), h.userId);
-    expect(await inboxGrants((await importedReader(h))!.id)).toEqual([]);
-    expect(result.warnings.join("\n")).toContain("inbox:read");
-  });
-
-  it("an import that is not an authorized person's grant decision drops inbox:read and says so", async () => {
+  it("a package never carries inbox:read, whoever imports and whatever the scope: dropped, warned, logged, the rest imports", async () => {
     const f = await seed();
     const operator = await addUser(f.companyId, "operator");
-    const grants = "      - permissionKey: inbox:read\n        scope: null\n      - permissionKey: tasks:assign\n        scope: null\n";
-    const cases: Array<{ label: string; actorUserId: string | null; options: Record<string, unknown> }> = [
+    const body = "      - permissionKey: inbox:read\n";
+    const entries = [
+      `${body}        scope: null\n`,
+      `${body}        scope:\n          userId: ${f.memberUserId}\n`,
+      `${body}        scope: not-an-object\n`,
+      `${body}        scope:\n          - one\n          - two\n`,
+      `${body}`,
+      `${body}        scope: {}\n`,
+      `${body}        scope:\n          userID: someone\n`,
+    ];
+    const actors: Array<{ label: string; actorUserId: string | null; options: Record<string, unknown> }> = [
+      { label: "the owner, who manages permissions", actorUserId: f.userId, options: {} },
       { label: "a person without permission management", actorUserId: operator, options: {} },
-      { label: "no person at all", actorUserId: null, options: {} },
-      // An agent actor never confers it, even when the user id it carries belongs to an owner.
+      { label: "no person", actorUserId: null, options: {} },
       { label: "an agent actor", actorUserId: f.userId, options: { mode: "agent_safe" as const, sourceCompanyId: f.companyId, actorAgentId: f.target.id, actorAgentCompanyId: f.companyId } },
     ];
-    for (const { label, actorUserId, options } of cases) {
-      const result = await companyPortabilityService(ctx.db).importBundle(importInput(f, importFiles(grants)), actorUserId, options);
-      const reader = (await ctx.db.select().from(agents).where(eq(agents.id, result.agents[0]!.id!)))[0]!;
-      expect(await inboxGrants(reader.id), label).toEqual([]);
-      expect((await ctx.db.select().from(principalPermissionGrants).where(and(
-        eq(principalPermissionGrants.principalId, reader.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length, label).toBe(1);
-      expect(result.warnings.join("\n"), label).toContain("inbox:read");
+    for (const entry of entries) {
+      for (const { label, actorUserId, options } of actors) {
+        const before = (await droppedImportLog(f.companyId)).length;
+        const result = await companyPortabilityService(ctx.db).importBundle(
+          importInput(f, importFiles(`${entry}      - permissionKey: tasks:assign\n        scope: null\n`)), actorUserId, options);
+        const reader = (await ctx.db.select().from(agents).where(eq(agents.id, result.agents[0]!.id!)))[0]!;
+        const tag = `${label} / ${JSON.stringify(entry)}`;
+        expect(await inboxGrants(reader.id), tag).toEqual([]);
+        expect((await ctx.db.select().from(principalPermissionGrants).where(and(
+          eq(principalPermissionGrants.principalId, reader.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length, tag).toBe(1);
+        expect(result.warnings.join("\n"), tag).toContain("inbox:read");
+        const logged = await droppedImportLog(f.companyId);
+        expect(logged.length, tag).toBe(before + 1);
+        expect(logged.at(-1)!.details, tag).toMatchObject({ reason: "packages_never_carry_inbox_read" });
+      }
     }
   });
 
-  it("export keeps the exact scope and an unscoped grant stays explicit, so a round trip changes nothing", async () => {
+  it("export keeps the exact stored scope, null included, but importing that package grants nothing", async () => {
     const f = await seed();
     const unscoped = await addAgent(f.companyId, { name: "Everyone Reader" });
     const scoped = await addAgent(f.companyId, { name: "One Reader" });
@@ -190,28 +177,21 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
       { companyId: f.companyId, principalType: "agent", principalId: scoped.id, permissionKey: "inbox:read", scope: { userId: f.memberUserId } },
     ]);
     const service = companyPortabilityService(ctx.db);
+    const include = { company: false, agents: true, projects: false, issues: false, skills: false };
 
-    const exported = await service.exportBundle(f.companyId, { include: { company: false, agents: true, projects: false, issues: false, skills: false } });
+    const exported = await service.exportBundle(f.companyId, { include });
 
     const byName = (name: string) => exported.manifest.agents.find((agent) => agent.name === name)!;
     expect(byName("Everyone Reader").permissionGrants.filter((grant) => grant.permissionKey === "inbox:read")).toEqual([{ permissionKey: "inbox:read", scope: null }]);
     expect(byName("One Reader").permissionGrants.filter((grant) => grant.permissionKey === "inbox:read")).toEqual([{ permissionKey: "inbox:read", scope: { userId: f.memberUserId } }]);
 
     const files = Object.fromEntries(Object.entries(exported.files).map(([name, entry]) => [name, typeof entry === "string" ? entry : Buffer.from((entry as { data: string }).data, "base64").toString("utf8")]));
-    const imported = await service.importBundle({ ...importInput(f, files), include: { company: false, agents: true, projects: false, issues: false, skills: false } }, f.userId);
-    const grantsOf = async (id: string) => (await inboxGrants(id)).map((row) => row.scope);
-    const scopesByImportedName = new Map<string, unknown>();
+    const imported = await service.importBundle({ ...importInput(f, files), include }, f.userId);
     for (const agent of imported.agents) {
-      if (agent.action !== "created" || !agent.id) continue;
-      scopesByImportedName.set(agent.name, await grantsOf(agent.id));
+      if (agent.action === "created" && agent.id) expect(await inboxGrants(agent.id)).toEqual([]);
     }
-    const everyone = [...scopesByImportedName.entries()].find(([name]) => name.startsWith("Everyone Reader"));
-    const one = [...scopesByImportedName.entries()].find(([name]) => name.startsWith("One Reader"));
-    expect(everyone?.[1]).toEqual([null]);
-    expect(one?.[1]).toEqual([{ userId: f.memberUserId }]);
+    expect(imported.warnings.join("\n")).toContain("inbox:read");
   });
-
-  // ---- (2) who may confer: the import routes ----
 
   function companiesApp(actor: Express.Request["actor"]) {
     const app = express();
@@ -226,21 +206,18 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     memberships: [{ companyId: f.companyId, membershipRole, status: "active" }], isInstanceAdmin: false,
   });
 
-  it("the board import route confers inbox:read only for a person who manages permissions", async () => {
+  it("the board import route drops inbox:read for the owner too, and the answer says so", async () => {
     const f = await seed();
     const grants = "      - permissionKey: inbox:read\n        scope: null\n";
-    const operator = await addUser(f.companyId, "operator");
-    const body = (name: string) => ({ ...importInput(f, { ...importFiles(grants), "agents/reader/AGENTS.md": `---\nname: "${name}"\nslug: reader\nkind: agent\nrole: engineer\n---\nInstructions.\n` }) });
+    const body = (name: string) => importInput(f, { ...importFiles(grants), "agents/reader/AGENTS.md": `---\nname: "${name}"\nslug: reader\nkind: agent\nrole: engineer\n---\nInstructions.\n` });
 
-    const denied = await request(companiesApp(boardActor(f, operator, "operator"))).post("/api/companies/import").send(body("Imported Reader Operator"));
-    expect(denied.status, denied.text).toBeLessThan(300);
-    const operatorsAgent = (await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).find((agent) => agent.name === "Imported Reader Operator");
-    expect(await inboxGrants(operatorsAgent!.id)).toEqual([]);
+    const res = await request(companiesApp(boardActor(f, f.userId, "owner"))).post("/api/companies/import").send(body("Imported Reader Owner"));
 
-    const allowed = await request(companiesApp(boardActor(f, f.userId, "owner"))).post("/api/companies/import").send(body("Imported Reader Owner"));
-    expect(allowed.status, allowed.text).toBeLessThan(300);
-    const ownersAgent = (await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).find((agent) => agent.name === "Imported Reader Owner");
-    expect(await inboxGrants(ownersAgent!.id)).toEqual([expect.objectContaining({ scope: null })]);
+    expect(res.status, res.text).toBeLessThan(300);
+    expect(JSON.stringify(res.body.warnings)).toContain("inbox:read");
+    const created = (await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).find((agent) => agent.name === "Imported Reader Owner");
+    expect(created).toBeTruthy();
+    expect(await inboxGrants(created!.id)).toEqual([]);
   });
 
   it("a CEO agent's safe import never confers inbox:read", async () => {
@@ -258,7 +235,7 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     expect(await inboxGrants(created!.id)).toEqual([]);
   });
 
-  // ---- (2) who may confer: invites ----
+  // ---- invitations never carry inbox:read ----
 
   const accessApp = (actor: Express.Request["actor"]) => {
     const app = express();
@@ -269,66 +246,83 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     return app;
   };
   const inviteBody = (grants: unknown[]) => ({ allowedJoinTypes: "agent", defaultsPayload: { agent: { grants } } });
+  const boardActor2 = boardActor;
 
-  it("invite creation: an agent principal, or a person without permission management, cannot embed inbox:read", async () => {
+  it("invite creation drops inbox:read for every creator, with a warning in the answer and a logged reason", async () => {
     const f = await seed();
     const inviter = await addAgent(f.companyId, { role: "ceo", name: "Inviting CEO" });
     await ctx.db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: inviter.id, permissionKey: "users:invite", scope: null });
     const operator = await addUser(f.companyId, "operator");
     const path = `/api/companies/${f.companyId}/invites`;
-    const withRead = inviteBody([{ permissionKey: "inbox:read", scope: null }]);
-    const without = inviteBody([{ permissionKey: "tasks:assign", scope: null }]);
-
-    const asAgent = await request(accessApp({ type: "agent", agentId: inviter.id, companyId: f.companyId, source: "agent_key" })).post(path).send(withRead);
-    expect(asAgent.status, asAgent.text).toBe(403);
-    expect((await request(accessApp({ type: "agent", agentId: inviter.id, companyId: f.companyId, source: "agent_key" })).post(path).send(without)).status).toBeLessThan(300);
-    const asOperator = await request(accessApp(boardActor(f, operator, "operator"))).post(path).send(withRead);
-    expect(asOperator.status, asOperator.text).toBe(403);
-    const asOwner = await request(accessApp(boardActor(f, f.userId, "owner"))).post(path).send(withRead);
-    expect(asOwner.status, asOwner.text).toBeLessThan(300);
+    const withRead = inviteBody([{ permissionKey: "inbox:read", scope: null }, { permissionKey: "tasks:assign", scope: null }]);
+    const actors = [
+      { label: "agent", actor: { type: "agent", agentId: inviter.id, companyId: f.companyId, source: "agent_key" } as Express.Request["actor"] },
+      { label: "operator", actor: boardActor2(f, operator, "operator") },
+      { label: "owner", actor: boardActor2(f, f.userId, "owner") },
+    ];
+    for (const { label, actor } of actors) {
+      const res = await request(accessApp(actor)).post(path).send(withRead);
+      expect(res.status, `${label}: ${res.text}`).toBe(201);
+      expect(JSON.stringify(res.body.warnings), label).toContain("inbox:read");
+      const [stored] = await ctx.db.select().from(invites).where(eq(invites.id, res.body.id));
+      expect(JSON.stringify(stored!.defaultsPayload), label).not.toContain("inbox:read");
+      expect(JSON.stringify(stored!.defaultsPayload), label).toContain("tasks:assign");
+    }
+    expect((await ctx.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "invite.inbox_read_grant_dropped")))).length).toBe(3);
   });
 
-  async function pendingAgentJoin(f: Fixture, grants: unknown[]) {
+  it("invite creation refuses a duplicate permission key before anything is stored", async () => {
+    const f = await seed();
+    const res = await request(accessApp(boardActor2(f, f.userId, "owner"))).post(`/api/companies/${f.companyId}/invites`)
+      .send(inviteBody([{ permissionKey: "tasks:assign", scope: null }, { permissionKey: "tasks:assign", scope: { projectId: randomUUID() } }]));
+    expect(res.status, res.text).toBe(422);
+    expect(await ctx.db.select().from(invites).where(eq(invites.companyId, f.companyId))).toEqual([]);
+  });
+
+  async function pendingAgentJoin(f: Fixture, grants: unknown[], invitedByUserId: string | null = null) {
     const [invite] = await ctx.db.insert(invites).values({
       companyId: f.companyId, inviteType: "company_join", tokenHash: randomUUID(), allowedJoinTypes: "agent",
-      expiresAt: new Date(Date.now() + 60_000), defaultsPayload: { agent: { grants } },
+      expiresAt: new Date(Date.now() + 60_000), defaultsPayload: { agent: { grants } }, invitedByUserId,
     }).returning();
     const [join] = await ctx.db.insert(joinRequests).values({
       companyId: f.companyId, inviteId: invite!.id, requestType: "agent", requestIp: "127.0.0.1", agentName: `Joiner ${randomUUID()}`, adapterType: "process",
     }).returning();
-    return join!;
+    return { join: join!, invite: invite! };
   }
   const joinedAgents = async (f: Fixture) =>
     (await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).filter((agent) => agent.name.startsWith("Joiner"));
 
-  it("invite approval: an agent approver drops inbox:read and logs why; a person who manages permissions confers it", async () => {
+  it("invite approval never confers inbox:read: an agent approver, the owner, and an invitation with no recorded inviter alike", async () => {
     const f = await seed();
     await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
     const approver = await addAgent(f.companyId, { name: "Approving agent" });
     await ctx.db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: approver.id, permissionKey: "joins:approve", scope: null });
-    const read = [{ permissionKey: "inbox:read", scope: null }];
-
-    const byAgent = await pendingAgentJoin(f, read);
-    const approvedByAgent = await request(accessApp({ type: "agent", agentId: approver.id, companyId: f.companyId, source: "agent_key" }))
-      .post(`/api/companies/${f.companyId}/join-requests/${byAgent.id}/approve`).send({});
-    expect(approvedByAgent.status, approvedByAgent.text).toBeLessThan(300);
-    const first = (await joinedAgents(f))[0]!;
-    expect(await inboxGrants(first.id)).toEqual([]);
-    expect(await ctx.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "invite.inbox_read_grant_dropped"))))
-      .toEqual([expect.objectContaining({ details: expect.objectContaining({ reason: expect.any(String) }) })]);
-
-    const byOwner = await pendingAgentJoin(f, read);
-    const approvedByOwner = await request(accessApp(boardActor(f, f.userId, "owner"))).post(`/api/companies/${f.companyId}/join-requests/${byOwner.id}/approve`).send({});
-    expect(approvedByOwner.status, approvedByOwner.text).toBeLessThan(300);
-    const second = (await joinedAgents(f)).find((agent) => agent.id !== first.id)!;
-    expect(await inboxGrants(second.id)).toEqual([expect.objectContaining({ scope: null })]);
+    const read = [{ permissionKey: "inbox:read", scope: null }, { permissionKey: "tasks:assign", scope: null }];
+    const approvers = [
+      { label: "agent", actor: { type: "agent", agentId: approver.id, companyId: f.companyId, source: "agent_key" } as Express.Request["actor"], invitedBy: null },
+      { label: "owner, invitation with no recorded inviter", actor: boardActor2(f, f.userId, "owner"), invitedBy: null },
+      { label: "owner, invited by the owner", actor: boardActor2(f, f.userId, "owner"), invitedBy: f.userId },
+    ];
+    const seen = new Set<string>();
+    for (const { label, actor, invitedBy } of approvers) {
+      const { join } = await pendingAgentJoin(f, read, invitedBy);
+      const res = await request(accessApp(actor)).post(`/api/companies/${f.companyId}/join-requests/${join.id}/approve`).send({});
+      expect(res.status, `${label}: ${res.text}`).toBeLessThan(300);
+      expect(JSON.stringify(res.body.warnings), label).toContain("inbox:read");
+      const hired = (await joinedAgents(f)).find((agent) => !seen.has(agent.id))!;
+      seen.add(hired.id);
+      expect(await inboxGrants(hired.id), label).toEqual([]);
+      expect((await ctx.db.select().from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.principalId, hired.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length, label).toBe(1);
+    }
+    expect((await ctx.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "invite.inbox_read_grant_dropped")))).length).toBe(3);
   });
 
-  it("invite approval with a stale {userId} scope is refused cleanly: no hire, no membership, still pending, the same answer on retry", async () => {
+  it("invite approval refuses a duplicate permission key before the hire: 422, no agent, still pending, the same on retry", async () => {
     const f = await seed();
     await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
-    const join = await pendingAgentJoin(f, [{ permissionKey: "inbox:read", scope: { userId: "user-who-left" } }]);
-    const owner = accessApp(boardActor(f, f.userId, "owner"));
+    const { join } = await pendingAgentJoin(f, [{ permissionKey: "tasks:assign", scope: null }, { permissionKey: "tasks:assign", scope: { projectId: randomUUID() } }]);
+    const owner = accessApp(boardActor2(f, f.userId, "owner"));
     const before = await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId));
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -338,6 +332,25 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
 
     expect(await ctx.db.select().from(agents).where(eq(agents.companyId, f.companyId))).toHaveLength(before.length);
     expect((await ctx.db.select().from(joinRequests).where(eq(joinRequests.id, join.id)))[0]).toMatchObject({ status: "pending_approval", createdAgentId: null });
+  });
+
+  it("invite approval is idempotent: a request that already recorded its hire settles that agent instead of hiring another", async () => {
+    const f = await seed();
+    await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
+    const { join } = await pendingAgentJoin(f, [{ permissionKey: "tasks:assign", scope: null }]);
+    const first = await request(accessApp(boardActor2(f, f.userId, "owner"))).post(`/api/companies/${f.companyId}/join-requests/${join.id}/approve`).send({});
+    expect(first.status, first.text).toBeLessThan(300);
+    const [hired] = await joinedAgents(f);
+    // The first attempt failed after the hire and its record: the request is pending again, the agent kept.
+    await ctx.db.update(joinRequests).set({ status: "pending_approval", approvedAt: null, approvedByUserId: null }).where(eq(joinRequests.id, join.id));
+    await ctx.db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, hired!.id));
+
+    const retry = await request(accessApp(boardActor2(f, f.userId, "owner"))).post(`/api/companies/${f.companyId}/join-requests/${join.id}/approve`).send({});
+
+    expect(retry.status, retry.text).toBeLessThan(300);
+    expect(await joinedAgents(f)).toHaveLength(1);
+    expect((await ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, hired!.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length).toBe(1);
   });
 
   // ---- plugin grants ----
@@ -363,17 +376,30 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     } finally { services.dispose(); }
   });
 
+  it("a plugin-made invitation never carries inbox:read either, and says so", async () => {
+    const f = await seed();
+    const services = buildHostServices(ctx.db, "plugin-record-id", "invite-extension", {
+      forPlugin: () => ({ emit: vi.fn(), subscribe: vi.fn(), clear: vi.fn() }),
+    } as never);
+    try {
+      const created = await services.access.createInvite({
+        companyId: f.companyId, allowedJoinTypes: "agent",
+        defaultsPayload: { agent: { grants: [{ permissionKey: "inbox:read", scope: null }, { permissionKey: "tasks:assign", scope: null }] } },
+      } as never) as { id: string; warnings?: string[] };
+      expect(JSON.stringify(created.warnings)).toContain("inbox:read");
+      const [stored] = await ctx.db.select().from(invites).where(eq(invites.id, created.id));
+      expect(JSON.stringify(stored!.defaultsPayload)).not.toContain("inbox:read");
+      expect(JSON.stringify(stored!.defaultsPayload)).toContain("tasks:assign");
+    } finally { services.dispose(); }
+  });
+
   // ---- invite defaults, read leniently, and the chat directive ----
 
-  it("invite defaults: an absent scope is dropped, an explicit null kept, and a person never receives inbox:read from defaults", () => {
-    const agentGrants = agentJoinGrantsFromDefaults({ agent: { grants: [
-      { permissionKey: "inbox:read" },
-      { permissionKey: "inbox:read", scope: undefined },
-    ] } }, randomUUID());
+  it("invite defaults never yield an inbox:read grant, for an agent or a person, whatever its scope", () => {
+    const grants = [{ permissionKey: "inbox:read" }, { permissionKey: "inbox:read", scope: null }, { permissionKey: "inbox:read", scope: { userId: "u" } }];
+    const agentGrants = agentJoinGrantsFromDefaults({ agent: { grants } }, randomUUID());
     expect(agentGrants.filter((grant) => grant.permissionKey === "inbox:read")).toEqual([]);
-    const explicit = agentJoinGrantsFromDefaults({ agent: { grants: [{ permissionKey: "inbox:read", scope: null }] } }, randomUUID());
-    expect(explicit.filter((grant) => grant.permissionKey === "inbox:read")).toEqual([{ permissionKey: "inbox:read", scope: null }]);
-    const human = humanJoinGrantsFromDefaults({ human: { grants: [{ permissionKey: "inbox:read", scope: null }, { permissionKey: "tasks:assign", scope: null }] } }, "operator");
+    const human = humanJoinGrantsFromDefaults({ human: { grants: [...grants, { permissionKey: "tasks:assign", scope: null }] } }, "operator");
     expect(human.map((grant) => grant.permissionKey)).not.toContain("inbox:read");
   });
 
