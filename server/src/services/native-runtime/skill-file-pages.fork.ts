@@ -11,3 +11,10 @@ export const SKILL_FILE_PAGE_CHARS = 64_000;
  */
 export const fileContinuesInstruction = (nextOffset: number, input: { versionId: boolean }) =>
   `The file continues: call again with offset ${nextOffset}${input.versionId ? " (and this versionId)" : ""} until nextOffset is null`;
+
+/** A page of a skill file: at most `chars` UTF-16 characters and at most `bytes` bytes of UTF-8 text. */
+export type SkillPage = { chars: number; bytes: number };
+/** 18 KiB sits under a harness's 20 KiB cut of one result, leaving room for the fields besides the text. */
+export const SKILL_FILE_PAGE: SkillPage = { chars: SKILL_FILE_PAGE_CHARS, bytes: 18 * 1024 };
+/** The end of the page that starts at `offset`, at a character boundary. (Stub: the byte bound is not applied yet.) */
+export const skillPageEnd = (text: string, offset: number, page: SkillPage) => Math.min(offset + page.chars, text.length);
