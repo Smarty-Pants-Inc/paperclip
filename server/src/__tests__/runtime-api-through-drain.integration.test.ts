@@ -1,5 +1,6 @@
 import { request as httpRequest } from "node:http";
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -8,6 +9,14 @@ import { resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../runtime-api.j
 import { closeHttpListenerForShutdown } from "../shutdown.js";
 import { executeRunnerApi, type RunnerApiIo } from "../services/native-runtime/runner-api-client.js";
 import { markNativeExecutionLeaseReleased, setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
+import { setLiveRunDurableOwnership } from "../http/live-run-call-admission.js";
+import { markRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
+import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals } from "../realtime/runner-prp-ws.js";
+import type { DurablePrpControlPlane } from "@paperclipai/paperclip-runner";
+import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { nativeExecutionLeaseHeldByThisController } from "../services/native-runtime/native-execution-lease.js";
 
 const context = { companyId: "company-a", issueId: "issue-a", issueIdentifier: "API-1", runId: "run-a", workMode: "standard" };
 // The run's bearer: the run-bound agent token its tool authority mints (paperclip-runner-tool-authority.ts #apiToken).
@@ -154,6 +163,76 @@ describe("the local runtime API through a controller's drain", () => {
       await closing;
     } finally {
       finish();
+      await close();
+    }
+  }, 30_000);
+
+  // Ownership is the controller's lease, not activity in this process: a run handed to the next server, or whose lease
+  // this controller no longer holds (released, lost, expired, taken over), is not admitted, though it is still active
+  // here while its cleanup runs.
+  it("refuses a live run's calls once it is handed off or this controller no longer holds its lease", async () => {
+    const app = express();
+    app.get("/api/companies/:companyId/projects", (_req, res) => { res.json([]); });
+    const leaseHeld = new Set(["run-a"]);
+    setLiveRunDurableOwnership(async runId => leaseHeld.has(runId));
+    const { apiUrl, close } = await drainingServer(app);
+    const asRunA = { authorization: `Bearer ${runToken("run-a")}`, "x-paperclip-run-id": "run-a" };
+    try {
+      expect(await call(apiUrl, asRunA)).toBe(200);
+      leaseHeld.delete("run-a");
+      expect(await call(apiUrl, asRunA)).toBe(503);
+      leaseHeld.add("run-a");
+      markRunHandedOffForShutdown("run-a");
+      expect(await call(apiUrl, asRunA)).toBe(503);
+    } finally {
+      setLiveRunDurableOwnership(null);
+      await close();
+    }
+  }, 30_000);
+
+  // The lease read the server registers: this controller's boot, a lease owner, and a lease that has not expired.
+  it("reads this controller's live execution lease from the database", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("drain-lease-ownership-");
+    const db = createDb(database.connectionString);
+    try {
+      const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Drain", issuePrefix: "DRN" });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Agent" });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Task" });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId });
+      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", leaseOwner: "here",
+        leaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: currentControllerBootId() });
+      expect(await nativeExecutionLeaseHeldByThisController(db, runId)).toBe(true);
+      await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, runId));
+      expect(await nativeExecutionLeaseHeldByThisController(db, runId)).toBe(false);
+      await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: randomUUID() })
+        .where(eq(nativeRunFinalizations.runId, runId));
+      expect(await nativeExecutionLeaseHeldByThisController(db, runId)).toBe(false);
+    } finally {
+      await database.cleanup();
+    }
+  }, 60_000);
+
+  // A Runner's tunnel reconnect during the drain is answered only for a run this controller still owns: a registered
+  // run that is not owned here gets no handshake.
+  it("answers a Runner's reconnect during the drain only for a run this controller owns", async () => {
+    const app = express();
+    const handleUpgrade = vi.fn((_request: unknown, socket: { end: (data: string) => void }) => {
+      socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+    });
+    const { apiUrl, close } = await drainingServer(app);
+    const runId = "00000000-0000-4000-8000-000000000778";
+    try {
+      await registerRunnerPrpAuthority({ companyId: "company-a", runId,
+        authority: { handleUpgrade, queueCommand: vi.fn() } as unknown as DurablePrpControlPlane });
+      expect(await upgradeStatus(apiUrl, `/api/runner/v1/connect/${runId}`)).toBe(503);
+      expect(handleUpgrade).not.toHaveBeenCalled();
+      setNativeExecutionActive(runId, true);
+      expect(await upgradeStatus(apiUrl, `/api/runner/v1/connect/${runId}`)).toBe(101);
+      expect(handleUpgrade).toHaveBeenCalledOnce();
+    } finally {
+      setNativeExecutionActive(runId, false);
+      runnerPrpWebSocketInternals.resetForTests();
       await close();
     }
   }, 30_000);
