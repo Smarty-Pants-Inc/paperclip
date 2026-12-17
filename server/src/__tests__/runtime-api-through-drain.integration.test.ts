@@ -10,6 +10,8 @@ import { closeHttpListenerForShutdown } from "../shutdown.js";
 import { executeRunnerApi, type RunnerApiIo } from "../services/native-runtime/runner-api-client.js";
 import { markNativeExecutionLeaseReleased, setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { setLiveRunDurableOwnership } from "../http/live-run-call-admission.js";
+import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
+import { legacyControllerLeaseHeldByThisController } from "../services/legacy-controller-lease.js";
 import { markRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
 import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals } from "../realtime/runner-prp-ws.js";
 import type { DurablePrpControlPlane } from "@paperclipai/paperclip-runner";
@@ -236,4 +238,83 @@ describe("the local runtime API through a controller's drain", () => {
       await close();
     }
   }, 30_000);
+
+  // The hand-over fence is read again after the lease proof: a run handed to the next server while its proof was being
+  // read is refused, for a call and for a Runner reconnect.
+  it("refuses a call or reconnect whose run was handed off while its lease proof was being read", async () => {
+    const app = express();
+    app.get("/api/companies/:companyId/projects", (_req, res) => { res.json([]); });
+    const handleUpgrade = vi.fn();
+    const runId = "00000000-0000-4000-8000-000000000779";
+    setLiveRunDurableOwnership(async id => { markRunHandedOffForShutdown(id); return true; });
+    const { apiUrl, close } = await drainingServer(app);
+    try {
+      setNativeExecutionActive(runId, true);
+      expect(await call(apiUrl, { authorization: `Bearer ${runToken(runId)}` })).toBe(503);
+      await registerRunnerPrpAuthority({ companyId: "company-a", runId,
+        authority: { handleUpgrade, queueCommand: vi.fn() } as unknown as DurablePrpControlPlane });
+      expect(await upgradeStatus(apiUrl, `/api/runner/v1/connect/${runId}`)).toBe(503);
+      expect(handleUpgrade).not.toHaveBeenCalled();
+    } finally {
+      setLiveRunDurableOwnership(null);
+      setNativeExecutionActive(runId, false);
+      runnerPrpWebSocketInternals.resetForTests();
+      await close();
+    }
+  }, 30_000);
+
+  // A legacy run's call is admitted only while its adapter execution is live and unaborted, still the same execution
+  // after the lease proof, and this controller holds the run's legacy controller lease.
+  it("admits a legacy run's call only while its execution is live and this controller holds its lease", async () => {
+    const app = express();
+    app.get("/api/companies/:companyId/projects", (_req, res) => { res.json([]); });
+    let leaseHeld = true;
+    let during: (() => void) | undefined;
+    const kinds: string[] = [];
+    setLiveRunDurableOwnership(async (id, kind) => { kinds.push(kind); during?.(); return leaseHeld; });
+    const { apiUrl, close } = await drainingServer(app);
+    const runId = "run-legacy";
+    const asRun = { authorization: `Bearer ${runToken(runId)}` };
+    try {
+      const control = createAdapterExecutionControl();
+      adapterExecutionControls.set(runId, control);
+      expect(await call(apiUrl, asRun)).toBe(200);
+      expect(kinds).toEqual(["legacy"]);
+      leaseHeld = false;
+      expect(await call(apiUrl, asRun)).toBe(503);
+      leaseHeld = true;
+      during = () => adapterExecutionControls.set(runId, createAdapterExecutionControl());
+      expect(await call(apiUrl, asRun)).toBe(503);
+      during = undefined;
+      adapterExecutionControls.get(runId)!.controller.abort();
+      expect(await call(apiUrl, asRun)).toBe(503);
+    } finally {
+      adapterExecutionControls.delete(runId);
+      setLiveRunDurableOwnership(null);
+      await close();
+    }
+  }, 30_000);
+
+  // The legacy lease read the server registers: a running legacy run under this controller's boot with a live lease.
+  it("reads this controller's live legacy controller lease from the database", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("drain-legacy-lease-");
+    const db = createDb(database.connectionString);
+    try {
+      const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Drain", issuePrefix: "DRL" });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Agent" });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "legacy",
+        controllerBootId: currentControllerBootId(), controllerLeaseExpiresAt: new Date(Date.now() + 60_000) });
+      expect(await legacyControllerLeaseHeldByThisController(db, runId)).toBe(true);
+      await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(heartbeatRuns.id, runId));
+      expect(await legacyControllerLeaseHeldByThisController(db, runId)).toBe(false);
+      await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: randomUUID() })
+        .where(eq(heartbeatRuns.id, runId));
+      expect(await legacyControllerLeaseHeldByThisController(db, runId)).toBe(false);
+      await db.update(heartbeatRuns).set({ controllerBootId: currentControllerBootId(), status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+      expect(await legacyControllerLeaseHeldByThisController(db, runId)).toBe(false);
+    } finally {
+      await database.cleanup();
+    }
+  }, 60_000);
 });
