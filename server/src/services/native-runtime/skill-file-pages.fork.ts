@@ -4,3 +4,10 @@
  * cells keep their meaning; the authority passes this size.
  */
 export const SKILL_FILE_PAGE_CHARS = 64_000;
+
+/**
+ * What an agent reads when a file continues past a page. load_skill takes the versionId back for further pages; read_assigned_skill's
+ * strict schema takes only skill, path and offset (the turn pins the version), so its line names no versionId.
+ */
+export const fileContinuesInstruction = (nextOffset: number, input: { versionId: boolean }) =>
+  `The file continues: call again with offset ${nextOffset}${input.versionId ? " (and this versionId)" : ""} until nextOffset is null`;
