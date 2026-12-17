@@ -2128,6 +2128,7 @@
     "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts": 74966,
     "server/src/services/native-runtime/native-session-executor.test.ts": 188341,
     "server/src/services/native-runtime/native-session-handoff.test.ts": 11456,
+    "server/src/services/native-runtime/native-session-resume-lease-failed-follower.fork.integration.test.ts": 4000,
     "server/src/services/native-runtime/native-session-resume-projection.test.ts": 11876,
     "server/src/services/native-runtime/native-session-resume-prompt-refresh.fork.test.ts": 6571,
     "server/src/services/native-runtime/native-session-resume.fork.test.ts": 3639,
