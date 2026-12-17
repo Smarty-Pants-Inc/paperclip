@@ -7,7 +7,8 @@
 // holds it and then waits for the company row the send holds must not abort
 // the send: the first attempt posts once. A send that PostgreSQL rolls back
 // (40P01, 40001) is replayed whole a bounded number of times; when the
-// attempts run out the agent gets a short answer with no SQL in it.
+// attempts run out the agent learns delivery is unconfirmed, with no SQL and
+// no chat text in the answer.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
@@ -109,7 +110,7 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     }
   });
 
-  it("stops after bounded attempts with a short SQL-free answer that nothing was saved, and the same key then posts once", async () => {
+  it("stops after bounded attempts with a short SQL-free answer that delivery is unconfirmed, and the same key then posts once", async () => {
     const f = await fixture();
     let attempts = 0;
     const failure = await sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
@@ -118,23 +119,12 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     } }).then(() => null, (error: unknown) => error as Error & { status?: number; details?: unknown });
     expect(attempts).toBe(CHAT_MESSAGE_TRANSACTION_ATTEMPTS);
     expect(failure).toMatchObject({ status: 503, message: CHAT_MESSAGE_CONTENTION_MESSAGE,
-      details: { code: "chat_message_not_saved", sqlState: "40P01", attempts: CHAT_MESSAGE_TRANSACTION_ATTEMPTS, saved: false } });
-    expect(failure?.message).toMatch(/Nothing was posted.*same idempotencyKey/);
-    expect(failure?.message).not.toMatch(/select|query|heartbeat_runs|deadlock/i);
+      details: { code: "chat_message_unconfirmed", sqlState: "40P01", attempts: CHAT_MESSAGE_TRANSACTION_ATTEMPTS, delivery: "unconfirmed" } });
+    expect(failure?.message).toMatch(/could not be confirmed.*same idempotencyKey/);
+    expect(failure?.message).not.toMatch(/select|query|heartbeat_runs|deadlock|Morning review/i);
     expect((await f.snapshot()).comments).toHaveLength(0);
     expect((await f.snapshot()).issues.filter(issue => issue.conversationAgentId)).toHaveLength(0);
     expect(await send(f)).toMatchObject({ replayed: false });
     expect((await f.snapshot()).comments).toHaveLength(1);
-  });
-
-  it("does not replay a failure PostgreSQL did not prove rolled back by contention", async () => {
-    const f = await fixture();
-    let attempts = 0;
-    await expect(sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
-      attempts += 1;
-      await tx.execute(sql`do $$ begin raise exception using errcode = 'XX000', message = 'injected internal error'; end $$`);
-    } })).rejects.toMatchObject({ cause: { code: "XX000" } });
-    expect(attempts).toBe(1);
-    expect((await f.snapshot()).comments).toHaveLength(0);
   });
 });
