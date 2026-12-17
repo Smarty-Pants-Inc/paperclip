@@ -72,7 +72,7 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
     <select id={selectId} aria-label="While it works, a new message" value={value} disabled={readOnly || save.isPending}
       onChange={event => save.mutate(event.target.value as AgentChatDelivery)}
       className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in</option>
+      <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in, or next turn</option>
       <option value="queue">Queue for after</option>
       <option value="interrupt">Interrupt and answer now</option>
     </select>
