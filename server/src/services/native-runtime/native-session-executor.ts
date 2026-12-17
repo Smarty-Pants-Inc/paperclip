@@ -23813,7 +23813,9 @@ async function createRunnerdBackendWithinSessionClaim(
     recovery: NonNullable<typeof input.remoteWarmRecovery>,
   ): Promise<string | null> => {
     const identity = recovery.identity;
-    if (!exitedIdleWarmPredecessorApplies(error, recovery)) return null;
+    // The shared check above already requires these; repeating them here keeps their types narrowed.
+    if (!exitedIdleWarmPredecessorApplies(error, recovery)
+      || !remoteCommandRunner || !remoteStateDirectory || !remoteBinary) return null;
     const refuse = async (reason: string) => {
       await input.onLog?.("stderr", `[paperclip-runner] The gone warm Runner was not relaunched to save its turn: ${reason}\n`);
       return null;
