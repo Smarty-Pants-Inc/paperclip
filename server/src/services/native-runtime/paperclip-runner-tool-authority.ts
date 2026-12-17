@@ -1037,7 +1037,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
-    if (GATED_RUNNER_ACTIONS.has(call.tool)) await this.#assertRunnerActionAllowed(call.tool, context.issue);
+    if (GATED_RUNNER_ACTIONS.has(call.tool)) await this.#assertRunnerActionAllowed(call.tool, context.issue, input, descriptor.sideEffectClass);
     switch (call.tool) {
       case "list_workflows":
       case "read_workflow":
@@ -1458,12 +1458,15 @@ export class PaperclipRunnerToolAuthority {
    * An outward action asks the tool-access policy before it writes: the run's trust must name the
    * action's class, and no block policy may match the run's agent, project, routine or task.
    */
-  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId">) {
+  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId">, input: Record<string, unknown>, sideEffectClass: string) {
+    // A policy condition reads the call's own arguments and its risk, so the decision gets both, as the gateway does.
+    const riskLevel = sideEffectClass === "read" ? "read" : "write";
     const decision = await toolAccessPolicyService(this.db).decideRunnerAction({
       companyId: this.binding.companyId,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },
+      // The routine, if any, is found by the decision from the run's snapshot or the task's origin.
       runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id, projectId: issue.projectId },
-      request: { toolName: tool, providerType: "paperclip_runner_action", sideEffecting: true },
+      request: { toolName: tool, providerType: "paperclip_runner_action", arguments: input, riskLevel, sideEffecting: riskLevel !== "read" },
     });
     if (!decision.allowed) throw forbidden(`This action does not run here: ${decision.explanation}`, { reason: decision.reasonCode });
   }
