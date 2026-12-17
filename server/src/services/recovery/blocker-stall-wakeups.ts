@@ -40,6 +40,8 @@ import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { RECOVERY_ORIGIN_KINDS } from "./origins.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { HttpError } from "../../errors.js";
+import { logger } from "../../middleware/logger.js";
 import { PERSONAL_DASHBOARD_CONVERSATION_KINDS } from "../responsibility-privacy.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -343,60 +345,62 @@ async function stallOwnerChainAgent(db: Db, stall: StallRow, createdByAgentId: s
   return null;
 }
 
+/** Failed or refused deliveries of one hand-off before it is no longer retried; each waits twice as long. */
+const MAX_OWNER_CHAIN_DELIVERIES = MAX_FAILED_STALL_DELIVERIES;
+const OWNER_CHAIN_REFUSED_ACTION = "issue.blocker_stalled_owner_chain_wake_refused";
+
 /**
- * Hand a spent recovery that nobody waits on to an agent in the owner chain: a recovery
- * task under the stalled issue, held by that agent and woken by assignment, once
- * per stall (the task's origin names the recovery action). The agent works its
- * own task and never takes a turn on the stalled one.
+ * Hand a spent recovery that nobody waits on to an agent in the owner chain, once
+ * per stall. The recovery task is DETACHED from the stalled task (no parent: its
+ * agent sees no ancestor) and NEUTRAL (no title, identifier or recovery details of
+ * the stalled task, only its id in originId), so nothing of the stalled task
+ * outlives the agent's access to it: the agent opens the stalled task by id and
+ * the normal read check decides. It has no responsible person, so its runs act as
+ * the agent alone, which is the actor the read check uses.
  */
 async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, stall: StallRow,
-  acceptsWakes: (agentId: string) => Promise<boolean>, canRead: (agentId: string) => Promise<boolean>) {
-  const [stalledIssue] = await db.select({ originKind: issues.originKind, createdByAgentId: issues.createdByAgentId,
-    projectId: issues.projectId, goalId: issues.goalId, billingCode: issues.billingCode }).from(issues)
+  acceptsWakes: (agentId: string) => Promise<boolean>,
+  canRead: (agentId: string, onBehalfOfUserId: string | null) => Promise<boolean>) {
+  const [stalledIssue] = await db.select({ originKind: issues.originKind, createdByAgentId: issues.createdByAgentId })
+    .from(issues)
     .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
   if (!stalledIssue || RECOVERY_TASK_ORIGIN_KINDS.includes(stalledIssue.originKind)) return "skipped" as const;
   if (await stallHasAgentWaiter(db, stall)) return "skipped" as const;
   const fingerprint = `${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:${stall.actionId}`;
-  // One open recovery task per stalled task (issues_active_stranded_issue_recovery_uq): an open
-  // one, from an earlier stall or the issue monitor, already holds it. A closed one for this
-  // very stall means it was handed over once already.
+  // One open recovery task per stalled task (issues_active_stranded_issue_recovery_uq). An open
+  // one, from an earlier stall or the issue monitor, already holds it; only this stall's own
+  // task is woken. A closed one for this very stall means it was handed over once already.
   const [open] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId, status: issues.status,
-    originFingerprint: issues.originFingerprint }).from(issues).where(and(eq(issues.companyId, stall.companyId),
+    originFingerprint: issues.originFingerprint, responsibleUserId: issues.responsibleUserId }).from(issues)
+    .where(and(eq(issues.companyId, stall.companyId),
       eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
       isNull(issues.hiddenAt), notInArray(issues.status, TERMINAL_ISSUE_STATUSES))).limit(1);
-  let task: { id: string; assigneeAgentId: string | null; status: string } | undefined = open;
-  if (open && !open.originFingerprint?.startsWith(`${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:`)) return "already" as const;
+  if (open && open.originFingerprint !== fingerprint) return "already" as const;
+  let task: { id: string; assigneeAgentId: string | null; status: string; responsibleUserId: string | null } | undefined = open;
   if (!task) {
     const [handed] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, stall.companyId),
       eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
       eq(issues.originFingerprint, fingerprint))).limit(1);
     if (handed) return "already" as const;
-    const ownerAgentId = await stallOwnerChainAgent(db, stall, stalledIssue.createdByAgentId, acceptsWakes, canRead);
+    const ownerAgentId = await stallOwnerChainAgent(db, stall, stalledIssue.createdByAgentId, acceptsWakes,
+      (agentId) => canRead(agentId, null));
     if (!ownerAgentId) return "no_owner" as const;
-    const label = stall.identifier ?? stall.issueId;
     const { issueService } = await import("../issues.js");
     try {
       task = await issueService(db).create(stall.companyId, {
-        title: `Recover stalled task ${label}`,
+        title: "Recover a stalled task",
         description: [
-          `${label} is blocked: Paperclip's automatic recovery stopped, and no agent waits on it.`,
-          `Recovery: ${stall.kind} — ${stall.cause} (${stall.status}).`,
-          ...(stall.nextAction ? [`Next action: ${stall.nextAction}`] : []),
-          "",
-          `Release it if you can (Retry, or a restore with a board user's Retry grant), or reassign it.`,
-          `If neither is yours to do, raise it to your own manager. Ask a person only for a call that only they can make.`,
+          "A blocked task has a spent saved-work recovery, and no agent waits on it.",
+          `Open it by id: GET /api/issues/${stall.issueId}`,
+          "If you can read it, release it (Retry, or a restore with a board user's Retry grant), reassign it, or raise it to your own manager.",
+          "If you cannot read it, close this task. Ask a person only for a call that only they can make.",
         ].join("\n"),
         status: "todo",
         priority: "high",
-        parentId: stall.issueId,
-        parentDepthPolicy: "allow_nested",
-        projectId: stalledIssue.projectId,
-        goalId: stalledIssue.goalId,
         assigneeAgentId: ownerAgentId,
         originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
         originId: stall.issueId,
         originFingerprint: fingerprint,
-        billingCode: stalledIssue.billingCode,
       });
     } catch (err) {
       // Another pass or server opened the stalled task's recovery task first.
@@ -415,26 +419,32 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
   // also keeps two servers from waking the same agent for the same stall.
   const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: task.id, stalledIssueId: stall.issueId,
     recoveryActionId: stall.actionId });
-  const refusedAction = "issue.blocker_stalled_owner_chain_wake_refused";
-  // As for a waiter: a delivered or pending wake ends it; a refused one is retried once it is
-  // old; an agent that takes no wakes now is not asked, so no refusal is written each pass.
+  // As for a waiter: a delivered or pending wake ends it; refused or failed deliveries are
+  // retried with a doubling wait and given up after MAX_OWNER_CHAIN_DELIVERIES.
   const [prior] = await db.select({
     delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
+    attempts: sql<number>`count(*)::int`,
     lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
   }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, stall.companyId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`, eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
   if (prior?.delivered) return "already" as const;
-  // A refusal that wrote no wake row (it threw, for example a budget stop) is recorded as activity.
-  const [refused] = await db.select({ at: sql<string | null>`max(${activityLog.createdAt})` }).from(activityLog).where(and(
+  const [refused] = await db.select({ attempts: sql<number>`count(*)::int`,
+    at: sql<string | null>`max(${activityLog.createdAt})` }).from(activityLog).where(and(
     eq(activityLog.companyId, stall.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
-    eq(activityLog.action, refusedAction), sql`${activityLog.details}->>'idempotencyKey' = ${idempotencyKey}`));
+    eq(activityLog.action, OWNER_CHAIN_REFUSED_ACTION), sql`${activityLog.details}->>'idempotencyKey' = ${idempotencyKey}`));
+  const attempts = Number(prior?.attempts ?? 0) + Number(refused?.attempts ?? 0);
+  if (attempts >= MAX_OWNER_CHAIN_DELIVERIES) return "already" as const;
   const lastAttemptAt = Math.max(prior?.lastRequestedAt ? new Date(prior.lastRequestedAt).getTime() : 0,
     refused?.at ? new Date(refused.at).getTime() : 0);
-  if (lastAttemptAt > 0 && lastAttemptAt + REFUSED_WAKE_RETRY_MS > Date.now())
-    return { deferredUntil: lastAttemptAt + REFUSED_WAKE_RETRY_MS };
+  if (lastAttemptAt > 0) {
+    const dueAt = lastAttemptAt + REFUSED_WAKE_RETRY_MS * 2 ** Math.max(0, attempts - 1);
+    if (dueAt > Date.now()) return { deferredUntil: dueAt };
+  }
+  // A stopped agent is not asked, and access can change after the hand-off: an agent
+  // that may no longer read the stalled task (acting for the task's responsible person,
+  // if one is set) is not woken.
   if (!(await acceptsWakes(task.assigneeAgentId))) return { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
-  // Access can change after the hand-off: an agent that may no longer read the stalled issue is not woken.
-  if (!(await canRead(task.assigneeAgentId))) return { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
+  if (!(await canRead(task.assigneeAgentId, task.responsibleUserId))) return { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
   let wake: unknown;
   try {
     wake = await enqueueWakeup(task.assigneeAgentId, {
@@ -448,11 +458,14 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
     });
   } catch (err) {
     if (isUniqueViolation(err, "agent_wakeup_requests_issue_blocker_stalled_uq")) return "already" as const;
-    // A refusal (for example a budget stop) is recorded and retried after the same ten minutes.
+    // A refusal the heartbeat raises (a budget stop, a paused company) is expected; anything
+    // else is logged as an error. Either way it is recorded and counted, so it is bounded.
+    const refusal = err instanceof HttpError && err.status >= 400 && err.status < 500;
+    if (!refusal) logger.error({ err, issueId: task.id, stalledIssueId: stall.issueId }, "owner-chain recovery wake failed");
     await logActivity(db, { companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
-      action: refusedAction, entityType: "issue", entityId: task.id, agentId: task.assigneeAgentId, issueId: task.id,
-      details: { idempotencyKey, recoveryActionId: stall.actionId, stalledIssueId: stall.issueId,
-        error: err instanceof Error ? err.message.slice(0, 200) : "refused" } });
+      action: OWNER_CHAIN_REFUSED_ACTION, entityType: "issue", entityId: task.id, agentId: task.assigneeAgentId,
+      issueId: task.id, details: { idempotencyKey, recoveryActionId: stall.actionId, stalledIssueId: stall.issueId,
+        refusal, error: err instanceof Error ? err.message.slice(0, 200) : "refused" } });
     return { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
   }
   return wake ? "woken" as const : { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
@@ -495,8 +508,8 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
   // The recovery task sits under the stalled issue, so its agent sees the stalled issue and
   // every ancestor (the task prompt prints the parent; the task read returns ancestors). It
   // may hold that task only if the same issue:read decision allows all of them.
-  const agentCanReadStallAndAncestors = async (agentId: string, stall: StallRow) => {
-    if (!(await agentCanRead(agentId, null, stall))) return false;
+  const agentCanReadStallAndAncestors = async (agentId: string, onBehalfOfUserId: string | null, stall: StallRow) => {
+    if (!(await agentCanRead(agentId, onBehalfOfUserId, stall))) return false;
     const seen = new Set<string>([stall.issueId]);
     let parentId = stall.parentId;
     while (parentId && !seen.has(parentId) && seen.size <= BLOCKER_STALL_MAX_ANCESTORS) {
@@ -506,7 +519,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         .from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, parentId)));
       if (!ancestor) return false;
       const allowed = (await access.decide({
-        actor: { type: "agent", agentId, companyId: stall.companyId, onBehalfOfUserId: null },
+        actor: { type: "agent", agentId, companyId: stall.companyId, onBehalfOfUserId },
         action: "issue:read",
         resource: { type: "issue", companyId: stall.companyId, issueId: ancestor.id, projectId: ancestor.projectId,
           parentIssueId: ancestor.parentId, assigneeAgentId: ancestor.assigneeAgentId,
@@ -638,7 +651,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     if (stall.status === "resolved" && (!opts.issueId || stall.issueId === opts.issueId)) {
       try {
         const handed = await handStallToOwnerChain(db, enqueueWakeup, stall, acceptsWakes,
-          (agentId) => agentCanReadStallAndAncestors(agentId, stall));
+          (agentId, onBehalfOfUserId) => agentCanReadStallAndAncestors(agentId, onBehalfOfUserId, stall));
         if (handed === "woken") result.ownerChain += 1;
         else if (typeof handed === "object") { result.deferred += 1; retryAt(handed.deferredUntil); }
       } catch {
