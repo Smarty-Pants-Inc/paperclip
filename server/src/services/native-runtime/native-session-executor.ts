@@ -322,7 +322,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmitted, readLostBoxClaim } from "./lost-box-owner.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxOwnerAdmitted, readLostBoxClaim } from "./lost-box-owner.js";
 import { advanceLostBoxAttempt, captureLostBoxCustody, createLostBoxEventSink, lostBoxPiSessionStillHasPrefix, recordLostBoxEmptyDisposition, type LostBoxCustodyCapture } from "./lost-box-custody-capture.js";
 import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
 import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "./lost-box-custody-object.js";
@@ -13440,8 +13440,13 @@ async function executePaperclipNativeSessionAttempt(
       }
       // A result-less owner whose box the product stopped has no live warm session to wait for (its confirmed stop receipt is part of its admission).
       // An admission that cannot be read is no admission: the ordinary recovery runs and refuses a run that did not succeed (the session starts new).
-      lostBoxKeptRunId = await lostBoxOwnerAdmitted(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
-        priorRunId: identity.runId, keptRunId: input.execution.binding.runId }).catch(() => false) ? input.execution.binding.runId : undefined;
+      const admission = await lostBoxOwnerAdmission(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
+        priorRunId: identity.runId, keptRunId: input.execution.binding.runId }).catch(() => ({ admitted: false as const, refusedBy: "admission_unreadable" }));
+      lostBoxKeptRunId = admission.admitted ? input.execution.binding.runId : undefined;
+      // A keep-stamped continuation of a failed run that is not admitted says which gate refused (the ordinary recovery then runs): the next take can read it.
+      if (!admission.admitted && admission.refusedBy !== "owner_not_a_resultless_provider_terminal_failure" && admission.refusedBy !== "continuation_has_no_keep_stamp") {
+        logger.info({ ownerRunId: identity.runId, keptRunId: input.execution.binding.runId, refusedBy: admission.refusedBy }, "a continuation of a failed run was not admitted as the settler of a stopped box's owner");
+      }
       if (!lostBoxKeptRunId) await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
         checkpointedAt: async () => {
           const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });

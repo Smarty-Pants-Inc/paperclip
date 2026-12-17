@@ -8,7 +8,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
-import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -186,6 +186,22 @@ describe("the journal of a run cut mid-turn", () => {
   ])("refuses %s", (_name, control) => {
     expect(isCutRemoteWarmControlState(control as never, identity)).toBe(false);
   });
+});
+
+describe("the admission names the gate that refused", () => {
+  const ask = (w: Awaited<ReturnType<typeof world>>) => lostBoxOwnerAdmission(db as never, { companyId: w.companyId, issueId: w.issueId, priorRunId: w.ownerId, keptRunId: w.keptId });
+  it("admits the stopped box's owner for its stamped continuation", async () => {
+    expect(await ask(await world())).toEqual({ admitted: true });
+  }, 60_000);
+  it("names a missing keep stamp, a missing stop receipt, and a foreign owner", async () => {
+    expect(await ask(await world({ stamp: false }))).toEqual({ admitted: false, refusedBy: "continuation_has_no_keep_stamp" });
+    const noReceipt = await world();
+    await db.update(environmentLeases).set({ metadata: { remoteCwd: CWD } }).where(eq(environmentLeases.id, noReceipt.ownerLeaseId));
+    expect(await ask(noReceipt)).toEqual({ admitted: false, refusedBy: "no_lost_box_evidence_no_confirmed_stop_receipt_on_the_owners_leases" });
+    const w = await world();
+    expect(await lostBoxOwnerAdmission(db as never, { companyId: w.companyId, issueId: w.issueId, priorRunId: randomUUID(), keptRunId: w.keptId }))
+      .toEqual({ admitted: false, refusedBy: "owner_not_a_resultless_provider_terminal_failure" });
+  }, 60_000);
 });
 
 describe("a continuation that may need its preimages kept", () => {

@@ -9,27 +9,32 @@ import { nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resum
  * names its session; the person is never another person's; the owner has exactly one remote lease, and nothing else claimed that box since the owner's own lease was
  * taken: no lease of the same box, other than the owner's and this continuation's, that was created AFTER the owner's or is still ACTIVE (a reused box also carries the ended leases of the runs BEFORE the owner: those are not claims; an earlier lease that is still active means the box is in someone's hands). The three places that demand a committed result of an owner (the retained-sandbox binding, the Runner state read,
  * the prior-owner verification) all ask THIS one function, so they cannot disagree. */
-export async function lostBoxOwnerAdmitted(db: Db, input: { companyId: string; issueId: string; priorRunId: string; keptRunId: string }): Promise<boolean> {
+export async function lostBoxOwnerAdmission(db: Db, input: { companyId: string; issueId: string; priorRunId: string; keptRunId: string }): Promise<{ admitted: true } | { admitted: false; refusedBy: string }> {
   const [owner] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId),
     eq(nativeRunFinalizations.issueId, input.issueId), eq(nativeRunFinalizations.runId, input.priorRunId)));
-  if (!owner || owner.phase !== "terminal_failure" || owner.resultId || (owner.recoveryState && owner.recoveryState !== "blocked") || owner.failureCode !== "native_provider_terminal_failed") return false;
+  if (!owner || owner.phase !== "terminal_failure" || owner.resultId || (owner.recoveryState && owner.recoveryState !== "blocked") || owner.failureCode !== "native_provider_terminal_failed") return { admitted: false, refusedBy: "owner_not_a_resultless_provider_terminal_failure" };
   const [kept] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.keptRunId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
   const [prior] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.priorRunId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
-  if (!kept || !prior || kept.agentId !== prior.agentId || !kept.nativeSessionId || kept.nativeSessionId !== prior.nativeSessionId || prior.status !== "failed" || prior.driverKind !== "pi_rpc") return false;
+  if (!kept || !prior || kept.agentId !== prior.agentId || !kept.nativeSessionId || kept.nativeSessionId !== prior.nativeSessionId || prior.status !== "failed" || prior.driverKind !== "pi_rpc") return { admitted: false, refusedBy: "runs_do_not_share_the_pi_session" };
   const context = (kept.contextSnapshot ?? {}) as Record<string, unknown>;
-  if (context.keptSessionContinuation !== true || context.forceFreshSession === true || context.retryOfRunId !== prior.id) return false;
+  if (context.keptSessionContinuation !== true || context.forceFreshSession === true || context.retryOfRunId !== prior.id) return { admitted: false, refusedBy: context.forceFreshSession === true ? "continuation_forced_fresh" : context.keptSessionContinuation !== true ? "continuation_has_no_keep_stamp" : "continuation_does_not_retry_the_owner" };
   // Never another person's: a continuation that names a person is that owner's own person's.
-  if (kept.responsibleUserId !== null && kept.responsibleUserId !== prior.responsibleUserId) return false;
+  if (kept.responsibleUserId !== null && kept.responsibleUserId !== prior.responsibleUserId) return { admitted: false, refusedBy: "another_persons_continuation" };
   const judged = await withLostBoxEvidence(db, prior, kept.createdAt, { keptSession: true });
-  if (!judged || !nativeRunLostItsBox(judged)) return false;
+  if (!judged || !nativeRunLostItsBox(judged)) return { admitted: false, refusedBy: "no_lost_box_evidence_no_confirmed_stop_receipt_on_the_owners_leases" };
   const leases = await db.select({ provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId, createdAt: environmentLeases.createdAt }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.priorRunId)));
   const box = leases.length === 1 ? leases[0]! : null;
-  if (!box || !box.provider || !box.providerLeaseId || box.provider === "local") return false;
+  if (!box || !box.provider || !box.providerLeaseId || box.provider === "local") return { admitted: false, refusedBy: "owner_has_not_exactly_one_remote_lease" };
   const [claimed] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.provider, box.provider), eq(environmentLeases.providerLeaseId, box.providerLeaseId), or(gt(environmentLeases.createdAt, box.createdAt), eq(environmentLeases.status, "active")),
     or(isNull(environmentLeases.heartbeatRunId), and(ne(environmentLeases.heartbeatRunId, input.priorRunId), ne(environmentLeases.heartbeatRunId, input.keptRunId))))).limit(1);
-  return !claimed;
+  return claimed ? { admitted: false, refusedBy: "another_run_claimed_the_box_since_the_owner" } : { admitted: true };
+}
+
+/** The yes/no of the same predicate (every demand for the admission asks THIS, so they cannot disagree). */
+export async function lostBoxOwnerAdmitted(db: Db, input: { companyId: string; issueId: string; priorRunId: string; keptRunId: string }): Promise<boolean> {
+  return (await lostBoxOwnerAdmission(db, input)).admitted;
 }
 
 /** A cheap look at the continuation's own row: it carries the keep stamp, retries a run, and is not forced fresh. Only such a run can be admitted as the settler of a stopped
