@@ -73,9 +73,11 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
   }, 60_000);
 
   // Whether a reply that still owes its first answer takes a steer depends on the line: with the first-reply hold it
-  // does not; where the hold is gone (the steer carries a note that the opening is unanswered) it does. Either way the
-  // read says what the Send then does.
-  it("the reply still owes its first answer to the message that woke it: the read and the Send agree", async () => {
+  // does not; where the hold is gone it does, and the steer carries a note that the opening is unanswered. The hold's
+  // removal adds that note (queued-comment-steering.ts steeredOpeningNote), so its presence says which line this is.
+  it("the reply still owes its first answer to the message that woke it: the read and the Send follow the first-reply hold", async () => {
+    const steering = await import("../services/queued-comment-steering.js") as Record<string, unknown>;
+    const holdGone = typeof steering.steeredOpeningNote === "function";
     const f = await seed();
     const openingId = randomUUID();
     await ctx.db.insert(issueComments).values({ id: openingId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
@@ -83,8 +85,7 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     await ctx.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
       wakeCommentId: openingId, wakeCommentIds: [openingId] } }).where(eq(heartbeatRuns.id, f.runId));
     const observed = await readThenSend(f);
-    expect({ readStatus: observed.readStatus, sendStatus: observed.sendStatus, agree: observed.sendWouldSteer === observed.steered })
-      .toEqual({ readStatus: 200, sendStatus: 201, agree: true });
+    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: holdGone, sendStatus: 201, steered: holdGone });
   }, 60_000);
 
   it("a carried opening of several messages: false, and the Send is not steered", async () => {
