@@ -31,9 +31,12 @@ export function acknowledgedSteersOf(resultJson: unknown): Array<{ commentId: st
   });
 }
 
-/** A decision for display-only prose names no comment (commentId null, as for a card-only turn): the words are no reply, so nothing may read the decision as the run's answer. */
-export function withoutDisplayCommentId<T extends { commentId?: unknown }>(decision: T): T {
-  return { ...decision, commentId: null };
+/**
+ * A decision for display-only prose names no comment and owes none (commentId null, commentAction "none", as for a card-only turn): the words are no reply, so nothing may read the
+ * decision as the run's answer, and the presentation drain (which keeps a native run's response pending while its decision says "create" with no comment) sees nothing left to post.
+ */
+export function displayOnlyDecision<T extends { commentId?: unknown; commentAction?: unknown }>(decision: T): T {
+  return { ...decision, commentId: null, commentAction: "none" };
 }
 
 export function chatProseBesideCardEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
