@@ -1766,14 +1766,6 @@ Every successful or failed value fetch writes both `secret_access_events` and `a
 
 ---
 
-## Fork: Read Any Member's Inbox (Read Only)
-
-| Method | Path | Description |
-| ------ | ---- | ----------- |
-| GET    | `/api/agents/me/inboxes/:userId`   | Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission) |
-
-An agent holding the `inbox:read` permission reads the Mine inbox snapshot of any active company member with `GET /api/agents/me/inboxes/:userId`. The body, item order and redaction are those the person gets from `GET /api/companies/:companyId/inbox/mine`; it is read only and changes nothing in the inbox. Without the permission, or from a low-trust run, the answer is `403`; a user who is not an active member of your company is also refused. A grant is either unscoped (every active member) or scoped to exactly `{ "userId": "..." }` of one active member; any other scope is refused when written and covers nobody when read. A board user grants it with `PATCH /api/agents/:id/permission-grants` and `{ "permissionKey": "inbox:read", "enabled": true }`, which writes the unscoped form and answers `409` when a narrower grant already exists (revoke it first); a hiring manager agent cannot grant it. Only a person who manages permissions confers it, on every channel: a company package import, an invitation's defaults (creating the invite and approving the join) and the grant route. An agent, a plugin or a person without that authority never does; their `inbox:read` entries are refused or dropped with a logged reason. In a package or invite default, write the unscoped form as an explicit `scope: null`: a missing scope is refused, never read as every member. A `{ userId }` scope naming someone who is not an active member of the target company is skipped on import, and no writer widens a narrower grant (409). Every read writes an `inbox.read_by_agent` activity row (the item count only), and every refusal an `inbox.read_by_agent_denied` row (the reason only).
-
 ## Common Mistakes
 
 | Mistake                                     | Why it's wrong                                        | What to do instead                                      |
@@ -1821,3 +1813,11 @@ parameter to read a referenced script or instruction file.
 Bridge admission does not grant resource access. The controller rechecks company,
 task and skill visibility, and monitor-management permission. Asset mutations,
 skill-file mutations and recovery-action resolution remain restricted.
+
+**Fork: Read Any Member's Inbox (Read Only)**
+
+| Method | Path | Description |
+| ------ | ---- | ----------- |
+| GET    | `/api/agents/me/inboxes/:userId`   | Fork: read-only Mine inbox snapshot of any active member (needs the `inbox:read` permission) |
+
+An agent holding the `inbox:read` permission reads the Mine inbox snapshot of any active company member with `GET /api/agents/me/inboxes/:userId`. The body, item order and redaction are those the person gets from `GET /api/companies/:companyId/inbox/mine`; it is read only and changes nothing in the inbox. Without the permission, or from a low-trust run, the answer is `403`; a user who is not an active member of your company is also refused. A grant is either unscoped (every active member) or scoped to exactly `{ "userId": "..." }` of one active member; any other scope is refused when written and covers nobody when read. A board user grants it with `PATCH /api/agents/:id/permission-grants` and `{ "permissionKey": "inbox:read", "enabled": true }`, which writes the unscoped form and answers `409` when a narrower grant already exists (revoke it first); a hiring manager agent cannot grant it. Only a person who manages permissions confers it, on every channel: a company package import, an invitation's defaults (creating the invite and approving the join) and the grant route. An agent, a plugin or a person without that authority never does; their `inbox:read` entries are refused or dropped with a logged reason. In a package or invite default, write the unscoped form as an explicit `scope: null`: a missing scope is refused, never read as every member. A `{ userId }` scope naming someone who is not an active member of the target company is skipped on import, and no writer widens a narrower grant (409). Every read writes an `inbox.read_by_agent` activity row (the item count only), and every refusal an `inbox.read_by_agent_denied` row (the reason only).
