@@ -28,7 +28,7 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
-  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none" }) {
+  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
     const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
@@ -58,6 +58,8 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
         body: "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) });
     }
+    // The run ended 'waiting' on a card it made: the chat is parked, as the product leaves it.
+    if (input.waiting) await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, issue!.id));
     const release = createWakeQueue(db, {
       resolveResponsibleUserId: async () => userId,
       getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
@@ -93,6 +95,12 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it.each(["succeeded", "failed", "cancelled"] as const)("a %s run with the message acknowledged and no reply leaves exactly one delivery for it", async status => {
     const f = await ended({ status, reply: "none" });
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(1);
+  }, 60_000);
+
+  it("a run that ends waiting on its own card, with the message acknowledged and no reply, still leaves exactly one delivery for it", async () => {
+    const f = await ended({ status: "succeeded", reply: "none", waiting: true });
     await f.end();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
