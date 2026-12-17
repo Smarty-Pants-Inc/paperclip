@@ -16,6 +16,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
+import { continuationKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
@@ -159,7 +160,8 @@ export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as con
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
-  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
+    actorId: agentWakeupRequests.requestedByActorId })
     .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -171,8 +173,13 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
+  // The saved wake is a PERSON's (the query selects user-requested wakes only): the session is kept only for the person the failed run was responsible to.
+  const keepsSession = await continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: input.sourceRunId,
+    releasedByPerson: head.actorType === "user" ? (head.actorId ?? "") : undefined });
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(keepsSession ? { keptSessionContinuation: true } : { forceFreshSession: true }), previousRunId: input.sourceRunId,
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+  // A continuation that does not keep the session does not carry an earlier stamp either.
+  if (!keepsSession || (context as Record<string, unknown>).forceFreshSession === true) delete (context as Record<string, unknown>).keptSessionContinuation;
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
@@ -523,7 +530,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`,
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${run.id}::uuid and hr.company_id = ${companyId}::uuid)`,
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   let personAsked = false;
@@ -592,7 +599,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     sql`not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
       and ${heartbeatRuns.errorCode} = 'execution_reconciliation_required', false)`,
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${run.id}::uuid and hr.company_id = ${companyId}::uuid)`))).limit(1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.

@@ -1,0 +1,711 @@
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { createCapabilityRunnerdCodexTransport, lostBoxEventDisposition, lostBoxPredecessorEventRefusal, readRunnerdArtifactBinding, type CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
+import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
+import type { PrpEvent } from "../protocol/replay-contract.js";
+import { createRunnerdNativeSessionBackend } from "../backends/codex-native-backend.js";
+import type { NativeExecutionInputV1 } from "../contracts/native-execution.js";
+import type { PersistedNativeSession } from "../contracts/native-session-backend.js";
+import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
+
+/**
+ * A Pi session whose box is lost in the middle of a turn, with a real runnerd and the real transport.
+ *
+ * The cut run starts a turn, then every process of its box dies at once (the runner, the Pi proxy and the provider),
+ * and nothing can start there again: no close, no suspend. Its journal ends at the completed turn start, its Runner
+ * state is left not suspended, and the provider state keeps the open turn; the provider that comes back knows no
+ * active turn. The next run of the same session must keep the conversation and lose only the cut turn.
+ *
+ * - The next run's transport, resuming straight away, rotates the authority and refuses the unsettled Runner
+ *   (native_runner_authority_rotation_requires_settled_state), sending nothing again. That refusal stays.
+ * - The order the repair needs: the cut run's OWN Runner is started once more, settle-only, under the cut run's
+ *   authority. It ends the vanished turn (turn.failed, recorded in the cut run's journal, handed to the lost-box
+ *   receiver and to no accounting) and is suspended. Then the next run's transport rotates the authority (the cut
+ *   run's journal and suspended Runner state are archived whole), resumes the SAME thread, sends no turn again, and
+ *   runs exactly one new turn of its own.
+ */
+
+const identity = (run: string) => ({
+  runnerInstanceId: "cut-turn-runner",
+  environmentLeaseId: "cut-turn-lease",
+  runId: `${run}-run`,
+  normalizedSessionId: "cut-turn-session",
+  turnId: `${run}-turn`,
+  itemId: `${run}-item`,
+});
+const COMPLETION_CONTRACT = { revision: "1", criterionIds: ["output"] };
+const TASK_CONTEXT_TOOL = { name: "get_task_context", description: "Read current task", inputSchema: { type: "object", properties: {}, additionalProperties: false } };
+
+type Journal = { identity?: { runId?: string }; commands?: Array<{ type: string; status: string }>; committedEvents?: Array<{ eventType: string }> };
+type Bundle = ReturnType<typeof createCapabilityRunnerdCodexTransport>;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), ms); });
+  try { return await Promise.race([promise, timeout]); } finally { clearTimeout(timer); }
+}
+
+/** Every process of the box, at once: the runner, the Pi proxy and the provider all name this state root. */
+function loseTheBox(root: string) {
+  try { execFileSync("pkill", ["-9", "-f", root]); } catch { /* none left */ }
+}
+
+function liveProcesses(root: string): number {
+  try { return execFileSync("pgrep", ["-f", root]).toString().trim().split("\n").length; } catch { return 0; }
+}
+
+/** The cut: a Pi thread and a turn still open (optionally waiting on a Paperclip tool call) when the box is lost. */
+/** The Pi execution of a run of this session, for the driver that persists and recovers its checkpoint. */
+function piExecution(run: string, cwd: string): NativeExecutionInputV1 {
+  return { schema: "paperclip.native-execution-input.v1",
+    binding: { runId: `${run}-run`, companyId: "cut-turn-company", issueId: "cut-turn-issue", agentId: "cut-turn-agent", executionWorkspaceId: "cut-turn-workspace" },
+    session: { normalizedSessionId: "cut-turn-session", driverKind: "pi_rpc", protocolVersion: 1, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
+    task: { identifier: "CUT-1", title: "Run the long command", description: null, prompt: "Run the long command.", workMode: "standard" },
+    workspace: { cwd, repoUrl: null, repoRef: null, branchName: null },
+    provider: { kind: "pi_rpc", model: "example/model" },
+    completionContract: { id: "cut-turn-contract", sha256: "digest", schemaVersion: "paperclip.completion-contract.v1",
+      contract: { revision: "1", objective: "Run the long command", criteria: [{ id: "output", requirement: "Report the output" }] } },
+    interactionResponses: [], credentialBindings: [] } as NativeExecutionInputV1;
+}
+const runIdentity = (run: string) => ({ runId: `${run}-run`, sessionId: "cut-turn-session", companyId: "cut-turn-company", issueId: "cut-turn-issue", agentId: "cut-turn-agent" });
+
+async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: boolean; completionContract?: boolean; providerCommand?: boolean; driver?: boolean; ownerClosesAfterCut?: boolean } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-pi-cut-turn-"));
+  const callsPath = join(root, "calls.log");
+  const proxy = join(root, "pi-proxy");
+  const providerArgs = [fakeCodex, ...fakeCodexArgs(root, "--call-log", callsPath, "--record-process-start",
+    "--durable-turn-ids", "--linger-after-turn-start", ...(options.pendingToolCall ? ["--emit-tool-call"] : []),
+    ...(options.heldResult ? ["--proxy-run-result-file", join(root, "report.json")] : []),
+    ...(options.providerCommand ? ["--start-provider-command-on-first-turn", join(root, "provider-command.log")] : []),
+    // Pi reports its session as the thread itself; the driver's recovery checks the checkpoint against that.
+    ...(options.driver ? ["--account-session-is-thread"] : []))];
+  if (options.heldResult) {
+    await writeFile(join(root, "report.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.",
+      completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [{ criterionId: "output", status: "satisfied", evidenceRefs: [] }], remainingWork: [] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] }));
+  }
+  await writeFile(proxy, `#!/bin/sh\nexec ${providerArgs.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ")}\n`, { mode: 0o700 });
+  // The cut run's controller starts its Runner again when it dies; once the box is lost, nothing can start there.
+  const boxLost = join(root, "box-lost");
+  const cutRunnerBinary = join(root, "cut-runnerd");
+  await writeFile(cutRunnerBinary, `#!/bin/sh\n[ -e '${boxLost}' ] && exit 1\nexec '${defaultCapabilityRunnerdBinary()}' "$@"\n`, { mode: 0o700 });
+  const paths = {
+    runnerState: join(root, "runner", "runner-state.json"),
+    providerState: join(root, "runner", "codex-provider-state.json"),
+    journal: join(root, "control-plane", "control-plane-state.json"),
+  };
+  const readJson = async <T = Record<string, unknown>>(path: string) => JSON.parse(await readFile(path, "utf8")) as T;
+  const callLog = async () => (await readFile(callsPath, "utf8").catch(() => "")).split(/\r?\n/);
+  const calls = async (method: string) => (await callLog()).filter(line => line === method).length;
+  // Every committed event the transport hands to the server's accounting hooks, by hook and label.
+  const accounting: Record<string, string[]> = {};
+  // The box's Runner state, read and archived as the server reads a sandbox's.
+  const external = {
+    readRunnerState: () => readJson(paths.runnerState),
+    prepareExternalRunnerState: async () => undefined,
+    archiveExternalRunnerState: async (request: { archiveKey: string }) => {
+      const state = await readJson(paths.runnerState);
+      const directory = join(root, "authority-epochs", request.archiveKey);
+      await mkdir(directory, { recursive: true });
+      await rename(paths.runnerState, join(directory, "runner-state.json"));
+      return state;
+    },
+  };
+  const closable: Bundle[] = [];
+  const open = (run: string, label: string, extra: Partial<CapabilityRunnerdCodexTransportOptions> = {}) => {
+    const bundle = createCapabilityRunnerdCodexTransport({
+      onAccountingEvent: async (event: PrpEvent) => { (accounting[`${label}:run`] ??= []).push(event.eventType); },
+      onRecoveryAccountingEvent: async (event: PrpEvent) => { (accounting[`${label}:recovery`] ??= []).push(event.eventType); },
+      provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(),
+      codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root), piProxyPath: proxy, piRpcModel: "example/model",
+      lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 }, runnerReconnectGraceMs: 2_000,
+      ...(options.pendingToolCall ? { resumeDynamicTools: [TASK_CONTEXT_TOOL] } : {}),
+      ...(options.heldResult || options.completionContract ? { resumeCompletionContract: COMPLETION_CONTRACT } : {}),
+      prpIdentity: identity(run), ...external, ...extra,
+    });
+    if (label !== "cut") closable.push(bundle);
+    return bundle;
+  };
+  const cleanup = async () => {
+    await Promise.allSettled(closable.map(bundle => withTimeout(bundle.transport.close(), 5_000)));
+    loseTheBox(root);
+    await rm(root, { recursive: true, force: true });
+  };
+  try {
+    // The cut run's controller dies with its run: it is never closed (a close would journal a stop and a suspend).
+    const cut = open("cut", "cut", { runnerBinary: cutRunnerBinary });
+    const pendingTool = vi.fn(() => new Promise<Record<string, unknown>>(() => undefined));
+    if (options.pendingToolCall) cut.transport.setServerRequestHandler(pendingTool);
+    // Through the driver the cut run also persists the checkpoint the product keeps (the open turn named in it).
+    let checkpoint: PersistedNativeSession | undefined;
+    let ownerSession: { close(input: { reason: string }): Promise<void> } | undefined;
+    let thread: { id: string };
+    if (options.driver) {
+      const backend = createRunnerdNativeSessionBackend(piExecution("cut", root), { runnerInstanceId: "cut-turn-runner", transportFactory: () => cut.transport });
+      const session = await backend.openSession({ identity: runIdentity("cut"), workingDirectory: root });
+      await session.startTurn({ message: { role: "user", text: "Run the long command." } });
+      checkpoint = await session.snapshot();
+      ownerSession = session;
+      thread = { id: String(checkpoint.sessionId) };
+    } else {
+      thread = (await cut.transport.request("thread/start", { cwd: root, model: "example/model",
+        dynamicTools: options.pendingToolCall ? [TASK_CONTEXT_TOOL] : [],
+        // A held result: Pi's proxy reports the turn's result (paperclip/runResult) while the provider turn stays open.
+        ...(options.heldResult || options.completionContract ? { completionContract: COMPLETION_CONTRACT } : {}) })).thread as { id: string };
+      await cut.transport.request("turn/start", { input: [{ type: "text", text: "Run the long command." }] });
+    }
+    if (options.pendingToolCall) await vi.waitFor(() => expect(pendingTool).toHaveBeenCalledOnce(), { timeout: 10_000 });
+    if (options.providerCommand) {
+      await vi.waitFor(async () => expect(await readFile(join(root, "provider-command.log"), "utf8").catch(() => "")).toBe("started\n"), { timeout: 10_000 });
+    }
+    if (options.heldResult) {
+      await vi.waitFor(async () => expect(await callLog()).toContain("proxy-run-result:sent"), { timeout: 10_000 });
+      await vi.waitFor(async () => expect((await readJson<Journal>(paths.journal)).committedEvents?.map(event => event.eventType))
+        .toContain("run.result.proposed"), { timeout: 10_000 });
+    }
+    expect(await calls("turn/start")).toBe(1);
+    await writeFile(boxLost, "");
+    loseTheBox(root);
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    loseTheBox(root);
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    expect(liveProcesses(root)).toBe(0);
+    // The cut run's own controller may outlive its box a moment and close its transport: that journals a stop (and a
+    // suspension) for the open turn that no Runner will ever receive.
+    if (options.ownerClosesAfterCut) {
+      await withTimeout((ownerSession ? ownerSession.close({ reason: "run failed after its box was lost" }) : cut.transport.close()).catch(() => undefined), 30_000);
+    }
+    const cutJournal = await readJson<Journal>(paths.journal);
+    expect(cutJournal.identity?.runId).toBe("cut-run");
+    const cutCommands = cutJournal.commands?.map(command => `${command.type}:${command.status}`) ?? [];
+    expect(cutCommands.slice(0, 3)).toEqual(["run.prepare:completed", "session.open:completed", "turn.start:completed"]);
+    // A driver's cut run can also leave a stop or suspension it queued and never delivered (the cut beat it).
+    expect(cutCommands.slice(3).filter(command => !((options.driver || options.ownerClosesAfterCut) && /^(runner\.suspend|turn\.stop):pending$/.test(command)))).toEqual([]);
+    expect((await readJson(paths.runnerState)).lifecycle).not.toBe("suspended");
+    const cutProvider = await readJson<Record<string, unknown> & { config?: { provider?: string } }>(paths.providerState);
+    expect(cutProvider.lifecycle).toBe("turn_active");
+    expect(cutProvider.activeProviderTurnId).toEqual(expect.any(String));
+    // The Runner runs it as Pi: a Pi turn lost on restore is failed, never continued (a Codex fixture would differ).
+    expect(cutProvider.config?.provider).toBe("pi_rpc");
+    // The provider process that comes back knows no active turn.
+    const fakeState = join(root, "fake-codex-state.json");
+    await writeFile(fakeState, JSON.stringify({ ...await readJson(fakeState), activeTurnId: null }));
+    return { root, thread, checkpoint, paths, readJson, callLog, calls, accounting, open, cleanup, cutJournal, cutProvider };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+/** The next run after a settle, with the guard the executor gives its answering backend: the owner's run and vanished turn. */
+function openNext(cut: Awaited<ReturnType<typeof cutPiTurn>>) {
+  return cut.open("next", "next", { lostBoxPredecessor: { runId: identity("cut").runId, providerTurnId: String(cut.cutProvider.activeProviderTurnId) } });
+}
+
+/** A settle-only relaunch under the cut run's own identity and the next run's explicit authority, its events handed to `receive`. */
+function openSettle(cut: Awaited<ReturnType<typeof cutPiTurn>>, receive: (event: PrpEvent, envelope: Record<string, unknown>) => Promise<void>,
+  extra: Partial<CapabilityRunnerdCodexTransportOptions> = {}) {
+  return cut.open("cut", "settle", { recoveryPurpose: "settle_only", lostBoxOwnerRunId: identity("cut").runId, onLostBoxEvent: receive,
+    authorityRunId: identity("next").runId, ...extra });
+}
+
+// Every product run binds a completion contract; for such a run the restored Runner closes the vanished turn with its own
+// fallback result (claims nothing) before turn.failed and a failed run terminal after it.
+it.each([["without", false], ["bound to", true]])("a Pi turn cut with its box (%s a completion contract): the next run's rotation refuses until the cut run's own Runner settles and suspends", async (_label, completionContract) => {
+  const cut = await cutPiTurn({ completionContract });
+  try {
+    // The next run resuming straight away: the rotation refuses the unsettled Runner, and nothing is sent again.
+    const direct = cut.open("next", "direct");
+    await expect(direct.transport.request("thread/read", { threadId: cut.thread.id }))
+      .rejects.toThrow("native_runner_authority_rotation_requires_settled_state");
+    await withTimeout(direct.transport.close().catch(() => undefined), 10_000);
+    expect(await cut.calls("turn/start")).toBe(1);
+
+    // The cut run's own Runner, once more, settle-only: it ends the vanished turn and is suspended.
+    const lostBoxEvents: string[] = [];
+    const received: PrpEvent[] = [];
+    const envelopes: Record<string, unknown>[] = [];
+    const settle = openSettle(cut, async (event, envelope) => { lostBoxEvents.push(event.eventType); received.push(event); envelopes.push(envelope); });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    await settle.transport.close();
+    expect((await cut.readJson(cut.paths.runnerState)).lifecycle).toBe("suspended");
+    const settledJournal = await cut.readJson<Journal>(cut.paths.journal);
+    expect(settledJournal.identity?.runId).toBe("cut-run");
+    const settledEvents = settledJournal.committedEvents?.map(event => event.eventType) ?? [];
+    expect(settledEvents).toContain("turn.failed");
+    expect(settledEvents).toContain("session.reconciled");
+    expect(settledJournal.commands?.at(-1)).toMatchObject({ type: "runner.suspend", status: "completed" });
+    // Every event the settle committed went to the lost-box receiver, in journal order, and none to either accounting route.
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+    expect(lostBoxEvents).toEqual(settledEvents.slice(cut.cutJournal.committedEvents?.length ?? 0));
+    expect(lostBoxEvents).toContain("turn.failed");
+    // Each event comes with the whole wire frame it arrived in, before its ACK: the frame's identity is the cut run's.
+    const { turnId, itemId, ...frameIdentity } = identity("cut");
+    expect(envelopes).toEqual(received.map(event => expect.objectContaining({ kind: "event", protocol: expect.any(String),
+      ...frameIdentity, turnId, itemId, payload: event })));
+    const closure = received.filter(event => ["run.result.proposed", "run.terminal"].includes(event.eventType));
+    if (completionContract) {
+      expect(lostBoxEvents.filter(type => ["run.result.proposed", "turn.failed", "run.terminal"].includes(type)))
+        .toEqual(["run.result.proposed", "turn.failed", "run.terminal"]);
+      expect(closure.map(event => event.payload)).toEqual([
+        expect.objectContaining({ runnerFallback: true, reportedWorkDisposition: "needs_review",
+          completionClaim: expect.objectContaining({ objectiveSatisfied: false }) }),
+        expect.objectContaining({ runTerminalState: "failed", turnTerminalState: "failed", reportedWorkDisposition: "needs_review" }),
+      ]);
+    } else expect(closure).toEqual([]);
+    expect((await cut.readJson<{ outbox?: unknown[] }>(cut.paths.runnerState)).outbox ?? []).toEqual([]);
+    const settledProvider = await cut.readJson(cut.paths.providerState);
+    expect(settledProvider.activeProviderTurnId ?? null).toBeNull();
+    expect(settledProvider.threadId).toBe(cut.cutProvider.threadId);
+    expect(await cut.calls("turn/start")).toBe(1);
+
+    // Now the next run rotates the authority, resumes the same thread, and runs one turn of its own.
+    const next = openNext(cut);
+    expect((await next.transport.request("thread/read", { threadId: cut.thread.id })).thread).toMatchObject({ id: cut.thread.id });
+    expect((await cut.readJson<Journal>(cut.paths.journal)).identity?.runId).toBe("next-run");
+    // The cut run's journal (with the settle's events) and its suspended Runner state are archived whole.
+    const epochs = await readdir(join(cut.root, "authority-epochs"));
+    const archivedJournal = await cut.readJson<Journal>(join(cut.root, "authority-epochs", epochs.find(entry => entry.startsWith("epoch-"))!,
+      "control-plane", "control-plane-state.json"));
+    expect(archivedJournal.identity?.runId).toBe("cut-run");
+    expect(archivedJournal.committedEvents?.map(event => event.eventType)).toEqual(settledEvents);
+    const archivedRunner = await cut.readJson(join(cut.root, "authority-epochs", epochs.find(entry => !entry.startsWith("epoch-"))!, "runner-state.json"));
+    expect(archivedRunner).toMatchObject({ lifecycle: "suspended", runId: "cut-run" });
+    await next.transport.request("turn/start", { input: [{ type: "text", text: "What was the output?" }] });
+    expect(await cut.calls("turn/start")).toBe(2);
+    expect(await cut.calls("thread/start")).toBe(1);
+    await next.transport.close();
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle whose lost-box receiver refuses an event commits nothing past it and claims no suspension", async () => {
+  const cut = await cutPiTurn();
+  try {
+    // The receiver admits only a known maintenance tail; here it refuses the vanished turn's end, as it refuses an
+    // owner's usage.reported or any unknown event type. The refusal must stop the settle, never drop the event.
+    const received: string[] = [];
+    const settle = openSettle(cut, async event => {
+      received.push(event.eventType);
+      if (event.eventType === "turn.failed") throw new Error("fixture lost-box event refused");
+    });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id }).catch(() => undefined);
+    // The settle does not claim a suspension it could not save: its close fails.
+    await expect(settle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    // A failed suspension reaps the cut run's Runner: it is not retained live.
+    await vi.waitFor(() => expect(liveProcesses(cut.root)).toBe(0), { timeout: 10_000 });
+    expect(received).toContain("turn.failed");
+    // Nothing past the refused event is committed, and the journal holds no completed suspension.
+    const journal = await cut.readJson<Journal>(cut.paths.journal);
+    expect(journal.committedEvents?.map(event => event.eventType)).not.toContain("turn.failed");
+    expect(journal.commands?.some(command => command.type === "runner.suspend" && command.status === "completed")).toBe(false);
+    // The refused event is not dropped: it is still unacknowledged in the box Runner's own outbox, so the server's
+    // settled-state read (suspended AND an empty outbox) refuses this box, and no accounting saw it.
+    const box = await cut.readJson<Record<string, unknown> & { outbox?: Array<{ eventType: string }> }>(cut.paths.runnerState);
+    expect(box.outbox?.map(item => item.eventType)).toContain("turn.failed");
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle-only relaunch never dispatches, recovers or answers a Paperclip tool call the cut turn left waiting", async () => {
+  const cut = await cutPiTurn({ pendingToolCall: true });
+  try {
+    const recovered = vi.fn(async () => ({ result: { receipt: "must-not-be-recovered" }, isError: false }));
+    const redispatched = vi.fn(async () => ({ success: true, contentItems: [] }));
+    const settle = openSettle(cut, async () => undefined, { recoverSemanticToolInput: recovered });
+    settle.transport.setServerRequestHandler(redispatched);
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    // The retained call keeps the settle from a durable suspension: its close says so. The server's B3 must refuse a
+    // cut whose provider holds a pending Paperclip tool call (back to today's failure), never settle around it.
+    await expect(settle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    const provider = await cut.readJson<{ toolBridge?: { pending?: Record<string, unknown> }; activeProviderTurnId?: unknown }>(cut.paths.providerState);
+    expect(Object.keys(provider.toolBridge?.pending ?? {})).toEqual(["semantic-call-1"]);
+    expect(provider.activeProviderTurnId ?? null).toBeNull();
+    expect(recovered).not.toHaveBeenCalled();
+    expect(redispatched).not.toHaveBeenCalled();
+    // The provider never received an answer to the call: the tool ran zero times.
+    expect((await cut.callLog()).filter(line => line.startsWith("tool-response:"))).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle refuses a cut turn that had already filed its result: the owner's recovered completion is never set aside", async () => {
+  const cut = await cutPiTurn({ heldResult: true });
+  try {
+    const received: string[] = [];
+    const settle = openSettle(cut, async event => { received.push(event.eventType); });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id }).catch(() => undefined);
+    // The restore finalizes the held result (run.terminal); the settle refuses it instead of setting it aside, so the
+    // cut run's result stays for today's reconciliation and nothing claims a suspension.
+    await expect(settle.transport.close()).rejects.toThrow();
+    const journal = await cut.readJson<Journal>(cut.paths.journal);
+    expect(journal.committedEvents?.map(event => event.eventType)).toContain("run.result.proposed");
+    expect(received).not.toContain("run.terminal");
+    expect(journal.committedEvents?.map(event => event.eventType)).not.toContain("run.terminal");
+    expect(journal.commands?.some(command => command.type === "runner.suspend" && command.status === "completed")).toBe(false);
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle-only Runner runs no business turn under the cut run: the successor's authority admits only maintenance", async () => {
+  const cut = await cutPiTurn();
+  try {
+    const settle = openSettle(cut, async () => undefined);
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    // Without the successor's authority the same Runner ran this turn under the cut run (a second provider turn).
+    await expect(settle.transport.request("turn/start", { input: [{ type: "text", text: "Run it again." }] }))
+      .rejects.toThrow("native_runner_source_attachment_pending");
+    expect(await cut.calls("turn/start")).toBe(1);
+    await withTimeout(settle.transport.close().catch(() => undefined), 10_000);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("relaunches a lost Pi predecessor under the successor's authority only to settle it: ordinary recovery is still refused", async () => {
+  const cut = await cutPiTurn();
+  try {
+    const ordinary = cut.open("cut", "ordinary", { authorityRunId: identity("next").runId });
+    await expect(ordinary.transport.request("thread/read", { threadId: cut.thread.id }))
+      .rejects.toThrow("native_runner_recovery_integrity_unsupported");
+    expect(await cut.calls("turn/start")).toBe(1);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a stale settler launches nothing: not after the first settle suspended the box, and never rotates the authority back after the next run", async () => {
+  const cut = await cutPiTurn({ completionContract: true });
+  try {
+    const settle = openSettle(cut, async () => undefined);
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    await settle.transport.close();
+    const resumes = await cut.calls("thread/resume");
+    // A second settle of the same owner: its Runner is already suspended, so nothing is launched again.
+    const second = openSettle(cut, async () => undefined);
+    await expect(second.transport.request("thread/read", { threadId: cut.thread.id })).rejects.toThrow("native_runner_lost_box_settle_runner_not_cut");
+    await withTimeout(second.transport.close().catch(() => undefined), 15_000);
+    expect(await cut.calls("thread/resume")).toBe(resumes);
+    expect((await cut.readJson<Journal>(cut.paths.journal)).identity?.runId).toBe("cut-run");
+    expect((await cut.readJson(cut.paths.runnerState)).lifecycle).toBe("suspended");
+
+    // The next run rotates, runs its turn and suspends; a settle of the cut run arriving after that is refused before
+    // anything moves: the authority stays the next run's (before this guard it rotated back to the cut run).
+    const next = openNext(cut);
+    await next.transport.request("thread/read", { threadId: cut.thread.id });
+    await next.transport.request("turn/start", { input: [{ type: "text", text: "What was the output?" }] });
+    await next.transport.close();
+    const nextRunner = await cut.readJson(cut.paths.runnerState);
+    const stale = openSettle(cut, async () => undefined);
+    await expect(stale.transport.request("thread/read", { threadId: cut.thread.id })).rejects.toThrow("native_runner_lost_box_settle_owner_mismatch");
+    await withTimeout(stale.transport.close().catch(() => undefined), 15_000);
+    expect((await cut.readJson<Journal>(cut.paths.journal)).identity?.runId).toBe("next-run");
+    expect(await cut.readJson(cut.paths.runnerState)).toEqual(nextRunner);
+    expect(await cut.calls("turn/start")).toBe(2);
+  } finally {
+    await cut.cleanup();
+  }
+}, 180_000);
+
+it("a turn cut while a provider command runs: the settle fails the turn and nothing runs the command again", async () => {
+  const cut = await cutPiTurn({ completionContract: true, providerCommand: true });
+  const commandRuns = async () => (await readFile(join(cut.root, "provider-command.log"), "utf8")).split("\n").filter(Boolean);
+  try {
+    // The cut killed the command with the box: it started once and never finished.
+    expect(await commandRuns()).toEqual(["started"]);
+    const received: string[] = [];
+    const settle = openSettle(cut, async event => { received.push(event.eventType); });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    await settle.transport.close();
+    process.stdout.write(`MID_TOOL settle received ${received.join(",")}\n`);
+    expect(received).toEqual(expect.arrayContaining(["run.result.proposed", "turn.failed", "run.terminal"]));
+    expect((await cut.readJson<{ lifecycle?: string; outbox?: unknown[] }>(cut.paths.runnerState))).toMatchObject({ lifecycle: "suspended", outbox: [] });
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(await commandRuns()).toEqual(["started"]);
+    // The next run resumes the same thread: nothing re-runs the command on its own, and its own turn is the only new one.
+    const next = openNext(cut);
+    expect((await next.transport.request("thread/read", { threadId: cut.thread.id })).thread).toMatchObject({ id: cut.thread.id });
+    expect(await commandRuns()).toEqual(["started"]);
+    await next.transport.request("turn/start", { input: [{ type: "text", text: "Did the command finish?" }] });
+    expect(await cut.calls("turn/start")).toBe(2);
+    expect(await cut.calls("thread/start")).toBe(1);
+    await next.transport.close();
+    expect(await commandRuns()).toEqual(["started"]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 180_000);
+
+it.each([["the cut turn itself", true, false], ["the cut turn, with a stop the dead owner queued and never delivered", true, true],
+  ["a turn its history does not hold", false, false]])("recovers the cut run's checkpoint only against the provider's own history: %s", async (_label, sameTurn, owedStop) => {
+  const cut = await cutPiTurn({ completionContract: true, driver: true });
+  try {
+    if (owedStop) {
+      // The owner's controller outlived its box and closed its transport: a stop of the open turn, queued as that close
+      // queues it (its own command id, delivered at once to a listening Runner). Delivered on the settle, it stopped the
+      // restored provider's turn before the driver reconciled it: the history then lacked the checkpointed turn.
+      const artifact = readRunnerdArtifactBinding(defaultCapabilityRunnerdBinary());
+      const owner = new DurablePrpControlPlane({ stateDirectory: join(cut.root, "control-plane"), identity: identity("cut"),
+        expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+      owner.queueCommand("turn.stop", { reason: "transport closing after durable run terminal" }, `command_close_stop_${"1".repeat(32)}`, true);
+      await owner.stop();
+    }
+    const checkpoint = { ...cut.checkpoint!, ...(sameTurn ? {} : { activeTurnId: "provider-turn-9" }) };
+    if (sameTurn) expect(checkpoint.activeTurnId).toBe("provider-turn-1");
+    const received: string[] = [];
+    // The settle's Runner restores the turn its own state names; only the driver's checkpoint differs in the second case.
+    const settle = openSettle(cut, async event => { received.push(event.eventType); }, { resumeActiveTurnId: cut.checkpoint!.activeTurnId });
+    const backend = createRunnerdNativeSessionBackend(piExecution("cut", cut.root), { runnerInstanceId: "cut-turn-runner", transportFactory: () => settle.transport });
+    const recovery = await backend.recoverSession!(checkpoint, { signal: new AbortController().signal })
+      .catch((error: Error) => ({ recovered: false as const, cause: error, session: undefined }));
+    process.stdout.write(`M4 ${sameTurn ? "same" : "missing"} recovered=${recovery.recovered} cause=${String((recovery as { cause?: unknown }).cause ?? "").slice(0, 200)} received=${received.join(",")}\n`);
+    if (sameTurn) {
+      // The driver reconciles the checkpointed turn with the history the settle's thread/read reports: failed, not active.
+      expect(recovery.recovered).toBe(true);
+      expect((await recovery.session!.snapshot()).activeTurnId ?? null).toBeNull();
+      await recovery.session!.close({ reason: "lost-box settle" });
+      expect(await cut.readJson(cut.paths.runnerState)).toMatchObject({ lifecycle: "suspended", outbox: [] });
+      expect(received).toEqual(expect.arrayContaining(["run.result.proposed", "turn.failed", "run.terminal"]));
+    } else {
+      // A checkpointed turn the history lacks is never reconciled as anything: the recovery fails closed (the history
+      // read refuses, or the Runner is gone before it: either way no session is handed on).
+      expect(recovery.recovered).toBe(false);
+      expect((recovery as { session?: unknown }).session).toBeUndefined();
+    }
+    expect(await cut.calls("turn/start")).toBe(1);
+  } finally {
+    await cut.cleanup();
+  }
+}, 180_000);
+
+// The cut run's own controller can outlive its box a moment: its transport close journals a suspension (or, through the
+// executor, a stop of the open turn) that no Runner receives. The settle must still close the vanished turn itself.
+it.each([["a suspension", "suspend"], ["a stop of the open turn", "stop"]] as const)("a settle after the dead owner journaled %s closes the vanished turn itself, and none of it reaches the next run", async (_label, owed) => {
+  const cut = await cutPiTurn({ completionContract: true, ownerClosesAfterCut: owed === "suspend" });
+  try {
+    if (owed === "stop") {
+      const artifact = readRunnerdArtifactBinding(defaultCapabilityRunnerdBinary());
+      const owner = new DurablePrpControlPlane({ stateDirectory: join(cut.root, "control-plane"), identity: identity("cut"),
+        expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+      // Queued the way the owner's transport close queues it: its own command id, delivered at once when a Runner listens.
+      owner.queueCommand("turn.stop", { reason: "transport closing after durable run terminal" }, `command_close_stop_${"0".repeat(32)}`, true);
+      await owner.stop();
+    }
+    expect((await cut.readJson<Journal>(cut.paths.journal)).commands?.at(-1))
+      .toMatchObject({ type: owed === "suspend" ? "runner.suspend" : "turn.stop", status: "pending" });
+    const received: string[] = [];
+    const settle = openSettle(cut, async event => { received.push(event.eventType); });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id });
+    await settle.transport.close();
+    // Before the settle withdrew the owed suspension, it reached the relaunched Runner first: it suspended without closing
+    // the turn (the lost-box receiver saw only runner.reconciled), and the closure arrived with the next run's attachment.
+    expect(received).toEqual(expect.arrayContaining(["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"]));
+    expect(await cut.readJson(cut.paths.runnerState)).toMatchObject({ lifecycle: "suspended", outbox: [] });
+    // The owed command was withdrawn, never delivered: the settle's own suspension is the only one that completed.
+    const settledCommands = (await cut.readJson<Journal>(cut.paths.journal)).commands?.map(command => command.type) ?? [];
+    expect(settledCommands.filter(type => type === "turn.stop")).toEqual([]);
+    expect(settledCommands.filter(type => type === "runner.suspend")).toEqual(["runner.suspend"]);
+    expect(await cut.calls("turn/interrupt")).toBe(0);
+    const next = openNext(cut);
+    expect((await next.transport.request("thread/read", { threadId: cut.thread.id })).thread).toMatchObject({ id: cut.thread.id });
+    await next.transport.request("turn/start", { input: [{ type: "text", text: "What was the output?" }] });
+    await withTimeout(next.transport.close().catch(() => undefined), 20_000);
+    for (const type of ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"]) expect(cut.accounting["next:run"] ?? []).not.toContain(type);
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(await cut.calls("turn/start")).toBe(2);
+  } finally {
+    await cut.cleanup();
+  }
+}, 180_000);
+
+// Defence in depth: whatever order a future change gets wrong, the next run's attachment never takes the owner's vanished
+// turn as its own. The slip is re-created by relaunching the owner without withdrawing its owed suspension (the order
+// before 45c86dc3): the Runner suspends before closing the turn, and the closure reaches the next run's attachment.
+it.each([["without the guard: the closure is the next run's", false], ["with the guard: the next run fails closed", true]])("an ordering slip that brings the owner's vanished turn to the next run, %s", async (_label, guarded) => {
+  const cut = await cutPiTurn({ completionContract: true, ownerClosesAfterCut: true });
+  try {
+    const slip = cut.open("cut", "slip");
+    await expect(slip.transport.request("thread/read", { threadId: cut.thread.id })).rejects.toThrow();
+    await withTimeout(slip.transport.close().catch(() => undefined), 15_000);
+    expect(await cut.readJson(cut.paths.runnerState)).toMatchObject({ lifecycle: "suspended", outbox: [] });
+    const next = cut.open("next", "next", guarded
+      ? { lostBoxPredecessor: { runId: identity("cut").runId, providerTurnId: String(cut.cutProvider.activeProviderTurnId) } } : {});
+    const read = next.transport.request("thread/read", { threadId: cut.thread.id });
+    const closure = ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"];
+    if (guarded) {
+      await expect(read).rejects.toThrow("native_runner_lost_box_predecessor_event_refused");
+      for (const type of closure) expect(cut.accounting["next:run"] ?? []).not.toContain(type);
+      expect(await cut.calls("turn/start")).toBe(1);
+    } else {
+      await read;
+      expect(cut.accounting["next:run"]).toEqual(expect.arrayContaining(closure));
+    }
+  } finally {
+    await cut.cleanup();
+  }
+}, 180_000);
+
+it("refuses in the next run's attachment the owner's run, its vanished turn, and any turn or run end before its own turn", () => {
+  const predecessor = { runId: "cut-run", providerTurnId: "provider-turn-1" };
+  expect(lostBoxPredecessorEventRefusal({ runId: "next-run", eventType: "turn.failed" }, undefined, false)).toBeNull();
+  expect(lostBoxPredecessorEventRefusal({ runId: "cut-run", eventType: "harness.diagnostic" }, predecessor, true)).toBe("owner_run");
+  expect(lostBoxPredecessorEventRefusal({ runId: "next-run", eventType: "session.reconciled", payload: { previousProviderTurnId: "provider-turn-1" } }, predecessor, false)).toBe("owner_turn");
+  expect(lostBoxPredecessorEventRefusal({ runId: "next-run", eventType: "turn.failed", payload: { providerTurnId: "provider-turn-1" } }, predecessor, true)).toBe("owner_turn");
+  for (const eventType of ["run.result.proposed", "run.terminal", "turn.failed", "turn.completed"]) {
+    expect(lostBoxPredecessorEventRefusal({ runId: "next-run", eventType, payload: {} }, predecessor, false)).toBe("before_own_turn");
+    expect(lostBoxPredecessorEventRefusal({ runId: "next-run", eventType, payload: { providerTurnId: "provider-turn-2" } }, predecessor, true)).toBeNull();
+  }
+  for (const eventType of ["harness.diagnostic", "session.resumed", "run.attached", "turn.accepted", "turn.started"]) {
+    expect(lostBoxPredecessorEventRefusal({ runId: "next-run", eventType, payload: {} }, predecessor, false)).toBeNull();
+  }
+  const base = { provider: "pi_rpc" as const, stateDirectory: tmpdir(), prpIdentity: identity("next") };
+  expect(() => createCapabilityRunnerdCodexTransport({ ...base, lostBoxPredecessor: predecessor })).not.toThrow();
+  for (const lostBoxPredecessor of [{ runId: "", providerTurnId: null }, { runId: "next-run", providerTurnId: null }]) {
+    expect(() => createCapabilityRunnerdCodexTransport({ ...base, lostBoxPredecessor })).toThrow("native_runner_lost_box_predecessor_options_invalid");
+  }
+});
+
+it("sets aside only the lost-box owner's events, and refuses the ones that must never be set aside", () => {
+  const owner = "cut-run";
+  expect(lostBoxEventDisposition({ runId: "next-run", eventType: "turn.failed" }, owner)).toBe("ordinary");
+  expect(lostBoxEventDisposition({ runId: owner, eventType: "turn.failed" }, undefined)).toBe("ordinary");
+  for (const eventType of ["runner.reconciled", "harness.diagnostic", "session.resumed", "session.reconciled", "turn.failed"]) {
+    expect(lostBoxEventDisposition({ runId: owner, eventType }, owner)).toBe("lost_box");
+  }
+  // A result or completed turn the owner had already filed, credentials it rotated, or usage it reported.
+  for (const eventType of ["turn.completed", "run.terminal", "run.result.proposed", "auth.credentials.updated", "usage.reported"]) {
+    expect(lostBoxEventDisposition({ runId: owner, eventType }, owner)).toBe("refuse");
+  }
+  // The Runner's own closure of the vanished turn claims nothing and is set aside; any result or terminal that claims more refuses.
+  const fallback = { runnerFallback: true, reportedWorkDisposition: "needs_review", completionClaim: { objectiveSatisfied: false } };
+  const failed = { runTerminalState: "failed", turnTerminalState: "failed", reportedWorkDisposition: "needs_review" };
+  expect(lostBoxEventDisposition({ runId: owner, eventType: "run.result.proposed", payload: fallback }, owner)).toBe("lost_box");
+  expect(lostBoxEventDisposition({ runId: owner, eventType: "run.terminal", payload: failed }, owner)).toBe("lost_box");
+  for (const payload of [{ ...fallback, runnerFallback: undefined }, { ...fallback, reportedWorkDisposition: "done" },
+    { ...fallback, completionClaim: { objectiveSatisfied: true } }, { ...fallback, completionClaim: undefined }]) {
+    expect(lostBoxEventDisposition({ runId: owner, eventType: "run.result.proposed", payload }, owner)).toBe("refuse");
+  }
+  for (const payload of [{ ...failed, runTerminalState: "succeeded" }, { ...failed, turnTerminalState: "completed" },
+    { ...failed, reportedWorkDisposition: "done" }, { ...failed, runTerminalState: "cancelled" }]) {
+    expect(lostBoxEventDisposition({ runId: owner, eventType: "run.terminal", payload }, owner)).toBe("refuse");
+  }
+  expect(lostBoxEventDisposition({ runId: owner, eventType: "turn.completed", payload: failed }, owner)).toBe("refuse");
+});
+
+it("diverts a run's events from accounting only for the lost-box owner's own Pi Runner, settle-only, under the successor's authority", () => {
+  const base = { provider: "pi_rpc" as const, stateDirectory: tmpdir(), prpIdentity: identity("cut") };
+  const receiver = async () => undefined;
+  const valid = { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: "cut-run", onLostBoxEvent: receiver, authorityRunId: "next-run" };
+  expect(() => createCapabilityRunnerdCodexTransport({ ...base, ...valid })).not.toThrow();
+  for (const options of [
+    { ...valid, recoveryPurpose: undefined },
+    { ...valid, recoveryPurpose: "stop_cleanup" as const },
+    { ...valid, lostBoxOwnerRunId: undefined },
+    { ...valid, onLostBoxEvent: undefined },
+    { ...valid, lostBoxOwnerRunId: "" },
+    { recoveryPurpose: "settle_only" as const, authorityRunId: "next-run" },
+    // The successor's authority is required, and is never the owner's own.
+    { ...valid, authorityRunId: undefined },
+    { ...valid, authorityRunId: " " },
+    { ...valid, authorityRunId: "cut-run" },
+    // The owner is the Runner's own identity, and the settle is Pi's.
+    { ...valid, lostBoxOwnerRunId: "other-run" },
+    { ...valid, provider: "codex" as const },
+  ]) {
+    expect(() => createCapabilityRunnerdCodexTransport({ ...base, ...options })).toThrow("native_runner_lost_box_settle_options_invalid");
+  }
+});
+
+it("keeps a restored copy of a retired authority's journal when a resumed rotation sets it aside (never deletes it)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-retired-control-plane-"));
+  const prior = identity("retired");
+  const desired = identity("successor");
+  const controlPlaneState = { schema: "paperclip.runner.durable.control-plane-state.v1", identity: prior, ackedSourceSeq: 7 };
+  let runnerState: Record<string, unknown> | null = { schema: "paperclip.runner.durable.state.v1", ...prior, lifecycle: "suspended" };
+  let archived: Record<string, unknown> | null = null;
+  const archive = {
+    read: async () => { if (!runnerState) throw new Error("runner state moved"); return runnerState; },
+    archive: async () => { if (runnerState) { archived = runnerState; runnerState = null; } return archived!; },
+  };
+  const { runnerdRecoveryInternals } = await import("./runnerd-codex-transport.js");
+  try {
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(controlPlaneState));
+    await runnerdRecoveryInternals.rotateAuthorityEpoch(root, controlPlaneState, desired, archive);
+    // A retry's preparation restores the retired run's controller checkpoint into the root (other bytes, same authority).
+    const restored = JSON.stringify({ schema: controlPlaneState.schema, identity: prior }, null, 2);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), restored);
+    await expect(runnerdRecoveryInternals.rotateAuthorityEpoch(root, controlPlaneState, desired, archive)).resolves.toEqual(controlPlaneState);
+    await expect(readFile(join(root, "control-plane", "control-plane-state.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    // The restored copy is set aside whole, outside authority-epochs (which holds only epoch archives).
+    const epochKeys = await readdir(join(root, "retired-control-planes"));
+    expect(epochKeys).toHaveLength(1);
+    expect(epochKeys[0]).toMatch(/^[a-f0-9]{24}$/);
+    expect(await readdir(join(root, "authority-epochs"))).toContain(`epoch-${epochKeys[0]}`);
+    const copies = await readdir(join(root, "retired-control-planes", epochKeys[0]!));
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toMatch(/^\d+-[0-9a-f-]{36}$/);
+    expect(await readFile(join(root, "retired-control-planes", epochKeys[0]!, copies[0]!, "control-plane", "control-plane-state.json"), "utf8")).toBe(restored);
+    expect((await readdir(join(root, "authority-epochs"))).every(entry => entry.startsWith("epoch-"))).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps the unattached successor's journal when a relaunch rotation is reverted (never deletes it)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-retired-revert-"));
+  const prior = identity("source");
+  const desired = identity("unattached");
+  const source = { schema: "paperclip.runner.durable.control-plane-state.v1", identity: prior };
+  const { runnerdRecoveryInternals, revertUnattachedRelaunchRotation } = await import("./runnerd-codex-transport.js");
+  try {
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(source));
+    const unavailable = async () => { throw new Error("the host archives this state"); };
+    await runnerdRecoveryInternals.rotateAuthorityEpoch(root, source, desired, { archivedByLaunch: true, read: unavailable, archive: unavailable });
+    const successor = JSON.stringify({ schema: "paperclip.runner.external-control-plane-state.v1", identity: desired });
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), successor);
+    expect(revertUnattachedRelaunchRotation(root, prior)).toBe(true);
+    expect(JSON.parse(await readFile(join(root, "control-plane", "control-plane-state.json"), "utf8")).identity).toEqual(prior);
+    const [epochKey] = await readdir(join(root, "retired-control-planes"));
+    const [copy] = await readdir(join(root, "retired-control-planes", epochKey!));
+    expect(await readFile(join(root, "retired-control-planes", epochKey!, copy!, "control-plane", "control-plane-state.json"), "utf8")).toBe(successor);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps a byte-identical second copy of an archived Runner state instead of deleting it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-retired-runner-state-"));
+  const prior = identity("archived");
+  const state = JSON.stringify({ schema: "paperclip.runner.durable.state.v1", ...prior, lifecycle: "suspended" });
+  const archiveKey = "0123456789abcdef01234567";
+  const { runnerdRecoveryInternals } = await import("./runnerd-codex-transport.js");
+  try {
+    await mkdir(join(root, "runner"), { recursive: true });
+    await mkdir(join(root, "authority-epochs", `epoch-${archiveKey}`), { recursive: true });
+    await writeFile(join(root, "runner", "runner-state.json"), state);
+    await writeFile(join(root, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json"), state);
+    await runnerdRecoveryInternals.localRunnerStateArchive(root).archive({ archiveKey, priorIdentity: prior });
+    await expect(readFile(join(root, "runner", "runner-state.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(root, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json"), "utf8")).toBe(state);
+    const [copy] = await readdir(join(root, "retired-control-planes", archiveKey));
+    expect(await readFile(join(root, "retired-control-planes", archiveKey, copy!, "runner-state.json"), "utf8")).toBe(state);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
