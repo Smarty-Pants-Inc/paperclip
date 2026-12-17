@@ -9788,18 +9788,23 @@ export function issueRoutes(
     const targetUserId = String(req.params.userId ?? "").trim();
     const reader = getActorInfo(req);
     // A refused read is on the record too: whose inbox, which agent, why. Never any contents.
-    const recordDenial = (reason: string) => logActivity(db, {
-      companyId,
-      actorType: "agent",
-      actorId: reader.actorId,
-      agentId: reader.agentId,
-      runId: reader.runId,
-      agentApiKeyId: reader.agentApiKeyId,
-      action: "inbox.read_by_agent_denied",
-      entityType: "user",
-      entityId: targetUserId.slice(0, 200) || "unknown",
-      details: { reason },
-    });
+    // The path text is the caller's, not a fact: the row names the person only when that person has a membership in
+    // this company, and carries a fixed token otherwise (the row reaches live events and the activity feed).
+    const recordDenial = async (reason: string) => {
+      const known = targetUserId ? await access.getMembership(companyId, "user", targetUserId) : null;
+      await logActivity(db, {
+        companyId,
+        actorType: "agent",
+        actorId: reader.actorId,
+        agentId: reader.agentId,
+        runId: reader.runId,
+        agentApiKeyId: reader.agentApiKeyId,
+        action: "inbox.read_by_agent_denied",
+        entityType: "user",
+        entityId: known ? targetUserId : "unresolved_user",
+        details: { reason },
+      });
+    };
     const refuse = async (reason: string, message: string, details?: ReturnType<typeof authorizationDeniedDetails>): Promise<never> => {
       await recordDenial(reason);
       throw forbidden(message, details);
