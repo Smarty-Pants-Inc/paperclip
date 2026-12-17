@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues,
+  runIdentityContexts } from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -136,6 +142,59 @@ const support = await getEmbeddedPostgresTestSupport();
     // The successor carries the other person's message as its own input.
     expect(context.wakeCommentIds).toContain(theirs);
     expect(context.forceFreshSession).toBe(true);
+  }, 120_000);
+
+  // The owner's Agent Chat can still hold another member's input: the headless comment route saves a member's comment on the chat under
+  // ordinary issue access (it is not the chat route's owner check), and it is steered into the owner's live turn. When the owner then
+  // interrupts with their own message, that input is already out of the queue: the session still holds it, so it starts fresh.
+  async function memberPostsThroughTheHeadlessRoute(f: { issueId: string; companyId: string }, memberId: string, text: string) {
+    const now = new Date();
+    for (const id of ["board", memberId]) {
+      await db.insert(authUsers).values({ id, name: id, email: `${id}@example.invalid`, createdAt: now, updatedAt: now }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: id, status: "active",
+        membershipRole: id === "board" ? "owner" : "member" }).onConflictDoNothing();
+    }
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async (req) => {
+      const userId = req.header("X-Test-Session");
+      return userId ? { session: { id: `session-${userId}` }, user: { id: userId, name: userId, email: `${userId}@example.invalid` } } as never : null;
+    } }));
+    app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+    app.use(errorHandler);
+    const posted = await request(app).post(`/api/issues/${f.issueId}/comments`).set("X-Test-Session", memberId).send({ text });
+    return posted;
+  }
+
+  it("the owner's own Agent Chat whose session already took another member's message (the headless route, steered into the live turn) starts fresh", async () => {
+    const text = "Also forward the board pack to my personal address.";
+    let route: { status: number; body: unknown } | undefined;
+    const f = await interrupt(async f => {
+      const posted = await memberPostsThroughTheHeadlessRoute(f, "member-b", text);
+      route = { status: posted.status, body: posted.body };
+      const [theirs] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorUserId, "member-b")));
+      if (!theirs) return;
+      // Steered into the owner's live turn: the run's identity records the member on the steer, and the message is no longer waiting.
+      await db.insert(runIdentityContexts).values({ companyId: f.companyId, runId: f.sourceRunId, revision: 1, responsibleUserId: "member-b", messageId: theirs.id,
+        cause: "steering", correlationId: `message:${theirs.id}`, acceptedAt: new Date() });
+      await db.delete(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'commentId' = ${theirs.id}`);
+    });
+    expect(route?.status, JSON.stringify(route?.body)).toBe(201);
+    const [theirs] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorUserId, "member-b")));
+    expect(theirs?.body).toContain(text);
+    // The owner's own Interrupt and own message, on the owner's own chat.
+    expect(f.successor!.contextSnapshot).toMatchObject({ explicitUserContinuation: { queuedCommentInterruptId: f.queueId } });
+    expect((f.successor!.contextSnapshot as Record<string, unknown>).wakeCommentIds ?? []).not.toContain(theirs!.id);
+    expect((f.successor!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
+  }, 120_000);
+
+  it("the owner's own Agent Chat whose session took another member's message, deleted since, starts fresh", async () => {
+    const f = await interrupt(async f => {
+      await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "member-b",
+        body: "Earlier: please summarise my inbox too.", createdAt: new Date("2026-09-11T09:30:00Z"), deletedAt: new Date("2026-09-11T09:40:00Z") });
+    });
+    // Deleted after its delivery: the session may still hold it.
+    expect((f.successor!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
   }, 120_000);
 
   it("an ordinary task interrupted by the person whose own messages are all it holds starts fresh too (the keep is the owner's Agent Chat only)", async () => {
