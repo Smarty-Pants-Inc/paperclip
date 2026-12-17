@@ -699,6 +699,15 @@ const nativeSessionResumeDispatchTimers = new Map<
 // Routes and the scheduler can drain/resume through different service facades.
 // Rearm through the original owner so its database and dispatch mode survive.
 const nativeRecoveryDeadlines = new Map<string, { rearm: () => void }>();
+// Why a timed same-run resume dispatch ended without claiming its run, said once per run and reason.
+const resumeDispatchExitsSaid = new Set<string>();
+function warnResumeDispatchExitOnce(runId: string, reason: "suppressed" | "deadline_replaced" | "cleared_by_drain" | "not_a_candidate") {
+  const key = `${runId}:${reason}`;
+  if (resumeDispatchExitsSaid.has(key)) return;
+  if (resumeDispatchExitsSaid.size >= 10_000) resumeDispatchExitsSaid.clear();
+  resumeDispatchExitsSaid.add(key);
+  logger.warn({ runId, reason }, "a timed native session resume dispatch ended without claiming its run");
+}
 // Shared with HTTP admission so an idle hold fences work before inspection.
 export { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain } from "./task-admission.js";
 
@@ -1892,8 +1901,9 @@ export function heartbeatService(
   // activeRunExecutionPromises, and the second await drains that run. A wakeup or
   // a run can add more entries as it settles, so loop until both sets are empty.
   async function drainActiveRunExecutions() {
-    for (const timer of nativeSessionResumeDispatchTimers.values()) {
+    for (const [runId, timer] of nativeSessionResumeDispatchTimers) {
       clearTimeout(timer);
+      warnResumeDispatchExitOnce(runId, "cleared_by_drain");
     }
     nativeSessionResumeDispatchTimers.clear();
     const resumeDispatchDue = () => [...nativeSessionResumeDispatchTimers.values()]
@@ -1932,8 +1942,8 @@ export function heartbeatService(
       if (nativeSessionResumeDispatchTimers.get(runId) !== timer) return;
       nativeSessionResumeDispatchTimers.delete(runId);
       const dispatchWork: Promise<void> = (async () => {
-        if ((await getSchedulingSuppression()).suppressed) return;
-        if (nativeRecoveryDeadlines.get(runId) !== pending) return;
+        if ((await getSchedulingSuppression()).suppressed) { warnResumeDispatchExitOnce(runId, "suppressed"); return; }
+        if (nativeRecoveryDeadlines.get(runId) !== pending) { warnResumeDispatchExitOnce(runId, "deadline_replaced"); return; }
         if (options.runStartHandover ? options.runStartHandover.isYielding() : isYieldingRunStarts()) {
           scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + RUN_START_YIELD_RECHECK_MS), mode);
           return;
@@ -1943,11 +1953,13 @@ export function heartbeatService(
           await recoverNativeRunsAfterRestart(new Date(), [runId]);
           return;
         }
-        await dispatchNativeSessionResumptions({
+        let deferred = false;
+        const claims = await dispatchNativeSessionResumptions({
           db,
           runnerInstanceId:
             runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
           runIds: [runId],
+          onDeferred: () => { deferred = true; },
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
               nativeLeaseOwner: claim.leaseOwner,
@@ -1963,6 +1975,8 @@ export function heartbeatService(
             );
           },
         });
+        // The claim refusing an ineligible run defers it and says why; a run it never saw says nothing there.
+        if (!claims.length && !deferred) warnResumeDispatchExitOnce(runId, "not_a_candidate");
       })().catch((error) => {
         if (!nativeRecoveryDeadlines.has(runId) || nativeRecoveryDeadlines.get(runId) === pending) {
           scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + 30_000), mode);
