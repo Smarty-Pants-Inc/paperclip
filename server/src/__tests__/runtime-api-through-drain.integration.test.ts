@@ -1,14 +1,19 @@
+import { request as httpRequest } from "node:http";
+import { randomUUID } from "node:crypto";
 import express from "express";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPaperclipHttpServer } from "../http/server.js";
 import { resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../runtime-api.js";
 import { closeHttpListenerForShutdown } from "../shutdown.js";
 import { executeRunnerApi, type RunnerApiIo } from "../services/native-runtime/runner-api-client.js";
-import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
+import { markNativeExecutionLeaseReleased, setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 
 const context = { companyId: "company-a", issueId: "issue-a", issueIdentifier: "API-1", runId: "run-a", workMode: "standard" };
+// The run's bearer: the run-bound agent token its tool authority mints (paperclip-runner-tool-authority.ts #apiToken).
+const runToken = (runId: string) => createLocalAgentJwt("agent-a", "company-a", "paperclip_runner", runId)!;
 const io = (apiUrl: string, runId = context.runId): RunnerApiIo => ({
-  apiUrl, token: "run-token",
+  apiUrl, token: runToken(runId),
   readFile: async () => { throw new Error("no files in this test"); },
   saveResponse: async () => { throw new Error("no saved responses in this test"); },
 });
@@ -19,7 +24,29 @@ const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 // when the run started (resolveLocalRuntimeApiUrl). At the shutdown signal only NEW work stops. A live run's calls
 // keep being served until the run drain ends; only then does the listener close.
 describe("the local runtime API through a controller's drain", () => {
-  afterEach(() => { runtimeApiInternals.resetForTests(); setNativeExecutionActive("run-a", false); });
+  beforeEach(() => { vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "drain-test-secret"); });
+  afterEach(() => { runtimeApiInternals.resetForTests(); setNativeExecutionActive("run-a", false); vi.unstubAllEnvs(); });
+
+  async function drainingServer(app: express.Express) {
+    const server = createPaperclipHttpServer(app, { apiUrl: "http://127.0.0.1" });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const apiUrl = resolveLocalRuntimeApiUrl();
+    setNativeExecutionActive("run-a", true);
+    await closeHttpListenerForShutdown({ server, signal: "SIGTERM", timeoutMs: 1_000, log, closeRunAdmission: vi.fn(),
+      servesLiveRunsUntilRunDrain: true });
+    return { server, apiUrl, close: async () => { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); } };
+  }
+  const call = (apiUrl: string, headers: Record<string, string>) =>
+    fetch(`${apiUrl}/api/companies/company-a/projects`, { headers }).then(response => response.status);
+  // An upgrade request's answer: the status line the listener writes before any WebSocket handshake.
+  const upgradeStatus = (apiUrl: string, path: string) => new Promise<number>((resolve, reject) => {
+    const request = httpRequest(`${apiUrl}${path}`, { headers: { connection: "Upgrade", upgrade: "websocket",
+      "sec-websocket-version": "13", "sec-websocket-key": Buffer.from(randomUUID()).toString("base64").slice(0, 24) } });
+    request.on("response", response => { resolve(response.statusCode ?? 0); response.resume(); });
+    request.on("upgrade", (_response, socket) => { socket.destroy(); resolve(101); });
+    request.on("error", reject);
+    request.end();
+  });
 
   it("serves a live run's server reads after the shutdown signal, refuses new requests, and closes after the run drain", async () => {
     const app = express();
@@ -64,6 +91,70 @@ describe("the local runtime API through a controller's drain", () => {
       expect(() => resolveLocalRuntimeApiUrl()).toThrow("local_runtime_api_listener_unavailable");
     } finally {
       if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
+
+  // Admission during the drain is ownership: only a call that carries a verified run token of a run this process still
+  // owns, with any run-id header agreeing with that token, reaches the routes. A run that released its lease here is
+  // not owned any more.
+  it("admits only a verified token of a run this process still owns, with an agreeing run-id header", async () => {
+    const app = express();
+    app.get("/api/companies/:companyId/projects", (_req, res) => { res.json([]); });
+    const { apiUrl, close } = await drainingServer(app);
+    try {
+      const unsigned = `${Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")}.${
+        Buffer.from(JSON.stringify({ sub: "agent-a", company_id: "company-a", run_id: "run-a" })).toString("base64url")}.forged`;
+      expect(await call(apiUrl, { authorization: `Bearer ${unsigned}` })).toBe(503);
+      expect(await call(apiUrl, { authorization: "Bearer agent-api-key", "x-paperclip-run-id": "run-a" })).toBe(503);
+      expect(await call(apiUrl, { authorization: `Bearer ${runToken("run-b")}`, "x-paperclip-run-id": "run-a" })).toBe(503);
+      expect(await call(apiUrl, { authorization: `Bearer ${runToken("run-a")}`, "x-paperclip-run-id": "run-a" })).toBe(200);
+      expect(await call(apiUrl, { authorization: `Bearer ${runToken("run-a")}` })).toBe(200);
+      markNativeExecutionLeaseReleased("run-a");
+      expect(await call(apiUrl, { authorization: `Bearer ${runToken("run-a")}`, "x-paperclip-run-id": "run-a" })).toBe(503);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  // A WebSocket upgrade is new work too: after the signal it is refused, except a Runner's own tunnel reconnect, which
+  // its handler admits only for a run registered in this process.
+  it("refuses new WebSocket upgrades during the drain and still hands a Runner's reconnect to its handler", async () => {
+    const app = express();
+    const { apiUrl, close } = await drainingServer(app);
+    try {
+      expect(await upgradeStatus(apiUrl, "/api/plugins/plugin-a/api/stream")).toBe(503);
+      // No run is registered here: the Runner tunnel's own handler answers, not the drain.
+      expect(await upgradeStatus(apiUrl, `/api/runner/v1/connect/${randomUUID()}`)).toBe(404);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  // A live run's call admitted during the drain gets its answer: the final close does not cut it.
+  it("lets an admitted live-run call finish before the final close forces the connections shut", async () => {
+    const app = express();
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    let entered!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    app.post("/api/issues/:issueId/comments", async (_req, res) => { entered(); await finished; res.status(201).json({ id: "comment-a" }); });
+    const { server, apiUrl, close } = await drainingServer(app);
+    try {
+      const posted = fetch(`${apiUrl}/api/issues/issue-a/comments`, { method: "POST",
+        headers: { authorization: `Bearer ${runToken("run-a")}`, "x-paperclip-run-id": "run-a", "content-type": "application/json" },
+        body: JSON.stringify({ body: "done" }) }).then(response => response.status, (error: unknown) => String(error));
+      // The run drain ends while the comment is being written, and the final close begins.
+      await writing;
+      setNativeExecutionActive("run-a", false);
+      log.info.mockClear();
+      const closing = closeHttpListenerForShutdown({ server, signal: "SIGTERM", timeoutMs: 100, log });
+      await vi.waitFor(() => expect(log.info).toHaveBeenCalled(), { timeout: 5_000, interval: 20 });
+      finish();
+      expect(await posted).toBe(201);
+      await closing;
+    } finally {
+      finish();
+      await close();
     }
   }, 30_000);
 });
