@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, companyMemberships, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
-import { completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -20,6 +20,7 @@ beforeAll(async () => {
   db = createDb(temporary.connectionString);
   await db.insert(companies).values({ id: companyId, name: "Recovered result", issuePrefix: "RCV" });
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
+  await db.insert(authUsers).values({ id: userId, name: "Person", email: "person@example.test", createdAt: new Date(), updatedAt: new Date() });
   await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
 }, 60_000);
 afterAll(async () => { await temporary?.cleanup(); });
@@ -87,6 +88,21 @@ describe("a held result completed under the continuation", () => {
     // The task is settled from the filed result like any run's; the finalizer posts no comment of its own for a run that had no turn (the reply is delivered separately).
     expect((await db.select().from(issues).where(eq(issues.id, w.issueId)))[0]).toMatchObject({ status: "done" });
     expect(comments).toEqual([]);
+  }, 90_000);
+
+  it.each([["a task", false], ["a conversation", true]])("posts the filed reply once as the agent's comment on %s, whatever the number of calls", async (_name, conversation) => {
+    const w = await world();
+    if (conversation) {
+      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 0 }).where(eq(issues.id, w.issueId));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: w.issueId, conversationSessionGeneration: 0, retryOfRunId: w.ownerId } }).where(eq(heartbeatRuns.id, w.keptId));
+    }
+    const first = await postRecoveredReply(db as never, { companyId, issueId: w.issueId, agentId, runId: w.keptId, ownerRunId: w.ownerId, text: "TAG-B" });
+    const second = await postRecoveredReply(db as never, { companyId, issueId: w.issueId, agentId, runId: w.keptId, ownerRunId: w.ownerId, text: "TAG-B" });
+    expect(first.posted).toBe(true);
+    expect(second).toEqual({ commentId: first.commentId, posted: false });
+    const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, w.issueId), eq(issueComments.companyId, companyId)));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toMatchObject({ body: "TAG-B", authorAgentId: agentId, createdByRunId: w.keptId, clientRequestId: `lost-box-recovered:${w.ownerId}` });
   }, 90_000);
 
   it.each([

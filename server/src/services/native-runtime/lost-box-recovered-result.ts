@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { issueService } from "../issues.js";
+import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 
 /**
@@ -80,4 +82,22 @@ export async function completeRecoveredHeldResult(db: Db, input: { binding: Nati
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ lostBoxRecoveredFrom: provenance })}::jsonb` }).where(eq(heartbeatRuns.id, input.binding.runId));
   });
   return { ok: true, ...committed };
+}
+
+/**
+ * The filed final reply, posted ONCE as the agent's own comment on the continuation (the reply the cut run wrote and never delivered), the way the finalizer posts a run's reply
+ * (the same authorization reasoning for a chat origin), keyed by the owner so a second call returns the first comment. The text is the one proven from the kept original.
+ */
+export async function postRecoveredReply(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; ownerRunId: string; text: string }): Promise<{ commentId: string; posted: boolean }> {
+  const key = `lost-box-recovered:${input.ownerRunId}`;
+  return db.transaction(async tx => {
+    const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+      eq(issueComments.authorAgentId, input.agentId), eq(issueComments.clientRequestId, key))).limit(1);
+    if (existing) return { commentId: existing.id, posted: false };
+    const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
+    const comment = await issueService(db).addComment(input.issueId, input.text, { agentId: input.agentId, runId: input.runId },
+      { authorizationReason, completionReply: true, clientRequestId: key }, tx);
+    if (comment.clientRequestId !== key || comment.authorAgentId !== input.agentId || comment.createdByRunId !== input.runId) throw new Error("lost_box_recovered_reply_not_posted_exactly");
+    return { commentId: comment.id, posted: true };
+  });
 }
