@@ -16,5 +16,20 @@ export const fileContinuesInstruction = (nextOffset: number, input: { versionId:
 export type SkillPage = { chars: number; bytes: number };
 /** 18 KiB sits under a harness's 20 KiB cut of one result, leaving room for the fields besides the text. */
 export const SKILL_FILE_PAGE: SkillPage = { chars: SKILL_FILE_PAGE_CHARS, bytes: 18 * 1024 };
-/** The end of the page that starts at `offset`, at a character boundary. (Stub: the byte bound is not applied yet.) */
-export const skillPageEnd = (text: string, offset: number, page: SkillPage) => Math.min(offset + page.chars, text.length);
+/**
+ * The end of the page that starts at `offset`: as far as both bounds allow, at a character boundary (a surrogate pair is never
+ * split). A page always holds at least one character, so a reader following nextOffset always advances.
+ */
+export function skillPageEnd(text: string, offset: number, page: SkillPage): number {
+  const limit = Math.min(offset + page.chars, text.length);
+  let end = offset, used = 0;
+  while (end < limit) {
+    const code = text.codePointAt(end)!;
+    const units = code > 0xffff ? 2 : 1;
+    const size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (end + units > limit || (used + size > page.bytes && end > offset)) break;
+    end += units;
+    used += size;
+  }
+  return end;
+}

@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
-import { fileContinuesInstruction } from "./skill-file-pages.fork.js";
+import { fileContinuesInstruction, skillPageEnd, type SkillPage } from "./skill-file-pages.fork.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
@@ -105,7 +105,7 @@ export async function readWorkspaceUploadFile(root: string, name: string): Promi
 }
 // This tree's page size, kept as the tools' own default: workspace_read uses it, and the Runner's authority passes a larger one for skills.
 const WORKSPACE_PAGE_CHARS = 6000;
-async function readFilePage(file: string, offset: number, pageChars = WORKSPACE_PAGE_CHARS) {
+async function readFilePage(file: string, offset: number, page: number | SkillPage = WORKSPACE_PAGE_CHARS) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
@@ -118,13 +118,13 @@ async function readFilePage(file: string, offset: number, pageChars = WORKSPACE_
       return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
     };
     if (splitsCharacter(offset)) throw new Error("runner_bridge_offset_splits_character");
-    let end = Math.min(offset + pageChars, text.length);
+    let end = typeof page === "number" ? Math.min(offset + page, text.length) : skillPageEnd(text, offset, page);
     if (splitsCharacter(end)) end--;
-    const page = text.slice(offset, end);
-    return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
+    const pageText = text.slice(offset, end);
+    return { text: pageText, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
-export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown, pageChars = WORKSPACE_PAGE_CHARS) {
+export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown, page: number | SkillPage = WORKSPACE_PAGE_CHARS) {
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
   const key = resolvePaperclipSkillReference(args.skill, context.skills);
   const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
@@ -135,10 +135,12 @@ export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, r
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, pageChars);
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, page);
   if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
-  return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result,
-    ...(result.nextOffset !== null ? { instruction: fileContinuesInstruction(result.nextOffset, { versionId: false }) } : {}) };
+  // nextOffset and the continue line come before the text: a harness that cuts a long result loses the fields after it.
+  const { text, nextOffset, ...rest } = result;
+  return { skill: skill.key, versionId: skill.versionId, path: args.path, nextOffset,
+    ...(nextOffset !== null ? { instruction: fileContinuesInstruction(nextOffset, { versionId: false }) } : {}), text, ...rest };
 }
 // Read failures have no ambiguous external effect. Return a bounded terminal
 // receipt so a missing file or rejected path cannot leave the turn pending.
