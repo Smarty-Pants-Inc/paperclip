@@ -173,6 +173,18 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(row?.title, "the conversation is still there, as its owner left it").not.toMatch(/through/);
   });
 
+  it("(3d) refuses another person pausing the owner's conversation with a hold, or releasing one; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const hold = { mode: "pause", reason: "hold", expectedScope: "leaf" };
+    expect.soft(await status(member, "POST", `/issues/${chatId}/tree-holds`, hold), "hold").toBe(403);
+    const placed = await call(owner, "POST", `/issues/${chatId}/tree-holds`, hold);
+    expect(placed.status, "control: the owner holds it").toBeLessThan(300);
+    const holdId = ((await placed.json()) as { hold: { id: string } }).hold.id;
+    expect.soft(await status(member, "POST", `/issues/${chatId}/tree-holds/${holdId}/release`, {}), "release").toBe(403);
+    expect(await status(owner, "POST", `/issues/${chatId}/tree-holds/${holdId}/release`, {}), "control: the owner releases it").toBeLessThan(300);
+  });
+
   it("(3b) keeps a conversation its owner made private closed to other members", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
