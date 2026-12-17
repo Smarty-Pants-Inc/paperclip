@@ -70,7 +70,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
     const scratch = await mkdtemp(join(tmpdir(), "held-result-"));
     const resultFile = join(scratch, "report.json");
     // The first provider process (B's) holds its turn open after filing the result; any later one (the settle, the next runs) completes its turns.
-    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--proxy-run-result-file", resultFile, "--linger-first-process-only"],
+    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--proxy-run-result-file", resultFile, "--finish-turn-after-proxy-result", "--linger-first-process-only"],
       finalAssistantReply: REPLY });
     process.stdout.write(`RUNNERD_UNDER_TEST sha256=${box.runnerdSha256} path=${box.runnerBinary}\n`);
     const logs: string[] = [];

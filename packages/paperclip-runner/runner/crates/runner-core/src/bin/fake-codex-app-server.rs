@@ -908,6 +908,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Bash tool) and outlives the provider's process group.
     let escaped_tool_pid_file = argument(&args, "--spawn-escaped-tool-job");
     let hold_turn = args.iter().any(|value| value == "--hold-turn") || linger_after_turn_start;
+    // Fork flag, default OFF: a provider that is not held ends its turn once a proxy result is filed (Pi's turn ends after its final reply). Without it the turn stays open, as the
+    // flag --proxy-run-result-file alone has always left it.
+    let finish_turn_after_proxy_result = args.iter().any(|value| value == "--finish-turn-after-proxy-result");
     let held_output_count = argument(&args, "--held-output-count")
         .map(|value| value.parse::<usize>())
         .transpose()?
@@ -2412,9 +2415,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "params": { "threadId": state.thread_id, "turnId": provider_turn_id, "result": result }
                     }))?;
                     log_call(call_log.as_deref(), "proxy-run-result:sent")?;
-                    // A provider that is not held ends its turn once the result is filed (Pi's turn ends after its final reply);
+                    // With --finish-turn-after-proxy-result, a provider that is not held ends its turn once the result is filed (Pi's turn ends after its final reply);
                     // a held one (--linger-after-turn-start, or its first process with --linger-first-process-only) keeps it open.
-                    if !hold_turn {
+                    if finish_turn_after_proxy_result && !hold_turn {
                         finish_turn(&state_path, &mut state, "completed")?;
                     }
                 } else if let Some(result) =
