@@ -4,6 +4,7 @@ import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueCo
 import { validatePrpStructuredRunResult, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { issueService } from "../issues.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
+import { nativeInFlightTerminalIs } from "./native-accepted-outcome.js";
 import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 
 /**
@@ -112,5 +113,5 @@ export function checkRecoveredCompletion(binding: NativeRunStoreBinding, proposa
   if (claim.contractRevision !== binding.completionContractRevision || ids.length !== binding.completionContractCriterionIds.length
     || ids.some((id: string, index: number) => id !== binding.completionContractCriterionIds[index])) return "native_result_completion_contract_mismatch";
   if (validated.result.reportedWorkDisposition !== terminal.reportedWorkDisposition) return "native_result_terminal_disposition_mismatch";
-  return terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" ? null : "native_result_terminal_not_succeeded";
+  return nativeInFlightTerminalIs(terminal, { run: "succeeded", turn: "completed", disposition: validated.result.reportedWorkDisposition }) ? null : "native_result_terminal_not_succeeded";
 }
