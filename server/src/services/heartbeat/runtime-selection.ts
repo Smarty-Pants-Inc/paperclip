@@ -373,8 +373,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
   // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
   // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
-  // answers keep their text, and ids and revision receipts are not text a value can match.
-  const maskForProvider = await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
+  // answers keep their text, and ids and revision receipts are not text a value can match. Only a native run with a task
+  // sends them to a model (every use is in the native branch below, after its eligibility checks), so only that run reads
+  // the registries; any other run keeps them as they are and reads nothing here, as before this mask.
+  const maskForProvider = nativeRuntimeResolution.kind === "native" && input.task.issueRef
+    ? await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef.id, runId: run.id })
+    : Object.assign(<T>(value: T): T => value, { values: [] as string[] });
   const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
     executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
     safeWakeCommentContext: input.task.safeWakeCommentContext, paperclipWakePayload: input.task.paperclipWakePayload,
