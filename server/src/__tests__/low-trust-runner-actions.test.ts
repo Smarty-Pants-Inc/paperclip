@@ -176,12 +176,25 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it("every gated action is in the operation catalog, with a write side effect", () => {
+  it("every gated action is in the operation catalog, with a write side effect, and is refused by the gate it names", async () => {
     for (const operationId of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
       const operation = CAPABILITY_CANONICAL_OPERATIONS.find((candidate) => candidate.operationId === operationId);
       expect(operation?.sideEffectClass, operationId).toBeDefined();
       expect(operation?.sideEffectClass, operationId).not.toBe("read");
     }
+    // The table and the gate agree: each action it lists is refused for a low-trust run whose boundary names no class and for
+    // a blocked project, before its own input is read (the arguments here are empty on purpose).
+    const policy = await block("Block the intake project", { projectIds: [mailProjectId] });
+    try {
+      for (const tool of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
+        const lowTrust = await startTask({ projectId: otherProjectId, lowTrustClasses: [] });
+        await expect(lowTrust.authority.execute({ tool, callId: `catalog-low-${tool}`, arguments: {} }), tool)
+          .rejects.toMatchObject({ status: 403, details: { reason: "deny_low_trust_boundary" } });
+        const blocked = await startTask({ projectId: mailProjectId });
+        await expect(blocked.authority.execute({ tool, callId: `catalog-block-${tool}`, arguments: {} }), tool)
+          .rejects.toMatchObject({ status: 403, details: { reason: "deny_policy_block" } });
+      }
+    } finally { await removePolicy(policy.id); }
   });
 
   it("RED 7c: a condition that cannot be evaluated refuses with a reason, never on a placeholder", async () => {
