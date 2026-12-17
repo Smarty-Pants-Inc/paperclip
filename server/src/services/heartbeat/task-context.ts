@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { logger } from "../../middleware/logger.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { companies, heartbeatRuns as heartbeatRunsTable, issues as issuesTable } from "@paperclipai/db";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
@@ -268,6 +269,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     taskPlanResult,
     standingChecksResult,
     issueRedactionValuesResult,
+    heldElsewhereResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -393,6 +395,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
     issueRedactionValuesPromise,
+    tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null }),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -466,6 +469,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
+  // Ours: the tasks another run of this agent holds are advice, read in the same wave. A failed read leaves the advice
+  // out of this run's prompt (and out of its prompt sections) rather than failing the run's preparation.
+  let heldElsewhere: string | null = null;
+  if (heldElsewhereResult.status === "fulfilled") heldElsewhere = heldElsewhereResult.value;
+  else logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
   if (paperclipWakePayload) {
     context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
@@ -616,7 +624,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
-  const heldElsewhere = await tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null });
   // Ours (a shared AI connection): the task prompt's sections beyond the run's own task, named as the prompt is assembled
   // (managed-ai-session-personal-use.ts TASK_OWN_PROMPT_SECTIONS, default-deny: a section added later counts too). Runtime selection marks the
   // run with them before the prompt is built (recordPromptSourcesBeyondTask).
