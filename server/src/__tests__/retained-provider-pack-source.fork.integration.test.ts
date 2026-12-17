@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import { canonicalProviderPackJson } from "../services/native-runtime/remote-provider-pack-verification.js";
 import { uploadVerifiedProviderPack } from "../services/native-runtime/provider-pack-upload.js";
+import { stageRemoteRunnerDirectory } from "../services/native-runtime/native-session-executor.js";
 
 const archiveScript = pathToFileURL(path.resolve(import.meta.dirname, "../../../scripts/create-provider-pack-archive.mjs")).href;
 const { createProviderPackLayers } = await import(archiveScript);
@@ -53,6 +54,11 @@ async function setup() {
     await fs.writeFile(path.join(pack, "provider-pack.json"), JSON.stringify(manifest));
     await fs.writeFile(path.join(pack, "bin/tool"), tool, { mode: 0o755 });
     await fs.writeFile(path.join(pack, "bin/large"), Buffer.alloc(1024 * 1024, 42), { mode: 0o755 });
+    // Every real pack carries relative node_modules/.bin links into its own packages.
+    await fs.mkdir(path.join(pack, "node_modules/.bin"), { recursive: true });
+    await fs.mkdir(path.join(pack, "node_modules/jiti"));
+    await fs.writeFile(path.join(pack, "node_modules/jiti/bin.js"), `#!/usr/bin/env node\n// ${tool}\n`, { mode: 0o755 });
+    await fs.symlink("../jiti/bin.js", path.join(pack, "node_modules/.bin/jiti"));
     await createProviderPackLayers(pack);
     return { pack, manifest };
   };
@@ -88,10 +94,12 @@ async function setup() {
         return { exitCode: 0, timedOut: false, stdout: result.stdout, stderr: result.stderr };
       } catch (error) { return { exitCode: 1, timedOut: false, stdout: "", stderr: String(error) }; }
     },
-    syncIn: async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+    // The box's file transfer: files are copied; a directory is copied with its links as links.
+    syncIn: async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string; kind?: string }> }>) => {
       for (const operation of operations) for (const file of operation.files) {
         await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
-        await fs.copyFile(file.sourcePath, file.targetPath);
+        if (file.kind === "directory") await fs.cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+        else await fs.copyFile(file.sourcePath, file.targetPath);
       }
       return { operations: [] };
     },
@@ -99,23 +107,47 @@ async function setup() {
   const targetPath = path.join(root, "box", "provider-pack");
   await fs.mkdir(targetPath, { recursive: true });
   await fs.writeFile(path.join(targetPath, "marker"), "untouched");
-  /** Copy a pack and its archive receipt and archives to `directory/name`. */
-  const install = async (pack: Pack, directory: string, name: string) => {
-    for (const [from, to] of beside(pack.pack).map((from, index) => [from, beside(path.join(directory, name))[index]!])) {
-      await fs.cp(from, to!, { recursive: true, preserveTimestamps: true });
+  /** Copy a pack (links kept as links) and, unless `directoryOnly`, its archive receipt and archives to `directory/name`. */
+  const install = async (pack: Pack, directory: string, name: string, directoryOnly = false) => {
+    for (const [from, to] of beside(pack.pack).map((from, index) => [from, beside(path.join(directory, name))[index]!]).slice(0, directoryOnly ? 1 : 3)) {
+      await fs.cp(from, to!, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
     }
     return path.join(directory, name);
   };
-  const resume = async (verifyUploaded: () => Promise<void> = async () => {}) => {
+  type Upload = Parameters<typeof uploadVerifiedProviderPack>[0];
+  const resume = async (verifyUploaded: () => Promise<void> = async () => {}, directory: Partial<Pick<Upload, "verifyDirectory" | "stageDirectory">> = {}) => {
     vi.stubEnv("PAPERCLIP_RUNNER_PROVIDER_PACK_STORE", store);
     return uploadVerifiedProviderPack({ root: mapped.pack, sourceDigest: mapped.manifest.digest, expectedDigest: kept.manifest.digest,
       manifest: kept.manifest, runner, cwd: root, targetPath, reuseRoots: [],
       verifyDirectory: () => { throw Error("current_directory_fallback_forbidden"); },
-      stageDirectory: async () => { throw Error("current_directory_fallback_forbidden"); }, verifyUploaded,
-    } as unknown as Parameters<typeof uploadVerifiedProviderPack>[0]);
+      stageDirectory: async () => { throw Error("current_directory_fallback_forbidden"); }, verifyUploaded, ...directory,
+    } as unknown as Upload);
   };
   const untouched = async () => expect(await fs.readFile(path.join(targetPath, "marker"), "utf8")).toBe("untouched");
-  return { root, store, kept, mapped, requests, targetPath, install, resume, untouched, hex: kept.manifest.digest.slice(7) };
+  // The directory path: the executor's own directory staging through the box's transfer. (The executor's directory
+  // verification also compares the pack's pins with this server's, which a fixture pack cannot match; here the
+  // source is checked to be the admitted pack, and the installed tree is compared byte for byte below.)
+  const executorDirectory: Pick<Upload, "verifyDirectory" | "stageDirectory"> = {
+    verifyDirectory: async sourceRoot => {
+      expect(JSON.parse(await fs.readFile(path.join(sourceRoot, "provider-pack.json"), "utf8")).digest).toBe(kept.manifest.digest);
+    },
+    stageDirectory: sourceRoot => stageRemoteRunnerDirectory({ target: { kind: "remote", transport: "sandbox", remoteCwd: root } as never,
+      runner: runner as never, sourcePath: sourceRoot, targetPath, mode: 0o700 }),
+  };
+  return { root, store, kept, mapped, requests, targetPath, install, resume, untouched, executorDirectory, hex: kept.manifest.digest.slice(7) };
+}
+
+/** Every entry of a tree: a link's target, a file's sha256 and mode, or a directory. */
+async function treeOf(root: string, relative = ""): Promise<Record<string, string>> {
+  const tree: Record<string, string> = {};
+  for (const name of (await fs.readdir(path.join(root, relative))).sort()) {
+    const entry = relative ? `${relative}/${name}` : name, full = path.join(root, entry);
+    const metadata = await fs.lstat(full);
+    if (metadata.isSymbolicLink()) tree[entry] = `link:${await fs.readlink(full)}`;
+    else if (metadata.isDirectory()) { tree[entry] = "dir"; Object.assign(tree, await treeOf(root, entry)); }
+    else tree[entry] = `file:${hash(await fs.readFile(full))}:${(metadata.mode & 0o111) !== 0}`;
+  }
+  return tree;
 }
 
 const installedKept = (input: Awaited<ReturnType<typeof setup>>) => async () => {
@@ -194,3 +226,31 @@ it("refuses an entry whose archive receipt beside it is a link out of the store"
   expect(input.requests).toEqual([]);
   await input.untouched();
 });
+
+for (const transport of ["archive", "directory"] as const) {
+  it(`sources and installs a kept pack whose node_modules/.bin links stay inside it (${transport} path), and still refuses the same pack through an escaping entry`, async () => {
+    const input = await setup();
+    const entry = await input.install(input.kept, input.store, `pinned-${input.hex}`, transport === "directory");
+    expect(await fs.readlink(path.join(entry, "node_modules/.bin/jiti"))).toBe("../jiti/bin.js");
+    if (transport === "directory") await expect(fs.access(`${entry}.archive.json`)).rejects.toThrow();
+    const verifyUploaded = vi.fn(async () => {
+      expect(await treeOf(input.targetPath)).toEqual(await treeOf(entry));
+      await installedKept(input)();
+      expect(await fs.readlink(path.join(input.targetPath, "node_modules/.bin/jiti"))).toBe("../jiti/bin.js");
+      expect(await fs.readFile(path.join(input.targetPath, "node_modules/.bin/jiti"), "utf8")).toContain("kept session's provider code");
+    });
+    const stageDirectory = vi.fn(input.executorDirectory.stageDirectory);
+    await input.resume(verifyUploaded, { ...input.executorDirectory, stageDirectory });
+    expect(verifyUploaded).toHaveBeenCalledOnce();
+    // The archive path installs from the layer archives; the directory path stages the pack directory itself.
+    expect(stageDirectory).toHaveBeenCalledTimes(transport === "directory" ? 1 : 0);
+    expect(input.requests).toEqual([]);
+
+    const escaping = await setup();
+    const outside = await escaping.install(escaping.kept, escaping.root, "outside", transport === "directory");
+    await fs.symlink(outside, path.join(escaping.store, escaping.hex));
+    await expect(escaping.resume(async () => {}, escaping.executorDirectory)).rejects.toThrow("runner_remote_provider_source_invalid");
+    expect(escaping.requests).toEqual([]);
+    await escaping.untouched();
+  });
+}
