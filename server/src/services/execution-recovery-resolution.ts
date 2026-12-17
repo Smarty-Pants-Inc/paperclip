@@ -57,6 +57,7 @@ import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import { retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSES, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldNativeTerminalHoldCondition }
   from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
@@ -72,6 +73,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * names its own cause: a workspace export retried after that hold does not
  * mean the user must repair the workspace.
  */
+/** The failure code of a crashed provider start (native-session-resume.ts); a literal keeps this module free of that one. */
+const NATIVE_PROVIDER_PROCESS_CRASHED_CODE = "native_provider_process_crashed";
+
 export function executionRecoverySettlementNote(input: {
   current: boolean; cause: string; workspaceRestoreFailed: boolean;
   /** The hold's recorded trigger; a same-run retry is not a server restart. */
@@ -621,6 +625,9 @@ export async function deliverReconciledExecutions(
         const inputIds = owedIds.filter(id => !cardIds.has(id));
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
+        const keepsSession = action.evidence.sourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED_CODE
+          && await retryKeepsSession(db, { companyId: action.companyId, issueId: task.id, agentId: action.returnOwnerAgentId,
+            adapterType: "paperclip_runner", sourceRunId: decision.runId });
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -635,7 +642,9 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            forceFreshSession: true,
+            // A crashed provider start leaves the saved session alone, and the continuation resumes it (retryKeepsSession proves
+            // the session is still the task's saved one). Every other continuation starts a fresh session.
+            ...(keepsSession ? { keepSessionContinuation: true } : { forceFreshSession: true }),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

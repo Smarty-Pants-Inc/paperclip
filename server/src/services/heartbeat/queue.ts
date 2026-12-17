@@ -4590,7 +4590,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.requestedByActorId !== "execution-recovery" ||
               opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
-              enrichedContextSnapshot.forceFreshSession !== true ||
+              (enrichedContextSnapshot.forceFreshSession !== true && enrichedContextSnapshot.keepSessionContinuation !== true) ||
               payload?.issueId !== issue.id ||
               payload?.recoveryActionId !== actionId ||
               issue.assigneeAgentId !== agentId ||
