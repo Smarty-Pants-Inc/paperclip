@@ -121,7 +121,7 @@ import {
   NATIVE_SESSION_ROOT_RETIRED_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
-import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase, recordControllerStep } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase, recordControllerStep, setRunStepSink } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
@@ -13268,6 +13268,13 @@ async function executePaperclipNativeSessionAttempt(
     startedAtMs: preparationStarts.preparationStartedAtMs,
   });
   controllerTimingTrace = trace;
+  // Steps the run makes from here on (plugin dispatches for the Runner's start, syncs, describes) reach the run log too.
+  setRunStepSink(input.execution.binding.runId, step => {
+    void trace.record({ name: step.name, startedAtMs: step.startedAtMs, endedAtMs: step.endedAtMs,
+      parentName: preBackendStartedAtMs === undefined ? "task.prepare" : "task.provider_session",
+      ...(step.outcome === "failed" ? { outcome: "failed" as const } : {}),
+      ...(step.attributes ? { attributes: step.attributes } : {}) }, { deferRunLog: true }).catch(() => undefined);
+  });
   const environmentSpans = preparationSpans.filter(
     (span) =>
       span.name === "environment.acquire" ||
