@@ -20,7 +20,7 @@ import { nativeSha256 } from "./canonical.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { createRunnerdBackend, executePaperclipNativeSession, nativeControllerMigrationDescriptor, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { createRunnerdBackend, executePaperclipNativeSession, nativeControllerMigrationDescriptor, persistLostBoxPreimagesFirst, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
@@ -226,12 +226,13 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       loadCheckpoint: () => checkpoint, canReuseProcess: () => false, lostBoxKeptRunId: keptId });
     const logs: string[] = [];
     let kept: { directory: string } | undefined;
-    const prepare = () => createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
+    // What the executor does first for a keep-stamped continuation: the server's local preimages are written down before the backend is built (the backend refuses without them).
+    const prepare = async () => { await persistLostBoxPreimagesFirst({ db, execution, useRunnerd: true, runnerExecutionTarget: target } as never); return createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
       runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerExecutionTarget: target,
       onLog: async (_stream: string, line: string) => { logs.push(line); },
       remoteWarmRecovery: { ...recovery!, launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
         revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => undefined,
-        onLostBoxCustody: (capture: { directory: string }) => { kept = capture; } } } as never);
+        onLostBoxCustody: (capture: { directory: string }) => { kept = capture; } } } as never); };
     return { db, recovery, prepare, sent, logs, kept: () => kept, ownerId, ownerLeaseId, pid, stateDir, runnerState, providerState, session, transcript, remoteCwd };
   }
 
@@ -444,6 +445,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       const accounting: string[] = [];
       logs.push("\n=== SETTLE ===\n");
       let kept: { directory: string } | undefined;
+      await persistLostBoxPreimagesFirst({ db, execution, useRunnerd: true, runnerExecutionTarget: hTarget } as never);
       const hBackend = await createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
         controllerPersistence: { bootId: controller.bootId, onOwnerLost: async () => undefined },
