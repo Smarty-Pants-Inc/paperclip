@@ -222,6 +222,43 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     expect(resumes(pair, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBeNull();
   });
 
+  // A(v1), a failed B that also resolved v1 and wrote the row, then only v2 of that skill is published and C arrives. The row's last run
+  // is B, the selected source A; the row's compatibility gate (the replay candidate) matched, and A recorded the same version as B: A's
+  // conversation survives. If A had recorded another version than B, the replay B's record proves is not A's, and nothing is authorized.
+  it("keeps A's thread when a failed B recorded the same skill version and only a newer version is published (A v1, failed B v1, C v2)", async () => {
+    const f = await straddleFixture("v1");
+    const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
+    // The row B wrote carries B's fingerprint (v1); C's own fingerprint is v2, so a candidate replaying v1 is what keeps the row.
+    const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id);
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
+    expect(prepared.resetTaskSession).toBe(false);
+    expect(prepared.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    const pair = nativePair({ connection: STANDING_TEXT, skill: "v1" }, { connection: STANDING_TEXT, skill: "v2" });
+    const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+
+    const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+
+    expect(authorized.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
+  });
+
+  it("control: a failed B whose recorded skill version is not A's does not vouch for A's session (A v0, failed B v1, C v2)", async () => {
+    const f = await straddleFixture("v0");
+    const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
+    const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id);
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
+    expect(prepared.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    const pair = nativePair({ connection: STANDING_TEXT, skill: "v0" }, { connection: STANDING_TEXT, skill: "v2" });
+    const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+
+    const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+
+    expect(authorized.skillVersionsReplayed).toEqual([]);
+    expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBeNull();
+  });
+
   it("control: the same connection, by id, verified against the selected source after a failed run still resumes", async () => {
     const f = await straddleFixture();
     const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
