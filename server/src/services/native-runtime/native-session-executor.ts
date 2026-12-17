@@ -330,7 +330,7 @@ import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
 import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
-import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -15207,11 +15207,10 @@ async function executePaperclipNativeSessionAttempt(
       const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });
       if (!attached.recovered || !attached.session) throw new Error("runner_state_identity_mismatch: lost_box_held_result_attach_unproven");
       await attached.session.close({ reason: "the filed result of the stopped box's run was delivered; this run runs no turn" });
-      const completed = await completeRecoveredHeldResult(input.db, { binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposal: held.proof.proposal,
-        proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256 });
+      // Accepted through THIS run's own control plane (its owner fence and finalization row), with the provenance and the masked reply committed in the same transaction: all or nothing.
+      const completed = await completeRecoveredHeldResult(input.db, { controlPlane: controlPlane as never, binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory),
+        proposal: held.proof.proposal, proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256, replyText: held.proof.reply.text, signal });
       if (!completed.ok) throw new Error(`lost_box_held_result_not_completed: ${completed.reason}`);
-      await postRecoveredReply(input.db, { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId,
-        runId: input.execution.binding.runId, ownerRunId: held.ownerRunId, text: held.proof.reply.text });
       lostBoxRecoveredFrom = { recoveredFromRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposalSha256: held.proof.proposalSha256, replySha256: held.proof.reply.sha256 };
       const [counts] = await input.db.select({ count: sql<number>`count(*)::int`, highest: sql<number>`coalesce(max(${heartbeatRunEvents.sourceSeq}), 0)::int` }).from(heartbeatRunEvents)
         .where(and(eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRunEvents.runId, input.execution.binding.runId)));

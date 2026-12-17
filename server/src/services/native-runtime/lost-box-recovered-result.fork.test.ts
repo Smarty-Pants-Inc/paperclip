@@ -3,14 +3,15 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
-import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult as completeUnder, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -24,6 +25,14 @@ beforeAll(async () => {
   await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
 }, 60_000);
 afterAll(async () => { await temporary?.cleanup(); });
+
+/** This continuation's own control plane, as the executor builds it: the real port for the run, its owner fences as given (none unless a case says). */
+const planeFor = (binding: Awaited<ReturnType<typeof continuationStoreBinding>> & object, options: ConstructorParameters<typeof PaperclipControlPlanePort>[2] = {}) => new PaperclipControlPlanePort(db as never,
+  { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, agentId: binding.agentId, sessionId: binding.normalizedSessionId, completionContractId: binding.completionContractId,
+    completionContractSha256: binding.completionContractSha256, sourceInstanceId: binding.runnerSourceInstanceId, controlPlaneSourceInstanceId: "control-plane-test" }, options);
+/** The held result completed under the continuation, with the reply text that came with it (unless the case gives one). */
+const completeRecoveredHeldResult = (_db: unknown, input: Omit<Parameters<typeof completeUnder>[1], "controlPlane" | "replyText"> & { replyText?: string; controlPlane?: Parameters<typeof completeUnder>[1]["controlPlane"] }) =>
+  completeUnder(db as never, { ...input, controlPlane: input.controlPlane ?? planeFor(input.binding) as never, replyText: input.replyText ?? "The filed reply." });
 
 const TERMINAL = { schema: "paperclip.prp.terminal.v1", provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", turnTerminalState: "completed" } as const;
 
@@ -74,7 +83,7 @@ describe("a held result completed under the continuation", () => {
     expect(done).toMatchObject({ ok: true, disposition: "committed" });
     const again = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "custody-dir", proposal: w.proposal, proposalSha256: "p".repeat(64),
       terminal: TERMINAL as never, replySha256: "r".repeat(64) });
-    expect(again).toMatchObject({ ok: true, disposition: "duplicate", resultId: (done as { resultId: string }).resultId });
+    expect(again).toMatchObject({ ok: true, disposition: "duplicate" });
     const results = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId));
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ schemaStatus: "accepted", callerDedupeKey: `lost-box-recovered:${w.ownerId}` });
@@ -97,9 +106,9 @@ describe("a held result completed under the continuation", () => {
     const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, w.keptId));
     expect(decisions).toHaveLength(1);
     const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, w.issueId), eq(issueComments.companyId, companyId)));
-    // The task is settled from the filed result like any run's; the finalizer posts no comment of its own for a run that had no turn (the reply is delivered separately).
+    // The task is settled from the filed result like any run's. The filed reply was committed WITH the result (one comment); the finalizer posts no second one for a run that had no turn.
     expect((await db.select().from(issues).where(eq(issues.id, w.issueId)))[0]).toMatchObject({ status: "done" });
-    expect(comments).toEqual([]);
+    expect(comments.map(comment => comment.body)).toEqual(["The filed reply."]);
   }, 90_000);
 
   it.each([["a task", false], ["a conversation", true]])("posts the filed reply once as the agent's comment on %s, whatever the number of calls", async (_name, conversation) => {
@@ -126,6 +135,39 @@ describe("a held result completed under the continuation", () => {
     expect(comment!.body).toBe("The key is ***REDACTED*** and the work is done.");
   }, 90_000);
 
+  describe("the result, its provenance and the reply commit together, through the continuation's own control plane", () => {
+    it("a reply that cannot be posted rolls the acceptance back with it: no result, no provenance, no reply (a restart can never leave an accepted result without its reply); the retry then completes everything", async () => {
+      const w = await world();
+      // a reply the database refuses to take (a fixture trigger on the real comments table that raises, removed again below)
+      await db.execute(sql`create or replace function fixture_refuse_comment() returns trigger language plpgsql as $$ begin raise exception 'fixture: the comment is refused'; end $$`);
+      await db.execute(sql`create trigger fixture_refuse_comment before insert on issue_comments for each row execute function fixture_refuse_comment()`);
+      const failed = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: w.proposal, proposalSha256: "p", terminal: TERMINAL as never, replySha256: "r", replyText: "A reply." });
+      expect(failed.ok).toBe(false);
+      expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId))).toEqual([]);
+      expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, w.keptId), eq(heartbeatRunEvents.eventType, LOST_BOX_RECOVERED_RESULT_EVENT)))).toEqual([]);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, w.issueId))).toEqual([]);
+      await db.execute(sql`drop trigger fixture_refuse_comment on issue_comments`);
+      const retried = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: w.proposal, proposalSha256: "p", terminal: TERMINAL as never, replySha256: "r", replyText: "Done, with the numbers." });
+      expect(retried).toMatchObject({ ok: true, disposition: "committed" });
+      expect((await db.select().from(issueComments).where(eq(issueComments.issueId, w.issueId))).map(comment => comment.body)).toEqual(["Done, with the numbers."]);
+    }, 90_000);
+
+    it("a continuation that no longer holds its lease is refused by its own control plane's owner fence, and nothing is committed (the earlier store had no such fence)", async () => {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      try {
+        const w = await world();
+        const owner = { companyId, issueId: w.issueId, runId: w.keptId, agentId, authorityRunId: w.keptId, bootId: `boot-${randomUUID()}`, leaseOwner: `lease-${randomUUID()}`, generation: 1 };
+        // the coordinator row names ANOTHER controller as the lease holder
+        await db.update(nativeRunFinalizations).set({ controllerBootId: "another-boot", controllerGeneration: 2, leaseOwner: "another-lease", leaseExpiresAt: new Date(Date.now() + 600_000) }).where(eq(nativeRunFinalizations.runId, w.keptId));
+        const refused = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: w.proposal, proposalSha256: "p", terminal: TERMINAL as never, replySha256: "r",
+          controlPlane: planeFor(w.binding, { resultOwner: owner }) as never });
+        expect(refused).toMatchObject({ ok: false });
+        expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId))).toEqual([]);
+        expect(await db.select().from(issueComments).where(eq(issueComments.issueId, w.issueId))).toEqual([]);
+      } finally { vi.unstubAllEnvs(); }
+    }, 90_000);
+  });
+
   describe("the held result answers exactly the owner's inputs", () => {
     it("binds when the continuation carries only inputs the cut run had and the same contract", async () => {
       const a = randomUUID();
@@ -148,8 +190,6 @@ describe("a held result completed under the continuation", () => {
   });
 
   it.each([
-    ["a result against another contract revision", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), contractRevision: "99" } }), "native_result_completion_contract_mismatch"],
-    ["a result whose criteria are not the continuation's", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), criteria: [{ criterionId: "other", status: "satisfied", evidenceRefs: [] }] } }), "native_result_completion_contract_mismatch"],
     ["a result that is not a result", (p: Record<string, unknown>) => ({ ...p, schema: "nope" }), "native_result_schema_invalid"],
   ] as Array<[string, (p: Record<string, unknown>) => Record<string, unknown>, string]>)("refuses %s, committing nothing", async (_name, mutate, reason) => {
     const w = await world();

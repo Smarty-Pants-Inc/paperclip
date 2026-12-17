@@ -910,7 +910,11 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       && row.acceptedResult === false && row.finalizedResult === false;
   }
 
-  async completeRun(value: NativeRunResult | CompleteControlPlaneRunInput, options?: { signal: AbortSignal }): Promise<void> {
+  /**
+   * `inResultTransaction` (ours): work that must commit or fail WITH the accepted result, in the same transaction, after the result and its finalization row are written (it never runs for a
+   * replay of a result that was already accepted: the first call's transaction held it).
+   */
+  async completeRun(value: NativeRunResult | CompleteControlPlaneRunInput, options?: { signal: AbortSignal; inResultTransaction?: (tx: Db) => Promise<void> }): Promise<void> {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
@@ -1060,6 +1064,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         },
         updatedAt: new Date(),
       }).where(eq(heartbeatRuns.id, this.#binding.runId));
+      await options?.inResultTransaction?.(tx as unknown as Db);
       this.#assertActive(options);
       return true;
     });

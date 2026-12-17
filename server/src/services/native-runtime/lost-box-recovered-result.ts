@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { issueService } from "../issues.js";
 import { redactNativeReplyText } from "../../redaction.js";
@@ -8,7 +8,7 @@ import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publi
 import { nativeInFlightTerminalIs } from "./native-accepted-outcome.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
-import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
+import type { NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 
 /**
  * A held-result cut's filed result, completed under the continuation. The cut run's controller filed the proposal (proven twice from the kept original) and the Runner's own
@@ -59,52 +59,63 @@ export async function continuationStoreBinding(db: Db, input: { companyId: strin
     completionContractRevision: String(row.contract.revision), completionContractCriterionIds: ids };
 }
 
-export type RecoveredResultOutcome = { ok: true; disposition: "committed" | "duplicate"; resultId: string } | { ok: false; reason: string };
+export type RecoveredResultOutcome = { ok: true; disposition: "committed" | "duplicate" } | { ok: false; reason: string };
+
+/** The control plane this continuation's own run accepts its results through (the executor's PaperclipControlPlanePort for this run: the owner fences of its ownership are its own). */
+export interface RecoveredResultControlPlane {
+  completeRun(value: { result: never; terminal: PrpTerminalState; turnId?: string | null; callerDedupeKey?: string }, options?: { signal: AbortSignal; inResultTransaction?: (tx: Db) => Promise<void> }): Promise<void>;
+}
 
 /**
- * Complete the filed proposal under the continuation. Idempotent per owner (the dedupe key is the owner's), recorded on the continuation as a run event and a result-record merge so
- * a later reader sees where the result came from; the owner's own run stays failed.
+ * Complete the filed proposal under the continuation, through the continuation's OWN control plane (the same validation, the same owner fence, the same finalization row as a turn's
+ * result), and in the SAME transaction write where the result came from (a run event and a result-record merge) and post the filed reply (masked, once, keyed by the owner): all three
+ * commit together or none does, so a restart can never leave an accepted result without its reply. Idempotent per owner (the dedupe key is the owner's). The owner's own run stays failed.
  */
-export async function completeRecoveredHeldResult(db: Db, input: { binding: NativeRunStoreBinding; ownerRunId: string; custodyDirectory: string; proposal: Record<string, unknown>;
-  proposalSha256: string; terminal: PrpTerminalState; replySha256: string }): Promise<RecoveredResultOutcome> {
-  const store = new NativeRunCoordinatorStore(db, input.binding);
-  let committed: { disposition: "committed" | "duplicate"; resultId: string };
+export async function completeRecoveredHeldResult(db: Db, input: { controlPlane: RecoveredResultControlPlane; binding: NativeRunStoreBinding; ownerRunId: string; custodyDirectory: string;
+  proposal: Record<string, unknown>; proposalSha256: string; terminal: PrpTerminalState; replySha256: string; replyText: string; signal?: AbortSignal }): Promise<RecoveredResultOutcome> {
+  const key = `lost-box-recovered:${input.ownerRunId}`;
+  const [before] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(eq(nativeRunResults.runId, input.binding.runId), eq(nativeRunResults.callerDedupeKey, key))).limit(1);
+  const provenance = { recoveredFromRunId: input.ownerRunId, custodyDirectory: input.custodyDirectory, proposalSha256: input.proposalSha256, replySha256: input.replySha256 };
   try {
-    committed = await store.completeRun({ result: input.proposal as never, terminal: input.terminal, callerDedupeKey: `lost-box-recovered:${input.ownerRunId}` });
+    await input.controlPlane.completeRun({ result: input.proposal as never, terminal: input.terminal, turnId: null, callerDedupeKey: key }, { signal: input.signal ?? new AbortController().signal,
+      inResultTransaction: async tx => {
+        const [run] = await tx.select({ next: heartbeatRuns.nextEventSeq }).from(heartbeatRuns).where(eq(heartbeatRuns.id, input.binding.runId)).for("update");
+        const [existing] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.binding.companyId),
+          eq(heartbeatRunEvents.runId, input.binding.runId), eq(heartbeatRunEvents.eventType, LOST_BOX_RECOVERED_RESULT_EVENT))).limit(1);
+        if (!existing) {
+          await tx.insert(heartbeatRunEvents).values({ companyId: input.binding.companyId, runId: input.binding.runId, agentId: input.binding.agentId, seq: run?.next ?? 1,
+            eventType: LOST_BOX_RECOVERED_RESULT_EVENT, stream: "system", level: "info", message: "The result the earlier run had already filed was completed here; no turn ran.", payload: provenance as never });
+          await tx.update(heartbeatRuns).set({ nextEventSeq: (run?.next ?? 1) + 1,
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ lostBoxRecoveredFrom: provenance })}::jsonb` }).where(eq(heartbeatRuns.id, input.binding.runId));
+        }
+        await postRecoveredReplyWithin(tx, { companyId: input.binding.companyId, issueId: input.binding.issueId, agentId: input.binding.agentId, runId: input.binding.runId,
+          ownerRunId: input.ownerRunId, text: input.replyText });
+      } });
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : "native_result_not_committed" };
   }
-  const provenance = { recoveredFromRunId: input.ownerRunId, custodyDirectory: input.custodyDirectory, proposalSha256: input.proposalSha256, replySha256: input.replySha256 };
-  await db.transaction(async tx => {
-    const [run] = await tx.select({ next: heartbeatRuns.nextEventSeq }).from(heartbeatRuns).where(eq(heartbeatRuns.id, input.binding.runId)).for("update");
-    const [existing] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.binding.companyId),
-      eq(heartbeatRunEvents.runId, input.binding.runId), eq(heartbeatRunEvents.eventType, LOST_BOX_RECOVERED_RESULT_EVENT))).limit(1);
-    if (existing) return;
-    await tx.insert(heartbeatRunEvents).values({ companyId: input.binding.companyId, runId: input.binding.runId, agentId: input.binding.agentId, seq: run?.next ?? 1,
-      eventType: LOST_BOX_RECOVERED_RESULT_EVENT, stream: "system", level: "info", message: "The result the earlier run had already filed was completed here; no turn ran.", payload: provenance as never });
-    await tx.update(heartbeatRuns).set({ nextEventSeq: (run?.next ?? 1) + 1,
-      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ lostBoxRecoveredFrom: provenance })}::jsonb` }).where(eq(heartbeatRuns.id, input.binding.runId));
-  });
-  return { ok: true, ...committed };
+  return { ok: true, disposition: before ? "duplicate" : "committed" };
 }
 
 /**
  * The filed final reply, posted ONCE as the agent's own comment on the continuation (the reply the cut run wrote and never delivered), the way the finalizer posts a run's reply
- * (the same authorization reasoning for a chat origin), keyed by the owner so a second call returns the first comment. The text is the one proven from the kept original.
+ * (the same authorization reasoning for a chat origin), keyed by the owner so a second call returns the first comment. The text is the one proven from the kept original, masked as
+ * every reply the server writes from a run's text is (the kept Pi text is raw). Runs inside the caller's transaction.
  */
-export async function postRecoveredReply(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; ownerRunId: string; text: string }): Promise<{ commentId: string; posted: boolean }> {
+export async function postRecoveredReplyWithin(tx: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; ownerRunId: string; text: string }): Promise<{ commentId: string; posted: boolean }> {
   const key = `lost-box-recovered:${input.ownerRunId}`;
-  return db.transaction(async tx => {
-    const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-      eq(issueComments.authorAgentId, input.agentId), eq(issueComments.clientRequestId, key))).limit(1);
-    if (existing) return { commentId: existing.id, posted: false };
-    const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
-    // Masked as the server masks every reply it writes from a run's text (the resolver's own rule): the kept Pi text is raw.
-    const comment = await issueService(db).addComment(input.issueId, redactNativeReplyText(input.text), { agentId: input.agentId, runId: input.runId },
-      { authorizationReason, completionReply: true, clientRequestId: key }, tx);
-    if (comment.clientRequestId !== key || comment.authorAgentId !== input.agentId || comment.createdByRunId !== input.runId) throw new Error("lost_box_recovered_reply_not_posted_exactly");
-    return { commentId: comment.id, posted: true };
-  });
+  const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    eq(issueComments.authorAgentId, input.agentId), eq(issueComments.clientRequestId, key))).limit(1);
+  if (existing) return { commentId: existing.id, posted: false };
+  const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
+  const comment = await issueService(tx).addComment(input.issueId, redactNativeReplyText(input.text), { agentId: input.agentId, runId: input.runId },
+    { authorizationReason, completionReply: true, clientRequestId: key }, tx);
+  if (comment.clientRequestId !== key || comment.authorAgentId !== input.agentId || comment.createdByRunId !== input.runId) throw new Error("lost_box_recovered_reply_not_posted_exactly");
+  return { commentId: comment.id, posted: true };
+}
+
+export function postRecoveredReply(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; ownerRunId: string; text: string }): Promise<{ commentId: string; posted: boolean }> {
+  return db.transaction(tx => postRecoveredReplyWithin(tx as unknown as Db, input));
 }
 
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
