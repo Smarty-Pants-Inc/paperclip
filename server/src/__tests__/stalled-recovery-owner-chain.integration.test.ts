@@ -106,10 +106,12 @@ suite("a spent saved-work recovery that nobody waits on", () => {
   }
 
   const wakesFor = async (agentId: string) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
-  /** The open tasks an agent holds that point at the stalled task (its recovery task, by origin). */
+  /** The open recovery tasks an agent holds for the stalled task (by origin, or under it for privacy). */
   const recoveryTasksFor = async (agentId: string, stalledIssueId: string) =>
     (await db.select().from(issues).where(eq(issues.assigneeAgentId, agentId)))
-      .filter((issue) => issue.originId === stalledIssueId && !["done", "cancelled"].includes(issue.status));
+      .filter((issue) => ["stranded_issue_recovery", "stalled_owner_chain_recovery"].includes(issue.originKind)
+        && (issue.originId === stalledIssueId || issue.privacyParentIssueId === stalledIssueId)
+        && !["done", "cancelled"].includes(issue.status));
 
   it("control: a stalled child wakes its parent's agent", async () => {
     const { companyId, ids } = await company(["lead"]);
@@ -647,6 +649,63 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
     const closed = await request(person).get(`/api/issues/${task!.id}`);
     expect([closed.status, closed.body.status], "closed, not left open for the source's readers").toEqual([200, "cancelled"]);
+  }, 60_000);
+
+  it("writes no id of the stalled task into its recovery task: it is reached only through the privacy link", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(task, "handed").toBeTruthy();
+    expect(task!.privacyParentIssueId).toBe(spent.issueId);
+    const { privacyParentIssueId: _link, privacyRootIssueId: _root, ...fields } = task!;
+    expect(JSON.stringify(fields), "no copy of the stalled task's id in the row").not.toContain(spent.issueId);
+  }, 60_000);
+
+  it.each([
+    ["once its source is made private", "flag"],
+    ["once the channel of the source's privacy parent is made private", "parent_channel"],
+    ["once its source left blocked and was then made private", "unblocked"],
+  ])("hides the recovery task, at read time, from an agent or person who may not read its source %s", async (_label, way) => {
+    const OTHER = "owner-chain-readtime-person";
+    await db.insert(authUsers).values({ id: OTHER, name: "Readtime", email: "readtime@owner-chain.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    const { companyId, ids } = await company(["lead"]);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: OTHER,
+      status: "active", membershipRole: "member" });
+    const sourceId = randomUUID(), threadId = randomUUID(), channelId = randomUUID();
+    await db.insert(channels).values({ id: channelId, companyId, path: "readtime", visibility: "open" });
+    await db.insert(channelAccessMembers).values({ companyId, channelId, subjectType: "user", subjectId: PERSON });
+    await db.insert(issues).values({ id: threadId, companyId, title: "Planning thread", status: "in_progress",
+      channelId, createdByUserId: PERSON, assigneeUserId: PERSON });
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId,
+      ...(way === "parent_channel" ? { privacyParentIssueId: threadId } : {}) });
+    await sweep(companyId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(task, "handed while the source was open").toBeTruthy();
+    const person = routesAs(personIn(companyId));
+    if (way === "unblocked") await db.update(issues).set({ status: "todo" }).where(eq(issues.id, sourceId));
+    if (way === "parent_channel") {
+      await ensureChannel(db, companyId, trustedIn(companyId), { path: "readtime", visibility: "private" },
+        { allowUpdateExisting: true });
+    } else {
+      const res = await request(person).patch(`/api/issues/${sourceId}`).send({ visibility: "private" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    }
+    // No sweep runs between the change and the reads.
+    const lead = routesAs({ type: "agent", source: "agent_jwt", companyId, agentId: ids.lead!, onBehalfOfUserId: null,
+      onBehalfOfMemberships: [] });
+    const other = routesAs({ type: "board", source: "session", userId: OTHER, companyIds: [companyId], isInstanceAdmin: false });
+    for (const [who, app] of [["the lead", lead], ["another member", other]] as const) {
+      const read = await request(app).get(`/api/issues/${task!.id}`);
+      expect(read.status, `${who} cannot open the recovery task`).not.toBe(200);
+      expect(JSON.stringify(read.body), `${who} sees no source id`).not.toContain(sourceId);
+      for (const query of ["", `q=${sourceId}`, "attention=blocked"]) {
+        const list = await request(app).get(`/api/companies/${companyId}/issues?${query}`);
+        expect((list.body as Array<{ id: string }>).map((row) => row.id), `${who}'s list (${query})`).not.toContain(task!.id);
+        expect(JSON.stringify(list.body), `${who}'s list (${query})`).not.toContain(sourceId);
+      }
+    }
   }, 60_000);
 
   it("drops the person's bare-block card once an agent holds the stalled task's recovery task", async () => {
