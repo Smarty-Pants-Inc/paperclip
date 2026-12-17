@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
-import { FRESH_CONTINUATION_SCHEMA, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -134,7 +134,9 @@ export async function foldWaitingRetriesIntoRecordedContinuation(tx: Db, input: 
   if (record) await foldWaitingRetriesIntoContinuation(tx, input);
 }
 
-export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null };
+export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
+  /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
+  sessionKept: boolean };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string }): Promise<UndeliveredContinuation | null> {
@@ -154,11 +156,15 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`),
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
-  return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null };
+  return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
+    sessionKept: freshContinuationKeepsSession(record.evidence) };
 }
 
 export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {
-  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId, forceFreshSession: true,
+  // A continuation that keeps the task's session adds no fresh-session request; the wake's own request (a person's
+  // reset) stays as it was.
+  return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId,
+    ...(continuation.sessionKept ? {} : { forceFreshSession: true }),
     ...(typeof context.previousRunId === "string" ? {} : { previousRunId: continuation.sourceRunId }),
     ...(continuation.isolation === "fresh_isolated_workspace" ? { freshContinuationIsolation: continuation.recoveryActionId } : {}) };
 }

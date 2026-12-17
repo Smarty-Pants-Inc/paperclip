@@ -10,6 +10,7 @@ import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
+import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -276,16 +277,22 @@ export async function claimNativeSessionResumptions(input: {
           now,
         );
         if (warmOwnerRetryAt) {
+          // A same-run retry handed back after a failed preparation stays with this dispatcher, which checks the
+          // owner again when it is due: restart recovery leaves that code to the same-run retry, so a restart-only
+          // route would leave the run with no dispatcher at all.
+          const sameRunWait = row.coordinator.failureCode === NATIVE_RESUME_PREPARATION_FAILED;
           await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
           await tx
             .update(nativeRunFinalizations)
             .set({
               nextAttemptAt: warmOwnerRetryAt,
-              failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
+              ...(sameRunWait ? {} : {
+                failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
+              }),
               updatedAt: now,
             })
             .where(eq(nativeRunFinalizations.runId, row.run.id));
-          restartOnlyRouted = true;
+          restartOnlyRouted = !sameRunWait;
           return false;
         }
       }
