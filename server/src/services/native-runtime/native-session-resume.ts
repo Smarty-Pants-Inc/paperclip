@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
+import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
@@ -749,6 +750,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
+  /** The fingerprint kept this exact saved task session under its previous connection-instruction composition: this run's omissions. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
@@ -782,6 +785,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
+        allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
@@ -797,6 +801,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
+        allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
       })
     : null;
@@ -886,15 +891,45 @@ export function piInstructionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
+/**
+ * Fork (pi_rpc): a session saved while connection-availability notices were part of the standing connection instructions.
+ * Its saved block is exactly this run's standing block with this run's notice appended (the previous composition,
+ * connection-instructions.ts). The previous context with the current block in its place, or null when it is not exactly
+ * that. `omissions` is the fingerprint's own authorization for this saved task session: this run's omissions, verified by
+ * connection id (verifiedLegacyNoticeOmissions); without them nothing is accepted, and no text is recognized. A Pi launch, a resumed
+ * session included, carries the connection instructions in its system text, so the session takes the standing text at its
+ * next turn, and this turn's notice reaches it in the wake.
+ */
+export function piConnectionNoticeMoved(
+  previous: NativeRuntimeContextSnapshot,
+  current: NativeRuntimeContextSnapshot,
+  omissions: ReadonlyArray<ConnectionInstructionOmission> | undefined,
+): NativeRuntimeContextSnapshot | null {
+  const saved = previous.connectionInstructions, standing = current.connectionInstructions ?? null;
+  if (!saved || isDeepStrictEqual(saved, standing) || !omissions?.length) return null;
+  // Exactly the previous composition of this run's standing block and this run's verified omissions, byte for byte.
+  if (!isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, omissions), saved)) return null;
+  const { aggregateDigest: _digest, connectionInstructions: _saved, ...parts } = previous;
+  const moved = { ...parts, ...(standing ? { connectionInstructions: standing } : {}) };
+  return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
+}
+
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
-  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean): boolean {
+  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
-  return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
+  const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
+    nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
     (allowPiSkillVersionChange === true && pi &&
-      piSkillVersionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+      piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
     (allowPiInstructionChange === true && pi &&
-      piInstructionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume));
+      piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume));
+  if (matches(previous)) return true;
+  // The previous composition of this run's connection instructions, then every other rule on the rest as before.
+  const moved = pi && allowPiConnectionNotice?.length
+    ? piConnectionNoticeMoved(previous.runtimeContext, current.runtimeContext, allowPiConnectionNotice) : null;
+  return moved !== null && matches({ ...previous, runtimeContext: moved } as typeof previous);
 }
 
 /**
@@ -921,6 +956,8 @@ export function rebindNativeSessionCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
+  /** The fingerprint kept this exact saved task session under its previous connection-instruction composition: this run's omissions. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
@@ -1038,7 +1075,7 @@ export function rebindNativeSessionCheckpoint(input: {
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
     !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange)
+      input.allowPiInstructionChange, input.allowPiConnectionNotice)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1062,7 +1099,7 @@ export function rebindNativeSessionCheckpoint(input: {
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
           !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange)) {
+      input.allowPiInstructionChange, input.allowPiConnectionNotice)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }

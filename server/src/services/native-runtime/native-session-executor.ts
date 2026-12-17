@@ -355,9 +355,10 @@ import {
 } from "./native-runner-file-handoff.js";
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
-  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged,
+  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget,
 } from "./native-session-resume.js";
+import type { ConnectionInstructionOmission } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
@@ -8805,6 +8806,8 @@ function matchesNativeSessionContinuation(
   current: NativeExecutionInput,
   targetKind: "local" | "remote",
   toolRefreshOnResume?: boolean,
+  /** The checkpoint selection's own authorization (runtime-selection allowPiConnectionNotice): this run's verified omissions. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const currentDigest = nativeSessionConfigDigest(current, targetKind);
@@ -8824,17 +8827,28 @@ function matchesNativeSessionContinuation(
     previous.binding.issueId === current.binding.issueId &&
     piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, targetKind) === currentDigest) return true;
+  // Fork (pi_rpc): the checkpoint selection's connection-notice rule, under the selection's own authorization only (this run's
+  // verified omissions, carried here): the saved block is exactly this run's standing block plus this run's notice. Every other
+  // rule above then applies to the rest. Without the authorization nothing is accepted. The process is still not reused.
+  if (allowPiConnectionNotice?.length && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
+    current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
+    previous.binding.issueId === current.binding.issueId) {
+    const moved = piConnectionNoticeMoved(saved.runtimeContext, current.runtimeContext, allowPiConnectionNotice);
+    if (moved && matchesNativeSessionContinuation({ ...saved, runtimeContext: moved } as NativeExecutionInput, current, targetKind,
+      toolRefreshOnResume)) return true;
+  }
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext }, targetKind) === currentDigest;
 }
 
-function matchesRemoteWarmExecution(
+export function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
 ): boolean {
-  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume)) return true;
+  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume, allowPiConnectionNotice)) return true;
   // A Pi session whose environment only changed its Runner lifecycle (warm or per turn,
   // idle window) keeps its session: recover it from the settled warm Runner, then
   // retire that Runner. canReuseProcess still compares the exact digest, so the
@@ -8842,12 +8856,26 @@ function matchesRemoteWarmExecution(
   return previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
     canonicalJson(previous.session.lifecyclePolicy) !== canonicalJson(current.session.lifecyclePolicy) &&
     matchesNativeSessionContinuation({ ...previous, session: { ...previous.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput,
-      current, "remote", toolRefreshOnResume);
+      current, "remote", toolRefreshOnResume, allowPiConnectionNotice);
 }
 
 /** The retained pack's hash must name a real selection of this exact predecessor.
  * Its local binding does not name a writer run; do not search older runs or
  * manufacture provider variants to explain a digest mismatch. */
+/** The bound predecessor a Pi model switch may take its provider pack from (recordedPiPredecessorProviderDigest's match). */
+export function piPackPredecessorMatches(
+  previous: NativeExecutionInput,
+  execution: NativeExecutionInput,
+  predecessorRunId: string,
+  toolRefreshOnResume?: boolean,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+): boolean {
+  return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
+    previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
+    previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
+    matchesNativeSessionContinuation(previous, execution, "remote", toolRefreshOnResume, allowPiConnectionNotice);
+}
+
 async function recordedPiPredecessorProviderDigest(input: {
   db: Db;
   execution: NativeExecutionInput;
@@ -8855,6 +8883,8 @@ async function recordedPiPredecessorProviderDigest(input: {
   /** Already authenticated by inspectRemoteWarmSessionRecovery, for this identity only. */
   warmPreviousExecution?: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
+  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
 }): Promise<string | undefined> {
   const { execution, identity } = input;
   const { binding } = execution;
@@ -8885,10 +8915,7 @@ async function recordedPiPredecessorProviderDigest(input: {
           prior.toolContract !== nativeToolContractFingerprintForTarget("remote", "pi_rpc")) return undefined;
       previous = parseNativeExecutionInput(prior.execution);
     }
-    if (previous.binding.runId !== identity.runId || previous.binding.issueId !== binding.issueId ||
-        previous.provider.kind !== "pi_rpc" || previous.provider.model === execution.provider.model ||
-        previous.schema !== execution.schema || !nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) ||
-        !matchesNativeSessionContinuation(previous, execution, "remote", input.toolRefreshOnResume)) return undefined;
+    if (!piPackPredecessorMatches(previous, execution, identity.runId, input.toolRefreshOnResume, input.allowPiConnectionNotice)) return undefined;
     // The exact source's persisted PRP header independently binds the Runner
     // and protocol lease. This bounded read does not restore or adopt state.
     const header = await loadNativeRunnerCheckpointHeader(input.db, previous.binding);
@@ -12443,6 +12470,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
+  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -13427,7 +13456,7 @@ async function executePaperclipNativeSessionAttempt(
         readControlState: () => record(JSON.parse(readBoundedNativeFile(
           resolve(root, "control-plane", "control-plane-state.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES,
           "runner_durable_identity_too_large").toString("utf8"))),
-        matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume),
+        matchesExecution: previous => matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice),
         loadCheckpoint: previous => loadWarmNativeCheckpoint(previous, nativeSessionConfigDigest(previous, "remote"), "remote"),
         canReuseProcess: previous => !portableSource && !needsCoreGitHubAccess(input) &&
           nativeSessionConfigDigest(previous, "remote") === nativeSessionConfigDigest(input.execution, "remote") && canReuseNativeProcess(input,
@@ -19612,6 +19641,8 @@ export async function createRunnerdBackend(input: {
   casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
   toolRefreshOnResume?: boolean;
+  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -20110,8 +20141,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ? createNativeRecoveryUsageDelivery({
         db: input.db, execution: input.execution, sourceIdentity: { ...recoveryUsageIdentity },
         matchesExecution: previous => input.remoteWarmRecovery
-          ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume)
-          : matchesNativeSessionContinuation(previous, input.execution, target.kind),
+          ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume, input.allowPiConnectionNotice)
+          : matchesNativeSessionContinuation(previous, input.execution, target.kind, undefined, input.allowPiConnectionNotice),
       })
     : undefined;
   const accountingTransportOptions = {
@@ -20590,7 +20621,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const predecessorProviderDigest = piPackPredecessor
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
-        toolRefreshOnResume: input.toolRefreshOnResume }) : undefined;
+        toolRefreshOnResume: input.toolRefreshOnResume, allowPiConnectionNotice: input.allowPiConnectionNotice }) : undefined;
   const providerPackAuthorityBinding = () => ({
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
     workspaceId: providerPackWorkspaceId(input.execution.binding.executionWorkspaceId, input.execution.binding.runId, effectiveEnvironmentLeaseId), sessionId: nativeSessionKey(input.execution),
