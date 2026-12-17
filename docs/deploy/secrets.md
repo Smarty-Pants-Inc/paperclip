@@ -407,6 +407,13 @@ maps at least one company, and the refused list is present and parses. An absent
 list: the provider then reports not ready and serves nothing. A board user
 cannot change the mapping; adding a company is an edit and a restart.
 
+**The token stays with the server.** At startup, before the server starts any
+process, it moves the token out of its own environment into memory and deletes
+`PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN` from the environment. So no process the
+server starts (a workspace's provision command or runtime service, an agent's
+command, a chat session, a remote command) inherits it; only the provider's
+worker is handed it. Changing the token is an edit and a restart.
+
 **What is enforced, before any call to 1Password:**
 
 - A company may create a 1Password provider vault only for its mapped vault.

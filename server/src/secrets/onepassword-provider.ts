@@ -64,9 +64,8 @@ export function assertOnePasswordTarget(input: {
   providerConfig: SecretProviderVaultRuntimeConfig | null | undefined;
   ids?: Pick<OnePasswordFieldIds, "vaultId" | "itemId"> | null;
   operation: string;
-  env?: NodeJS.ProcessEnv;
 }): OnePasswordProviderSettings {
-  const settings = readOnePasswordProviderSettings(input.env);
+  const settings = readOnePasswordProviderSettings();
   if (!settings.ready) throw refusal("provider_unavailable", input.operation, ONEPASSWORD_REFUSALS.notReady);
   const config = input.providerConfig;
   if (!config || config.provider !== ONEPASSWORD_PROVIDER_ID || config.status !== "ready") {
@@ -127,11 +126,10 @@ export async function verifyOnePasswordField(input: {
   companyId: string;
   providerConfig: SecretProviderVaultRuntimeConfig | null;
   ids: OnePasswordFieldIds;
-  env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }): Promise<OnePasswordVerifyResult> {
   const operation = "provider_verify";
-  const settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: input.ids, operation, env: input.env });
+  const settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: input.ids, operation });
   takeOnePasswordBoardRead(input.companyId, operation);
   const result = await callOnePasswordProviderWorker({
     operation,
@@ -139,7 +137,7 @@ export async function verifyOnePasswordField(input: {
     itemId: input.ids.itemId,
     sectionId: input.ids.sectionId,
     fieldId: input.ids.fieldId,
-  }, { env: input.env, signal: input.signal });
+  }, { signal: input.signal });
   if (isRefusedOnePasswordItem(settings, result.itemId)) {
     throw refusal("access_denied", operation, ONEPASSWORD_REFUSALS.refusedItem);
   }
@@ -161,19 +159,18 @@ export async function resolveOnePasswordReferences(input: {
   companyId: string;
   providerConfig: SecretProviderVaultRuntimeConfig | null;
   references: string[];
-  env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }): Promise<OnePasswordResolution[]> {
   const operation = "provider_resolve";
   const parsed = input.references.map((reference) => ({ reference, ids: requireOnePasswordReference(reference, operation) }));
   let settings: OnePasswordProviderSettings | null = null;
   for (const entry of parsed) {
-    settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: entry.ids, operation, env: input.env });
+    settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: entry.ids, operation });
   }
   if (!settings) return [];
   const mapped = mappedOnePasswordVault(settings, input.companyId);
   const stored = parsed.map((entry) => formatOnePasswordReference(entry.ids));
-  const { results } = await callOnePasswordProviderWorker({ operation, references: stored }, { env: input.env, signal: input.signal });
+  const { results } = await callOnePasswordProviderWorker({ operation, references: stored }, { signal: input.signal });
   return parsed.map((entry, index): OnePasswordResolution => {
     const result = results[index];
     if (!result || result.reference !== stored[index]) {
@@ -204,13 +201,12 @@ export function onePasswordDefaultFieldId(category: string): string | null {
 export async function checkOnePasswordVault(input: {
   companyId: string;
   providerConfig: SecretProviderVaultRuntimeConfig | null;
-  env?: NodeJS.ProcessEnv;
 }): Promise<{ vaultVisible: boolean; code: OnePasswordSafeCode | null }> {
   const operation = "provider_health";
-  assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, operation, env: input.env });
+  assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, operation });
   takeOnePasswordBoardRead(input.companyId, operation);
   try {
-    await callOnePasswordProviderWorker({ operation, vaultId: onePasswordConfigVaultId(input.providerConfig)! }, { env: input.env });
+    await callOnePasswordProviderWorker({ operation, vaultId: onePasswordConfigVaultId(input.providerConfig)! });
     return { vaultVisible: true, code: null };
   } catch (error) {
     return { vaultVisible: false, code: error instanceof SecretProviderClientError ? error.code as OnePasswordSafeCode : "provider_unavailable" };
@@ -218,8 +214,8 @@ export async function checkOnePasswordVault(input: {
 }
 
 /** The global health: no company, so no call. Whether the token is present, the mapping parses and the refused list is there. */
-export function onePasswordGlobalHealth(env: NodeJS.ProcessEnv = process.env) {
-  const settings = readOnePasswordProviderSettings(env);
+export function onePasswordGlobalHealth() {
+  const settings = readOnePasswordProviderSettings();
   return {
     ready: settings.ready,
     tokenPresent: settings.tokenPresent,
@@ -259,13 +255,12 @@ export async function listOnePasswordVaultItems(input: {
   query?: string | null;
   nextToken?: string | null;
   pageSize?: number;
-  env?: NodeJS.ProcessEnv;
 }): Promise<RemoteSecretListResult> {
   const operation = "provider_list";
-  const settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, operation, env: input.env });
+  const settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, operation });
   const vaultId = onePasswordConfigVaultId(input.providerConfig)!;
   const { items } = await onePasswordListingOnce(input.companyId, vaultId, () =>
-    callOnePasswordProviderWorker({ operation, vaultId, deniedItemIds: [...settings.deniedItemIds] }, { env: input.env }));
+    callOnePasswordProviderWorker({ operation, vaultId, deniedItemIds: [...settings.deniedItemIds] }));
   const query = input.query?.trim().toLowerCase() ?? "";
   const entries: RemoteSecretListEntry[] = items
     .filter((item) => !isRefusedOnePasswordItem(settings, item.id))

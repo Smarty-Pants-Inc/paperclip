@@ -1,5 +1,5 @@
 import { isUuidLike } from "@paperclipai/shared";
-import { ONEPASSWORD_PROVIDER_TOKEN_ENV } from "../onepassword-token.js";
+import { onePasswordProviderTokenSha256 } from "../onepassword-token.js";
 import { ONEPASSWORD_OBJECT_ID_RE } from "./reference.js";
 
 /** Comma-separated `<companyId>:<vaultId>` pairs: the one vault each company may use. Set by the operator. */
@@ -58,11 +58,13 @@ function parseDeniedItems(raw: string): Set<string> | null {
 /**
  * Reads the provider's settings. It fails closed: the provider is ready only when the token is present, the
  * mapping parses and maps at least one company, and the refused list is present and parses. An absent refused list is
- * not an empty list.
+ * not an empty list. The token is the server's own copy, which left the environment at startup; the mapping and the
+ * refused list are read from the environment.
  */
-export function readOnePasswordProviderSettings(env: NodeJS.ProcessEnv = process.env): OnePasswordProviderSettings {
+export function readOnePasswordProviderSettings(): OnePasswordProviderSettings {
+  const env = process.env;
   const problems: OnePasswordSettingsProblem[] = [];
-  const tokenPresent = Boolean(env[ONEPASSWORD_PROVIDER_TOKEN_ENV]?.trim());
+  const tokenPresent = onePasswordProviderTokenSha256() !== null;
   if (!tokenPresent) problems.push("token_missing");
   const allowed = parseAllowedVaults(env[ONEPASSWORD_ALLOWED_VAULTS_ENV]);
   // No company mapped to a vault: the provider could serve nothing, so it is not ready.

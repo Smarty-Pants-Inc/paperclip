@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { SecretProviderClientError } from "../types.js";
-import { ONEPASSWORD_PROVIDER_TOKEN_ENV } from "../onepassword-token.js";
+import { readOnePasswordProviderToken } from "../onepassword-token.js";
 import type {
   OnePasswordHealthResult,
   OnePasswordListResult,
@@ -71,9 +71,10 @@ function startWorker(token: string, input: OnePasswordOperationInput): Worker {
  */
 export async function callOnePasswordProviderWorker<T extends OnePasswordOperationInput>(
   input: T,
-  options: { timeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<ResultFor<T["operation"]>> {
-  const token = (options.env ?? process.env)[ONEPASSWORD_PROVIDER_TOKEN_ENV]?.trim();
+  // The server's own copy: the token is no longer in the server's environment, so no child process inherits it.
+  const token = readOnePasswordProviderToken();
   if (!token) throw onePasswordProviderError("provider_unavailable", input.operation);
   if (options.signal?.aborted) throw onePasswordProviderError("provider_unavailable", input.operation);
   const worker = startWorker(token, input);

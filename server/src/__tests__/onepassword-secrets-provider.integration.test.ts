@@ -61,7 +61,9 @@ describe("onepassword secrets provider through the real routes", () => {
   function settings(next: { token?: string; vaults?: string; denied?: string }) {
     for (const [name, env] of Object.entries(SETTINGS) as Array<[keyof typeof SETTINGS, string]>) {
       const value = next[name];
-      if (value === undefined) delete process.env[env];
+      // The server moves its token out of the environment when it reads it, so an empty setting is how it loses one.
+      if (value === undefined && name === "token") process.env[env] = "";
+      else if (value === undefined) delete process.env[env];
       else process.env[env] = value;
     }
   }
