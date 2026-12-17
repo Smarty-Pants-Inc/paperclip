@@ -108,9 +108,9 @@ export function checkRecoveredCompletion(binding: NativeRunStoreBinding, proposa
   const validated = validatePrpStructuredRunResult(proposal);
   if (!validated.ok) return "native_result_schema_invalid";
   const claim = validated.result.completionClaim;
-  const ids = claim.criteria.map(criterion => criterion.criterionId);
+  const ids = claim.criteria.map((criterion: { criterionId: string }) => criterion.criterionId);
   if (claim.contractRevision !== binding.completionContractRevision || ids.length !== binding.completionContractCriterionIds.length
-    || ids.some((id, index) => id !== binding.completionContractCriterionIds[index])) return "native_result_completion_contract_mismatch";
+    || ids.some((id: string, index: number) => id !== binding.completionContractCriterionIds[index])) return "native_result_completion_contract_mismatch";
   if (validated.result.reportedWorkDisposition !== terminal.reportedWorkDisposition) return "native_result_terminal_disposition_mismatch";
   return terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" ? null : "native_result_terminal_not_succeeded";
 }
