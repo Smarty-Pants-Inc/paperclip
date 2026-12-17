@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, chmod, copyFile, cp, link, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, cp, link, mkdir, mkdtemp, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, matchesGlob, relative, resolve } from "node:path";
@@ -18,6 +18,8 @@ import { sha256DirectoryTree } from "../../services/native-runtime/native-sessio
  * real in the box's directory (stdin, timeouts and the detached Runner launch included), a real runnerd listens there, the
  * executor reaches it through a TLS ingress endpoint, and a Pi provider pack's proxy is the fake app server.
  *
+ * - A box never writes into a file it may share: the runnerd and node binaries are hard links of this checkout's (copies across filesystems), and the executor's
+ *   file transfers replace a target by name (a temporary file, then rename), so neither a Runner that is executing nor another box's link is ever opened for writing.
  * - The runnerd is the one built in this checkout (runner/target/debug), never the packaged dist/bin copy that
  *   defaultCapabilityRunnerdBinary() prefers: PAPERCLIP_LOCAL_BOX_RUNNERD overrides it. Its sha256 is in `runnerdSha256`.
  * - The Pi proxy keeps a version-3 Pi session file where Pi keeps it (PAPERCLIP_PI_RUNTIME_DIR/pi-sessions/<sha256 of the
@@ -186,8 +188,12 @@ export async function createLocalSandboxPiBox(input: {
       for (const file of operation.files) {
         await mkdir(dirname(file.targetPath), { recursive: true, mode: 0o700 });
         if (file.kind === "file") {
-          await copyFile(file.sourcePath, file.targetPath);
-          if (file.mode !== undefined) await chmod(file.targetPath, file.mode);
+          // Never write into the target itself: it may be a Runner that is executing (ETXTBSY), or a hard link of the shared build (the same file as another box's).
+          // The bytes go to a temporary name beside it and replace it by name (rename(2)); whatever runs the old file keeps running it.
+          const staged = `${file.targetPath}.transfer-${process.pid}-${randomUUID()}`;
+          await copyFile(file.sourcePath, staged);
+          if (file.mode !== undefined) await chmod(staged, file.mode);
+          await rename(staged, file.targetPath);
           bytesTransferred += (await stat(file.targetPath)).size;
         } else {
           const excluded = (source: string) => {

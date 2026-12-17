@@ -1,13 +1,15 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { chmod, copyFile, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { completionContracts, environmentLeases, environments, heartbeatRuns } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./native-restart.js";
-import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable } from "./local-sandbox-pi-box.js";
+import { createLocalSandboxPiBox, LOCAL_BOX_RUNNERD, localSandboxPiBoxUnavailable } from "./local-sandbox-pi-box.js";
 import { createRunnerdBackend } from "../../services/native-runtime/native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "../../services/native-runtime/native-session-resume.js";
 
@@ -15,6 +17,80 @@ import { nativeToolContractFingerprintForTarget } from "../../services/native-ru
 // through the box's TLS ingress, and the box's Pi proxy (the fake app server) opens the thread. Synthetic ids only.
 if (localSandboxPiBoxUnavailable) process.stdout.write(`LOCAL_SANDBOX_PI_BOX skipped: ${localSandboxPiBoxUnavailable}\n`);
 const suite = localSandboxPiBoxUnavailable ? describe.skip : describeEmbeddedPostgres;
+const plainSuite = localSandboxPiBoxUnavailable ? describe.skip : describe;
+
+// A box shares nothing with another box or with the build it runs: the executor's file transfer onto a box path that a Runner is executing (or that is another box's
+// hard link of the shared build) must never write into that file. ETXTBSY ("text file is busy") is what such a write answers when the file is running.
+plainSuite("a local sandbox box's file transfer never writes into a running binary", () => {
+  const transfer = (box: Awaited<ReturnType<typeof createLocalSandboxPiBox>>, files: Array<{ sourcePath: string; targetPath: string; mode?: number }>) =>
+    box.target({ environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: randomUUID() }).runner!.syncIn!([{ operationId: randomUUID(), direction: "in",
+      files: files.map(file => ({ kind: "file" as const, ...file })) } as never]);
+
+  it("replaces an executing file by name: the running process keeps its own binary, the path holds the new one", async () => {
+    const box = await createLocalSandboxPiBox({});
+    const scratch = await mkdtemp(join(tmpdir(), "local-box-busy-"));
+    try {
+      const running = join(scratch, "tool");
+      await copyFile(process.execPath, running);
+      await writeFile(join(scratch, "next"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      // A real process executing `running`, so a write to it is the one Linux refuses with ETXTBSY.
+      const child = spawn(running, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", detached: true });
+      try {
+        await new Promise<void>(done => setTimeout(done, 300));
+        expect(() => process.kill(child.pid!, 0)).not.toThrow();
+        await transfer(box, [{ sourcePath: join(scratch, "next"), targetPath: running, mode: 0o755 }]);
+        expect(await readFile(running, "utf8")).toBe("#!/bin/sh\nexit 0\n");
+        expect(() => process.kill(child.pid!, 0), "the running process was not disturbed").not.toThrow();
+      } finally { try { process.kill(child.pid!, "SIGKILL"); } catch { /* gone */ } }
+    } finally { await box.close(); }
+  }, 60_000);
+
+  it("a box's transfer of the build onto its own path leaves another box's executing copy of that same build (a hard link of it) running", async () => {
+    // As two end-to-end files run in parallel: both boxes' runnerd paths are hard links of ONE build, and the first box's Runner is executing it. Opening the second
+    // box's path for writing (even to write the same bytes) is opening the file that is running. A stand-in build keeps the real one out of it.
+    const scratch = await mkdtemp(join(tmpdir(), "local-box-shared-"));
+    const standIn = join(scratch, "paperclip-runnerd");
+    await copyFile(process.execPath, standIn);
+    await chmod(standIn, 0o755);
+    vi.stubEnv("PAPERCLIP_LOCAL_BOX_RUNNERD", standIn);
+    vi.resetModules();
+    const fresh = await import("./local-sandbox-pi-box.js");
+    const first = await fresh.createLocalSandboxPiBox({}), second = await fresh.createLocalSandboxPiBox({});
+    try {
+      const firstPath = join(first.runtime, "bin", "paperclip-runnerd"), secondPath = join(second.runtime, "bin", "paperclip-runnerd");
+      expect((await stat(firstPath)).ino, "the boxes link one build").toBe((await stat(secondPath)).ino);
+      const child = spawn(firstPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", detached: true });
+      try {
+        await new Promise<void>(done => setTimeout(done, 300));
+        expect(() => process.kill(child.pid!, 0)).not.toThrow();
+        await transfer(second, [{ sourcePath: standIn, targetPath: secondPath, mode: 0o755 }]);
+        expect(() => process.kill(child.pid!, 0), "the first box's Runner keeps running").not.toThrow();
+        expect((await stat(secondPath)).ino, "the second box now has its own file").not.toBe((await stat(firstPath)).ino);
+      } finally { try { process.kill(child.pid!, "SIGKILL"); } catch { /* gone */ } }
+    } finally {
+      await first.close(); await second.close();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  }, 120_000);
+
+  it("never writes into the shared build a box links: another box's runnerd stays the same file with the same bytes", async () => {
+    const first = await createLocalSandboxPiBox({}), second = await createLocalSandboxPiBox({});
+    try {
+      const inodeOf = async (path: string) => (await stat(path)).ino;
+      const shared = { ino: await inodeOf(LOCAL_BOX_RUNNERD), bytes: createHash("sha256").update(await readFile(LOCAL_BOX_RUNNERD)).digest("hex") };
+      const firstPath = join(first.runtime, "bin", "paperclip-runnerd"), secondPath = join(second.runtime, "bin", "paperclip-runnerd");
+      // Where the executor stages the Runner on a box: the same bytes it already holds (a re-sync of an unchanged build).
+      await transfer(second, [{ sourcePath: LOCAL_BOX_RUNNERD, targetPath: secondPath, mode: 0o755 }]);
+      expect(await inodeOf(LOCAL_BOX_RUNNERD), "the shared build is the file it was").toBe(shared.ino);
+      expect(createHash("sha256").update(await readFile(LOCAL_BOX_RUNNERD)).digest("hex")).toBe(shared.bytes);
+      expect(await inodeOf(secondPath), "the box's own file is not the shared build").not.toBe(shared.ino);
+      expect(createHash("sha256").update(await readFile(secondPath)).digest("hex")).toBe(shared.bytes);
+      // The other box is untouched.
+      expect(createHash("sha256").update(await readFile(firstPath)).digest("hex")).toBe(shared.bytes);
+    } finally { await first.close(); await second.close(); }
+  }, 60_000);
+});
 suite("a local sandbox box running a real Runner and a Pi proxy", () => {
   const environment = nativeRestartFixture();
 
