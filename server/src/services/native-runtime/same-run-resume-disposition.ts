@@ -45,3 +45,6 @@ export function dueWithinOwnerWaitBound(due: Date, waitingForOwner: Record<strin
   const since = typeof waitingForOwner?.since === "string" ? Date.parse(waitingForOwner.since) : Number.NaN;
   return Number.isFinite(since) ? new Date(Math.min(due.getTime(), since + boundMs)) : due;
 }
+
+/** Set on a deferral written by a same-run claim's attempt: the same-run dispatcher keeps the run (bounded). */
+export const FROM_SAME_RUN_CLAIM_KEY = "fromSameRunClaim" as const;

@@ -6,7 +6,7 @@ import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type Dura
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
@@ -302,7 +302,10 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
     // A same-run retry's claim cleared the coordinator's detail; what it carried from the wait it consumed (the warm
     // owner and since when, the recovery mode) goes back, so the next claim waits on the same owner on the same clock,
     // and the retry is never due past that wait's bound.
+    // Only a claim that waited on a named owner carries anything back; otherwise the run's own checkpoint decides.
     const claimed = sameRunClaimOwnerWait(owner);
+    const carried = claimed.waitingForOwner ? claimed : {};
+    const fromSameRunClaim = Boolean(input.leaseOwner?.includes(":resume:") && currentSameRunResumeClaim(owner));
     const dueAt = dueWithinOwnerWaitBound(input.retryAt, claimed.waitingForOwner, WARM_OWNER_HANDOVER_TIMEOUT_MS);
     deferredUntil(dueAt);
     await tx.update(nativeRunFinalizations).set({
@@ -312,7 +315,8 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
       failureDetail: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
-        ...claimed,
+        ...carried,
+        ...(fromSameRunClaim ? { [FROM_SAME_RUN_CLAIM_KEY]: true } : {}),
         ...detail,
         originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
         message: "Waiting for another run of this agent to finish with its files.",

@@ -72,7 +72,9 @@ export async function waitForWarmPredecessorOfSameRunRetry(input: {
     const claim = coordinator?.leaseOwner === input.leaseOwner ? currentSameRunResumeClaim(coordinator) : null;
     const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
     if (!claim) return;
-    if (!evidence.waitingForOwner && !(evidence.recoveryMode === "bootstrap_retry" && evidence.providerSessionEstablished === false)) return;
+    // A retry that waited on an owner, or that has no provider session of its own yet (a bootstrap retry, or a
+    // resume deferred before provider work), meets the predecessor's owner like every run of the session.
+    if (!evidence.waitingForOwner && evidence.providerSessionEstablished !== false) return;
     const [run] = await input.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
     if (!run) return;
