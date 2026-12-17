@@ -14,6 +14,12 @@ export interface NativeTaskSessionPublicationContext {
   sessionParamsJson: Record<string, unknown> | null;
   /** An organization AI grant's conversation: the publication writes this run's audience record with the row. */
   sharedAudience?: SharedAudienceCarry;
+  /**
+   * Fork: what this run's session preparation decided about the task session row it read: its last run, and whether this
+   * run's AI identity could have resumed it (taskSessionCredentialCompatible, the shared-audience rule included). Only then may
+   * a stale row be taken over (staleTaskSessionReplaceable); absent, it never is.
+   */
+  staleTakeover?: { lastRunId: string | null; identityCompatible: boolean };
 }
 
 export const NATIVE_TASK_SESSION_PUBLICATION_KEY = "nativeTaskSessionPublication";
@@ -88,10 +94,13 @@ function configFingerprint(params: unknown): string | null {
 async function staleTaskSessionReplaceable(tx: Transaction, input: {
   binding: PaperclipControlPlaneBinding;
   issue: NativeTaskSessionPublicationIssue;
-  session: { goalSourceId: string | null; goalJson: unknown; sessionParamsJson: Record<string, unknown> | null };
+  session: { goalSourceId: string | null; lastRunId: string | null; goalJson: unknown; sessionParamsJson: Record<string, unknown> | null };
   context: NativeTaskSessionPublicationContext;
 }): Promise<boolean> {
   const { binding, issue, session, context } = input;
+  // Within the saved session's identity only, and only the row this run's preparation read: another person's run that could not
+  // have resumed it must never replace the writer's conversation.
+  if (context.staleTakeover?.identityCompatible !== true || context.staleTakeover.lastRunId !== session.lastRunId) return false;
   const stored = configFingerprint(session.sessionParamsJson), current = configFingerprint(context.sessionParamsJson);
   if (!stored || !current || stored === current) return false;
   if ((issue.executionRunId && issue.executionRunId !== binding.runId) || issue.assigneeAgentId !== binding.agentId) return false;

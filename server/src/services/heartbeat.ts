@@ -4230,6 +4230,8 @@ export function heartbeatService(
             configuredModel,
             sessionConfigMetadata,
             goalCheckpointSession,
+            staleTakeover: { lastRunId: taskSession?.lastRunId ?? null,
+              identityCompatible: preparedSession.taskSessionCredentialCompatible === true },
           },
           instructions: {
             nativeInstructionWorkingCopy: preparedInstructions.nativeInstructionWorkingCopy,
