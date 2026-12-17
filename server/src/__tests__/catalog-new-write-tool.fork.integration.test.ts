@@ -147,7 +147,7 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
   it("a person's review that leaves the new write tool out keeps it quarantined, and the profile new-tools review neither lists nor releases it", async () => {
     const service = serviceWithTools([read("get_issue")]);
     await service.refreshCatalog(connectionId);
-    const profiles = createToolProfileService(db);
+    const profiles = createToolProfileService(db, () => new Date());
     const profile = await profiles.createProfile(companyId, { profileKey: `p-${randomUUID()}`, name: "Review profile", status: "active", defaultAction: "deny", entries: [], bindings: [] } as never);
     await serviceWithTools([read("get_issue"), write("update_issue_status")]).refreshCatalog(connectionId);
     const [held] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "update_issue_status")));
