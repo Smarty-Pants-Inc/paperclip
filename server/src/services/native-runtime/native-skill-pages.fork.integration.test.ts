@@ -11,31 +11,48 @@ import { materializeAsset } from "./runtime-context.js";
 import { SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
 import { executeWorkspaceTool, readAssignedSkill } from "./runner-bridge-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { SKILL_FILE_PAGE, skillPageEnd, textFieldReserve } from "./skill-file-pages.fork.js";
+import { SKILL_FILE_PAGE, itemReserve, skillPageEnd } from "./skill-file-pages.fork.js";
 
 // Agents do not page: load_skill and read_assigned_skill cut every file at a few thousand characters, so a skill's text past the
-// cut was never read. The Runner's tool authority now has both return a page of up to 64,000 UTF-16 characters whose SERIALIZED
-// result, from its start through the end of the text field, is at most 19 KiB (a harness cuts a result near 20 KiB, and a cut loses
-// every field after the text; JSON escaping doubles newlines and quotes and turns a control character into six bytes, and the
-// fields before the text add to it), at a character-safe boundary. In both results nextOffset and the continue line come BEFORE
-// text, so any cut keeps them. A file of 16,366 characters (a real organization skill, with non-ASCII) still comes back whole in
-// one call. workspace_read keeps its page size.
+// cut was never read. The Runner's tool authority now has both return a page of up to 64,000 UTF-16 characters whose COMPLETE item,
+// as it is finally encoded for the model, is at most 19 KiB (a harness cuts a result near 20 KiB, and a cut loses what follows).
+// That encoding is JSON twice (the Runner serializes the result into the tool item, and the direct MCP bridge serializes the item
+// again), so a newline costs three bytes, a quote or backslash four, a control character seven; keys are sorted on the way, so the
+// order of fields is not promised and every field, before or after the text, counts. A file of 16,366 characters (the size of a
+// real organization skill, with non-ASCII) still comes back whole in one call. workspace_read keeps its page size.
 const LIMIT = SKILL_FILE_PAGE.bytes;
-// How far under the limit a page must reach: the bound reserves for the longest nextOffset and continue line, not for the exact ones.
-const SLACK = 400;
+// How far under the limit a page that continues must reach: the reserve is for the longest nextOffset and continue line.
+const SLACK = 600;
 // load_skill takes versionId for further pages; read_assigned_skill's strict schema takes only skill, path and offset (the turn
 // pins the version), so its line must not ask for a versionId.
 const continuesLibrary = (offset: number) => `The file continues: call again with offset ${offset} (and this versionId) until nextOffset is null`;
 const continuesAssigned = (offset: number) => `The file continues: call again with offset ${offset} until nextOffset is null`;
 type Page = { text: string; nextOffset: number | null; versionId?: string; instruction?: string; sha256: string | null };
 const bytes = (text: string) => Buffer.byteLength(text);
-/** The serialized UTF-8 bytes of the result from its start through the end of the text field. */
-const throughText = (result: object) => {
-  const json = JSON.stringify(result), at = json.indexOf('"text":');
-  return bytes(json.slice(0, at)) + bytes(`"text":${JSON.stringify((result as Page).text)}`);
+/** What the Runner does to a result on its way to the model: keys sorted (serde_json's map), written as JSON, then that item written as a JSON string again by the direct MCP bridge. */
+const sortKeys = (value: unknown): unknown => Array.isArray(value) ? value.map(sortKeys)
+  : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => [k, sortKeys(v)])) : value;
+const finalItemBytes = (result: object) => bytes(JSON.stringify(JSON.stringify(sortKeys(result))));
+/** A SKILL.md of the given shape: its length, newlines, quotes, backslashes, and non-ASCII characters (em dashes, three bytes each, then é). */
+const shaped = (shape: { chars: number; newlines: number; quotes: number; backslashes: number; threeByte: number; twoByte: number }) => {
+  const specials = [...Array(shape.threeByte).fill("—"), ...Array(shape.twoByte).fill("é"), ...Array(shape.quotes).fill('"'),
+    ...Array(shape.backslashes).fill("\\")];
+  const out = Array(shape.chars).fill("a") as string[];
+  const newlineStep = Math.floor(shape.chars / (shape.newlines + 1));
+  for (let n = 1; n <= shape.newlines; n++) out[n * newlineStep] = "\n";
+  let at = 7;
+  for (const special of specials) { while (out[at] !== "a") at++; out[at] = special; at += 37; if (at >= shape.chars) at = 3 + (at % 31); }
+  return out.join("");
 };
+/** The shapes of real bundled skill files, by their counts only (no body is copied): the organization skill, and the largest of the repository's own. */
+const SHAPES = [
+  ["the organization skill", { chars: 16_366, newlines: 73, quotes: 44, backslashes: 0, threeByte: 2, twoByte: 0 }],
+  ["a 34,291 character skill", { chars: 34_291, newlines: 421, quotes: 26, backslashes: 3, threeByte: 0, twoByte: 0 }],
+  ["a 21,567 character skill with non-ASCII", { chars: 21_567, newlines: 271, quotes: 18, backslashes: 1, threeByte: 9, twoByte: 2 }],
+  ["a 19,284 character skill", { chars: 19_284, newlines: 314, quotes: 22, backslashes: 8, threeByte: 0, twoByte: 0 }],
+] as const;
 /** A 16,366 character SKILL.md with non-ASCII characters, the size of the organization skill (16,369 bytes here). */
-const orgSkill = () => `# Org skill\n\n${"line of guidance\n".repeat(1000)}`.slice(0, 16_364) + "—é";
+const orgSkill = () => shaped({ chars: 16_366, newlines: 73, quotes: 44, backslashes: 0, threeByte: 1, twoByte: 1 });
 const description = "A realistic skill description: when to use it, what it covers, and what it leaves out. ".repeat(6).slice(0, 500);
 
 describe("a skill file is returned in pages bounded by their serialized size, whole when it fits (fork)", () => {
@@ -83,8 +100,8 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
     let next: number | null = 0;
     while (next !== null) {
       const page = await read(next);
-      expect(throughText(page)).toBeLessThanOrEqual(LIMIT);
-      if (page.nextOffset !== null) expect(throughText(page)).toBeGreaterThan(LIMIT - SLACK);
+      expect(finalItemBytes(page)).toBeLessThanOrEqual(LIMIT);
+      if (page.nextOffset !== null) expect(finalItemBytes(page)).toBeGreaterThan(LIMIT - SLACK);
       expect(page.text.length).toBeLessThanOrEqual(SKILL_FILE_PAGE.chars);
       expect(page.text.length).toBeGreaterThan(0);
       expect(page.text).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/u);
@@ -95,7 +112,8 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
   };
 
   describe("the page bound", () => {
-    it("is the smaller of the character bound and the serialized-byte bound, and never splits a character", () => {
+    // Final encoding, per character: a letter 1 byte, a newline 3, a quote or backslash 4, a control character 7, é 2, an em dash 3, an emoji 4.
+    it("is the smaller of the character bound and the final-encoding byte bound, and never splits a character", () => {
       expect(skillPageEnd("a".repeat(100), 0, { chars: 10, bytes: 1000 })).toBe(10);
       expect(skillPageEnd("a".repeat(100), 0, { chars: 1000, bytes: 10 })).toBe(10);
       expect(skillPageEnd("a".repeat(100), 0, { chars: 1000, bytes: 20 }, 10)).toBe(10);
@@ -105,18 +123,22 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       expect(skillPageEnd("a".repeat(5), 2, { chars: 1000, bytes: 1000 })).toBe(5);
       expect(skillPageEnd("a".repeat(100), 90, { chars: 1000, bytes: 4 })).toBe(94);
     });
-    it("counts each character as JSON escapes it, and always advances", () => {
-      expect(skillPageEnd("\n".repeat(100), 0, { chars: 1000, bytes: 10 })).toBe(5);
-      expect(skillPageEnd('"'.repeat(100), 0, { chars: 1000, bytes: 7 })).toBe(3);
-      expect(skillPageEnd("\\".repeat(100), 0, { chars: 1000, bytes: 7 })).toBe(3);
-      expect(skillPageEnd("\u0001".repeat(100), 0, { chars: 1000, bytes: 13 })).toBe(2);
+    it("counts each character as it is finally encoded (JSON twice), and always advances", () => {
+      expect(skillPageEnd("\n".repeat(100), 0, { chars: 1000, bytes: 10 })).toBe(3);
+      expect(skillPageEnd('"'.repeat(100), 0, { chars: 1000, bytes: 9 })).toBe(2);
+      expect(skillPageEnd("\\".repeat(100), 0, { chars: 1000, bytes: 9 })).toBe(2);
+      expect(skillPageEnd("\u0001".repeat(100), 0, { chars: 1000, bytes: 15 })).toBe(2);
       expect(skillPageEnd("é".repeat(5), 0, { chars: 100, bytes: 0 })).toBe(1);
       expect(skillPageEnd("🌍".repeat(5), 0, { chars: 100, bytes: 0 })).toBe(2);
     });
-    it("reserves the bytes through the text field: the prefix fields, the key and the quotes", () => {
-      expect(textFieldReserve({})).toBe(10);
-      expect(textFieldReserve({ a: "x" })).toBe(18);
-      expect(textFieldReserve({ a: "é\n" })).toBe(bytes('{"a":"é\\n"') + 1 + bytes('"text":') + 2);
+    it("reserves exactly the rest of the item: reserve plus the counted text is the final size, whatever the field order", () => {
+      const item = { versionId: "v-1", path: "SKILL.md", nextOffset: 123_456, instruction: "The file continues", sha256: "0".repeat(64), files: [{ path: "a/é.md", kind: "file" }] };
+      const text = 'a\n"\\é—🌍\u0001\u007f\ud800';
+      const reserve = itemReserve(item);
+      expect(reserve).toBe(finalItemBytes({ ...item, text: "" }));
+      const whole = finalItemBytes({ ...item, text });
+      expect(skillPageEnd(text, 0, { chars: 1000, bytes: whole }, reserve)).toBe(text.length);
+      expect(skillPageEnd(text, 0, { chars: 1000, bytes: whole - 1 }, reserve)).toBeLessThan(text.length);
     });
   });
 
@@ -139,7 +161,7 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       const page = await reader(await assigned(text))();
       expect({ length: page.text.length, nextOffset: page.nextOffset, instruction: page.instruction }).toEqual({ length: 16_366, nextOffset: null, instruction: undefined });
       expect(page.text).toBe(text);
-      expect(throughText(page)).toBeLessThanOrEqual(LIMIT);
+      expect(finalItemBytes(page)).toBeLessThanOrEqual(LIMIT);
       expectCutSafe(page, null);
     });
 
@@ -166,6 +188,15 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       const pages = await readAll(throughAuthority(await assigned(text)));
       expect(pages.length).toBeGreaterThan(1);
       expect(pages.map(page => page.text).join("")).toBe(text);
+    });
+
+    it.each(SHAPES)("keeps the final item of %s within the bound, page after page, and reassembles it", async (_what, shape) => {
+      const text = shaped(shape);
+      expect({ chars: text.length, newlines: text.split("\n").length - 1 }).toEqual({ chars: shape.chars, newlines: shape.newlines });
+      const pages = await readAll(throughAuthority(await assigned(text)));
+      expect(pages.map(page => page.text).join("")).toBe(text);
+      // What fits whole comes back whole: the organization skill in one call, the larger ones in two or three.
+      expect(pages.length).toBe(shape.chars < 17_000 ? 1 : shape.chars < 25_000 ? 2 : 3);
     });
 
     it("never splits a character at the bound", async () => {
@@ -230,7 +261,7 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       expect(page.text).toBe(markdown);
       expect(page.instruction).toContain("Loading a skill does not grant tool or connection access");
       expect(page.instruction).not.toContain("The file continues");
-      expect(throughText(page)).toBeLessThanOrEqual(LIMIT);
+      expect(finalItemBytes(page)).toBeLessThanOrEqual(LIMIT);
       expectCutSafe(page, null);
     });
 
@@ -258,6 +289,35 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       const pages = await loadAll(throughAuthority(), await seed(markdown, description));
       expect(pages.length).toBeGreaterThan(1);
       expect(pages.map(page => page.text).join("")).toBe(markdown);
+    });
+
+    it.each(SHAPES)("keeps the final item of %s within the bound, page after page, with a 500 character description, and reassembles it", async (_what, shape) => {
+      const markdown = shaped(shape);
+      const pages = await loadAll(throughAuthority(), await seed(markdown, description));
+      expect(pages.map(page => page.text).join("")).toBe(markdown);
+      expect(pages.length).toBe(shape.chars < 17_000 ? 1 : shape.chars < 25_000 ? 2 : 3);
+    });
+
+    it("keeps the final item within the bound when the file inventory is long, and lists every file across the pages", async () => {
+      const skillId = randomUUID(), versionId = randomUUID(), slug = `s-${skillId.slice(0, 8)}`;
+      const markdown = shaped(SHAPES[1][1]);
+      const paths = ["SKILL.md", ...Array.from({ length: 59 }, (_, n) => `references/${String(n).padStart(2, "0")}-${"é".repeat(150)}.md`)];
+      await db.insert(companySkills).values({ id: skillId, companyId, key: `company/${slug}`, slug, name: slug, description, markdown, sharingScope: "company" });
+      await db.insert(companySkillVersions).values({ id: versionId, companyId, companySkillId: skillId, revisionNumber: 1,
+        fileInventory: paths.map(path => ({ path, kind: path === "SKILL.md" ? "skill" : "reference", content: path === "SKILL.md" ? markdown : "x", encoding: "utf8" })) });
+      await db.update(companySkills).set({ currentVersionId: versionId }).where(eq(companySkills.id, skillId));
+      const load = throughAuthority();
+      const first = await load(skillId) as Page & { files: Array<{ path: string }>; nextFileOffset: number | null; fileCount: number };
+      expect(finalItemBytes(first)).toBeLessThanOrEqual(LIMIT);
+      expect(first.fileCount).toBe(60);
+      const listed = [...first.files.map(file => file.path)];
+      for (let next = first.nextFileOffset; next !== null;) {
+        const more = await load(skillId, { versionId: first.versionId, fileOffset: next }) as typeof first;
+        expect(finalItemBytes(more)).toBeLessThanOrEqual(LIMIT);
+        listed.push(...more.files.map(file => file.path));
+        next = more.nextFileOffset;
+      }
+      expect(listed).toEqual(paths);
     });
 
     it("never splits a character at the bound", async () => {
