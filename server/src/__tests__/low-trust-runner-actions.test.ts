@@ -216,20 +216,39 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it("RED 9: a trusted run whose task moved to another project mid-run still raises its card, and the block follows the task's current project", async () => {
+  // A run keeps the project it was admitted with, and the task's current project's blocks apply as well: a move can
+  // tighten what the run may do, never loosen it.
+  it("RED 9: a task that moves into a blocked project mid-run is refused, and a move between unblocked projects is not", async () => {
     const policyOnNew = await block("Block the new project", { projectIds: [otherProjectId] });
-    const policyOnOld = await block("Block the old project", { projectIds: [mailProjectId] });
     try {
-      // The run started on a task in the intake project, so its saved context names that project; the task then moved.
       const moved = await startTask({ projectId: mailProjectId });
       await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, moved.issueId));
-      await expect(moved.authority.execute(card("moved-new"))).rejects.toMatchObject({ status: 403, details: { reason: "deny_policy_block" } });
-      await removePolicy(policyOnNew.id);
-      expect(await moved.authority.execute(card("moved-old"))).toMatchObject({ disposition: "applied" });
-      expect(await cardsOn(moved.issueId)).toHaveLength(1);
+      await expect(moved.authority.execute(card("moved-in"))).rejects.toMatchObject({ status: 403, details: { reason: "deny_policy_block" } });
+      expect(await cardsOn(moved.issueId)).toEqual([]);
     } finally {
-      await removePolicy(policyOnNew.id).catch(() => undefined);
-      await removePolicy(policyOnOld.id);
+      await removePolicy(policyOnNew.id);
+    }
+    const free = await startTask({ projectId: mailProjectId });
+    await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, free.issueId));
+    expect(await free.authority.execute(card("moved-free"))).toMatchObject({ disposition: "applied" });
+    expect(await cardsOn(free.issueId)).toHaveLength(1);
+  });
+
+  it("RED 12: a task that moves out of a blocked project mid-run is still refused, for every gated action", async () => {
+    const policyOnAdmitted = await block("Block the intake project", { projectIds: [mailProjectId] });
+    try {
+      const moved = await startTask({ projectId: mailProjectId });
+      await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, moved.issueId));
+      await expect(moved.authority.execute(card("moved-out"))).rejects.toMatchObject({ status: 403, details: { reason: "deny_policy_block" } });
+      await expect(moved.authority.execute({ tool: "set_task_title", callId: "moved-out-title", arguments: { title: "Escaped", idempotencyKey: "moved-out-title" } }))
+        .rejects.toMatchObject({ status: 403, details: { reason: "deny_policy_block" } });
+      expect(await cardsOn(moved.issueId)).toEqual([]);
+      expect((await db.select({ title: issues.title }).from(issues).where(eq(issues.id, moved.issueId)))[0]!.title).toBe("Task");
+      // A run admitted elsewhere, and a task that never moved, are not touched by that project's block.
+      const elsewhere = await startTask({ projectId: otherProjectId });
+      expect(await elsewhere.authority.execute(card("not-moved"))).toMatchObject({ disposition: "applied" });
+    } finally {
+      await removePolicy(policyOnAdmitted.id);
     }
   });
 
