@@ -1,4 +1,5 @@
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { keptDeliveryIsOnlyBy } from "./native-runtime/kept-session-authors.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -618,7 +619,10 @@ export async function deliverReconciledExecutions(
           inArray(issueThreadInteractions.id, uuids)))).map(row => row.id) : []);
         const inputIds = owedIds.filter(id => !cardIds.has(id));
         // A reconstruction chain stays fresh (its dispatch requires it); every other continuation keeps the task's Pi session when a person's Retry would.
+        // Ours: whichever rule keeps it, every message the continuation delivers must be the held run's own person's (kept-session-authors.ts); another
+        // person's, an agent's or an unreadable message starts a new session, still delivered.
         const keepsSession = !parseObject(action.evidence.executionReconciliation).workspaceReconstruction
+          && await keptDeliveryIsOnlyBy(db, { companyId: action.companyId, issueId: task.id, person: retried?.responsibleUserId, commentIds: inputIds })
           && (await continuationKeepsSession(db, { companyId: action.companyId, issueId: task.id, agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })
             // A source that is not `failed` (a sealed system cancel) is judged by the restore rule: the same Stop and Pause vetoes, the same person equality (a system restore
             // keeps only what the held run's own person owned, and carries no one else's message into it), the sealed-cancel check. A failed source is judged as above.

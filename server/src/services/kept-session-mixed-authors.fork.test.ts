@@ -1,0 +1,123 @@
+// test-budget:allow-standalone-db: fork-only real-Postgres cases kept out of the upstream suites so upstream syncs merge cleanly
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  agentTaskSessions, agents, authUsers, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  nativeRunFinalizations,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { and } from "drizzle-orm";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
+import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
+import { heartbeatService } from "./heartbeat.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const suite = support.supported ? describe : describe.skip;
+
+/**
+ * A continuation that keeps the task's Pi session continues ONE person's conversation: another person's queued text must never enter it. It still
+ * reaches the agent, in a new session. Real Postgres, the real recovery delivery and wake admission; no Runner process runs.
+ */
+suite("a kept Pi session never receives another person's text", () => {
+  let db!: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let companyId = "", agentId = "", alice = "", bob = "";
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-kept-session-mixed-authors-");
+    db = createDb(temporary.connectionString);
+    companyId = randomUUID(); agentId = randomUUID(); alice = randomUUID(); bob = randomUUID();
+    await db.insert(authUsers).values([alice, bob].map(id => ({ id, name: id === alice ? "Alice" : "Bob", email: `${id}@example.test`, emailVerified: true,
+      createdAt: new Date(), updatedAt: new Date() })));
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "KMA", requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: alice });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle", adapterType: "paperclip_runner", adapterConfig: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {} });
+  }, 60_000);
+
+  afterEach(async () => {
+    resetBacklogContinuationPacingForTests(db);
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`truncate table issue_recovery_actions, native_run_finalizations, agent_task_sessions, chat_conversations, issue_approvals, approvals,
+      issue_thread_interactions, activity_log, agent_wakeup_requests, environment_leases, execution_workspaces, heartbeat_runs, issue_comments, issues cascade`);
+  });
+  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+
+  /** A comment on the task by `author`. */
+  async function comment(issueId: string, author: string, body: string) {
+    const [row] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: author, body }).returning();
+    return row!.id;
+  }
+
+  /**
+   * alice's Pi run that ended on a transient failure (the way staging leaves it: its own sealed checkpoint, the task's saved session pointing at it), owing the
+   * queued messages `queued` to the agent, and the board recovery action that restores it.
+   */
+  async function failedPiRun(queued: (issueId: string) => Promise<string[]>) {
+    const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
+    const finishedAt = new Date(Date.now() - 60_000);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "blocked", assigneeAgentId: agentId, statusVersion: 4,
+      blockedTransitionAt: finishedAt });
+    const owed = await queued(issueId);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment", issueId, nativeIssueId: issueId, runtimeMode: "native",
+      driverKind: "pi_rpc", nativeSessionId: sessionId, status: "failed", errorCode: "native_session_interrupted",
+      error: "runner_ingress_auth_failed: Runner ingress did not complete PRP authentication",
+      startedAt: new Date(finishedAt.getTime() - 10 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 11 * 60_000), responsibleUserId: alice,
+      nativePhase: "terminal_failure", contextSnapshot: withQueuedCommentIdsInRunContext({ issueId, wakeReason: "issue_assigned" }, owed),
+      runnerProfileJson: { sessionCheckpoint: { sessionId, driverKind: "pi_rpc", providerSessionId: "provider-session", identity: { companyId, issueId, runId, agentId, sessionId } } } });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked",
+      failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "turn.completed", seq: 1 });
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: runId });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", ownerType: "board",
+      returnOwnerAgentId: agentId, cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${runId}`,
+      nextAction: "Inspect the original failure and reconcile the previous execution before continuing. Automatic recovery cannot start another incident.",
+      maxAttempts: 3, createdAt: finishedAt, evidence: { runId, originalFailureCode: "native_session_interrupted", nativeFailureBlock: { runId, statusVersion: 4 } } });
+    return { issueId, runId, owed };
+  }
+
+  /** The recovery settles the held run into one continuation and delivers it; the successor's context is what session preparation reads. */
+  async function continuationOf(f: { issueId: string; runId: string }) {
+    await settleUnrecoverableExecutions(db);
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const next = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(next).toHaveLength(1);
+    return next[0]!.contextSnapshot as Record<string, unknown>;
+  }
+
+  const kept = (context: Record<string, unknown>) => ({ kept: context.keptSessionContinuation === true, fresh: context.forceFreshSession === true,
+    delivered: queuedCommentIdsFromRunContext(context) });
+
+  it("RED (recovery restore of a failed source): bob's owed message starts a new session, still delivered", async () => {
+    const f = await failedPiRun(async issueId => [await comment(issueId, alice, "Use the March numbers."), await comment(issueId, bob, "Also add my private note.")]);
+    const observed = kept(await continuationOf(f));
+    console.log("OBS recovery-mixed", JSON.stringify(observed));
+    expect(observed).toMatchObject({ kept: false, fresh: true });
+    expect(observed.delivered).toEqual(expect.arrayContaining(f.owed));
+  }, 60_000);
+
+  // What must still work: the held run's own person's owed message keeps the session.
+  it("the held run's own person's owed message still keeps the session", async () => {
+    const f = await failedPiRun(async issueId => [await comment(issueId, alice, "Use the March numbers.")]);
+    const observed = kept(await continuationOf(f));
+    console.log("OBS recovery-own", JSON.stringify(observed));
+    expect(observed).toMatchObject({ kept: true, fresh: false });
+    expect(observed.delivered).toEqual(expect.arrayContaining(f.owed));
+  }, 60_000);
+
+  // As the ordinary resume (heartbeat/session-preparation.ts:310-320 at 79c279b3): an agent's message, or one that cannot be read, does not change the keep.
+  it("an agent's owed message, or one that cannot be read, keeps the session as the ordinary resume would", async () => {
+    const f = await failedPiRun(async issueId => {
+      const [byAgent] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, body: "Status: half done." }).returning();
+      return [await comment(issueId, alice, "Use the March numbers."), byAgent!.id, randomUUID()];
+    });
+    const observed = kept(await continuationOf(f));
+    console.log("OBS recovery-agent-missing", JSON.stringify(observed));
+    expect(observed).toMatchObject({ kept: true, fresh: false });
+  }, 60_000);
+});
