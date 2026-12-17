@@ -1,0 +1,76 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agentTaskSessions, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { heartbeatService } from "./heartbeat.js";
+import { shouldResetTaskSessionForWake } from "./heartbeat/run-state.js";
+import { findNativeSessionResumeRun } from "./native-runtime/native-session-resume.js";
+
+// A person's Interrupt (a comment sent in Interrupt mode) cancels the running native Pi turn and wakes the assignee with the person's message. The next run must stay in the SAME
+// conversation: the interrupted run's own session is the task's saved one, so no fresh-session reset may be requested for it, and the barrier lookup must hand back the interrupted
+// run's checkpoint. Real PostgreSQL, the real wake admission. The cases that must stay fresh keep their reset.
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("a person's Interrupt of a native Pi run", () => {
+  let db: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  beforeAll(async () => { temporary = await startEmbeddedPostgresTestDatabase("interrupt-keeps-session-"); db = createDb(temporary.connectionString); }, 120_000);
+  afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
+
+  async function interrupt(mutate: (f: { sourceRunId: string; issueId: string; sessionId: string }) => Promise<void> = async () => {}) {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID(), commentId = randomUUID(), queueId = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Interrupt", defaultResponsibleUserId: "board", issuePrefix: `I${companyId.replaceAll("-", "")}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Native", role: "engineer", adapterType: "paperclip_runner", status: "idle",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: "board", body: "Actually, stop and do this instead.",
+      createdAt: new Date("2026-09-11T11:00:00Z") });
+    // The interrupted run: cancelled by the person, a settled checkpoint that names its own session, provider work behind it.
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "cancelled", errorCode: "operator_interrupted",
+      driverKind: "pi_rpc", nativeSessionId: sessionId, sessionIdBefore: sessionId, sessionIdAfter: sessionId, processPid: null,
+      startedAt: new Date("2026-09-11T10:00:00Z"), finishedAt: new Date("2026-09-11T10:50:00Z"), contextSnapshot: { issueId },
+      runnerProfileJson: { sessionCheckpoint: { identity: { runId: sourceRunId, sessionId, companyId, agentId, issueId }, activeTurnId: null, pendingRuntimeRequests: [] } },
+      resultJson: { operatorInterrupted: true, interruptionSource: "issue_comment_interrupt", interruptedIssueId: issueId, interruptedByActorType: "user",
+        interruptedByActorId: "board", cancelledByActorType: "user", queuedCommentInterruptQueueId: queueId } });
+    // The server recorded that the interrupted run's local process stopped (what lets the person's message start at once).
+    await appendHeartbeatRunEvent(db, { companyId, agentId, runId: sourceRunId, eventType: "native.local_process_stopped", stream: "system", level: "info" });
+    for (const eventType of ["turn.started", "item.started"]) await appendHeartbeatRunEvent(db, { companyId, agentId, runId: sourceRunId, eventType, stream: "system", level: "info" });
+    // The task's saved session is the interrupted run's own.
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: sourceRunId });
+    await mutate({ sourceRunId, issueId, sessionId });
+    await db.insert(agentWakeupRequests).values({ id: queueId, companyId, agentId, source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution",
+      payload: { issueId, commentId, _paperclipWakeContext: { wakeCommentIds: [commentId] },
+        queuedCommentInterrupt: { actorId: "board", requestedAt: "2026-09-11T11:30:00Z", targetRunId: sourceRunId } } });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" }); // holds the agent's one slot, so the interrupting wake is queued
+    const successor = await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user",
+      requestedByActorId: "board", queuedCommentInterruptId: queueId, payload: { issueId, commentId }, contextSnapshot: { issueId, wakeCommentId: commentId } });
+    return { successor, companyId, agentId, issueId, sourceRunId, sessionId, queueId };
+  }
+
+  it("keeps the conversation: no fresh-session reset is requested, and the barrier hands back the interrupted run's checkpoint", async () => {
+    const f = await interrupt();
+    expect(f.successor).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.sourceRunId,
+      explicitUserContinuation: { previousRunId: f.sourceRunId, queuedCommentInterruptId: f.queueId } } });
+    const context = f.successor!.contextSnapshot as Record<string, unknown>;
+    expect(context.forceFreshSession).not.toBe(true);
+    expect(shouldResetTaskSessionForWake(context)).toBe(false);
+    const barrier = await findNativeSessionResumeRun(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, normalizedSessionId: f.sessionId,
+      currentRunId: f.successor!.id, beforeCreatedAt: new Date(f.successor!.createdAt) });
+    expect(barrier?.id).toBe(f.sourceRunId);
+  }, 120_000);
+
+  it.each([
+    { shape: "an active turn in the checkpoint", mutate: async (f: { sourceRunId: string; sessionId: string; issueId: string }) => {
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: { identity: { runId: f.sourceRunId, sessionId: f.sessionId }, activeTurnId: randomUUID() } } })
+        .where(eq(heartbeatRuns.id, f.sourceRunId)); } },
+    { shape: "a task pointer on another session", mutate: async (f: { issueId: string }) => {
+      await db.update(agentTaskSessions).set({ sessionParamsJson: { sessionId: randomUUID() } }).where(eq(agentTaskSessions.taskKey, f.issueId)); } },
+    { shape: "a stop that was not an operator interrupt", mutate: async (f: { sourceRunId: string }) => {
+      await db.update(heartbeatRuns).set({ errorCode: "adapter_failed" }).where(eq(heartbeatRuns.id, f.sourceRunId)); } },
+  ])("stays fresh with $shape", async ({ mutate }) => {
+    const f = await interrupt(mutate);
+    expect((f.successor!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
+  }, 120_000);
+});
