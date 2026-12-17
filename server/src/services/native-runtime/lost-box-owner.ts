@@ -2,6 +2,7 @@ import { and, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
 import { hasBoundRemoteStopReceipt } from "../remote-execution-termination.js";
+import { logger } from "../../middleware/logger.js";
 
 /** A result-less owner whose box the product stopped, judged for ONE stamped continuation of it. Every condition is typed evidence the keep rule and the builder already use
  * (native-session-resume.ts nativeRunLostItsBox / withLostBoxEvidence: the failure's own provider code `notification_transport_failed`, the coordinator's exact_checkpoint_resume
@@ -128,6 +129,9 @@ export async function lostBoxSettleIncomplete(db: ClaimDb, input: { companyId: s
       }
     }
     holding = true;
+    // A held settle must not be silent: the task's next start fails visibly, and this line names it for whoever watches the log (a task woken only by agents or the system has no person pressing Retry).
+    logger.error({ ownerRunId: input.ownerRunId, companyId: input.companyId, claimedBy: claim.claimedBy, state: claim.state, settleFailureRecorded: claim.settleFailure !== undefined },
+      "a stopped box's settle is held: no run of this task starts until a person releases it (the original is kept in custody)");
   }
   return holding;
 }
