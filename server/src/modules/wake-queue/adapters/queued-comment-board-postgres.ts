@@ -415,15 +415,16 @@ export async function findAutomaticSteeringHead(
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   let chatBoundary: number | undefined;
-  const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
+  const steerAnswers = includeAnswers;
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
     // A Stop projection never steers by itself. Its author's next eligible
     // Send can carry it, including in an Agent Chat.
     if (isPersonStopHeldAnswer(wake.payload)) continue;
     if (steerAnswers && isInteractionWake(wake)) {
-      // An answer that cannot be steered into this live turn (or is already in its opening) is left for its own turn; the messages behind it are still tried. An idle held turn is closed for it by
-      // admission (closeConversationResetHold), which is not this worker's.
+      // An Agent Chat's card response goes as the next turn, and later input waits behind it: in one process,
+      // admission already closes the chat's held turn for it (closeConversationResetHold).
+      if (issue.conversationAgentId) return null;
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id) && !skip?.has(id)) {
         const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id);
