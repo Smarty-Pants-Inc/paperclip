@@ -6,9 +6,11 @@ import { pendingCaseHandoffForRun } from "../heartbeat/case-handoff-lifecycle.js
 /** Server-issued semantic yield. The provider does not need a second finish call. */
 export async function nativeCaseHandoffResult(db: Db, input: {
   runId: string; issueId: string;
+  /** The run's company, when the caller already has it: saves reading it back from the run. */
+  companyId?: string;
   completionContract: { revision: string; criteria: Array<{ id: string }> };
 }): Promise<PrpStructuredRunResult | null> {
-  const handoff = await pendingCaseHandoffForRun(db, input.runId);
+  const handoff = await pendingCaseHandoffForRun(db, input.runId, input.companyId);
   if (!handoff || handoff.issueId !== input.issueId) return null;
   const ref = `case-handoff:${handoff.id}`;
   return {

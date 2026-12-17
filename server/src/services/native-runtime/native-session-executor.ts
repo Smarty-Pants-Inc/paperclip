@@ -306,9 +306,12 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
+import { pendingCaseHandoffCondition } from "../heartbeat/case-handoff-lifecycle.js";
 import {
   agentWakeupRequests,
+  caseHandoffs,
   documentRevisions,
   environmentLeases,
   heartbeatRunEvents,
@@ -2576,8 +2579,18 @@ export async function readPendingGovernedWaitInteraction(db: Db, input: {
       summary: issueThreadInteractions.summary,
     })
     .from(issueThreadInteractions)
-    .where(
-      and(
+    .where(pendingGovernedWaitInteractionCondition(input))
+    .orderBy(
+      desc(issueThreadInteractions.createdAt),
+      desc(issueThreadInteractions.id),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/** The interactions `readPendingGovernedWaitInteraction` chooses the newest of. */
+function pendingGovernedWaitInteractionCondition(input: Parameters<typeof readPendingGovernedWaitInteraction>[1]) {
+  return and(
         eq(issueThreadInteractions.companyId, input.companyId),
         eq(issueThreadInteractions.issueId, input.issueId),
         or(
@@ -2598,14 +2611,41 @@ export async function readPendingGovernedWaitInteraction(db: Db, input: {
         ...(input.midTurn
           ? [notInArray(issueThreadInteractions.kind, [...TURN_END_GOVERNED_WAIT_KINDS])]
           : []),
-      ),
-    )
-    .orderBy(
-      desc(issueThreadInteractions.createdAt),
-      desc(issueThreadInteractions.id),
-    )
-    .limit(1);
-  return rows[0] ?? null;
+  );
+}
+
+/** A wake for this run's agent that ends its turn as a governed wait: a tools refresh or a tool-call loop continuation. */
+function governedWaitWakeCondition(binding: { companyId: string; agentId: string; runId: string }, kind: "tools_refresh" | "tool_loop") {
+  return kind === "tools_refresh"
+    ? and(
+        eq(agentWakeupRequests.companyId, binding.companyId),
+        eq(agentWakeupRequests.agentId, binding.agentId),
+        like(agentWakeupRequests.idempotencyKey, `connection-intent:tools:${binding.runId}:%`),
+        notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+      )
+    : and(
+        eq(agentWakeupRequests.companyId, binding.companyId),
+        eq(agentWakeupRequests.idempotencyKey, toolCallLoopContinuationKey(binding.runId)),
+        notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+      );
+}
+
+/**
+ * Whether any source of a governed wait exists for this run, in one statement. Each branch is exactly the
+ * condition its full read selects on (`pendingCaseHandoffCondition`, `pendingGovernedWaitInteractionCondition`,
+ * `governedWaitWakeCondition`), so false means every full read would find nothing. A tool boundary of a
+ * live turn checks this on every completed tool call, and nearly always nothing waits.
+ */
+async function governedWaitMayBePending(db: Db, input: Parameters<typeof readPendingGovernedWaitInteraction>[1]) {
+  const any = (table: typeof caseHandoffs | typeof issueThreadInteractions | typeof agentWakeupRequests, condition: SQL | undefined) =>
+    sql`exists (select 1 from ${table} where ${condition})`;
+  const [row] = await db.execute<{ pending: boolean }>(sql`select (${sql.join([
+    any(caseHandoffs, pendingCaseHandoffCondition(input.companyId, input.runId)),
+    any(issueThreadInteractions, pendingGovernedWaitInteractionCondition(input)),
+    any(agentWakeupRequests, governedWaitWakeCondition(input, "tools_refresh")),
+    any(agentWakeupRequests, governedWaitWakeCondition(input, "tool_loop")),
+  ], sql` or `)}) as pending`);
+  return row?.pending === true;
 }
 
 export function continuingPendingInteractionIds(
@@ -14657,14 +14697,16 @@ async function executePaperclipNativeSessionAttempt(
     await finishStartupContextForFallback();
   }
   async function resolvePendingGovernedWait(options: { midTurn?: boolean } = {}) {
-    const handoff = await nativeCaseHandoffResult(input.db, { ...input.execution.binding,
-      completionContract: input.execution.completionContract.contract });
-    if (handoff) return handoff;
-    const interaction = await readPendingGovernedWaitInteraction(input.db, {
+    const interactionScope = {
       ...input.execution.binding,
       continuingInteractionIds: continuingPendingInteractionIds(input.execution),
       midTurn: options.midTurn === true,
-    });
+    };
+    if (!await governedWaitMayBePending(input.db, interactionScope)) return null;
+    const handoff = await nativeCaseHandoffResult(input.db, { ...input.execution.binding,
+      completionContract: input.execution.completionContract.contract });
+    if (handoff) return handoff;
+    const interaction = await readPendingGovernedWaitInteraction(input.db, interactionScope);
     if (interaction)
       return nativeGovernedWaitResult({
         interaction,
@@ -14678,21 +14720,7 @@ async function executePaperclipNativeSessionAttempt(
         key: agentWakeupRequests.idempotencyKey,
       })
       .from(agentWakeupRequests)
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, input.execution.binding.companyId),
-          eq(agentWakeupRequests.agentId, input.execution.binding.agentId),
-          like(
-            agentWakeupRequests.idempotencyKey,
-            `connection-intent:tools:${input.execution.binding.runId}:%`,
-          ),
-          notInArray(agentWakeupRequests.status, [
-            "skipped",
-            "failed",
-            "cancelled",
-          ]),
-        ),
-      )
+      .where(governedWaitWakeCondition(input.execution.binding, "tools_refresh"))
       .limit(1);
     if (refresh?.key)
       return nativeToolsRefreshWaitResult({
@@ -14704,13 +14732,7 @@ async function executePaperclipNativeSessionAttempt(
     const [loop] = await input.db
       .select({ id: agentWakeupRequests.id })
       .from(agentWakeupRequests)
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, input.execution.binding.companyId),
-          eq(agentWakeupRequests.idempotencyKey, loopKey),
-          notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
-        ),
-      )
+      .where(governedWaitWakeCondition(input.execution.binding, "tool_loop"))
       .limit(1);
     return loop
       ? nativeToolCallLoopWaitResult({

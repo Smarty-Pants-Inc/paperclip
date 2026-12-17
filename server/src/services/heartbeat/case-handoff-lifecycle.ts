@@ -114,14 +114,19 @@ async function recoverLegacyCaseHandoffCleanup(db: Db, run: typeof heartbeatRuns
   return result.removed;
 }
 
+/** A run's own hand-off that still holds its turn: the rows `pendingCaseHandoffForRun` chooses from. */
+export function pendingCaseHandoffCondition(companyId: string, runId: string) {
+  return and(eq(caseHandoffs.companyId, companyId), eq(caseHandoffs.sourceRunId, runId),
+    eq(caseHandoffs.destinationKind, "agent"),
+    inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch", "delivered"]));
+}
+
 /** Kept independent of the handoff application service to avoid an issues/service cycle. */
 export async function pendingCaseHandoffForRun(db: Db, runId: string, companyId?: string) {
   const scope = companyId ?? await db.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, runId)).limit(1).then(rows => rows[0]?.companyId);
   if (!scope) return null;
-  return db.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, scope), eq(caseHandoffs.sourceRunId, runId),
-    eq(caseHandoffs.destinationKind, "agent"),
-    inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch", "delivered"])))
+  return db.select().from(caseHandoffs).where(pendingCaseHandoffCondition(scope, runId))
     .orderBy(caseHandoffs.createdAt).limit(1).then(rows => rows[0] ?? null);
 }
 
