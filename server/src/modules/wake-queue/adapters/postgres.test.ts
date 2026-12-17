@@ -1271,7 +1271,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     } else expect(entries).toHaveLength(0);
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0].status).toBe("deferred_issue_execution");
     const action = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))[0];
-    expect(action).toMatchObject({ ownerType: "board", cause: "native_continuation_requires_reconciliation" });
+    expect(action).toMatchObject({ ownerType: "system", cause: "native_continuation_requires_reconciliation" });
     if (status === "in_progress") expect(action.evidence).toMatchObject({ nativeFailureBlock: { runId, statusVersion: blockedIssue.statusVersion } });
     else expect(action.evidence.nativeFailureBlock).toBeUndefined();
     await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => { throw new Error("must not replay"); });

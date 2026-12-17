@@ -35,6 +35,7 @@ import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-fina
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
+import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
@@ -4262,6 +4263,8 @@ async function readIssueBlockerAttentionBatch(
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
+  // Blocked by a hold the system is still working on (native-terminal-hold.ts): nobody is asked to act yet.
+  const systemHeldIssueIds = new Set<string>();
 
   const [
     activeRunRows,
@@ -4411,6 +4414,7 @@ async function readIssueBlockerAttentionBatch(
         ownerType: string;
         ownerAgentId: string | null;
         ownerUserId: string | null;
+        systemHeld: boolean;
       }> = [];
       for (const chunk of chunkList(
         explicitWaitCandidateIds,
@@ -4425,6 +4429,8 @@ async function readIssueBlockerAttentionBatch(
               ownerType: issueRecoveryActions.ownerType,
               ownerAgentId: issueRecoveryActions.ownerAgentId,
               ownerUserId: issueRecoveryActions.ownerUserId,
+              // The system is still continuing a stopped native run: nobody is asked to act yet.
+              systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
             })
             .from(issueRecoveryActions)
             .where(
@@ -4546,9 +4552,11 @@ async function readIssueBlockerAttentionBatch(
     for (const row of recoveryActionRows) {
       const healthy =
         (row.status === "escalated" && row.ownerType === "board") ||
+        row.systemHeld ||
         Boolean(row.ownerUserId) ||
         (Boolean(row.ownerAgentId) && liveRecoveryActionIds.has(row.id));
       if (healthy) explicitWaitingIssueIds.add(row.sourceIssueId);
+      if (row.systemHeld) systemHeldIssueIds.add(row.sourceIssueId);
     }
   }
 
@@ -4782,7 +4790,7 @@ async function readIssueBlockerAttentionBatch(
       );
     });
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id)) {
+      if (activeIssueIds.has(root.id) || systemHeldIssueIds.has(root.id)) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
