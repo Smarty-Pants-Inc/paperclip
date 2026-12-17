@@ -104,6 +104,20 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await status(owner, "POST", `/agents/${agentId}/resume`, {})).toBe(200);
   });
 
+  it("(1g) keys: a member can neither create nor revoke one; the owner creates and revokes", async () => {
+    const agentId = await mainAgent(owner);
+    const keysOf = () => server.db.select({ id: agentApiKeys.id, revokedAt: agentApiKeys.revokedAt }).from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId));
+    expect.soft(await status(member, "POST", `/agents/${agentId}/keys`, { name: "someone else's key" }), "create").toBe(403);
+    expect(await keysOf(), "no key created").toHaveLength(0);
+    const created = await call(owner, "POST", `/agents/${agentId}/keys`, { name: "the owner's key" });
+    expect(created.status, "control: the owner creates one").toBe(201);
+    const keyId = ((await created.json()) as { id: string }).id;
+    expect.soft(await status(member, "DELETE", `/agents/${agentId}/keys/${keyId}`), "revoke").toBe(403);
+    expect((await keysOf())[0]?.revokedAt, "still active").toBeNull();
+    expect(await status(owner, "DELETE", `/agents/${agentId}/keys/${keyId}`), "control: the owner revokes it").toBe(200);
+    expect((await keysOf())[0]?.revokedAt, "revoked").not.toBeNull();
+  });
+
   it("(1c) refuses a non-owner setting its budget or deciding its budget stop; the owner may", async () => {
     const agentId = await mainAgent(owner);
     expect.soft(await status(member, "PATCH", `/agents/${agentId}/budgets`, { budgetMonthlyCents: 1 }), "set its budget").toBe(403);
@@ -186,14 +200,17 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const [run] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand" }).returning();
     expect.soft(await status(member, "POST", `/heartbeat-runs/${run.id}/cancel`, {}), "stop its run").toBe(403);
     expect((await server.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status).toBe("queued");
-    // control
-    expect(await status(owner, "POST", `/heartbeat-runs/${run.id}/cancel`, {})).not.toBe(403);
+    // control: the owner stops it
+    expect(await status(owner, "POST", `/heartbeat-runs/${run.id}/cancel`, {})).toBe(200);
+    expect((await server.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status).toBe("cancelled");
   });
 
   it("(2) refuses a non-owner waking, invoking, chatting with or assigning work to it; the owner may wake it", async () => {
     const agentId = await mainAgent(owner);
-    // control: the owner is not refused (the route may still answer that nothing can run)
-    expect(await status(owner, "POST", `/agents/${agentId}/wakeup`, { source: "on_demand", reason: "owner" })).not.toBe(403);
+    // control: the owner's wake is accepted; this fixture agent needs a task, so the route answers that it skipped
+    const ownerWake = await call(owner, "POST", `/agents/${agentId}/wakeup`, { source: "on_demand", reason: "owner" });
+    expect(ownerWake.status).toBe(202);
+    expect(await ownerWake.json()).toMatchObject({ status: "skipped", reason: "task_required" });
     // wanted: refused
     expect.soft(await status(member, "POST", `/agents/${agentId}/wakeup`, { source: "on_demand", reason: "other person" }), "wakeup").toBe(403);
     expect.soft(await status(member, "POST", `/agents/${agentId}/heartbeat/invoke`, {}), "invoke").toBe(403);
