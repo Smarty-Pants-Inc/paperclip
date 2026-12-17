@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
@@ -100,33 +100,47 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
     },
   });
   const readOnly = problem?.readOnly === true;
+  // Saving or refused: the row stays focusable (aria-disabled, never disabled) so the closing menu can return focus to it.
+  const locked = readOnly || save.isPending;
+  const [menuOpen, setMenuOpen] = useState(false);
   const heldBack = value === "interrupt" && !INTERRUPT_DEFAULT_ENABLED;
+  const unavailable = (choice: AgentChatDelivery) =>
+    choice === "interrupt" ? !INTERRUPT_DEFAULT_ENABLED : choice === "steer" && steerUnavailable && value !== "steer";
+  const ids = useId();
   // One quiet line, only when something is off: a refused save, a reply that can't take a steer, a held-back default.
   const note = problem ? problem.text
     : heldBack ? "Not available yet, so messages steer in."
       : steerUnavailable && value === "steer" ? "Messages wait: this reply can't take a steer." : null;
   // A row like Model's: the choice's meaning, its scope and the per-message override live in the menu, not on the popover.
   return <div data-testid="agent-chat-delivery-setting">
-    <DropdownMenu>
+    <DropdownMenu open={menuOpen} onOpenChange={next => setMenuOpen(next && !locked)}>
       <DropdownMenuTrigger asChild>
-        <button type="button" aria-label={`While it works: ${DELIVERY_LABELS[value]}`} disabled={readOnly || save.isPending}
+        <button type="button" aria-label={`While it works, a new message: ${DELIVERY_LABELS[value]}`}
+          aria-disabled={locked || undefined} aria-busy={save.isPending || undefined} aria-describedby={note ? `${ids}-note` : undefined}
           data-testid="agent-chat-delivery-trigger"
-          className="composer-run-setting-row hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent disabled:opacity-60 data-[state=open]:bg-accent">
+          className="composer-run-setting-row hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:hover:bg-transparent aria-disabled:opacity-60 data-[state=open]:bg-accent">
           <span className="min-w-0 flex-1 truncate text-muted-foreground">While it works</span>
           <span className="shrink-0 font-medium">{DELIVERY_LABELS[value]}</span>
           <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" sideOffset={4} className="composer-run-delivery-menu" data-testid="agent-chat-delivery-menu">
-        <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">{agent.name}'s default for this chat</DropdownMenuLabel>
-        <DropdownMenuRadioGroup value={value} onValueChange={next => { if (next !== value) save.mutate(next as AgentChatDelivery); }}>
+      <DropdownMenuContent align="end" sideOffset={4} className="composer-run-delivery-menu" data-testid="agent-chat-delivery-menu"
+        aria-describedby={`${ids}-footer`}>
+        <DropdownMenuLabel id={`${ids}-label`} className="text-xs font-normal text-muted-foreground">{agent.name}'s default for this chat</DropdownMenuLabel>
+        <DropdownMenuRadioGroup aria-labelledby={`${ids}-label`} value={value}
+          onValueChange={next => { const choice = next as AgentChatDelivery; if (choice !== value && !locked && !unavailable(choice)) save.mutate(choice); }}>
           {DELIVERIES.map(choice => {
-            const unavailable = choice === "interrupt" ? !INTERRUPT_DEFAULT_ENABLED : choice === "steer" && steerUnavailable && value !== "steer";
-            return <DropdownMenuRadioItem key={choice} value={choice} disabled={unavailable} data-testid={`agent-chat-delivery-${choice}`}
+            const off = unavailable(choice);
+            // An unavailable choice stays on the arrow-key path (Radix skips a disabled item), so a screen reader reaches
+            // it and reads its reason. aria-disabled and data-disabled keep its look and keep the mouse off it; the pick
+            // is cancelled here and refused in onValueChange.
+            return <DropdownMenuRadioItem key={choice} value={choice} data-testid={`agent-chat-delivery-${choice}`}
+              aria-disabled={off || undefined} data-disabled={off ? "" : undefined} onSelect={off ? event => event.preventDefault() : undefined}
+              aria-labelledby={`${ids}-${choice}-name`} aria-describedby={`${ids}-${choice}-reason`}
               className="items-start data-[disabled]:opacity-100 [&>span:first-child]:mt-1">
               <span className="min-w-0">
-                <span className={unavailable ? "block text-muted-foreground" : "block"}>{DELIVERY_LABELS[choice]}</span>
-                <span className="block text-xs text-muted-foreground">{unavailable
+                <span id={`${ids}-${choice}-name`} className={off ? "block text-muted-foreground" : "block"}>{DELIVERY_LABELS[choice]}</span>
+                <span id={`${ids}-${choice}-reason`} className="block text-xs text-muted-foreground">{off
                   ? choice === "interrupt" ? "Not yet: it would start a new conversation" : "This reply can't take a steer"
                   : DELIVERY_DESCRIPTIONS[choice]}</span>
               </span>
@@ -134,9 +148,9 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
           })}
         </DropdownMenuRadioGroup>
         <DropdownMenuSeparator />
-        <p className="px-2 py-1.5 text-xs text-muted-foreground">Only a person's message interrupts; others steer in. The Send menu still picks per message.</p>
+        <p id={`${ids}-footer`} className="px-2 py-1.5 text-xs text-muted-foreground">Only a person's message interrupts; others steer in. The Send menu still picks per message.</p>
       </DropdownMenuContent>
     </DropdownMenu>
-    {note ? <p role={problem ? "alert" : undefined} className={problem && !problem.readOnly ? "px-2 pb-1 text-xs text-destructive" : "px-2 pb-1 text-xs text-muted-foreground"}>{note}</p> : null}
+    {note ? <p id={`${ids}-note`} role={problem ? "alert" : undefined} className={problem && !problem.readOnly ? "px-2 pb-1 text-xs text-destructive" : "px-2 pb-1 text-xs text-muted-foreground"}>{note}</p> : null}
   </div>;
 }
