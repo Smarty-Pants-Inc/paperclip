@@ -221,13 +221,9 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     expect(await dueHandedBackResumeAfterRetirement(db, { companyId, runId, nextAttemptAt: new Date() })).toBe(false);
   }, 60_000);
 
-  // A handed-back warm bootstrap retry that carries its predecessor's session (a checkpoint with the provider's
-  // session, no provider event yet) meets that predecessor's live warm owner. It stays with the same-run dispatcher
-  // (restart recovery leaves its code alone, so a restart-only route left it with no dispatcher at all). Exactly one
-  // claimant takes it, and its attempt waits on the owner like every run of the session: the wait is recorded and the
-  // owner asked to hand over, the wait is never due past the hand-over bound, at that bound the run ends with the
-  // session kept, and once the owner has exited nothing waits.
-  it("keeps a handed-back warm bootstrap retry with the same-run dispatcher, waits on its predecessor's owner, and ends the wait at the bound", async () => {
+  // A warm follow-up of the session whose failed preparation was handed back to its same-run retry, while the
+  // session's last turn is held warm by a live controller (this process's identity under another boot).
+  async function handedBackWarmFollowUp() {
     const { companyId, agentId, issueId, runId } = await waitingRetry();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const profile = run!.runnerProfileJson as Record<string, unknown>;
@@ -252,6 +248,17 @@ describe("a same-run retry whose preparation fails before provider work", () => 
       .where(eq(nativeRunFinalizations.runId, runId));
     const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
     const waitedOn = { runId: predecessorId, controllerBootId: ownerBootId };
+    return { companyId, agentId, issueId, runId, run: run!, checkpoint, execution, predecessorId, readOwner, waitedOn };
+  }
+
+  // A handed-back warm bootstrap retry that carries its predecessor's session (a checkpoint with the provider's
+  // session, no provider event yet) meets that predecessor's live warm owner. It stays with the same-run dispatcher
+  // (restart recovery leaves its code alone, so a restart-only route left it with no dispatcher at all). Exactly one
+  // claimant takes it, and its attempt waits on the owner like every run of the session: the wait is recorded and the
+  // owner asked to hand over, the wait is never due past the hand-over bound, at that bound the run ends with the
+  // session kept, and once the owner has exited nothing waits.
+  it("keeps a handed-back warm bootstrap retry with the same-run dispatcher, waits on its predecessor's owner, and ends the wait at the bound", async () => {
+    const { companyId, agentId, issueId, runId, run, checkpoint, execution, predecessorId, readOwner, waitedOn } = await handedBackWarmFollowUp();
 
     // Two sweeps at once: exactly one claims it, and neither routes it away.
     const sweeps = await Promise.all([1, 2].map(n => claimNativeSessionResumptions({ db, runnerInstanceId: `sweeper-${n}`, runIds: [runId] })));
@@ -427,5 +434,23 @@ describe("a same-run retry whose preparation fails before provider work", () => 
       warned.mockRestore();
       await heartbeat.drainActiveRunExecutions();
     }
+  }, 60_000);
+
+  // A retry past its first provider attempt is not unstarted: the owner wait would refuse it. Its claim does not wait
+  // on the owner, and a busy agent directory keeps its claim's provenance, so its existing recovery routes it.
+  it("leaves a retry past its first provider attempt to its existing recovery across a busy agent directory", async () => {
+    const { companyId, runId, execution, readOwner } = await handedBackWarmFollowUp();
+    await db.update(nativeRunFinalizations).set({ attempt: 1 }).where(eq(nativeRunFinalizations.runId, runId));
+    const claims = (await Promise.all([1, 2].map(n => claimNativeSessionResumptions({ db, runnerInstanceId: `sweeper-${n}`, runIds: [runId] })))).flat();
+    expect(claims).toHaveLength(1);
+    await expect(waitForWarmPredecessorOfSameRunRetry({ db, execution, leaseOwner: claims[0]!.leaseOwner })).resolves.toBeUndefined();
+    expect(await deferNativeRunForBusyAgentDirectory(db, { companyId, runId, leaseOwner: claims[0]!.leaseOwner,
+      retryAt: new Date(Date.now() + 30_000), maxDeferrals: 5 })).toBe("deferred");
+    const busy = await readOwner();
+    expect(busy.failureDetail).toMatchObject({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false });
+    expect((busy.failureDetail as Record<string, unknown>).fromSameRunClaim).toBeUndefined();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-3", runIds: [runId],
+      now: new Date(busy.nextAttemptAt!.getTime() + 1) })).toEqual([]);
+    expect(((await readOwner()).failureDetail as Record<string, unknown>).restartOnlyRouting).toBe("predecessor_warm_owner_restart_only");
   }, 60_000);
 });
