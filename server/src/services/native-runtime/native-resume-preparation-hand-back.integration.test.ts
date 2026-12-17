@@ -16,6 +16,7 @@ import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { dueHandedBackResumeAfterRetirement, handBackFailedResumePreparation, RESUME_PREPARATION_RETIREMENT_BOUND_MS } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 
 // A same-run retry (the run's own coordinator lease, taken by a resume claim) whose preparation fails before any
@@ -131,6 +132,11 @@ describe("a same-run retry whose preparation fails before provider work", () => 
         { timeout: 45_000, interval: 250 }).not.toBe("running");
       expect(failedPreparations.length).toBe(4);
       expect((await readOwner()).leaseOwner).toBeNull();
+      // Every try failed before the dispatch gate, so the failure is not about the task's session: its continuation
+      // keeps the session (the continuity tests cover what follows from this).
+      const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(failed.contextSnapshot).toMatchObject({ resumePreparationExhausted: true });
+      expect(failedOnlyOnControllerLease(failed)).toBe(true);
     });
   }, 90_000);
 
