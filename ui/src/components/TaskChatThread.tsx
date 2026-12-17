@@ -19,6 +19,7 @@ import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/t
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
+import { beaconRunStatus, beaconVisibilityState, isBeaconId, PINNED_MESSAGE_BEACON_AFTER_MS, sendPinnedMessageBeacon } from "@/lib/pinned-message-beacon";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -2548,6 +2549,58 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [steeringSlotsByRun]);
 
   const visibleQueuedMessageQueue = queuedMessageQueue ?? emptyQueuedCommentQueue;
+
+  // A diagnostic, once per message per page load: a message that has stayed pinned for 15 s while a run linked to it
+  // (by the run-history row or by the run's own snapshot) has drawn work. Ids and flags only; never the message text.
+  const beaconSocketConnected = useHasCompanyLiveConnection(companyId);
+  const pinnedBeacon = useRef({ since: new Map<string, number>(), withWork: new Map<string, number>(), sent: new Set<string>() });
+  const pinnedBeaconInputs = useRef({ pinnedInputIds, commentsById, runs, deliveryPointsByRun, rawTranscriptByRun,
+    nativeTranscriptByRun, linkedRunMetaById, requestCommentByRun, socketConnected: beaconSocketConnected });
+  pinnedBeaconInputs.current = { pinnedInputIds, commentsById, runs, deliveryPointsByRun, rawTranscriptByRun,
+    nativeTranscriptByRun, linkedRunMetaById, requestCommentByRun, socketConnected: beaconSocketConnected };
+  useEffect(() => {
+    if (!isBeaconId(companyId) || !isBeaconId(issueId)) return;
+    const timer = window.setInterval(() => {
+      const input = pinnedBeaconInputs.current;
+      const { since, withWork, sent } = pinnedBeacon.current;
+      const now = Date.now();
+      for (const id of [...since.keys()]) if (!input.pinnedInputIds.has(id)) { since.delete(id); withWork.delete(id); }
+      for (const id of input.pinnedInputIds) {
+        if (!since.has(id)) since.set(id, now);
+        if (sent.has(id) || !isBeaconId(id)) continue;
+        const comment = input.commentsById.get(id);
+        const drewWork = (runId: string) => [input.rawTranscriptByRun.get(runId), input.nativeTranscriptByRun.get(runId)]
+          .some(entries => entries?.some(entry => !entry.steeringEvent && (entry.kind === "thinking" || entry.kind === "tool_call" ||
+            entry.kind === "tool_result" || entry.kind === "diff" || (entry.kind === "assistant" && Boolean(entry.text.trim())))));
+        const linked = input.runs.flatMap(run => {
+          const linkedByWindow = comment?.consumedByRunId === run.id;
+          const linkedBySnapshot = input.requestCommentByRun.get(run.id) === id ||
+            Boolean(input.linkedRunMetaById.get(run.id)?.firstTurnCommentIds?.includes(id));
+          return (linkedByWindow || linkedBySnapshot) && isBeaconId(run.id) ? [{ runId: run.id, linkedByWindow, linkedBySnapshot }] : [];
+        });
+        const hit = linked.find(candidate => drewWork(candidate.runId));
+        if (!hit) { withWork.delete(id); continue; }
+        if (!withWork.has(id)) withWork.set(id, now);
+        if (now - withWork.get(id)! < PINNED_MESSAGE_BEACON_AFTER_MS) continue;
+        sent.add(id);
+        const row = input.linkedRunMetaById.get(hit.runId);
+        void sendPinnedMessageBeacon(companyId, issueId, {
+          commentId: id,
+          runId: hit.runId,
+          linkedByWindow: hit.linkedByWindow,
+          linkedBySnapshot: hit.linkedBySnapshot,
+          openingReadSeen: Boolean(input.deliveryPointsByRun.get(hit.runId)?.opening),
+          outputSeen: true,
+          windowRowStatus: beaconRunStatus(row?.status),
+          windowRowStartedAt: Boolean(row?.startedAt),
+          socketConnected: input.socketConnected,
+          visibilityState: beaconVisibilityState(),
+          secondsPinned: Math.min(86_400, Math.floor((now - since.get(id)!) / 1000)),
+        }).catch(() => {});
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [companyId, issueId]);
 
   // Reply ownership comes from the server's question map (also encoded in the
   // saved native key). Neither browser storage nor the order in which history,
