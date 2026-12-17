@@ -3,7 +3,7 @@ import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
@@ -229,7 +229,9 @@ export async function buildNativeSessionHandoff(input: {
     entries.find(entry => entry.kind === "resolved_interaction"), entries.find(entry => entry.kind === "document"), entries.find(entry => entry.kind === "run_summary"), entries.find(entry => entry.kind === "agent_reply")]
     .filter((entry): entry is HandoffEntry => entry !== undefined);
   const prioritized = [...new Set([...priority, ...entries])];
-  const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, [...prioritized, ...earlier]);
+  // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
+  // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
+  const redacted = (await providerInputRedactor(db, { companyId, issueId }))([...prioritized, ...earlier]);
   return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
