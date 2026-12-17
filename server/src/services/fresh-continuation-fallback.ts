@@ -1,4 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { previousSessionDefinition } from "./native-runtime/previous-session-tool.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
@@ -292,7 +293,9 @@ async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): P
 
 /** The opening context of the continuation. It names no person who must act. */
 export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept";
-  created?: FreshContinuationCreatedObjects }) {
+  created?: FreshContinuationCreatedObjects;
+  /** The cut run's Pi session id. The new session's start-over line names it; the note then sends the agent there. */
+  previousSessionId?: string | null }) {
   const actions = input.unverified.length
     ? `These actions of that run have unverified outcomes: ${input.unverified.join(", ")}. For each one, first check whether it took effect.`
     : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
@@ -304,7 +307,8 @@ export function freshContinuationNote(input: { runId: string; unverified: string
   const guidance = "Completed actions with recorded results are still not repeated; this applies only to the actions above, whose outcome is unknown. "
     + "If an action did not take effect, or repeating it is safe, do it again and continue the task. "
     + "If repeating it would be a governed or irreversible action, request it through the normal approval step. "
-    + "Nothing about the previous attempt needs to be restored before you continue.";
+    + (input.previousSessionId ? "Read the end of your previous session (named above) before continuing."
+      : "Nothing about the previous attempt needs to be restored before you continue.");
   const created = input.created;
   const read = created?.readFollowUps?.length
     ? ` That run had already read these messages from a person: ${created.readFollowUps.join(", ")}. Answer each once; what it did after reading is below.`
@@ -766,6 +770,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
+    // Only where the new session's start-over line names it (read_previous_session is offered to the company).
+    previousSessionId: previousSessionDefinition(run.companyId) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(run.sessionIdAfter ?? "") ? run.sessionIdAfter : null,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
   const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent

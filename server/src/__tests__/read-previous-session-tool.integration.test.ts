@@ -185,6 +185,14 @@ describe("read_previous_session", () => {
     expect(result).not.toHaveProperty("entries");
   });
 
+  it("says so when the store holds the session only up to a mid-turn cut", async () => {
+    answer = body => ({ status: 200, body: { ...page(String(body.sessionId)), tip: { runId: ids.previous, part: 2, settled: false,
+      committedAt: "2026-12-17T06:12:00.000Z" } } });
+    const result = await call(ids.caller, {});
+    expect(result.note).toMatch(/This session may have continued after this point \(not sealed\)/);
+    expect((result.entries as unknown[]).length).toBe(4);
+  });
+
   it("fails closed when the store cannot be read", async () => {
     answer = () => ({ status: 503, body: { code: "previous_session_unavailable" } });
     expect(await call(ids.caller, {})).toMatchObject({ outcome: "failed", code: "read_previous_session_unavailable" });
