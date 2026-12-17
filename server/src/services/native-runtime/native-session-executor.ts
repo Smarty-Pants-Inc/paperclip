@@ -20219,7 +20219,10 @@ async function createRunnerdBackendWithinSessionClaim(
   // The suspend-only relaunch of a product-stopped box's owner: the ONE place that decides what its events may do. The owner's known maintenance tail only; its usage-carrying
   // events (turn.failed, session.resumed) take the owner's own accounting disposition (the recovery usage delivery, keyed by the owner's receipts and producer identity, idempotent
   // per source id, never charged to this run); then each event is recorded whole in the custody events log. Anything else throws, so the control plane does not commit it.
+  // The provider turn the cut left open, known once the box's state has been read and judged (the debt check requires one); the sink asks for it when an event arrives.
+  let lostBoxVanishedTurnId: string | undefined;
   const lostBoxEventHandler = input.lostBoxSettle && input.remoteWarmRecovery ? createLostBoxEventSink({ ownerRunId: input.lostBoxSettle.ownerRunId, file: input.lostBoxSettle.eventsFile,
+    vanishedTurnId: () => lostBoxVanishedTurnId,
     onRecorded: (event, count) => logger.warn({ ownerRunId: event.runId, eventType: event.eventType, count }, "an event of a product-stopped box's owner was kept in its custody log, not delivered"),
     beforeRecord: async event => {
       if (!isNativeUsageAccountingEvent(event) && !isNativeUsageDeliveryEvent(event)) return;
@@ -22785,6 +22788,7 @@ async function createRunnerdBackendWithinSessionClaim(
         // The debt check comes BEFORE the copy, the reap and the relaunch: a cut that still owes work is not settled around.
         const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider);
         if (debt !== null) return await refuse(`lost_box_work_debt_${debt}`);
+        lostBoxVanishedTurnId = String(provider.activeProviderTurnId);
         // The cut owner's controller queued maintenance commands after the transport died: the box must never have received one (the settle withdraws them, so none is delivered to the relaunched Runner).
         const processedOnBox = record(record(JSON.parse(state.runnerBytes ?? "null")).processedCommands);
         if ((recovery.lostBoxTrailingCommandIds ?? []).some(id => Object.hasOwn(processedOnBox, id))) return await refuse("lost_box_trailing_command_delivered");
