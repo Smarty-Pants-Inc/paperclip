@@ -2931,6 +2931,9 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   }
 }
 
+/** The raw WebSocket peer, for the framing cases that cannot be reached through a plane's own traffic. */
+export const durableWireInternals = Object.freeze({ RawWebSocketWireConnection });
+
 class AuthorityConnection {
   pendingChallenge: PendingChallenge | null = null;
   secureChannel: SecureChannel | null = null;
@@ -5984,7 +5987,9 @@ export class DurablePrpControlPlane {
       }
       const added: DurableRecoveryCommittedEvent = {
         sourceSeq, sourceEventId, eventType, priority,
-        envelope: structuredClone(envelope),
+        // The journal keeps the decrypted frame as it arrived: it is this connection's own parse, nothing else writes to it, and
+        // the consumers of the event only read it (the checkpoint reuses committed events by reference in the same way).
+        envelope,
         deliveryCount: 1, logicalEffectCount: 1,
       };
       committedEvents.push(added);
@@ -6033,13 +6038,16 @@ export class DurablePrpControlPlane {
     }
     connection.unacknowledgedEvents = 0;
 
+    // The journal keeps this event's input, so the handler gets a copy (as a recovered call does) and the result is bound to the digest
+    // of the journal's input, taken before the handler runs: an edit by the handler reaches neither.
     const liveCall = !this.#retainsSourceInputs() && isSemanticInput && this.#onSemanticToolInput && semantic !== undefined
       && typeof semantic.callId === "string" && typeof semantic.operationId === "string"
-      ? { callId: semantic.callId, operationId: semantic.operationId, input: semantic.input,
+      ? { callId: semantic.callId, operationId: semantic.operationId, input: structuredClone(semantic.input),
           sourceEventId, sourceEventType: eventType,
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: typeof event.itemId === "string" ? event.itemId : identity.itemId } }
       : null;
+    const liveInputDigest = liveCall ? canonicalDigest(semantic!.input) : null;
     const liveCommandId = liveCall ? semanticToolCommandId(identity.runId, liveCall.callId) : null;
     const ownsLiveDispatch = existing === undefined && liveCommandId !== null
       && !this.#getCommand(liveCommandId) && !this.#pendingSemanticCalls.has(liveCommandId);
@@ -6086,8 +6094,8 @@ export class DurablePrpControlPlane {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
             // after the write has already committed. Bind it by exact digest.
-            const { input, ...metadata } = call;
-            this.#queueSemanticToolResult({ ...metadata, inputDigest: canonicalDigest(input) }, result, isError, commandId);
+            const { input: _input, ...metadata } = call;
+            this.#queueSemanticToolResult({ ...metadata, inputDigest: liveInputDigest! }, result, isError, commandId);
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
           } catch (error) {
