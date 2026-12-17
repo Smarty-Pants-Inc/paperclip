@@ -236,7 +236,7 @@ async function measureControlPlaneWork<T>(run: () => Promise<T>): Promise<{ valu
     const row = rows.get(key) ?? { calls: 0, chars: 0 };
     row.calls += 1; row.chars += chars; rows.set(key, row);
   };
-  (globalThis as { structuredClone: unknown }).structuredClone = (value: unknown, options?: StructuredSerializeOptions) => {
+  (globalThis as { structuredClone: unknown }).structuredClone = (value: unknown, options?: Parameters<typeof structuredClone>[1]) => {
     if (!busy) { busy = true; try { note("clone", realStringify(value)?.length ?? 0); } finally { busy = false; } }
     return realClone(value, options);
   };
