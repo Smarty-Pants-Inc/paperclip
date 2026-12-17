@@ -576,10 +576,33 @@ export async function agentMayReadIssueAndAncestors(db: Db, agentId: string, onB
   return !parentId;
 }
 
+/**
+ * Close every open owner-chain recovery task whose stall is over by any exit: its source is no longer blocked
+ * (released, retried, done), or its source has a newer recovery action than the one it was handed for. Its agent is
+ * unassigned. The read check already hides the task from anyone who may not read its source; this keeps no stale
+ * task open for those who may.
+ */
+async function closeEndedOwnerChainTasks(db: Db, companyId: string | null | undefined) {
+  await db.execute(sql`update issues r set status = 'cancelled', cancelled_at = now(), assignee_agent_id = null,
+      updated_at = now()
+    where ${companyId ? sql`r.company_id = ${companyId} and` : sql``}
+      r.origin_kind = ${RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery} and r.status not in ('done', 'cancelled')
+      and not exists (select 1 from issues source
+        join lateral (select a.id from issue_recovery_actions a where a.company_id = source.company_id
+          and a.source_issue_id = source.id order by a.created_at desc, a.id desc limit 1) latest on true
+        where source.company_id = r.company_id and source.id = r.privacy_parent_issue_id and source.status = 'blocked'
+          and r.origin_fingerprint = ${`${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:`} || latest.id::text)`);
+}
+
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
   opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, ownerChain: 0,
     retryAt: null as number | null };
+  if (!opts.issueId) {
+    await closeEndedOwnerChainTasks(db, opts.companyId).catch((err: unknown) => {
+      logger.warn({ err, companyId: opts.companyId }, "closing ended owner-chain recovery tasks failed; a later pass retries");
+    });
+  }
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
   let stalled: StallRow[];

@@ -183,7 +183,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     expect(await wakesFor(ids.lead!), "the lead is not woken about it").toEqual([]);
   }, 60_000);
 
-  it("a stall that recurs while its recovery task is open is already handed, without failing the pass", async () => {
+  it("a stall that recurs closes the earlier stall's task and hands the new one, without failing the pass", async () => {
     const { companyId, ids } = await company(["lead"]);
     const spent = await spentRecovery(companyId, ids.worker!);
     await sweep(companyId);
@@ -200,12 +200,14 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, spent.issueId));
     expect(holds.length, "a second spent recovery action").toBe(2);
 
-    const wakesBefore = (await wakesFor(ids.lead!)).length;
+    const [first] = await recoveryTasksFor(ids.lead!, spent.issueId);
     const result = await sweep(companyId);
     expect(result.failed).toBe(0);
-    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
-    // The open task stays with its first stall: it is not woken again under the new action.
-    expect((await wakesFor(ids.lead!)).length).toBe(wakesBefore);
+    // The first stall is over: its task is closed, and the new stall gets one task of its own.
+    const open = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
+    expect((await db.select().from(issues).where(eq(issues.id, first!.id)))[0]?.status).toBe("cancelled");
   }, 60_000);
 
   it("does not write a wake on every pass for an agent that no longer takes wakes", async () => {
@@ -276,8 +278,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, identifier: "PRV-7", title: "Merger plan ALPHA",
       description: "Board-only numbers" });
     await sweep(companyId);
-    const [task] = (await db.select().from(issues).where(eq(issues.assigneeAgentId, ids.lead!)))
-      .filter((issue) => issue.originId === spent.issueId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
     expect(task, "the lead, who may read the task, is handed its recovery").toBeTruthy();
 
     // The person makes the task private, which the lead may not read, and rewrites it.
@@ -341,13 +342,13 @@ suite("a spent saved-work recovery that nobody waits on", () => {
       .where(eq(issues.id, sourceId));
 
     // (d) Detached, neutral, ordinary visibility, and no responsible person: its runs act as the agent alone.
-    expect(task).toMatchObject({ parentId: null, privacyParentIssueId: spent.issueId, responsibleUserId: null,
-      title: "Recover a stalled task" });
+    expect(task).toMatchObject({ parentId: null, privacyParentIssueId: spent.issueId, originId: null, originIssueId: null,
+      responsibleUserId: null, title: "Recover a stalled task" });
     expect(`${task!.title} ${task!.description}`).not.toMatch(/PRV-8|Acquisition target/);
 
-    // (c) Its agent reads it.
+    // (c) Its agent, who may no longer read the source, no longer reads it either.
     const read = await request(app(lead)).get(`/api/issues/${task!.id}`);
-    expect(read.status).toBe(200);
+    expect(read.status).not.toBe(200);
 
     // (a) Another person no longer sees the recovery task at all: it is in the private source's
     // privacy tree. The task's person sees the source named on it, as today.
@@ -706,6 +707,19 @@ suite("a spent saved-work recovery that nobody waits on", () => {
         expect(JSON.stringify(list.body), `${who}'s list (${query})`).not.toContain(sourceId);
       }
     }
+  }, 60_000);
+
+  it("closes the recovery task once its source is no longer blocked", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(task).toBeTruthy();
+    // A person retries the task; it leaves blocked.
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, spent.issueId));
+    await sweep(companyId);
+    expect((await db.select().from(issues).where(eq(issues.id, task!.id)))[0]).toMatchObject({ status: "cancelled",
+      assigneeAgentId: null });
   }, 60_000);
 
   it("drops the person's bare-block card once an agent holds the stalled task's recovery task", async () => {
