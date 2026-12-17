@@ -2047,6 +2047,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "method": "turn/started",
                     "params": {"turn": {"id": provider_turn_id}}
                 }))?;
+                // Fork (the silent Pi proxy exit): the Pi proxy's fatal exit. It keeps its line in its runtime directory and
+                // exits 1, with nothing on stderr (as runnerd recorded it).
+                if args.iter().any(|value| value == "--pi-proxy-exit-fail") {
+                    if let Some(runtime) = std::env::var_os("PAPERCLIP_PI_RUNTIME_DIR") {
+                        fs::write(
+                            PathBuf::from(runtime).join("proxy-exit.json"),
+                            json!({"schema": "paperclip.pi-proxy-exit", "version": 1, "at": "2026-12-17T11:47:20.000Z",
+                                "exitCode": 1, "pid": std::process::id(),
+                                "message": "Error: Pi facade output frame exceeded its 4 MiB frame limit"})
+                            .to_string(),
+                        )?;
+                    }
+                    std::process::exit(1);
+                }
                 if consume_steer {
                     // Real Codex records the turn's own input as its first userMessage item.
                     for method in ["item/started", "item/completed"] {

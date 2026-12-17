@@ -954,6 +954,34 @@ fn normalize_provider_notification(
     }
 }
 
+/// Fork (the silent Pi proxy exit): the Pi proxy keeps its fatal line in its runtime directory before it exits
+/// (PAPERCLIP_PI_RUNTIME_DIR/proxy-exit.json), because a stderr line can be lost behind this runner's bounded
+/// output queue. Read once, bounded and redacted, then renamed so a later exit never repeats it.
+fn read_pi_proxy_exit() -> Option<Value> {
+    let runtime = std::env::var_os("PAPERCLIP_PI_RUNTIME_DIR").map(PathBuf::from)?;
+    if !runtime.is_absolute() {
+        return None;
+    }
+    let path = runtime.join("proxy-exit.json");
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(16 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let _ = fs::rename(&path, runtime.join("proxy-exit.read.json"));
+    let record: Value = serde_json::from_slice(&bytes).ok()?;
+    if record["schema"] != "paperclip.pi-proxy-exit" || record["version"] != 1 {
+        return None;
+    }
+    let message: String = record["message"].as_str()?.chars().take(4000).collect();
+    Some(json!({
+        "exitCode": record["exitCode"].as_i64(),
+        "at": record["at"].as_str().map(|at| at.chars().take(40).collect::<String>()),
+        "message": crate::durable::redact_text(&message),
+    }))
+}
+
 fn terminal_completion_rejected(state: &CodexProviderState) -> bool {
     state.active_terminal_tool_rejected && state.active_provider_result_fingerprint.is_none()
 }
@@ -6465,6 +6493,9 @@ impl CodexCommandExecutor {
                             .state
                             .as_mut()
                             .expect("Codex state remains available while polling");
+                        let provider_exit = (state.config.provider == "pi_rpc")
+                            .then(read_pi_proxy_exit)
+                            .flatten();
                         // Diagnostic only: session.failed does not reach the run's
                         // events, so record the process exit where it does. A
                         // regular, non-fatal push: it never changes the runner's flow.
@@ -6479,6 +6510,7 @@ impl CodexCommandExecutor {
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
                                 "processGeneration": process_generation,
+                                "providerExit": provider_exit,
                             }),
                         });
                         // The durable terminal remains the run outcome. Use the
