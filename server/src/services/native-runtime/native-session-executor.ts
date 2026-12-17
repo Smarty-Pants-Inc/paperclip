@@ -13126,9 +13126,13 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       const stagedPrompt = await prepareAttachmentPrompt();
       if (nativeSha256(input.execution) !== admissionSha256) throw new Error("native_attachment_admission_changed");
       if (stagedPrompt) {
+        // A kept session opens with the compact continuation, not the task prompt: it carries this run's staged paths
+        // too, as the remote path's opening does.
+        const continuationPrompt = "continuationPrompt" in input.execution ? input.execution.continuationPrompt : null;
         const preparedExecution = parseNativeExecutionInput({
           ...input.execution,
           task: { ...input.execution.task, prompt: `${input.execution.task.prompt}\n\n${stagedPrompt}` },
+          ...(continuationPrompt ? { continuationPrompt: `${continuationPrompt}\n\n${stagedPrompt}` } : {}),
         });
         preparedInput = {
           ...preparedInput,
