@@ -181,18 +181,16 @@ export type UpdateSecret = z.infer<typeof updateSecretSchema>;
  * `personApprovalSecretIds`, when given, replaces the set of secrets marked as
  * holding a client's or another party's data, whose bindings always wait for a
  * person. `expectedRevision` is the `revision` of the policy the change was
- * based on; it is required with a replacement, so a stale view cannot undo
- * another admin's marks.
+ * based on; every change needs it, so a stale view cannot undo another
+ * admin's change.
  */
 export const updateAgentSecretBindingPolicySchema = z.object({
   mode: z.enum(AGENT_SECRET_BINDING_POLICY_MODES).optional(),
   personApprovalSecretIds: z.array(z.string().guid()).optional()
     .transform((ids) => (ids === undefined ? undefined : [...new Set(ids.map((id) => id.toLowerCase()))])),
-  expectedRevision: z.string().min(1).max(128).optional(),
+  expectedRevision: z.string({ error: "Send expectedRevision, the revision of the policy you read" }).min(1).max(128),
 }).strict().refine((value) => value.mode !== undefined || value.personApprovalSecretIds !== undefined, {
   message: "Provide mode or personApprovalSecretIds",
-}).refine((value) => value.personApprovalSecretIds === undefined || value.expectedRevision !== undefined, {
-  message: "personApprovalSecretIds replaces the marks: send expectedRevision, the revision of the policy you read",
 });
 
 export type UpdateAgentSecretBindingPolicy = z.infer<typeof updateAgentSecretBindingPolicySchema>;

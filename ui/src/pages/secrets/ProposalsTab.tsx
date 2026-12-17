@@ -108,6 +108,8 @@ function PendingProposal({
   const fieldId = useId();
   const isSecret = proposal.kind === "secret";
   const canDecide = proposal.viewerCanApprove;
+  // The policy applies a waiting binding by itself; it can be rejected, not approved early.
+  const waitsForTarget = proposal.waitsFor === "target_conversations";
   const defaultVaultId = vaults.find((vault) => vault.isDefault)?.id ?? "";
 
   const [name, setName] = useState(proposal.proposedName ?? "");
@@ -268,10 +270,10 @@ function PendingProposal({
       ) : (
         <div className="flex flex-col gap-2">
           <DeliveryLine proposal={proposal} />
-          {proposal.waitsFor === "target_conversations" ? (
+          {waitsForTarget ? (
             <p className="text-xs text-muted-foreground">
-              Applies by itself when {proposal.target?.name ?? "this agent"}’s open conversations end, so none of
-              them starts over. Approving now applies it at once.
+              Applies by itself when {proposal.target?.name ?? "this agent"}’s open conversations and unfinished
+              runs end, so none of them starts over. Until then it cannot be approved; you can still reject it.
             </p>
           ) : null}
           {needsSecret ? (
@@ -365,7 +367,7 @@ function PendingProposal({
           >
             Reject
           </Button>
-          <Button size="sm" disabled={decision.isBusy || (isSecret && !secretName)} onClick={approve}>
+          <Button size="sm" disabled={decision.isBusy || waitsForTarget || (isSecret && !secretName)} onClick={approve}>
             {decision.approving
               ? "Approving…"
               : isSecret

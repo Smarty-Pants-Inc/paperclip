@@ -42,6 +42,11 @@ export const companySecretProposals = pgTable(
     // Set while the company policy will apply a pending binding by itself once
     // its target holds no kept conversation; null when a person decides.
     waitsFor: text("waits_for"),
+    // The proposer's own binding a policy request named by sourceConfigPath.
+    // A waiting binding passes on that binding's version when it applies, and
+    // goes to a person if it is gone. No foreign key: a deleted binding must
+    // not read as a request that named no source.
+    sourceBindingId: uuid("source_binding_id"),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
     resolutionReason: text("resolution_reason"),
     createdSecretId: uuid("created_secret_id").references(() => companySecrets.id, { onDelete: "set null" }),

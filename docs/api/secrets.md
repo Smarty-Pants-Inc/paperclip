@@ -114,7 +114,10 @@ these hold:
   wait for a person);
 - the target is the proposing agent or one of its reports, and not a person's
   own main agent (their primary agent), whose bindings always go to a person;
-- no company admin marked the secret as needing a person.
+- no company admin marked the secret as needing a person;
+- no connection or grant uses the secret as its own credential (in its
+  credential references, or as a binding onto the connection), whatever the
+  path: holding a connection is no right to its raw key.
 
 The target gets the version the proposer itself uses: that of the binding the
 request named by `sourceConfigPath`, or else the one version all of the
@@ -134,7 +137,8 @@ applies it by itself once the target has none left: it checks again when a run
 of the target ends, and every ten minutes while it waits. The response's
 `waitingNote` says this in plain words; the target sees the same proposal on its
 own `GET /api/agents/me/secret-proposals`. If the policy no longer allows it
-by then (for example the company turned to `approval`), it gets a person's card;
+by then (for example the company turned to `approval`, or the secret became a
+connection's credential), it gets a person's card;
 if the write fails, it is rejected with the reason. A waiting binding still
 expires 14 days after it was raised (`expiresAt`), like any pending proposal: a
 target that always holds an open conversation ends `expired`, not applied, and
@@ -152,7 +156,8 @@ value, `409`), the whole request is undone and nothing is left pending. An
 environment from its next run.
 
 Under `approval`, and for the requests above that do not qualify (for example
-a marked secret, or a person's own main agent as the target), the proposal
+a marked secret, a connection's own credential, or a person's own main agent as
+the target), the proposal
 stays `pending` until a person decides. A proposal of a new secret value (kind
 `secret`) always waits for a person.
 
@@ -168,8 +173,8 @@ PUT /api/companies/{companyId}/agent-secret-binding-policy
 Both return `{ companyId, mode, personApprovalSecrets: [{ id, name, key }], revision }`.
 Send only what changes. `personApprovalSecretIds`, when sent, replaces the set
 of marked secrets; each must be a live company secret of the company (`422`
-otherwise), and it needs `expectedRevision`, the `revision` of the policy the
-change was based on (`422` without it). With `expectedRevision`, a change is
+otherwise). Every change needs `expectedRevision`, the `revision` of the policy
+the change was based on (`422` without it). A change is
 refused with `409` if another admin changed the policy since that read, so a
 stale view never undoes their change: read the policy again and retry. The mark
 is for secrets that hold a client's or another party's data. The admin decides
