@@ -160,6 +160,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let progressWrite: Promise<void> | null = null;
   let recordingFailureReported = false;
   let deferredLogRecovery: Promise<void> | null = null;
+  // The run's own native records stopped reaching its log (the exporter could not start, replay or record). The log is then
+  // short of the run's events, so completion must not seal it as complete: a settled run with no size stays repairable.
+  let nativeLogIncomplete = false;
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
     if (progressWrite) {
       await progressWrite;
@@ -447,17 +450,21 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         flush: () => runLogStore.flush!(handle!),
       });
     })();
+    const nativeExportFailed = (err: unknown) => {
+      nativeLogIncomplete = true;
+      return reportRecordingFailure(err);
+    };
     if (handle.store === "s3_segments" && run.runtimeMode === "native") {
       const recovering = getNativeExporter().then(exporter => exporter.recover());
-      if (input.deferNativeLogRecovery) deferredLogRecovery = recovering.catch(reportRecordingFailure);
-      else await recovering;
+      if (input.deferNativeLogRecovery) deferredLogRecovery = recovering.catch(nativeExportFailed);
+      else await recovering.catch((err: unknown) => { nativeLogIncomplete = true; throw err; });
     }
     // Output begins before runtime selection persists native mode. Keep the
     // source-aware callback available without querying native sources for
     // ordinary legacy output.
     const onPersistedNativeLog = handle.store === "s3_segments"
       ? (cursor: number, chunk: string) =>
-          getNativeExporter().then((exporter) => exporter.record(cursor, chunk)).catch(reportRecordingFailure)
+          getNativeExporter().then((exporter) => exporter.record(cursor, chunk)).catch(nativeExportFailed)
       : undefined;
     const onAdapterMeta = async (meta: AdapterInvocationMeta) => {
       meta = identityRedactor.redact(meta);
@@ -576,6 +583,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     outputProgressState,
     flushOutputProgress,
     settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
+    get nativeLogIncomplete() {
+      return nativeLogIncomplete;
+    },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
     // Redact again on read: a secret registered after a chunk was appended
     // (a tool's result) is hidden before the excerpt is persisted.
