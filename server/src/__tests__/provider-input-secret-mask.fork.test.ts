@@ -406,8 +406,11 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       continuation: context.prepared.executionContinuation, wake: context.prepared.paperclipWakePayload }) }),
     (error: Error) => ({ started: false, error: error.message, sent: "" }));
   }
+  // Both notices: an answer this run carried and failed ("Answer not sent"), and one a later run leaves out ("Answer not
+  // passed to the agent").
   const notices = async (issueId: string) => (await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
-    .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent");
+    .filter(comment => ["Answer not sent", "Answer not passed to the agent"]
+      .includes((comment.presentation as { title?: string } | null)?.title ?? ""));
 
   it("(B) an answered card whose choice id holds a registered value leaves the task running: the run carrying it fails its delivery once and tells the person, and a plain message's run carries an id-free marker, not the ids", async () => {
     const f = await task();
@@ -439,8 +442,11 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const after = await plainMessage(f);
     expect({ before: before.started, beforeHadIds: before.sent.includes(`key-${late}`), after: after.started,
       error: "error" in after ? after.error : null, afterHasIds: after.sent.includes(`key-${late}`) || after.sent.includes(late),
-      marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
-      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 1 });
+      marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length,
+      // It may have been sent before: the notice says so neutrally.
+      neutral: (await notices(f.issueId)).map(notice => [(notice.presentation as { title?: string } | null)?.title,
+        notice.body.startsWith("This answer isn't passed to the agent any more")]) })
+      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 1, neutral: [["Answer not passed to the agent", true]] });
   }, 60_000);
 
   // (A) Answers a run carries without naming it on their delivery: one whose wake was deferred while a turn held the task
