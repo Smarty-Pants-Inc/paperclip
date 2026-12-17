@@ -22,6 +22,7 @@ import { deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, WA
 import { waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
 import { predecessorWarmOwner } from "./native-restart-recovery.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
+import { logger } from "../../middleware/logger.js";
 
 // A same-run retry (the run's own coordinator lease, taken by a resume claim) whose preparation fails before any
 // provider work, on a remote workspace the run keeps. The failure path took the run's own resume lease for another
@@ -307,5 +308,27 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     await db.update(nativeRunFinalizations).set({ controllerPid: 2_000_000_077, controllerProcessStartedAt: new Date(Date.now() - 600_000) })
       .where(eq(nativeRunFinalizations.runId, predecessorId));
     expect(await predecessorWarmOwner(db, run!, checkpoint.providerSessionId, new Date())).toBeNull();
+  }, 60_000);
+
+  // A timed same-run dispatch that finds its handed-back run ineligible defers it 30 s. That deferral says which check
+  // refused the run, so a retry that does not come when it was due can be traced.
+  it("names the check that refused a handed-back run when its timed dispatch defers it", async () => {
+    const { agentId, runId } = await waitingRetry();
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode: "resume_preparation_failed",
+      failureDetail: { originalFailureCode: "resume_preparation_failed", recoveryMode: "bootstrap_retry", providerSessionEstablished: false },
+      leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    const warned = vi.spyOn(logger, "warn");
+    try {
+      const before = Date.now();
+      expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "dispatcher", runIds: [runId] })).toEqual([]);
+      const [deferred] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(deferred!.nextAttemptAt!.getTime()).toBeGreaterThanOrEqual(before + 29_000);
+      expect(warned.mock.calls.filter(([fields]) => (fields as { runId?: unknown })?.runId === runId)
+        .map(([fields]) => (fields as { check?: unknown }).check)).toEqual(["agent_not_invokable"]);
+    } finally {
+      warned.mockRestore();
+    }
   }, 60_000);
 });
