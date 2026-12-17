@@ -177,9 +177,31 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
   return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
 }
 
+/**
+ * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
+ * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
+ * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
+ */
+export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
+  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+  await db.update(nativeRunFinalizations)
+    .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+}
+
+/** True when the live controller that holds this run's warm session has recorded that it closed it. */
+export function warmSessionOwnerClosed(owner: { controllerBootId: string | null; failureDetail?: unknown }): boolean {
+  const detail = owner.failureDetail;
+  const closed = detail !== null && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>).warmSessionClosed : undefined;
+  return Boolean(owner.controllerBootId) && closed !== null && typeof closed === "object"
+    && (closed as Record<string, unknown>).controllerBootId === owner.controllerBootId;
+}
+
 export async function liveWarmSessionOwnerRetryAt(input: {
   owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
-    | "controllerProcessStartedAt" | "updatedAt">;
+    | "controllerProcessStartedAt" | "updatedAt"> & { failureDetail?: unknown };
   finishedAt: Date | null;
   idleTimeoutMs: number | null;
   now?: Date;
@@ -187,6 +209,9 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   const { owner } = input;
   const now = input.now ?? new Date();
   if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
+  // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
+  // although its process is still alive.
+  if (warmSessionOwnerClosed(owner)) return null;
   const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
   const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
   if (closesBy <= now.getTime()) return null;
@@ -237,6 +262,7 @@ export async function predecessorWarmOwnerRetryAt(
         controllerHostHash: nativeRunFinalizations.controllerHostHash,
         controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
         updatedAt: nativeRunFinalizations.updatedAt,
+        failureDetail: nativeRunFinalizations.failureDetail,
       },
     })
     .from(heartbeatRuns)

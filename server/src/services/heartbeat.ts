@@ -25,7 +25,7 @@ import { repairLostNativeReviews } from "./recovery/pending-native-review-recove
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
-import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
+import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
@@ -4443,12 +4443,18 @@ export function heartbeatService(
           // Masked again with the run's CURRENT registered values; a failed read drops the detail.
           const failureDetail = coordinator?.failureDetail
             ? await createRunSecretRedactionRegistry(db).redactForRun(run.companyId, run.id, coordinator.failureDetail).catch(() => null) : null;
+          // The controller holding this session was asked to hand it over and has not, past the bound: say so on
+          // every re-check, with how long, instead of the plain wait line.
+          const unansweredHandoverSeconds = waitingForRetainedOwner && !waitingForRetiredRunnerStop
+            ? unansweredWarmOwnerHandoverSeconds(coordinator?.failureDetail) : null;
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
             level: "warn",
             message:
               waitingForRetiredRunnerStop ? "native continuation waiting to confirm the previous runner process stopped"
+                : unansweredHandoverSeconds !== null
+                ? `native continuation still waiting: the controller holding this session has not handed it over in ${unansweredHandoverSeconds} s`
                 : waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
                 : retryReasonCode === "semantic_result_missing"
                 ? "provider turn completed without a semantic result; same-run disposition recovery persisted"
@@ -4457,7 +4463,7 @@ export function heartbeatService(
               attempt: coordinator?.attempt ?? null,
               nextAttemptAt: coordinator?.nextAttemptAt?.toISOString() ?? null,
               fallbackSuppressed: true,
-              retryReasonCode,
+              retryReasonCode: unansweredHandoverSeconds !== null ? NATIVE_WARM_OWNER_HANDOVER_UNANSWERED : retryReasonCode,
               // The executor has already redacted and bounded this diagnostic
               // before persisting it. Retain it on the immutable transition
               // event as well: a same-run retry reopens the log stream, so the
