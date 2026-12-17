@@ -2,6 +2,7 @@ import { dashboardConversationCondition, dashboardConversationReadable } from ".
 import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
@@ -2566,8 +2567,22 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "The person whose inbox was requested is not an active member of this company.",
         });
       }
-      const readGrant = await findGrant(companyId, "agent", actorAgentId, "inbox:read");
-      if (readGrant && (await scopeAllows(db, companyId, readGrant.scope, { userId: targetUserId }))) {
+      const readerMembership = await getActiveMembership(companyId, "agent", actorAgentId);
+      if (!readerMembership) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "This agent is not an active member of this company.",
+        });
+      }
+      const readGrant = await findGrant(companyId, "agent", actorAgentId, INBOX_READ_PERMISSION);
+      if (!readGrant) {
+        return deny({ action: input.action, reason: "deny_missing_grant", explanation: "Missing permission: inbox:read." });
+      }
+      // Only an explicitly unscoped grant covers every member. Any scope must be exactly { userId } of the
+      // requested member; an unknown, blank or extra key never means "no limit" for this key.
+      const readScope = parseInboxReadScope(readGrant.scope);
+      if (readScope.kind === "everyone" || (readScope.kind === "user" && readScope.userId === targetUserId)) {
         return allow({
           action: input.action,
           reason: "allow_explicit_grant",
@@ -2577,10 +2592,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       return deny({
         action: input.action,
-        reason: readGrant ? "deny_scope" : "deny_missing_grant",
-        explanation: readGrant
-          ? "Permission inbox:read does not cover the requested user."
-          : "Missing permission: inbox:read.",
+        reason: "deny_scope",
+        explanation: readScope.kind === "malformed"
+          ? "This agent's inbox:read grant has a scope that cannot be read, so it covers nobody."
+          : "Permission inbox:read does not cover the requested user.",
       });
     }
 
