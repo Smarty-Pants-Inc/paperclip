@@ -11,6 +11,7 @@ import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
+import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
@@ -103,17 +104,26 @@ export function isUserCommentContinuationReason(reason: string | null | undefine
   return reason === "issue_commented" || reason === "issue_reopened_via_comment" || reason === "issue_assigned";
 }
 
+/** The marks a requested stop leaves on a run, whatever its cancellation record later says. A Pause's or a
+ * control-plane cancel's run can still finish with a cancellation of source `unknown`, so a mark alone means someone
+ * asked: a person's Stop, interrupt or held Stop; a manual, governance or tree pause and its Resume; a reassignment; a
+ * control-plane, startup or native cancel request; a retirement retry stop. */
+const REQUESTED_STOP_MARKS = ["personStop", "personStopHeld", "pauseTurnStop", "pauseStop", "treeHoldTurnStop",
+  "agentPauseResume", "executionCancellation", "startupCancellation", "nativeCancellation", "reassignmentStopRequested",
+  "retirementRetryStop", "cancelledByActorType", "cancelledByUserId", "cancelledByAgentId", "interruptedByActorType",
+  "operatorInterrupted", "queuedCommentInterruptQueueId"] as const;
+
 /** A native run that ended cancelled although nobody asked it to stop: its own cancellation record says no Stop was
- * requested (the runner lost the provider session, or the provider or transport ended the turn), and it carries no
- * person's, agent's or control plane's Stop mark. */
+ * requested (the runner lost the provider session, or the provider or transport ended the turn), and it carries none
+ * of the marks a requested stop leaves. */
 function isUnrequestedNativeCancellation(run: Run): boolean {
   const cancellation = readRunCancellation(run.resultJson);
   const result = run.resultJson;
   return run.runtimeMode === "native" && run.status === "cancelled" && cancellation?.expected === false
     && ["unknown", "provider", "transport"].includes(cancellation.source)
     && ["system", "provider"].includes(cancellation.initiator.type)
-    && !isStoppedOnRequest(run) && personStopOutcome(result) === null && result?.personStop == null
-    && result?.cancelledByActorType == null && result?.nativeCancellation == null && result?.startupCancellation == null;
+    && !nativeRunTurnStopRequested(result) && !isStoppedOnRequest(run) && personStopOutcome(result) === null
+    && !REQUESTED_STOP_MARKS.some(mark => result?.[mark] != null && result[mark] !== false);
 }
 
 function processStopped(pid: number): boolean {
@@ -605,8 +615,9 @@ export async function admitExplicitNativeContinuation(input: {
     // A run cut without anyone's Stop (the runner lost its provider session) can still commit the accepted result
     // that records the cancellation. Its board hold never settles by itself, so a person's Retry of this run, or their
     // own message written after it ended, starts a new turn under the stop proofs below, as after a failed run.
-    // A Stop someone asked for keeps its own rules above.
+    // A Stop someone asked for keeps its own rules above, and a chat task continues only for its own person.
     const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run)
+      && canActorRetryConversation(task, actorId)
       && (taskRetry?.sourceRunId === run.id
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
