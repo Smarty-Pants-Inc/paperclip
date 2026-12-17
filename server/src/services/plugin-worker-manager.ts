@@ -48,6 +48,7 @@ import {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  hostCallPolicyRefusalErrorData,
   hostCallRefusalErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
@@ -2966,7 +2967,7 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      const refusal = hostCallRefusalErrorData(err)?.reason;
+      const refusal = hostCallPolicyRefusalErrorData(err)?.refusal;
       // A policy refusal is not a host fault, and its wording names whose agent or conversation it concerned.
       if (refusal === "primary_agent_owner") log.warn({ method, refusal }, "host call refused");
       else log.error({ method, err: errorMessage }, "host handler error");
@@ -2978,7 +2979,7 @@ export function createPluginWorkerHandle(
             errorMessage,
             // Only a closed refusal reason crosses the bridge, so a plugin can
             // classify the refusal without reading Core's message text.
-            hostCallRefusalErrorData(err),
+            hostCallRefusalErrorData(err) ?? hostCallPolicyRefusalErrorData(err),
           ),
         );
       } catch {

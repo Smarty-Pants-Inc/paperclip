@@ -1,6 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
+import type { PluginHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
 import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
@@ -1052,7 +1052,7 @@ export function buildHostServices(
   /** A refusal by the primary-agent rule, typed so the plugin and the bridge can tell it from a fault. */
   const primaryAgentRefusal = (denial: { explanation: string; reason: string }) =>
     Object.assign(new HttpError(403, denial.explanation, { reason: denial.reason }), {
-      hostCallRefusalReason: "primary_agent_owner" satisfies PluginHostCallRefusalReason,
+      hostCallPolicyRefusal: "primary_agent_owner" satisfies PluginHostCallPolicyRefusal,
     });
   const pluginCallActors = async (companyId: string, actorUserId?: string | null): Promise<AuthorizationActor[]> => {
     const actors: AuthorizationActor[] = [];

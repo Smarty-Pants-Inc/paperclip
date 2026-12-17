@@ -66,7 +66,7 @@ import type { PluginStreamBus } from "../services/plugin-stream-bus.js";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import type { PluginPerformActionActorContext, ToolRunContext } from "@paperclipai/plugin-sdk";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readHostCallRefusalReason } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { findPluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import {
   assertAuthenticated,
@@ -1407,7 +1407,7 @@ export function pluginRoutes(
    * marker; no request body, parameters text or refusal wording). Returns whether it answered.
    */
   function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
-    if (readHostCallRefusalReason(err) !== "primary_agent_owner") return false;
+    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
     (res as any).__errorContext = {
       error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
       method: req.method,

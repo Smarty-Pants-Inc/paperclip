@@ -10,11 +10,6 @@ export const HOST_CALL_REFUSAL_REASONS = [
    * the repository. A person must authorize or reconnect it; waiting does not help.
    */
   "git_authorization_required",
-  /**
-   * The call would act on another person's primary agent, or write in their conversation with it, for a person who
-   * is not its owner or an instance admin. Only that person or an instance admin can; retrying does not help.
-   */
-  "primary_agent_owner",
 ] as const;
 export type PluginHostCallRefusalReason = typeof HOST_CALL_REFUSAL_REASONS[number];
 
@@ -53,10 +48,49 @@ export function readHostCallRefusalReason(error: unknown): PluginHostCallRefusal
 }
 
 /**
- * Worker side: the JSON-RPC error data for an action or data handler that failed because Core refused one of its
- * host calls, so the host can answer the person's request with the refusal rather than a worker fault.
+ * Why Core refused, by its access policy, a host call made for a person: the person may not do this, whoever runs
+ * the plugin, and retrying does not help. A closed set of its own, apart from the refusals above, so the bridge can
+ * answer the person's request with 403 rather than a worker fault.
  */
-export function hostCallRefusalDataFromWorkerError(error: unknown): { schema: string; reason: PluginHostCallRefusalReason } | undefined {
-  const reason = readHostCallRefusalReason(error);
-  return reason ? { schema: SCHEMA, reason } : undefined;
+export const HOST_CALL_POLICY_REFUSALS = [
+  /**
+   * The call would act on another person's primary agent, or write in their conversation with it, for a person who
+   * is not its owner or an instance admin.
+   */
+  "primary_agent_owner",
+] as const;
+export type PluginHostCallPolicyRefusal = typeof HOST_CALL_POLICY_REFUSALS[number];
+
+const POLICY_SCHEMA = "paperclip/host-call-policy-refusal/v1";
+
+function validatePolicyRefusal(value: unknown): PluginHostCallPolicyRefusal | null {
+  return HOST_CALL_POLICY_REFUSALS.includes(value as PluginHostCallPolicyRefusal)
+    ? value as PluginHostCallPolicyRefusal : null;
+}
+
+/** Host side: the JSON-RPC error data for a host handler error with an own `hostCallPolicyRefusal` from the set. */
+export function hostCallPolicyRefusalErrorData(error: unknown): { schema: string; refusal: PluginHostCallPolicyRefusal } | undefined {
+  const refusal = validatePolicyRefusal(ownField(error, "hostCallPolicyRefusal"));
+  return refusal ? { schema: POLICY_SCHEMA, refusal } : undefined;
+}
+
+/** Either side: the policy refusal an error carries in its RPC error data, through wrapper causes. */
+export function readHostCallPolicyRefusal(error: unknown): PluginHostCallPolicyRefusal | null {
+  for (let current = error, depth = 0; current && depth < 5; current = ownField(current, "cause"), depth++) {
+    const data = ownField(current, "data");
+    if (ownField(data, "schema") === POLICY_SCHEMA) {
+      const refusal = validatePolicyRefusal(ownField(data, "refusal"));
+      if (refusal) return refusal;
+    }
+  }
+  return null;
+}
+
+/**
+ * Worker side: the JSON-RPC error data for an action or data handler that failed because Core refused one of its
+ * host calls by policy, so the host can answer the person's request with the refusal rather than a worker fault.
+ */
+export function hostCallPolicyRefusalDataFromWorkerError(error: unknown): { schema: string; refusal: PluginHostCallPolicyRefusal } | undefined {
+  const refusal = readHostCallPolicyRefusal(error);
+  return refusal ? { schema: POLICY_SCHEMA, refusal } : undefined;
 }
