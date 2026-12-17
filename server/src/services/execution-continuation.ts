@@ -522,9 +522,33 @@ export async function buildExecutionContinuation(input: {
   const savedReadProviderId = string(savedReadState.nativeSessionId) === input.nativeSessionId
     && (!string(checkpoint.providerSessionId) || checkpoint.providerSessionId === string(savedReadState.providerSessionId))
     ? string(savedReadState.providerSessionId) : undefined;
+  const eventOrCoverageProviderId = savingEventProviderId ?? string(priorCoverage.providerSessionId);
   const sameGeneration = legacySameSession || (!!input.nativeSessionId && input.nativeSessionId === previousRun?.nativeSessionId
     && !!input.nativeProviderSessionId
-    && (savingEventProviderId ?? string(priorCoverage.providerSessionId) ?? savedReadProviderId) === input.nativeProviderSessionId);
+    && (eventOrCoverageProviderId ?? savedReadProviderId) === input.nativeProviderSessionId);
+  // Proved by the read state alone: the stored snapshot is not what the run delivered (its opening could clip it).
+  // Only revisions its opening carried WHOLE count, from its receipt: when it had a compact prompt, a revision both
+  // forms carried, since nothing records whether the Runner fell back to the bootstrap. Revisions the run itself
+  // already counted as delivered (its snapshot without its own delta) stay delivered.
+  const readStateWitness = sameGeneration && !legacySameSession && !eventOrCoverageProviderId;
+  const provenWhole = new Map<string, string>();
+  if (readStateWitness) {
+    const profile = object(previousRun?.profile);
+    const delivered = object(profile.nativeDeliveredContinuationMessages);
+    const bootstrap = object(profile.nativeBootstrapDeliveredContinuationMessages);
+    const compact = typeof object(profile.nativeExecutionInput).continuationPrompt === "string";
+    for (const [id, revision] of Object.entries(delivered)) {
+      if (typeof revision === "string" && (!compact || bootstrap[id] === revision)) provenWhole.set(id, revision);
+    }
+    const priorDelta = Array.isArray(object(priorEnvelope.resumeDelta).messages)
+      ? (object(priorEnvelope.resumeDelta).messages as unknown[]).map(object) : null;
+    if (priorDelta) {
+      for (const prior of deliveredMessages ?? []) {
+        if (typeof prior.id === "string" && typeof prior.updatedAt === "string" && prior.deleted !== true
+          && !priorDelta.some(owed => owed.id === prior.id)) provenWhole.set(prior.id, prior.updatedAt);
+      }
+    }
+  }
   const omitted = accepted && input.nativeSessionId && savingSessionId === input.nativeSessionId
     && priorCoverage.nativeSessionId === input.nativeSessionId
     && input.nativeProviderSessionId && (priorCoverage.providerSessionId === input.nativeProviderSessionId
@@ -577,6 +601,7 @@ export async function buildExecutionContinuation(input: {
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
+    if (readStateWitness && readEnvelope === priorEnvelope) return provenWhole.get(message.id) === message.updatedAt;
     const prior = deliveredById.get(message.id);
     return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
       || !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
