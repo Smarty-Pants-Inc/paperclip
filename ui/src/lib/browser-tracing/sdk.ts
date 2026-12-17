@@ -47,6 +47,7 @@ import type { BrowserTracingConfig } from "@paperclipai/shared";
 import type { ApiResourceCollector, TracingSdkHandle } from "./controller";
 import type { PageLoadMeasurement, PageLoadRecorder } from "./page-load-recorder";
 import { OtlpFetchExporter } from "./otlp-fetch-exporter";
+import { browserBuildCommit } from "../build-commit";
 import {
   SanitizingSpanExporter,
   serverTimingMsFromHeader,
@@ -226,7 +227,7 @@ export function startTracingSdk(
     shutdown: () => Promise.resolve(),
   };
 
-  const buildCommit = typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null;
+  const buildCommit = browserBuildCommit();
   const provider = new WebTracerProvider({
     resource: resourceFromAttributes({
       "service.name": config.serviceName,
