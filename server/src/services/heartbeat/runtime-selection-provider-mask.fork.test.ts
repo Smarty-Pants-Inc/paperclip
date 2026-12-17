@@ -254,8 +254,9 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
   }, 120_000);
   // The Pi path: a person's answer goes to the agent by a wake (its delivery recorded fallback_queued / wake_fallback for
   // that wake's run), and the wake's run takes it as an interaction response. A choice id that holds a registered value
-  // is refused there. The answer must not be lost silently: its delivery fails once and the person is told once.
-  it("(4) an answer refused at the wake's selection fails its wake delivery and tells the person once that it was not sent", async () => {
+  // cannot be sent: the answer is left out and the run starts without it. It must not be lost silently: its delivery
+  // fails once and the person is told once.
+  it("(4) an answer whose choice id holds a registered value is left out of the wake's selection: the run starts, its wake delivery fails, and the person is told once", async () => {
     const pin = "K7Q2X9";
     const f = await fixture({}, [NEW_TO_RUN, pin]);
     const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issue.id, kind: "ask_user_questions",
@@ -279,7 +280,7 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
       .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent").length;
     expect({ outcome, delivery: { status: after!.status, code: after!.lastErrorCode, errors: after!.errorCount },
       notices: notices.length, noticesAfterRetry, tellsWhy: notices[0]?.body.includes("named with one of this task's secret values") ?? false })
-      .toEqual({ outcome: "error:provider_input_id_holds_registered_value",
+      .toEqual({ outcome: "masked",
         delivery: { status: "failed", code: "provider_input_id_holds_registered_value", errors: 1 }, notices: 1, noticesAfterRetry: 1, tellsWhy: true });
   }, 120_000);
 });
