@@ -42,8 +42,8 @@ import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
-import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
-  settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, freshContinuationKeepsSession,
+  recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
@@ -635,7 +635,8 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            forceFreshSession: true,
+            // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
