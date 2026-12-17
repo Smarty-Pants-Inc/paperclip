@@ -70,7 +70,7 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, findCommentaryBeforeOwnCard, withoutDisplayCommentId } from "../chat-prose-beside-card.js";
+import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
@@ -1166,7 +1166,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };
-        if (displayOnly) presentationDecision = withoutDisplayCommentId(presentationDecision);
+        if (displayOnly && presentationDecision.commentAction === "reuse") presentationDecision = displayOnlyDecision(presentationDecision);
         if (stopMarker && presentationDecision.commentAction === "reuse") {
           const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
           if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
@@ -1223,7 +1223,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : { authorizationReason: presentationAuthorizationReason, completionReply: true };
           const body = resolved.text;
           const materialized = (commentId: string): RunPresentationDecision => displayOnly
-            ? withoutDisplayCommentId({ ...presentationDecision, reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"] })
+            ? displayOnlyDecision({ ...presentationDecision, reasonCodes: [...presentationDecision.reasonCodes, "resolved_response_materialized"] })
             : ({
               ...presentationDecision,
               commentId,
@@ -1278,7 +1278,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
             }
           }
-          if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
+          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,
             actorType: "agent",
             actorId: agent.id,

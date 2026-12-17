@@ -1453,7 +1453,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // it but did not record its decision). Record it; never post again.
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-              presentationDecision: { ...resolved.decision, ...(displayOnly ? { commentId: null } : {}),
+              presentationDecision: { ...resolved.decision, ...(displayOnly ? { commentId: null, commentAction: "none" } : {}),
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
@@ -1484,7 +1484,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-            presentationDecision: { ...resolved.decision, commentId: displayOnly ? null : comment.id,
+            presentationDecision: { ...resolved.decision, commentId: displayOnly ? null : comment.id, ...(displayOnly ? { commentAction: "none" } : {}),
               reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_recovered"] },
           })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
         }).where(eq(heartbeatRuns.id, run.id));
