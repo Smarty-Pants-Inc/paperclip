@@ -189,7 +189,7 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
-import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService, issueReadSqlCondition } from "../services/authorization.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -1919,6 +1919,17 @@ export function agentRoutes(
       ? ` The current hiring manager can also terminate this agent. ${NOT_CURRENT_HIRING_MANAGER}`
       : "";
     throw forbidden(`User access required: only a user can terminate an agent.${managerNote} Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
+  }
+
+  /**
+   * Another person's primary agent: only its owner and instance admins may pause, resume, end, delete or
+   * otherwise control it. For the routes whose own check does not go through access.decide's agent actions.
+   */
+  async function assertMayControlPrimaryAgent(req: Request, targetAgent: { id: string; companyId: string }) {
+    const denial = await authorizationService(db).decidePrimaryAgentControl({
+      actor: req.actor, action: "agent_config:update", companyId: targetAgent.companyId, agentId: targetAgent.id,
+    });
+    if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
   }
 
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
@@ -4828,6 +4839,7 @@ export function agentRoutes(
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    await assertMayControlPrimaryAgent(req, agent);
 
     const taskKey: string | null = req.body.taskKey ?? null;
     const state = await heartbeat.resetRuntimeSession(id, { taskKey });
@@ -5511,6 +5523,7 @@ export function agentRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    await assertMayControlPrimaryAgent(req, existing);
 
     if (req.actor.type === "agent") {
       const actorAgent = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
@@ -6394,6 +6407,7 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     // Besides the Board, the agent that hired a direct report may pause it. As
     // for terminate, commit only if the stored row decided on is unchanged.
     const [stored] = req.actor.type === "agent" ? await db.select().from(agentsTable).where(eq(agentsTable.id, id)) : [];
@@ -6450,6 +6464,7 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     await assertCanResumeAgent(req, existing);
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
@@ -6486,6 +6501,7 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     if (existing.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
         error: existing.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before clearing its error",
@@ -6553,6 +6569,7 @@ export function agentRoutes(
     if (!existing) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, existing);
     // The agent that hired a direct report may retire it. A pending hire stays
     // a Board decision. Decide on one stored row and commit only if its
     // configuration (reportsTo included) is unchanged under the row lock.
@@ -6669,9 +6686,11 @@ export function agentRoutes(
   router.delete("/agents/:id", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await getAccessibleAgent(req, res, id))) {
+    const accessible = await getAccessibleAgent(req, res, id);
+    if (!accessible) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, accessible);
     const agent = await svc.remove(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
@@ -6718,6 +6737,7 @@ export function agentRoutes(
     if (!agent) {
       return;
     }
+    await assertMayControlPrimaryAgent(req, agent);
     const key = await svc.createApiKey(id, req.body.name, req.body.scope, {
       responsibleUserId: req.actor.userId ?? null,
     });
@@ -6755,6 +6775,7 @@ export function agentRoutes(
       res.status(404).json({ error: "Key not found" });
       return;
     }
+    await assertMayControlPrimaryAgent(req, agent);
 
     const revoked = await svc.revokeKey(agent.id, keyId);
     if (!revoked) {
@@ -7194,6 +7215,7 @@ export function agentRoutes(
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    await assertMayControlPrimaryAgent(req, agent);
     if (agent.adapterType !== "claude_local") {
       res.status(400).json({ error: "Login is only supported for claude_local agents" });
       return;
@@ -7876,6 +7898,8 @@ export function agentRoutes(
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
+    // Stopping another person's primary agent is theirs (and instance admins') to do.
+    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
     if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, withoutRunLogBookkeeping(existing), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
@@ -8136,6 +8160,8 @@ export function agentRoutes(
         }
         throw error;
       }
+      // Answering or approving what another person's primary agent asks directs it: theirs to do.
+      await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
       // Kind and turn are read only from the server-persisted PRP event. Body
       // values are deliberately ignored so a caller cannot downgrade an
       // approval into a human-only question or move a response across turns.
@@ -8317,6 +8343,8 @@ export function agentRoutes(
       res.status(400).json({ error: "snoozedUntil must be a future ISO datetime" });
       return;
     }
+    // Keeping another person's primary agent's stalled run going, or snoozing its watchdog, is theirs to decide.
+    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
 
     const row = await recovery.recordWatchdogDecision({
       runId: existing.id,
