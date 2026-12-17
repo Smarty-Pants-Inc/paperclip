@@ -1975,6 +1975,7 @@ export function heartbeatService(
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
               nativeLeaseOwner: claim.leaseOwner,
+              nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
             }).catch((error) => {
               logger.error(
                 { err: error, runId: claim.runId },
@@ -2045,6 +2046,7 @@ export function heartbeatService(
     runId: string,
     runOptions: {
       nativeLeaseOwner?: string;
+      nativeResumeClaim?: { leaseOwner: string; attempt: number };
       nativeRestartRecovery?: NativeRestartRecoveryClaim;
       portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void>;
@@ -2109,7 +2111,7 @@ export function heartbeatService(
 
   async function executeRunAttempt(
     runId: string,
-    runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
+    runOptions: { nativeLeaseOwner?: string; nativeResumeClaim?: { leaseOwner: string; attempt: number }; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void>; claim?: typeof heartbeatRuns.$inferSelect },
   ) {
     await options.beforeRunAttempt?.(runId);
@@ -2362,10 +2364,12 @@ export function heartbeatService(
           await preserveNativeFailedWorkspace(db, failureRun, {
             allowPreterminal: true,
             restartRecovery: runOptions.nativeRestartRecovery,
+            resumeClaim: runOptions.nativeResumeClaim,
           });
         } catch (recoveryError) {
-          if (recoveryError instanceof NativeWorkspaceFinalizationBusyError) nativeOwnershipHeld = true;
-          else logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
+          const busy = recoveryError instanceof NativeWorkspaceFinalizationBusyError;
+          if (busy || runOptions.nativeResumeClaim) nativeOwnershipHeld = true;
+          if (!busy) logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
         }
       }
       return !nativeOwnershipHeld;
@@ -3286,7 +3290,7 @@ export function heartbeatService(
         policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
           explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
         environment: workspaceSelection,
-        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral },
+        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager: options.pluginWorkerManager },
         onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
         onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
         onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
@@ -4733,6 +4737,10 @@ export function heartbeatService(
               identityRedactor, readFailureReportSecrets,
             });
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+          } else {
+            logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
+              stack: outerErr instanceof Error ? outerErr.stack : undefined }), nativeOwnershipHeld },
+            "native run setup failure left to the owner that holds the run");
           }
         }
         // A failed re-preparation must not keep its recovery claim open.

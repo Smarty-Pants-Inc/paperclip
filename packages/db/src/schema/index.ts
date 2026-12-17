@@ -341,6 +341,7 @@ export {
   recordViews,
   recordDatabasePermissions,
   recordAttachments,
+  recordChanges,
   type RecordDatabaseRow,
   type NewRecordDatabaseRow,
   type RecordColumnRow,
@@ -357,6 +358,8 @@ export {
   type NewRecordDatabasePermissionRow,
   type RecordAttachmentRow,
   type NewRecordAttachmentRow,
+  type RecordChangeRow,
+  type NewRecordChangeRow,
 } from "./records.js";
 export {
   requirements,
