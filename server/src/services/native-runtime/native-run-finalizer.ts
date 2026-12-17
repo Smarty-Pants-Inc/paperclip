@@ -128,6 +128,7 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
+import { chatProseBesideCardEnabled } from "../chat-prose-beside-card.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -1361,6 +1362,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // Chosen from the accepted result as written; the resolver masks the text it posts.
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
+          chatProseBesideCard: conversation && chatProseBesideCardEnabled(),
           nativeFinalAnswer: true,
           runComments: comments,
           // The same answered rule as live run completion.
@@ -1384,7 +1386,8 @@ async function recoverCommittedNativeChatResponseInScope(
           preferFinalResponseOverExistingComment: Boolean(preferredText) &&
             existingComment?.body.trim() !== preferredText?.trim(),
         });
-        if (currentConversation && !externalChatContext && !responseInput.interactionOwnsResponse &&
+        // Where chat prose is posted beside a pending card (chatProseBesideCard) the steered replies are read like any others; elsewhere a run's own card owns the response.
+        if (currentConversation && !externalChatContext && !(responseInput.interactionOwnsResponse && !responseInput.chatProseBesideCard) &&
             replyAuthorization === "internal_agent_write" && run.nativeSessionId && accepted.turnId && issue.conversationUserId &&
             resolved.decision.commentAction === "create" && resolved.decision.chosenSource === "final_agent_message" &&
             resolved.decision.sourceEventId && rows.length < 200) {
