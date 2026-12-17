@@ -24,7 +24,7 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { readOwnerChatRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -370,8 +370,8 @@ export async function executionProjectionsForRuns(
       : Promise.resolve(new Set<string>()),
     unstartedQueuedRuns.length ? read(() => serverRunAtCapacity(db)) : Promise.resolve(false),
   ]);
-  const ownerChatRunIds = serverAtCapacity
-    ? await read(() => readOwnerChatRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
+  const reservedRunIds = serverAtCapacity
+    ? await read(() => readReservedRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
 
   const settlingPredecessorKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
@@ -409,7 +409,7 @@ export async function executionProjectionsForRuns(
         currentResponseWait(run),
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
-        serverAtCapacity && !ownerChatRunIds?.has(run.id),
+        serverAtCapacity && !reservedRunIds?.has(run.id),
       ),
     );
   }
