@@ -259,6 +259,48 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBeNull();
   });
 
+  // The row was written by a failed B under the PREVIOUS composition (the notice inside the standing connection instructions), so its
+  // fingerprint differs from C's and a candidate that composes the notice matches it: the row's compatibility gate stands. The selected
+  // source A must prove the same omissions: the same connection, by id, existing at A.
+  it("revalidates the notice authorization against the selected source when the fingerprint differs (a failed B wrote the row)", async () => {
+    const run = async (kind: "same connection" | "a connection created after A") => {
+      const f = await straddleFixture();
+      let omissions = f.omissions;
+      if (kind === "a connection created after A") {
+        // X (A's notice connection) is renamed away, logged; Y, created after A but before B, holds the name alone and is this run's omission.
+        await f.db.update(toolConnections).set({ name: "GitHub renamed" }).where(eq(toolConnections.id, f.connection.id));
+        await f.db.insert(activityLog).values({ companyId: f.run.company.id, actorType: "user", actorId: "instruction-owner",
+          action: "tool_connection.updated", entityType: "tool_connection", entityId: f.connection.id, details: {} });
+        await f.db.update(toolApplications).set({ name: "Remote MCP X" }).where(eq(toolApplications.companyId, f.run.company.id));
+        const { connection: y } = await createRemoteMcpToolFixture(f.db, f.run.company.id);
+        await f.db.update(toolConnections).set({ name: "GitHub beta" }).where(eq(toolConnections.id, y.id));
+        omissions = [{ id: y.id, name: "GitHub beta", reason: OMISSION_REASON }];
+      }
+      const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+        status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
+      // The row as B wrote it: the previous composition (the notice inside the standing text), so C's fingerprint differs from it.
+      const row = await f.republishedRow(`${STANDING_TEXT}\n\n${notice()}`, "v1", failed!.id, omissions);
+      const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true, omissions });
+      // Preparation's own gate kept the row and built the authorization for B: this is the branch under test.
+      expect(prepared.resetTaskSession).toBe(false);
+      expect(prepared.connectionNoticeReplayed).toEqual(omissions);
+      const pair = nativePair({ connection: `${STANDING_TEXT}\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
+      const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+      const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+      return { omissions, authorized, resumed: resumes(pair, { allowPiConnectionNotice: authorized.connectionNoticeReplayed }) };
+    };
+
+    const same = await run("same connection");
+    // (+) A's verified omission id equals the one preparation built: authorized, and the native gate resumes A.
+    expect(same.authorized.connectionNoticeReplayed).toEqual(same.omissions);
+    expect(same.resumed).toBe("provider-thread-123");
+
+    const substituted = await run("a connection created after A");
+    // (-) The omission built for B is not A's (Y did not exist at A): dropped, and the native gate refuses.
+    expect(substituted.authorized.connectionNoticeReplayed).toEqual([]);
+    expect(substituted.resumed).toBeNull();
+  });
+
   it("control: the same connection, by id, verified against the selected source after a failed run still resumes", async () => {
     const f = await straddleFixture();
     const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
