@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, remoteWorkspaceSaveCheckUnchecked, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { workspaceSaveCheckFeedback } from "./native-runtime/native-workspace-save-check.js";
 
 const execute = promisify(execFile);
@@ -175,6 +175,66 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     const { stdout, check } = await finishCheck(workspace, { GIT_ALLOC_LIMIT: "100000" });
     expect(check).toBeNull();
     expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null });
+  }, 60_000);
+
+  /**
+   * A workspace of two repositories in which git's fsck of the first, `a`, never answers: a pack index that is a FIFO
+   * blocks git's first object lookup, so the check's budget cuts that fsck. The second, `b`, is mid-rebase when asked.
+   */
+  async function hungFirstRepository(options: { rebaseInB: boolean }) {
+    const workspace = await twoRepositories({ rebaseInB: options.rebaseInB });
+    const pack = path.join(workspace, "a", ".git", "objects", "pack", `pack-${"1".padStart(40, "0")}`);
+    await execute("mkfifo", [`${pack}.idx`]);
+    await fs.writeFile(`${pack}.pack`, "");
+    // Control: git's own fsck of `a` does not answer within 3 s.
+    const control = await execute("git", ["-C", path.join(workspace, "a"), "-c", "core.commitGraph=false", "fsck", "--connectivity-only", "--no-dangling"],
+      { env: gitEnv, timeout: 3_000 }).then(() => "answered", (error: { killed?: boolean }) => error.killed ? "killed" : "failed");
+    expect(control).toBe("killed");
+    return workspace;
+  }
+
+  it("RED: an earlier repository's fsck cut by the check's budget still leaves a later repository's unfinished rebase to the agent", async () => {
+    const workspace = await hungFirstRepository({ rebaseInB: true });
+    const { stdout, check, feedback } = await finishCheck(workspace, { PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS: "3000" });
+    process.stdout.write(`BUDGET_CUT_REBASE ${stdout}\n`);
+    expect(check).toMatchObject({ refusal: expect.stringMatching(/^remote_workspace_archive_git_operation_in_progress/u), repository: "repo=b", operation: "rebase" });
+    expect(feedback).toContain("rebase --abort");
+  }, 60_000);
+
+  it("RED: a check whose budget ran out names each repository it left unchecked by its ordinal, never by its path or a hash of it", async () => {
+    const workspace = await hungFirstRepository({ rebaseInB: false });
+    const { stdout, check } = await finishCheck(workspace, { PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS: "3000" });
+    process.stdout.write(`BUDGET_CUT_UNCHECKED ${stdout}\n`);
+    expect(check).toBeNull();
+    expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null, timedOut: true, unchecked: [2], uncheckedCount: 1, repositories: 2 });
+    expect(remoteWorkspaceSaveCheckTimedOut(stdout)).toBe(true);
+    // What the run's save-check event records: the count and the ordinal, and nothing derived from the name "b".
+    const recorded = remoteWorkspaceSaveCheckUnchecked(stdout);
+    expect(recorded).toBe("1 of 2 unchecked: #2");
+    const hashOfB = (await import("node:crypto")).createHash("sha256").update("b").digest("hex");
+    expect(stdout.includes(hashOfB.slice(0, 12))).toBe(false);
+  }, 60_000);
+
+  it("RED: a full clone whose commit-graph and multi-pack-index are damaged is saved without them, and the restored copy works with plain git", async () => {
+    const { cwd, git } = await repository({ packed: true });
+    await git(["multi-pack-index", "write"]);
+    const midx = path.join(cwd, ".git", "objects", "pack", "multi-pack-index");
+    await fs.chmod(midx, 0o644);
+    const bytes = await fs.readFile(midx);
+    for (let index = Math.min(40, bytes.length - 1); index < Math.min(bytes.length, 80); index++) bytes[index] = bytes[index]! ^ 0xff;
+    await fs.writeFile(midx, bytes);
+    await damageGraph(cwd);
+    const saved = await saveFrom(cwd, "capture");
+    const restored = path.join(root, "restored");
+    await workspaceArchive({ kind: "restore", archivePath: path.join(root, "capture.pcws"), targetDir: restored,
+      expectedManifestDigest: saved.manifestDigest });
+    const present = async (relative: string) => fs.lstat(path.join(restored, ".git", "objects", relative)).then(() => true, () => false);
+    const plainFsck = await execute("git", ["-C", restored, "fsck", "--connectivity-only", "--no-dangling"], { env: gitEnv })
+      .then(() => 0, (error: { code?: number }) => error.code);
+    const observed = { commitGraph: await present("info/commit-graph"), multiPackIndex: await present("pack/multi-pack-index"), plainFsck,
+      commits: await execute("git", ["-C", restored, "rev-list", "--count", "HEAD"], { env: gitEnv }).then(result => result.stdout.trim(), () => "failed") };
+    process.stdout.write(`RESTORED_CACHES ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ commitGraph: false, multiPackIndex: false, plainFsck: 0, commits: "5" });
   }, 60_000);
 
   // The sharper shape: a SHALLOW repository whose graph is intact on disk but was written before a fetch that moved the shallow boundary: no flipped bytes, git itself calls it inconsistent.

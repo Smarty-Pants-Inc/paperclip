@@ -631,54 +631,78 @@ export async function workspaceArchive(input: {
     if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
     const root = captureRoot = await fs.realpath(input.cwd!);
     const entries = await walk(root, true);
-    // An fsck that is not git's own report of a missing object leaves its repository unjudged, never the workspace: the
-    // later repositories are still checked while the budget lasts, and a definite refusal from any of them is the answer.
-    // With none, the check ends as inconclusive (the first such fsck failure), as it did for that repository alone.
-    let inconclusive: { error: unknown } | undefined;
-    for (const relative of new Set(directories)) {
-      if (inconclusive && deadline !== undefined && Date.now() >= deadline) break;
+    const repositories = [...new Set(directories)].map(relative => {
       const repo = path.join(root, relative);
       repositoryNames.set(repo, relative || ".");
+      return { relative, repo, offline: false };
+    });
+    // A refusal carries its repository's path in the workspace and, for an unfinished operation, which one.
+    const refuseIn = async (repo: string, error: unknown): Promise<never> => {
+      if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
+      let operation: string | null = null, linkedWorktree = false;
+      if (error.message.startsWith("remote_workspace_archive_git_operation_in_progress")) {
+        const gitDir = (await git(repo, ["rev-parse", "--absolute-git-dir"]).catch(() => "")).trim();
+        const commonDir = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => "")).trim();
+        linkedWorktree = Boolean(gitDir && commonDir && gitDir !== commonDir);
+        const has = (name: string) => gitDir ? fs.lstat(path.join(gitDir, name)).then(() => true, () => false) : Promise.resolve(false);
+        operation = await has("rebase-apply/applying") ? "am"
+          : await has("rebase-merge") || await has("rebase-apply") || await has("REBASE_HEAD") ? "rebase"
+          : await has("CHERRY_PICK_HEAD") ? "cherry-pick" : await has("REVERT_HEAD") ? "revert"
+          : await has("MERGE_HEAD") || await has("MERGE_AUTOSTASH") ? "merge" : await has("BISECT_START") ? "bisect"
+          : await has("sequencer") ? "sequencer" : null;
+      }
+      throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
+    };
+    // First every repository's settings, unfinished Git operation and, for a shallow or partial clone, its object files:
+    // cheap and definite, in capture's order, whatever the object store checks below cost.
+    for (const repository of repositories) {
       try {
-        const settings = await portableGitSettings(repo);
-        await assertGitOperationComplete(repo);
-        const offline = await gitStateHash(repo, "shallow") !== null
+        const settings = await portableGitSettings(repository.repo);
+        await assertGitOperationComplete(repository.repo);
+        repository.offline = await gitStateHash(repository.repo, "shallow") !== null
           || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
-        if (offline) await gitObjectFiles(repo);
-        // The save's own connectivity check (`git fsck --connectivity-only`: every reachable object is present, refs and index included), run here so a repository git refuses is refused
-        // inside the agent's turn, not at the save. The save's heavier hashing of every loose object and pack stays at the save (it costs ~20 s on a Paperclip-sized history).
-        // Capture checks a shallow or partial clone in place, reflogs included, and a full clone's copy, which has no reflogs.
-        // A refusal only on git's own report of a missing object: an fsck exit code (below 128) with its missing-object bit (02, ERROR_REACHABLE in
-        // git's builtin/fsck.c) and an output line naming the object, or a ref or index entry pointing at one. Git dying (128), a killed, timed-out
-        // or wrapped child, or any other fsck error is not a refusal: the save after the turn decides.
-        const fsck = { stdout: "", stderr: "" };
-        // The lines matched are git's whole lines for a missing object (`missing <type> <oid>`) and for a ref naming one
-        // (`error: <ref>: invalid sha1 pointer <oid>`), with a full SHA-1 or SHA-256 object name.
-        await git(repo, ["fsck", "--connectivity-only", "--no-dangling", ...(offline ? [] : ["--no-reflogs"])], undefined, fsck).catch((error: { code?: unknown }) => {
-          if (input.signal?.aborted) throw error;
-          if (typeof error?.code === "number" && error.code < 128 && (error.code & 2) !== 0
-            && (/^missing (?:commit|tree|blob|tag) (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stdout)
-              || /^error: [^\s:]+: invalid sha1 pointer (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stderr))) fail("git_object_missing");
-          inconclusive ??= { error };
-        });
+        if (repository.offline) await gitObjectFiles(repository.repo);
       } catch (error) {
-        if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
-        let operation: string | null = null, linkedWorktree = false;
-        if (error.message.startsWith("remote_workspace_archive_git_operation_in_progress")) {
-          const gitDir = (await git(repo, ["rev-parse", "--absolute-git-dir"]).catch(() => "")).trim();
-          const commonDir = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => "")).trim();
-          linkedWorktree = Boolean(gitDir && commonDir && gitDir !== commonDir);
-          const has = (name: string) => gitDir ? fs.lstat(path.join(gitDir, name)).then(() => true, () => false) : Promise.resolve(false);
-          operation = await has("rebase-apply/applying") ? "am"
-            : await has("rebase-merge") || await has("rebase-apply") || await has("REBASE_HEAD") ? "rebase"
-            : await has("CHERRY_PICK_HEAD") ? "cherry-pick" : await has("REVERT_HEAD") ? "revert"
-            : await has("MERGE_HEAD") || await has("MERGE_AUTOSTASH") ? "merge" : await has("BISECT_START") ? "bisect"
-            : await has("sequencer") ? "sequencer" : null;
-        }
-        throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
+        await refuseIn(repository.repo, error);
       }
     }
-    if (inconclusive) throw inconclusive.error;
+    // Then the save's own connectivity check (`git fsck --connectivity-only`: every reachable object is present, refs and index included), run here so a repository git refuses is refused
+    // inside the agent's turn, not at the save. The save's heavier hashing of every loose object and pack stays at the save (it costs ~20 s on a Paperclip-sized history).
+    // Capture checks a shallow or partial clone in place, reflogs included, and a full clone's copy, which has no reflogs.
+    // A refusal only on git's own report of a missing object: an fsck exit code (below 128) with its missing-object bit (02, ERROR_REACHABLE in
+    // git's builtin/fsck.c) and a whole output line naming the object (`missing <type> <oid>`) or a ref naming one (`error: <ref>: invalid
+    // sha1 pointer <oid>`), with a full SHA-1 or SHA-256 object name. Git dying (128), a killed, timed-out or wrapped child, or any other fsck
+    // error is not a refusal and leaves only its repository undecided; a later repository's refusal is still the answer. The fscks run while
+    // the budget lasts. With no refusal, the check ends undecided, naming each repository it left unchecked by its ordinal in this check's
+    // order and the count of repositories it checks (never a path, nor a hash a name could be guessed from); a check whose
+    // budget ran out reads as cut by its budget. The save after the turn decides.
+    let undecided: unknown, budgetSpent = false;
+    const unchecked: number[] = [];
+    for (const [index, repository] of repositories.entries()) {
+      if (deadline !== undefined && Date.now() >= deadline) {
+        budgetSpent = true;
+        unchecked.push(index + 1);
+        continue;
+      }
+      const fsck = { stdout: "", stderr: "" };
+      try {
+        await git(repository.repo, ["fsck", "--connectivity-only", "--no-dangling", ...(repository.offline ? [] : ["--no-reflogs"])], undefined, fsck);
+      } catch (error) {
+        if (input.signal?.aborted) throw error;
+        const code = (error as { code?: unknown })?.code;
+        if (typeof code === "number" && code < 128 && (code & 2) !== 0
+          && (/^missing (?:commit|tree|blob|tag) (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stdout)
+            || /^error: [^\s:]+: invalid sha1 pointer (?:[0-9a-f]{40}|[0-9a-f]{64})$/mu.test(fsck.stderr))) {
+          await refuseIn(repository.repo, new Error("remote_workspace_archive_git_object_missing"));
+        }
+        if ((error as { killed?: unknown })?.killed === true) budgetSpent ||= deadline !== undefined && Date.now() >= deadline;
+        undecided ??= error;
+      }
+    }
+    if (undecided !== undefined || unchecked.length) {
+      const error = undecided instanceof Error ? undecided : new Error("remote_workspace_check_budget_spent");
+      throw Object.assign(error, { unchecked, repositories: repositories.length, budgetSpent });
+    }
     return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
   }
   if (input.kind === "capture") {
@@ -767,6 +791,16 @@ export async function workspaceArchive(input: {
           await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]);
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
+        // A full clone's mirror copies the source's optional caches over its object store, a damaged one included. The
+        // save ignores them; the saved copy carries neither, so a restored repository never reads one either. This is
+        // the save's own staged copy, never the source.
+        await fs.rm(path.join(destination, "objects", "info", "commit-graph"), { force: true });
+        await fs.rm(path.join(destination, "objects", "info", "commit-graphs"), { recursive: true, force: true });
+        const packs = path.join(destination, "objects", "pack");
+        for (const name of await fs.readdir(packs).catch(() => [] as string[])) {
+          if (/^multi-pack-index(?:-[a-f0-9]+\.(?:bitmap|rev))?$/u.test(name) || name === "multi-pack-index.d")
+            await fs.rm(path.join(packs, name), { recursive: true, force: true });
+        }
         if (!singlePass) {
           // Missing objects (exit 2) promised by a left-out remote's filter cannot be
           // supplied by any retry. Name that setting instead of an unexplained failure.
@@ -1133,7 +1167,7 @@ export type RemoteWorkspaceSaveCheck = {
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && (error?.budgetSpent === true || error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs),unchecked:refusal === null && Array.isArray(error?.unchecked) ? error.unchecked.filter(value => Number.isSafeInteger(value) && value > 0).slice(0, 64) : [],uncheckedCount:refusal === null && Array.isArray(error?.unchecked) ? error.unchecked.length : 0,repositories:refusal === null && Number.isSafeInteger(error?.repositories) ? error.repositories : null}));});\n`;
 }
 
 /**
@@ -1145,6 +1179,25 @@ export function remoteWorkspaceSaveCheckTimedOut(stdout: string): boolean {
     const record = JSON.parse(stdout) as Record<string, unknown> | null;
     return record?.ok === false && record.refusal === null && record.timedOut === true;
   } catch { return false; }
+}
+
+/**
+ * The repositories an undecided check left unchecked because its budget ran out, as their count, the count of repositories
+ * the check checks and their ordinals in its own order: "2 of 5 unchecked: #3, #5". Never a path, nor a hash a name could be
+ * guessed from. Sandbox text is untrusted: anything malformed gives null.
+ */
+export function remoteWorkspaceSaveCheckUnchecked(stdout: string): string | null {
+  try {
+    const record = JSON.parse(stdout) as Record<string, unknown> | null;
+    if (record?.ok !== false || record.refusal !== null || !Array.isArray(record.unchecked) || !record.unchecked.length) return null;
+    const ordinals = record.unchecked as unknown[], count = record.uncheckedCount, total = record.repositories;
+    if (typeof count !== "number" || typeof total !== "number" || !Number.isSafeInteger(count) || !Number.isSafeInteger(total)
+      || ordinals.length > 64 || count < ordinals.length || count > total) return null;
+    if (!ordinals.every((ordinal, index) => typeof ordinal === "number" && Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= total
+      && (index === 0 || ordinal > (ordinals[index - 1] as number)))) return null;
+    const more = count - ordinals.length;
+    return `${count} of ${total} unchecked: ${ordinals.map(ordinal => `#${ordinal}`).join(", ")}${more ? `, and ${more} more` : ""}`;
+  } catch { return null; }
 }
 
 /**
