@@ -53,6 +53,8 @@ import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunner
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { RUNNER_ACTION_TOOL_CLASSES } from "../low-trust-mcp-connections.js";
+import { toolAccessPolicyService } from "../tool-access-policy.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
@@ -191,6 +193,9 @@ function assigneePickFingerprint(agent: { adapterType: string; adapterConfig: un
 // Stay well inside the provider MCP client's five-minute request cutoff.
 const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
 const EXTERNAL_WORKSPACE_OPERATIONS = new Set(["get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "register_deliverable", "attach_record_file"]);
+/** The outward actions that ask the tool-access policy before they write (see RUNNER_ACTION_TOOL_CLASSES). */
+const GATED_RUNNER_ACTIONS: ReadonlySet<string> = new Set(Object.keys(RUNNER_ACTION_TOOL_CLASSES));
+
 const IMPLEMENTED_OPERATIONS = new Set<string>([
   "send_chat_message",
   "submit_complaint", "submit_suggestion",
@@ -1002,6 +1007,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
+    if (GATED_RUNNER_ACTIONS.has(call.tool)) await this.#assertRunnerActionAllowed(call.tool, context.issue);
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -1449,6 +1455,20 @@ export class PaperclipRunnerToolAuthority {
       case "register_deliverable": return this.#registerDeliverable(input);
       default: throw new Error("paperclip_runner_tool_not_bound");
     }
+  }
+
+  /**
+   * An outward action asks the tool-access policy before it writes: the run's trust must name the
+   * action's class, and no block policy may match the run's agent, project, routine or task.
+   */
+  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId">) {
+    const decision = await toolAccessPolicyService(this.db).decideRunnerAction({
+      companyId: this.binding.companyId,
+      actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },
+      runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id, projectId: issue.projectId },
+      request: { toolName: tool, providerType: "paperclip_runner_action", sideEffecting: true },
+    });
+    if (!decision.allowed) throw forbidden(`This action does not run here: ${decision.explanation}`, { reason: decision.reasonCode });
   }
 
   async #bridgeMutation(call: { tool: string; callId: string; arguments: unknown }, execute: () => Promise<unknown>) {

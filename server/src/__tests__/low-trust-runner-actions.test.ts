@@ -13,6 +13,7 @@ import {
   agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues, projects, routines, toolPolicies,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -135,6 +136,29 @@ const support = await getEmbeddedPostgresTestSupport();
     const allowed = await startTask({ projectId: otherProjectId, lowTrustClasses: ["runner.human_input"] });
     expect(await allowed.authority.execute(card("low-trust-allowed"))).toMatchObject({ disposition: "applied" });
     expect(await cardsOn(allowed.issueId)).toHaveLength(1);
+  });
+
+  it("refuses a card, and the decision itself refuses, when the run's trust policy cannot be resolved", async () => {
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, projectId: otherProjectId, title: "Task", status: "in_progress", workMode: "standard",
+      assigneeAgentId: agentId, executionPolicy: { authorizationPolicy: { trustPreset: "not-a-preset" } },
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId, projectId: otherProjectId },
+    });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    await expect(authority.execute(card("unresolved"))).rejects.toMatchObject({ status: 403 });
+    expect(await cardsOn(issueId)).toEqual([]);
+    // The runner stops this run earlier, on the policy itself. The decision does not rely on that.
+    expect(await toolAccessPolicyService(db).decideRunnerAction({
+      companyId, actor: { actorType: "agent", actorId: agentId, agentId },
+      runContext: { heartbeatRunId: runId, issueId, projectId: otherProjectId },
+      request: { toolName: "request_human_input", providerType: "paperclip_runner_action" },
+    })).toMatchObject({ allowed: false, reasonCode: "deny_low_trust_boundary" });
   });
 
   // The other outward actions take the same check. Each is refused for a low-trust run before it reads its
