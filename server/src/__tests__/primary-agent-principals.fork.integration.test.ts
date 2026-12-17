@@ -379,4 +379,28 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     expect(rows.find(row => row.id === lead.id)?.name).toBe("Director");
     expect(rows.find(row => row.name === "Helper")?.reportsTo).toBe(lead.id);
   });
+
+  it("leaves every name unchanged, and a retry makes no duplicate, when an agent's adapter is refused after a valid rename", async () => {
+    const c = await company(["owner-o"]);
+    await person("owner-o", "Olive Owner");
+    const target = await plainAgent(c, "Imported twin");
+    const files = {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+      "agents/imported-twin/AGENTS.md": '---\nname: "Imported twin"\nrole: engineer\n---\nTwin.',
+      // An installed adapter the preview accepts but whose preparation refuses: opencode_local needs a model.
+      ".paperclip.yaml": "schemaVersion: 7\nagents:\n  imported-twin:\n    adapterType: opencode_local\n",
+    };
+    const input = {
+      source: { type: "inline" as const, files }, include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: c }, collisionStrategy: "replace" as const,
+      adapterOverrides: { "imported-twin": { adapterType: "opencode_local", runner: "legacy" as const } },
+      nameOverrides: { "imported-twin": "Renamed by import" },
+    };
+    const run = () => asActor(actor(c, "owner-o"), () => companyPortabilityService(db).importBundle(input, "owner-o"));
+    await expect(run()).rejects.toMatchObject({ status: 422 });
+    expect(await nameOf(target.id)).toBe("Imported twin");
+    await expect(run()).rejects.toMatchObject({ status: 422 });
+    const rows = await db.select().from(agents).where(eq(agents.companyId, c));
+    expect(rows.map(row => row.name)).toEqual(["Imported twin"]);
+  });
 });

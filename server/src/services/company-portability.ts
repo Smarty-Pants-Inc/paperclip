@@ -3675,6 +3675,32 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
   }
 
+  /**
+   * The refusals of `prepareImportedAgentAdapter` that write nothing (runner choice, known and allowed adapter type,
+   * the adapter's own config constraints), so an import can be refused for them before it changes anything.
+   */
+  async function assertImportedAgentAdapterAcceptable(
+    companyId: string,
+    adapterType: string | null | undefined,
+    adapterConfig: Record<string, unknown>,
+    mode: ImportMode,
+    runner?: AgentRunnerChoice,
+    defaultEnvironmentId?: string | null,
+  ) {
+    const resolved = await resolveNewAgentRunnerForCompany(db, companyId, {
+      adapterType, adapterConfig, runner, defaultEnvironmentId,
+    });
+    const effectiveAdapterType = assertKnownImportAdapterType(resolved.adapterType);
+    if (mode === "agent_safe" && IMPORT_FORBIDDEN_ADAPTER_TYPES.has(effectiveAdapterType)) {
+      throw forbidden(`Adapter type "${effectiveAdapterType}" is not allowed in safe imports`);
+    }
+    await assertImportAdapterConfigConstraints(
+      companyId,
+      effectiveAdapterType,
+      applyImportAdapterRunDefaults(effectiveAdapterType, resolved.adapterConfig),
+    );
+  }
+
   async function prepareImportedAgentAdapter(
     companyId: string,
     adapterType: string | null | undefined,
@@ -5348,6 +5374,43 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);
+    // The adapter an imported agent is prepared with: the request's override over the manifest, the runner kept from the
+    // manifest or the existing agent, a retained native Paperclip Runner choice. Pure: it reads, never writes.
+    const selectImportedAgentAdapter = async (
+      planAgent: (typeof plan.preview.plan.agentPlans)[number],
+      manifestAgent: (typeof plan.selectedAgents)[number],
+    ) => {
+      const adapterOverride = input.adapterOverrides?.[planAgent.slug];
+      const baseAdapterConfig = adapterOverride?.adapterConfig
+        ? { ...adapterOverride.adapterConfig }
+        : { ...manifestAgent.adapterConfig } as Record<string, unknown>;
+
+      const existingImportAgent = planAgent.action === "update" && planAgent.existingAgentId
+        ? await agents.getById(planAgent.existingAgentId) : null;
+      let selectedAdapterType = adapterOverride?.adapterType ?? manifestAgent.adapterType;
+      const selectedHarness = agentHarnessType(selectedAdapterType, baseAdapterConfig);
+      let runner = adapterOverride?.runner;
+      if (runner === undefined && adapterOverride?.adapterType !== "paperclip_runner") {
+        if (selectedHarness === agentHarnessType(manifestAgent.adapterType, manifestAgent.adapterConfig)) {
+          runner = manifestAgent.runner;
+        }
+        if (runner === undefined && existingImportAgent
+          && selectedHarness === agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig)) {
+          runner = agentRunner(existingImportAgent.adapterType);
+        }
+      }
+      const retainedNative = runner === "paperclip" && Boolean(paperclipRunnerProfileForHarness(selectedHarness))
+        ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "paperclip_runner"
+          && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
+        : undefined;
+      if (retainedNative) {
+        selectedAdapterType = "paperclip_runner";
+        for (const field of ["provider", "acpxAgent", "acpxMode"]) {
+          if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
+        }
+      }
+      return { adapterOverride, existingImportAgent, selectedAdapterType, baseAdapterConfig, runner };
+    };
     const sourceManifest = plan.source.manifest;
     if (actorAgentId && actorAgentCompanyId) {
       const texts: string[] = [];
@@ -5516,6 +5579,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       // Every gate that can refuse the import without a write has passed (blobs, runners, required values), so a
       // refused import leaves every name as it was.
       assertRequiredEnvValues(selectImportEnvInputs(), input.secretValues);
+      // Every imported agent's adapter is checked the way its own preparation will check it (the refusals that write
+      // nothing), so a refusal there cannot come after the renames.
+      if (include.agents) {
+        for (const planAgent of plan.preview.plan.agentPlans) {
+          if (planAgent.action === "skip") continue;
+          const manifestAgent = plan.selectedAgents.find((agent) => agent.slug === planAgent.slug);
+          if (!manifestAgent) continue;
+          const chosen = await selectImportedAgentAdapter(planAgent, manifestAgent);
+          await assertImportedAgentAdapterAcceptable(
+            targetCompany.id, chosen.selectedAdapterType, { ...chosen.baseAdapterConfig }, mode, chosen.runner,
+            chosen.existingImportAgent?.defaultEnvironmentId,
+          );
+        }
+      }
       preRenameAgents = await agents.list(targetCompany.id);
       // A person's primary agent keeps its name. Every rename of this import is applied together, in one transaction
       // under the agents' row locks taken in a stable order, before the import's other writes: if the name lock
@@ -5751,37 +5828,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             }
           }
 
-          // Apply adapter overrides from request if present
-          const adapterOverride = input.adapterOverrides?.[planAgent.slug];
-          const baseAdapterConfig = adapterOverride?.adapterConfig
-            ? { ...adapterOverride.adapterConfig }
-            : { ...manifestAgent.adapterConfig } as Record<string, unknown>;
-
+          const { adapterOverride, existingImportAgent, selectedAdapterType, baseAdapterConfig, runner } =
+            await selectImportedAgentAdapter(planAgent, manifestAgent);
           const desiredSkills = (manifestAgent.skills ?? []).map((skillRef) => desiredSkillRefMap.get(skillRef) ?? skillRef);
-          const existingImportAgent = planAgent.action === "update" && planAgent.existingAgentId
-            ? await agents.getById(planAgent.existingAgentId) : null;
-          let selectedAdapterType = adapterOverride?.adapterType ?? manifestAgent.adapterType;
-          const selectedHarness = agentHarnessType(selectedAdapterType, baseAdapterConfig);
-          let runner = adapterOverride?.runner;
-          if (runner === undefined && adapterOverride?.adapterType !== "paperclip_runner") {
-            if (selectedHarness === agentHarnessType(manifestAgent.adapterType, manifestAgent.adapterConfig)) {
-              runner = manifestAgent.runner;
-            }
-            if (runner === undefined && existingImportAgent
-              && selectedHarness === agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig)) {
-              runner = agentRunner(existingImportAgent.adapterType);
-            }
-          }
-          const retainedNative = runner === "paperclip" && Boolean(paperclipRunnerProfileForHarness(selectedHarness))
-            ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "paperclip_runner"
-              && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
-            : undefined;
-          if (retainedNative) {
-            selectedAdapterType = "paperclip_runner";
-            for (const field of ["provider", "acpxAgent", "acpxMode"]) {
-              if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
-            }
-          }
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
