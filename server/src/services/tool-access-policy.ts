@@ -458,6 +458,29 @@ function trustRuleConfig(policy: typeof toolPolicies.$inferSelect) {
   return isRecord(config) ? config : null;
 }
 
+export type RunnerActionDecisionOptions = {
+  /** The call's input is one the action will refuse: conditions on it are not evaluated. */
+  argumentsInvalid?: boolean;
+  /** Whether a dotted argument path names something the action has. */
+  knownArgumentPath?: (path: string) => boolean;
+};
+
+/** Every argument path a policy's conditions read. */
+function conditionArgumentPaths(conditions: unknown): string[] {
+  if (!isRecord(conditions)) return [];
+  const paths: string[] = [];
+  for (const group of [conditions.arguments, conditions.args]) {
+    if (!isRecord(group)) continue;
+    for (const key of ["fieldEquals", "fieldNotEquals", "fieldIn", "fieldMatches"] as const) {
+      if (isRecord(group[key])) paths.push(...Object.keys(group[key] as Record<string, unknown>));
+    }
+    for (const key of ["fieldExists", "fieldAbsent"] as const) {
+      if (Array.isArray(group[key])) paths.push(...(group[key] as unknown[]).filter((path): path is string => typeof path === "string"));
+    }
+  }
+  return paths;
+}
+
 function readPath(value: unknown, path: string): unknown {
   if (!path) return undefined;
   return path.split(".").reduce<unknown>((current, segment) => {
@@ -2661,8 +2684,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * and a block policy whose selectors (agent, project, routine, task, tool name) match the run.
    * Anything else is allowed, as it was before this check.
    */
-  async function decideRunnerAction(input: ToolAccessDecisionInput): Promise<ToolAccessDecision> {
-    const loaded = await loadContext(input, undefined, undefined, { liveTask: true });
+  async function decideRunnerAction(input: ToolAccessDecisionInput, options: RunnerActionDecisionOptions = {}): Promise<ToolAccessDecision> {
+    const loaded = await loadContext(input);
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
     if (ctx.actorType === "agent" && ctx.heartbeatRunId && ctx.agentId) {
@@ -2678,6 +2701,34 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const enabledPolicies = indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true)))
         .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
+    // A task can move to another project while its run is live. The run keeps the project it was admitted with
+    // (ctx.projectId) and a block selected by the project it moved to refuses as well: a move tightens, never loosens.
+    const admitted = runnerActionPolicyDecision(input, ctx, redaction, enabledPolicies, options);
+    if (!admitted.allowed || !ctx.movedToProjectId) return admitted;
+    return runnerActionPolicyDecision(input, { ...ctx, projectId: ctx.movedToProjectId }, redaction, enabledPolicies, options);
+  }
+
+  /** The refusal the agent reads: fixed text and the policy's id. A policy's own name and description are the board's. */
+  function runnerActionBlocked(policyId: string, redaction: RedactionResult): ToolAccessDecision {
+    return decision("deny", "deny_policy_block", "This action is blocked by policy.",
+      [], [policyId], { redactionPlan: redaction.redactionPlan });
+  }
+
+  function runnerActionPolicyDecision(
+    input: ToolAccessDecisionInput,
+    ctx: ToolAccessContext,
+    redaction: RedactionResult,
+    enabledPolicies: ReturnType<typeof indexEnabledToolPolicies>,
+    options: RunnerActionDecisionOptions,
+  ): ToolAccessDecision {
+    // Input the action will refuse cannot run, so a condition on it has nothing to decide. The run's trust has been
+    // applied, a block without conditions still refuses, and the action reports its own input error.
+    if (options.argumentsInvalid) {
+      const plain = enabledPolicies.candidates(ctx).find((entry) =>
+        entry.selector.matches(ctx) && !entry.conditions && entry.policy.policyType === "block");
+      return plain ? runnerActionBlocked(plain.policy.id, redaction)
+        : decision("allow", "allow_runner_action", "The action's own input check decides.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
     // A condition reads the call's arguments and its risk. Without them it cannot be evaluated, and it is
     // never evaluated on a placeholder: a selected policy with conditions refuses the call, with that reason.
     if (input.request.arguments === undefined || !input.request.riskLevel) {
@@ -2688,6 +2739,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           [], [unevaluable.policy.id], { redactionPlan: redaction.redactionPlan });
       }
     }
+    // A condition on a path the action never has would silently never match. It cannot be evaluated, so it refuses.
+    if (options.knownArgumentPath) {
+      const unknownPath = enabledPolicies.candidates(ctx).find((entry) =>
+        entry.selector.matches(ctx) && conditionArgumentPaths(entry.conditions).some((path) => !options.knownArgumentPath!(path)));
+      if (unknownPath) {
+        return decision("deny", "deny_policy_block",
+          "This action is denied because a matching policy has a condition on an argument this action does not have, so it cannot be evaluated.",
+          [], [unknownPath.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
     if ("unsupportedConditions" in policyMatch) {
       return decision("deny", "deny_policy_block",
@@ -2695,10 +2756,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         [], [policyMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
     }
     const block = policyMatch.matching.find(({ policy }) => policy.policyType === "block");
-    if (block) {
-      return decision("deny", "deny_policy_block", block.policy.description ?? "This action is blocked by policy.",
-        [], [block.policy.id], { redactionPlan: redaction.redactionPlan });
-    }
+    if (block) return runnerActionBlocked(block.policy.id, redaction);
     return decision("allow", "allow_runner_action", "No block policy or low-trust boundary refuses this action.",
       [], [], { redactionPlan: redaction.redactionPlan });
   }
