@@ -209,7 +209,7 @@ function openNext(cut: Awaited<ReturnType<typeof cutPiTurn>>) {
 function openSettle(cut: Awaited<ReturnType<typeof cutPiTurn>>, receive: (event: PrpEvent, envelope: Record<string, unknown>) => Promise<void>,
   extra: Partial<CapabilityRunnerdCodexTransportOptions> = {}) {
   return cut.open("cut", "settle", { recoveryPurpose: "settle_only", lostBoxOwnerRunId: identity("cut").runId, onLostBoxEvent: receive,
-    authorityRunId: identity("next").runId, ...extra });
+    authorityRunId: identity("next").runId, lostBoxVanishedTurnId: String(cut.cutProvider.activeProviderTurnId), ...extra });
 }
 
 // Every product run binds a completion contract; for such a run the restored Runner closes the vanished turn with its own
@@ -532,7 +532,7 @@ it.each([["a suspension", "suspend"], ["a stop of the open turn", "stop"]] as co
 
 // Defence in depth: whatever order a future change gets wrong, the next run's attachment never takes the owner's vanished
 // turn as its own. The slip is re-created by relaunching the owner without withdrawing its owed suspension (the order
-// before 45c86dc3): the Runner suspends before closing the turn, and the closure reaches the next run's attachment.
+// before the settle withdrew it): the Runner suspends before closing the turn, and the closure reaches the next run's attachment.
 it.each([["without the guard: the closure is the next run's", false], ["with the guard: the next run fails closed", true]])("an ordering slip that brings the owner's vanished turn to the next run, %s", async (_label, guarded) => {
   const cut = await cutPiTurn({ completionContract: true, ownerClosesAfterCut: true });
   try {
@@ -579,35 +579,102 @@ it("refuses in the next run's attachment the owner's run, its vanished turn, and
 
 it("sets aside only the lost-box owner's events, and refuses the ones that must never be set aside", () => {
   const owner = "cut-run";
-  expect(lostBoxEventDisposition({ runId: "next-run", eventType: "turn.failed" }, owner)).toBe("ordinary");
+  const tail = (journal: Array<ReturnType<typeof committed>> = []) => ({ vanishedTurnId: "provider-turn-1", journal });
+  expect(lostBoxEventDisposition({ runId: "next-run", eventType: "turn.failed" }, owner, tail())).toBe("ordinary");
   expect(lostBoxEventDisposition({ runId: owner, eventType: "turn.failed" }, undefined)).toBe("ordinary");
-  for (const eventType of ["runner.reconciled", "harness.diagnostic", "session.resumed", "session.reconciled", "turn.failed"]) {
-    expect(lostBoxEventDisposition({ runId: owner, eventType }, owner)).toBe("lost_box");
+  for (const eventType of ["runner.reconciled", "harness.diagnostic", "session.resumed", "session.reconciled"]) {
+    expect(lostBoxEventDisposition({ runId: owner, eventType }, owner, tail())).toBe("lost_box");
   }
   // A result or completed turn the owner had already filed, credentials it rotated, or usage it reported.
   for (const eventType of ["turn.completed", "run.terminal", "run.result.proposed", "auth.credentials.updated", "usage.reported"]) {
-    expect(lostBoxEventDisposition({ runId: owner, eventType }, owner)).toBe("refuse");
+    expect(lostBoxEventDisposition({ runId: owner, eventType }, owner, tail())).toBe("refuse");
   }
-  // The Runner's own closure of the vanished turn claims nothing and is set aside; any result or terminal that claims more refuses.
+  // The Runner's own closure of the vanished turn claims nothing; any result or terminal that claims more refuses.
   const fallback = { runnerFallback: true, reportedWorkDisposition: "needs_review", completionClaim: { objectiveSatisfied: false } };
   const failed = { runTerminalState: "failed", turnTerminalState: "failed", reportedWorkDisposition: "needs_review" };
-  expect(lostBoxEventDisposition({ runId: owner, eventType: "run.result.proposed", payload: fallback }, owner)).toBe("lost_box");
-  expect(lostBoxEventDisposition({ runId: owner, eventType: "run.terminal", payload: failed }, owner)).toBe("lost_box");
   for (const payload of [{ ...fallback, runnerFallback: undefined }, { ...fallback, reportedWorkDisposition: "done" },
     { ...fallback, completionClaim: { objectiveSatisfied: true } }, { ...fallback, completionClaim: undefined }]) {
-    expect(lostBoxEventDisposition({ runId: owner, eventType: "run.result.proposed", payload }, owner)).toBe("refuse");
+    expect(lostBoxEventDisposition(event(2, "run.result.proposed", payload), owner, tail([committed(1, "session.reconciled")]))).toBe("refuse");
   }
+  const vanished = { providerTurnId: "provider-turn-1", status: "failed" };
+  const proposed = committed(2, "run.result.proposed", fallback), turnFailed = committed(3, "turn.failed", vanished);
   for (const payload of [{ ...failed, runTerminalState: "succeeded" }, { ...failed, turnTerminalState: "completed" },
     { ...failed, reportedWorkDisposition: "done" }, { ...failed, runTerminalState: "cancelled" }]) {
-    expect(lostBoxEventDisposition({ runId: owner, eventType: "run.terminal", payload }, owner)).toBe("refuse");
+    expect(lostBoxEventDisposition(event(4, "run.terminal", payload), owner, tail([proposed, turnFailed]))).toBe("refuse");
   }
-  expect(lostBoxEventDisposition({ runId: owner, eventType: "turn.completed", payload: failed }, owner)).toBe("refuse");
+  expect(lostBoxEventDisposition(event(4, "turn.completed", failed), owner, tail([proposed, turnFailed]))).toBe("refuse");
 });
+
+/** A committed journal entry as the control plane keeps it: the wire frame around the event. */
+function committed(sourceSeq: number, eventType: string, payload: Record<string, unknown> = {}, runId = "cut-run") {
+  return { sourceSeq, sourceEventId: `event-${sourceSeq}`, eventType, envelope: { runId, payload: { runId, sourceSeq, eventType, payload } } };
+}
+function event(sourceSeq: number, eventType: string, payload: Record<string, unknown> = {}, runId = "cut-run") {
+  return { runId, eventType, payload, sourceSeq, sourceEventId: `event-${sourceSeq}` };
+}
+
+it("sets aside the owner's closure only for the vanished turn, in the Runner's exact order, once", () => {
+  const owner = "cut-run";
+  const tail = (journal: Array<ReturnType<typeof committed>>) => ({ vanishedTurnId: "provider-turn-1", journal });
+  const fallback = { runnerFallback: true, reportedWorkDisposition: "needs_review", completionClaim: { objectiveSatisfied: false } };
+  const failed = { runTerminalState: "failed", turnTerminalState: "failed", reportedWorkDisposition: "needs_review" };
+  const vanished = { providerTurnId: "provider-turn-1", status: "failed" };
+  const head = [committed(1, "session.reconciled", { previousProviderTurnId: "provider-turn-1" })];
+  const proposed = committed(2, "run.result.proposed", fallback), turnFailed = committed(3, "turn.failed", vanished);
+  // The Runner's own order for a contract-bound cut: the fallback proposal, the vanished turn's failure, the failed terminal.
+  expect(lostBoxEventDisposition(event(2, "run.result.proposed", fallback), owner, tail(head))).toBe("lost_box");
+  expect(lostBoxEventDisposition(event(3, "turn.failed", vanished), owner, tail([...head, proposed]))).toBe("lost_box");
+  expect(lostBoxEventDisposition(event(4, "run.terminal", failed), owner, tail([...head, proposed, turnFailed]))).toBe("lost_box");
+  // Without a contract the failure stands alone.
+  expect(lostBoxEventDisposition(event(2, "turn.failed", vanished), owner, tail(head))).toBe("lost_box");
+  // A replayed, already committed event is the same event again.
+  expect(lostBoxEventDisposition(event(3, "turn.failed", vanished), owner, tail([...head, proposed, turnFailed]))).toBe("lost_box");
+  // Never correlated with nothing: no vanished turn named, no closure set aside.
+  for (const [type, payload] of [["turn.failed", vanished], ["run.result.proposed", fallback], ["run.terminal", failed]] as const) {
+    expect(lostBoxEventDisposition(event(2, type, payload), owner)).toBe("refuse");
+  }
+  // A failure of any other turn, or a second failure of the vanished one.
+  expect(lostBoxEventDisposition(event(2, "turn.failed", { providerTurnId: "provider-turn-0" }), owner, tail(head))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(4, "turn.failed", vanished), owner, tail([...head, committed(3, "turn.failed", vanished)]))).toBe("refuse");
+  // The fallback proposal must be followed at once by the vanished turn's failure, and come before it, once.
+  expect(lostBoxEventDisposition(event(3, "harness.diagnostic"), owner, tail([...head, proposed]))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(3, "turn.failed", { providerTurnId: "provider-turn-0" }), owner, tail([...head, proposed]))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(4, "run.result.proposed", fallback), owner, tail([...head, turnFailed]))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(5, "run.result.proposed", fallback), owner, tail([...head, proposed, committed(3, "harness.diagnostic")]))).toBe("refuse");
+  // The failed terminal comes only right after the vanished turn's failure that followed the fallback proposal, once.
+  expect(lostBoxEventDisposition(event(3, "run.terminal", failed), owner, tail([...head, committed(2, "turn.failed", vanished)]))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(5, "run.terminal", failed), owner, tail([...head, proposed, turnFailed, committed(4, "harness.diagnostic")]))).toBe("refuse");
+  expect(lostBoxEventDisposition(event(5, "run.terminal", failed), owner, tail([...head, proposed, turnFailed, committed(4, "run.terminal", failed)]))).toBe("refuse");
+});
+
+it("a settle naming another turn as the vanished one sets nothing aside past the closure it cannot bind, and claims no suspension", async () => {
+  const cut = await cutPiTurn({ completionContract: true });
+  try {
+    const received: string[] = [];
+    const settle = openSettle(cut, async received_event => { received.push(received_event.eventType); }, { lostBoxVanishedTurnId: "provider-turn-9" });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id }).catch(() => undefined);
+    await expect(settle.transport.close()).rejects.toThrow();
+    // The fallback proposal was admitted before its successor arrived; the successor did not close the named turn, so the
+    // settle stopped there. The proposal reached only the lost-box receiver (custody), never an accounting route, and no
+    // terminal followed it: the run gains no result, and the box is left unsettled for the server's fresh fallback.
+    expect(received).toContain("run.result.proposed");
+    expect(received).not.toContain("turn.failed");
+    expect(received).not.toContain("run.terminal");
+    const journal = await cut.readJson<Journal>(cut.paths.journal);
+    expect(journal.committedEvents?.map(entry => entry.eventType)).not.toContain("turn.failed");
+    expect(journal.commands?.some(command => command.type === "runner.suspend" && command.status === "completed")).toBe(false);
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
 
 it("diverts a run's events from accounting only for the lost-box owner's own Pi Runner, settle-only, under the successor's authority", () => {
   const base = { provider: "pi_rpc" as const, stateDirectory: tmpdir(), prpIdentity: identity("cut") };
   const receiver = async () => undefined;
-  const valid = { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: "cut-run", onLostBoxEvent: receiver, authorityRunId: "next-run" };
+  const valid = { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: "cut-run", onLostBoxEvent: receiver, authorityRunId: "next-run",
+    lostBoxVanishedTurnId: "provider-turn-1" };
   expect(() => createCapabilityRunnerdCodexTransport({ ...base, ...valid })).not.toThrow();
   for (const options of [
     { ...valid, recoveryPurpose: undefined },
@@ -623,6 +690,9 @@ it("diverts a run's events from accounting only for the lost-box owner's own Pi 
     // The owner is the Runner's own identity, and the settle is Pi's.
     { ...valid, lostBoxOwnerRunId: "other-run" },
     { ...valid, provider: "codex" as const },
+    // The vanished turn is named, or no closure can be bound to it.
+    { ...valid, lostBoxVanishedTurnId: undefined },
+    { ...valid, lostBoxVanishedTurnId: " " },
   ]) {
     expect(() => createCapabilityRunnerdCodexTransport({ ...base, ...options })).toThrow("native_runner_lost_box_settle_options_invalid");
   }
