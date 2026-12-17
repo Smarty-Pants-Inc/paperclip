@@ -13,6 +13,7 @@ import {
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
+import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import {
   RUN_PAPERCLIP_SCRIPT,
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
@@ -579,7 +580,8 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
-    definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
+    // Switched off, the tool is not declared, so the served tool contract stays the earlier one.
+    if (runPaperclipScriptEnabled()) definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -795,6 +797,8 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #assertToolScope(tool: string): Promise<void> {
+    // Not advertised while switched off, so never authorized either: a forged call is refused, not run.
+    if (tool === RUN_PAPERCLIP_SCRIPT && !runPaperclipScriptEnabled()) throw forbidden("Tool is not available to this run");
     if (this.binding.museRuntime) {
       await this.binding.assertBridgeAuthority?.();
       if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw forbidden("This operation is outside the Muse first-party runtime profile");

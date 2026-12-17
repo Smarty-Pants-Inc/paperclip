@@ -18,6 +18,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -63,15 +64,20 @@ export function nativeRuntimeContractForProvider(
  * the server-authorized native tool definitions or advertisement policy
  * changes. The execution target remains part of compatibility because local and
  * remote files use different server-bound readers.
+ *
+ * While run_paperclip_script is switched off (the default), the served
+ * contract is exactly the earlier v20 one: no runPaperclipScript policy and no
+ * run_paperclip_script entry. See run-paperclip-script-switch.ts.
  */
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
 ): string {
+  const scriptTool = runPaperclipScriptEnabled();
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v21",
+        schema: scriptTool ? "paperclip.native-tool-contract.v21" : "paperclip.native-tool-contract.v20",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -88,7 +94,7 @@ export function nativeToolContractFingerprintForTarget(
           structuredHumanInput:
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
-          runPaperclipScript: "always_advertised_standard_planning_ask.v1",
+          ...(scriptTool ? { runPaperclipScript: "always_advertised_standard_planning_ask.v1" } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -122,7 +128,7 @@ export function nativeToolContractFingerprintForTarget(
             version: 1,
           },
           { name: "request_human_input", version: 1 },
-          { name: "run_paperclip_script", version: 1 },
+          ...(scriptTool ? [{ name: "run_paperclip_script", version: 1 }] : []),
         ],
       }),
     )
