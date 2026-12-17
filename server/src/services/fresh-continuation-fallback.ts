@@ -41,6 +41,7 @@ import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLa
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
+import { keptDeliveryIsOnlyBy } from "./native-runtime/kept-session-authors.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -174,12 +175,19 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   if (!head) return;
   const payload = object(head.payload);
   // The saved wake is a PERSON's (the query selects user-requested wakes only): the session is kept only for the person the failed run was responsible to.
+  const person = head.actorType === "user" ? (head.actorId ?? "") : undefined;
+  // Ours: every message left while the agent was held merges into ONE saved wake, which keeps its first writer. The session is kept only if none of its
+  // messages was written by another person (kept-session-authors.ts); the stamp names the person, so session preparation checks the run's person against it.
   const keepsSession = await continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: input.sourceRunId,
-    releasedByPerson: head.actorType === "user" ? (head.actorId ?? "") : undefined });
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(keepsSession ? { keptSessionContinuation: true } : { forceFreshSession: true }), previousRunId: input.sourceRunId,
-    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+    releasedByPerson: person })
+    && await keptDeliveryIsOnlyBy(tx, { companyId: input.companyId, issueId: input.issueId, person, commentIds: queuedCommentIdsFromWakePayload(head.payload) });
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(keepsSession ? { keptSessionContinuation: true, keptSessionPerson: person } : { forceFreshSession: true }),
+    previousRunId: input.sourceRunId, [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
   // A continuation that does not keep the session does not carry an earlier stamp either.
-  if (!keepsSession || (context as Record<string, unknown>).forceFreshSession === true) delete (context as Record<string, unknown>).keptSessionContinuation;
+  if (!keepsSession || (context as Record<string, unknown>).forceFreshSession === true) {
+    delete (context as Record<string, unknown>).keptSessionContinuation;
+    delete (context as Record<string, unknown>).keptSessionPerson;
+  }
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
