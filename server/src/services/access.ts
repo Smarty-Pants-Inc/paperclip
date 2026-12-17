@@ -28,7 +28,7 @@ import {
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
-import { assertInboxReadGrantScopes, assertNoInboxReadWidening } from "./inbox-read-grant-scope.js";
+import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -626,6 +626,9 @@ export function accessService(db: Db) {
       if (existing.status === "active" && nextStatus !== "active" && existing.principalType === "user") {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
+      await dropInboxReadOnReactivation(tx as unknown as Db, {
+        companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
+      });
       const updated = await tx
         .update(companyMemberships)
         .set({
@@ -1015,6 +1018,7 @@ export function accessService(db: Db) {
             && (existing.status !== "active" || existing.membershipRole === "viewer")) {
             await notifyChatCompanyAuthorityChange(tx, { companyId });
           }
+          await dropInboxReadOnReactivation(tx as unknown as Db, { companyId, principalType, principalId, previousStatus: existing.status, nextStatus: status });
           const updated = await tx
             .update(companyMemberships)
             .set({ status, membershipRole, updatedAt: new Date() })
@@ -1273,6 +1277,9 @@ export function accessService(db: Db) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
 
+      await dropInboxReadOnReactivation(tx as unknown as Db, {
+        companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
+      });
       return tx
         .update(companyMemberships)
         .set({
