@@ -732,6 +732,40 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return Number(count ?? 0);
   }
 
+  /**
+   * Ours. Fails a queued run that would start a new session while its task's lost-box settle is incomplete: before any work (as the chat-control gate fails an
+   * unverified automatic continuation), its wake failed too and the task's execution lock released. Nothing is delivered, so the person's message stays owed.
+   */
+  async function failFreshRunOnHeldLostBox(run: typeof heartbeatRuns.$inferSelect, issueId: string, ownerRunId: string) {
+    const { LOST_BOX_SETTLE_INCOMPLETE, LOST_BOX_SETTLE_INCOMPLETE_MESSAGE } = await import("../native-runtime/lost-box-fresh-hold.js");
+    const now = new Date();
+    const error = LOST_BOX_SETTLE_INCOMPLETE_MESSAGE;
+    const settled = await db.transaction(async (tx) => {
+      await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+      await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+      await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
+      await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+      await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
+      await notifyUnsafeWorkspaceExportRunChange(tx, run);
+      const [failed] = await tx.update(heartbeatRuns).set({ status: "failed", errorCode: LOST_BOX_SETTLE_INCOMPLETE, error, finishedAt: now, updatedAt: now,
+        resultJson: { ...parseObject(run.resultJson), lostBoxSettleHold: { code: LOST_BOX_SETTLE_INCOMPLETE, ownerRunId, providerDispatched: false } } })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "queued")))
+        .returning();
+      if (!failed) return null;
+      if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "failed", error, finishedAt: now, updatedAt: now })
+        .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+          eq(agentWakeupRequests.runId, run.id), ne(agentWakeupRequests.status, "cancelled")));
+      await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+        .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));
+      return failed;
+    });
+    if (!settled) return;
+    logger.warn({ runId: settled.id, issueId, errorCode: settled.errorCode, ownerRunId }, "heartbeat run failed");
+    publishLiveEvent({ companyId: settled.companyId, type: "heartbeat.run.status",
+      payload: { runId: settled.id, agentId: settled.agentId, status: settled.status, errorCode: settled.errorCode, error: settled.error } });
+    publishRunLifecyclePluginEvent(settled);
+  }
+
   async function withChatControlRecoveryGate(
     run: typeof heartbeatRuns.$inferSelect,
     stage: "claim" | "dispatch",
@@ -1449,6 +1483,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: "native_session_cleanup_settling", cleanupBlock },
         "claimQueuedRun: queued run kept queued while the task's previous session finishes cleanup");
         return null;
+      }
+      // Ours: a run that would start a NEW session on a task whose lost-box settle was dispatched and never saved does not start. The box may be half settled,
+      // and nothing goes on as if it were untouched (lost-box-owner.ts lostBoxSettleIncomplete); the keep path already refuses in the executor. Every fresh
+      // fallback (a spent keep's recovery, a person's Retry, a saved input or a release that goes fresh) passes here, so this one place holds them all: the run
+      // fails before any work with lost_box_settle_incomplete, the person's message stays owed, and the chat shows the failed run.
+      if (context.forceFreshSession === true) {
+        const { lostBoxSettleHeldOnTask } = await import("../native-runtime/lost-box-fresh-hold.js");
+        const held = await lostBoxSettleHeldOnTask(db, { companyId: run.companyId, issueId });
+        if (held) {
+          await failFreshRunOnHeldLostBox(run, issueId, held.ownerRunId);
+          return null;
+        }
       }
     }
     if (issueId) {
