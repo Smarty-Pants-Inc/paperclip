@@ -3,7 +3,7 @@ import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
-import { failRefusedWakeAnswers } from "./question-response-delivery.js";
+import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
 
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
 export const WITHHELD_ANSWER_NOTE = "An answer was withheld: one of its question or choice ids holds one of this task's "
@@ -89,6 +89,23 @@ export async function agentVisibleInteractions<T extends { id: string }>(db: Db,
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return interactions;
   return maskEachLeavingOutRefused(mask, interactions as unknown as Array<T & Record<string, unknown>>, item => item.id).kept;
+}
+
+/**
+ * A run whose selection refused what it would send, for an id that holds a registered value: of the answers it carried,
+ * fail only those whose own card is refused (its question and choice ids, its saved answer, masked alone). A refusal no
+ * carried card accounts for fails none: those answers stay owed to the run that sends them.
+ */
+export async function failRefusedCarriedAnswers(db: Db, input: { companyId: string; runId: string }) {
+  const carried = await carriedAnswerInteractionIds(db, input);
+  if (carried.length === 0) return 0;
+  const cards = await db.select({ id: issueThreadInteractions.id, payload: issueThreadInteractions.payload, result: issueThreadInteractions.result })
+    .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, input.companyId), inArray(issueThreadInteractions.id, carried)));
+  const mask = await providerInputRedactor(db, { companyId: input.companyId, runId: input.runId });
+  const { left } = maskEachLeavingOutRefused(mask, cards as Array<(typeof cards)[number] & Record<string, unknown>>, card => card.id);
+  if (left.length === 0) return 0;
+  return failRefusedWakeAnswers(db, { companyId: input.companyId, runId: input.runId, errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE,
+    interactionIds: left });
 }
 
 /**
