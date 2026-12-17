@@ -190,6 +190,7 @@ import {
   EXECUTION_CONTROL_DEADLINE_MS,
 } from "../execution-control-deadline.js";
 import { createHash, createHmac, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import {
   chmodSync,
@@ -216,7 +217,7 @@ import {
 import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, nativeCheckpointLoadObserver, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
@@ -7603,6 +7604,37 @@ async function provesUnsentAttachAfterRetiredRunnerExit(input: {
   }
 }
 
+/** The parts of the controller's state migration that are timed on their own. They nest: a step inside another counts in both. */
+type StateMigrationStep = "state_migration_restore_harness" | "state_migration_controller_projection" | "state_migration_box_read"
+  | "state_migration_checks" | "state_migration_prior_verify" | "state_migration_backup_rehash";
+/** What the steps found, for the one run event: sizes and roads, never content. */
+type StateMigrationDetail = {
+  stepsMs: Record<string, number>;
+  harness?: { path: string; bytes?: number };
+  projections?: { rows: number; bytes: number };
+  backupRehash?: { bytes: number; files: number; directories: number; runs: number };
+};
+const stateMigrationProbe = new AsyncLocalStorage<{
+  time: <T>(step: StateMigrationStep, work: () => Promise<T>) => Promise<T>;
+  detail: StateMigrationDetail;
+}>();
+/** Times one step of the state migration when a run is watching it; otherwise just runs it. */
+async function stateMigrationStep<T>(step: StateMigrationStep, work: () => Promise<T>): Promise<T> {
+  const probe = stateMigrationProbe.getStore();
+  if (!probe) return work();
+  const startedAtMs = Date.now();
+  try { return await probe.time(step, work); }
+  finally { probe.detail.stepsMs[step] = (probe.detail.stepsMs[step] ?? 0) + (Date.now() - startedAtMs); }
+}
+async function stateMigrationProjection<T>(work: () => Promise<T>): Promise<T> {
+  const detail = stateMigrationProbe.getStore()?.detail;
+  return stateMigrationStep("state_migration_controller_projection", () => detail
+    ? nativeCheckpointLoadObserver.run(load => {
+      detail.projections = { rows: (detail.projections?.rows ?? 0) + load.rows, bytes: (detail.projections?.bytes ?? 0) + load.bytes };
+    }, work)
+    : work());
+}
+
 async function migrateRunnerdStateRootForExecution(
   input: Omit<Parameters<typeof migrateRunnerdStateRoot>[0], "onPriorOwnerRetired">,
 ): Promise<{ binding?: VerifiedWarmTransitionBinding; priorOwnerRetired: boolean }> {
@@ -7634,17 +7666,19 @@ async function migrateRunnerdStateRoot(input: {
   // A crash can leave a source archive intent before/after its rename. Until
   // that exact maintenance is settled, absence of a canonical root is not
   // permission to bootstrap a replacement provider session.
-  await assertRetainedNativeSourceArchiveSettled(input.db, {
+  await stateMigrationStep("state_migration_checks", () => assertRetainedNativeSourceArchiveSettled(input.db, {
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     stateKey: basename(scoped),
-  });
+  }));
   let pluginCheckpointUnavailableConfirmed = input.pluginCheckpointUnavailableConfirmed === true;
   if (!input.restartRecovery && !input.retainedWarmOwnerRunId && !pluginCheckpointUnavailableConfirmed) {
-    const recovered = await recoverPluginRunnerCheckpoint(input, scoped);
-    if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
-    await promoteWarmNativeCheckpoint(input, scoped).catch(error => {
-      logger.warn({ err: error, runId: input.execution.binding.runId }, "warm runner checkpoint promotion refused");
+    await stateMigrationStep("state_migration_box_read", async () => {
+      const recovered = await recoverPluginRunnerCheckpoint(input, scoped);
+      if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
+      await promoteWarmNativeCheckpoint(input, scoped).catch(error => {
+        logger.warn({ err: error, runId: input.execution.binding.runId }, "warm runner checkpoint promotion refused");
+      });
     });
   }
   if (
@@ -7657,13 +7691,15 @@ async function migrateRunnerdStateRoot(input: {
   if (input.restartRecovery?.kind === "reattach_remote_runner" && !existsSync(scoped)) {
     throw new Error("runner_state_identity_mismatch: remote_reattach_root_missing");
   }
-  await captureClaimTimeRemoteBootstrapProof(input);
-  await restoreRemoteBootstrapCheckpointForRecovery({ ...input, root: scoped });
+  await stateMigrationStep("state_migration_checks", async () => {
+    await captureClaimTimeRemoteBootstrapProof(input);
+    await restoreRemoteBootstrapCheckpointForRecovery({ ...input, root: scoped });
+  });
   if (existsSync(scoped)) {
     if (!isSafeNativeStateDirectory(scoped)) {
       throw new Error("runner_state_directory_unsafe");
     }
-    const staged = await verifyStagedAttachmentRestart(input);
+    const staged = await stateMigrationStep("state_migration_checks", () => verifyStagedAttachmentRestart(input));
     if (staged) {
       // Physical inspection belongs to backend admission after lease renewal
       // starts. This phase only validates the immutable source/target proof.
@@ -7676,13 +7712,15 @@ async function migrateRunnerdStateRoot(input: {
       const verified = await verifyWarmTransitionRestart(input);
       return verified;
     }
-    if (input.allowVerifiedBackup) {
-      const backupIdentity = readRunnerdDurableIdentity(scoped);
-      if (typeof backupIdentity?.runnerInstanceId === "string") await recordedCompatibleNativeHarnessBackupManifests({
-        db: input.db, root: scoped, execution: input.execution, runnerInstanceId: backupIdentity.runnerInstanceId,
-      });
-    }
-    await assertCleanupActivationCommitted(input.db, scoped, input.execution);
+    await stateMigrationStep("state_migration_checks", async () => {
+      if (input.allowVerifiedBackup) {
+        const backupIdentity = readRunnerdDurableIdentity(scoped);
+        if (typeof backupIdentity?.runnerInstanceId === "string") await recordedCompatibleNativeHarnessBackupManifests({
+          db: input.db, root: scoped, execution: input.execution, runnerInstanceId: backupIdentity.runnerInstanceId,
+        });
+      }
+      await assertCleanupActivationCommitted(input.db, scoped, input.execution);
+    });
     if (input.restartRecovery?.kind === "resume_dead_runner" && input.restartRecovery.runId === input.execution.binding.runId
       && (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local")) {
       await rollBackUndeliveredAttachRotation(scoped, input.execution, input.onLog);
@@ -7725,7 +7763,7 @@ async function migrateRunnerdStateRoot(input: {
         || (!input.restartRecovery && identity.environmentLeaseId !== taskTarget.leaseId))) {
       const resumeFrom = taskTarget.sandboxLeaseAcquisition?.outcome === "resumed" ? undefined : await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
         leaseId: taskTarget.leaseId, priorIdentity: identity, inspectCheckpoint: true });
-      await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
+      await stateMigrationStep("state_migration_box_read", () => readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask!, identity, resumeFrom));
     }
     if (input.restartRecovery?.kind === "bootstrap_incomplete" && identity.runId === input.execution.binding.runId) {
       // A local runner's process ids belong to this host, so a fresh provider
@@ -7792,7 +7830,7 @@ async function migrateRunnerdStateRoot(input: {
         && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
         && identity.environmentLeaseId === taskTarget.leaseId
         && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
-        await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity);
+        await stateMigrationStep("state_migration_box_read", () => readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask!, identity));
       }
       const unsentAttach = input.convertedRetiredRunner ? await provesUnsentAttachAfterRetiredRunnerExit({ ...input,
         retiredRunner: input.convertedRetiredRunner, root: scoped, identity }) : null;
@@ -7803,13 +7841,13 @@ async function migrateRunnerdStateRoot(input: {
         return;
       }
       if (
-        await runnerdAuthorityLifecycleWithVerifiedBackup({
+        await stateMigrationStep("state_migration_prior_verify", () => runnerdAuthorityLifecycleWithVerifiedBackup({
           db: input.db,
           root: scoped,
           identity,
           execution: input.execution,
           allowVerifiedBackup: input.allowVerifiedBackup,
-        }) === "indeterminate"
+        })) === "indeterminate"
       ) {
         if (input.restartRecovery?.kind !== "reattach_existing_runner") {
           quarantineRunnerdStateRoot(scoped, "identity_indeterminate");
@@ -7817,14 +7855,14 @@ async function migrateRunnerdStateRoot(input: {
         throw new Error("runner_state_identity_mismatch: authority_indeterminate");
       }
     } else {
-      const verification = await verifyPriorRunnerdStateForSessionScope({
+      const verification = await stateMigrationStep("state_migration_prior_verify", () => verifyPriorRunnerdStateForSessionScope({
         db: input.db,
         root: scoped,
         identity,
         execution: input.execution,
         allowVerifiedBackup: input.allowVerifiedBackup,
         retainedWarmOwnerRunId: input.retainedWarmOwnerRunId,
-      });
+      }));
       // Name the failed retirement proof: the shared error otherwise hides
       // which of several independent fences held the follow-up.
       let retirementRefusedReason: string | null = null;
@@ -7890,14 +7928,14 @@ async function migrateRunnerdStateRoot(input: {
     }
     let verifiedPriorRunId: string | undefined;
     if (!durableIdentityMatchesExecution(identity, input.execution)) {
-      const verification = await verifyPriorRunnerdStateForSessionScope({
+      const verification = await stateMigrationStep("state_migration_prior_verify", () => verifyPriorRunnerdStateForSessionScope({
         db: input.db,
         root: legacy,
         identity,
         execution: input.execution,
         allowVerifiedBackup: input.allowVerifiedBackup,
         retainedWarmOwnerRunId: input.retainedWarmOwnerRunId,
-      });
+      }));
       if (
         verification !== "verified" &&
         verification !== "retained_warm_runner"
@@ -8914,17 +8952,17 @@ async function restorePerTurnRunnerdController(input: {
   }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
-    await restoreDurableHarnessForExecution(input.db, input.execution, root);
+    await stateMigrationStep("state_migration_restore_harness", () => restoreDurableHarnessForExecution(input.db, input.execution, root));
   }
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
   if (!reference) {
     if (existsSync(resolve(root, "control-plane", "control-plane-state.json"))) return;
-    if (!await restoreNativeControllerProjections(input.db, input.execution, root, {
+    if (!await stateMigrationProjection(() => restoreNativeControllerProjections(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: retiredContinuityBreak,
-    })) return;
+    }))) return;
     if (retiredContinuityBreak) {
-      await restoreDurableHarnessForExecution(input.db, input.execution, root);
+      await stateMigrationStep("state_migration_restore_harness", () => restoreDurableHarnessForExecution(input.db, input.execution, root));
     }
   } else {
     if (!durableIdentityMatchesSession(reference, input.execution)) return;
@@ -8958,13 +8996,13 @@ async function restorePerTurnRunnerdController(input: {
       if (recovered.kind !== "unsupported" && recovered.kind !== "no_prior_execution") {
         throw new Error(`native_controller_recovery_${recovered.kind}:${"reason" in recovered ? recovered.reason : "prior_reference"}`);
       }
-      const restored = await restoreNativeRunnerCheckpoint(input.db,
+      const restored = await stateMigrationProjection(() => restoreNativeRunnerCheckpoint(input.db,
         { companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, runId: reference.runId },
-        root, nativeSessionKey(input.execution));
+        root, nativeSessionKey(input.execution)));
       if (!restored && !identity) throw new Error("native_runner_checkpoint_missing");
     }
   }
-  await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+  await stateMigrationStep("state_migration_box_read", () => restoreRemoteSuspendedRunnerCheckpoint(input, root));
 }
 
 async function refreshFinishedPerTurnRunnerdProjection(
@@ -9244,19 +9282,19 @@ async function restoreWarmRunnerdController(input: {
   }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
-    await restoreDurableHarnessForExecution(input.db, input.execution, root);
+    await stateMigrationStep("state_migration_restore_harness", () => restoreDurableHarnessForExecution(input.db, input.execution, root));
   }
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
   // With no retained owner, the server's canonical checkpoint decides first: a supervisor file can name an older run.
   if (!idleWarmNativeSessionOwnerRunId(input)) {
-    if (await restoreNativeControllerProjections(input.db, input.execution, root, {
+    if (await stateMigrationProjection(() => restoreNativeControllerProjections(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: durableIdentityMatchesSession(reference, input.execution) || retiredContinuityBreak,
-    })) {
+    }))) {
       if (retiredContinuityBreak) {
-        await restoreDurableHarnessForExecution(input.db, input.execution, root);
+        await stateMigrationStep("state_migration_restore_harness", () => restoreDurableHarnessForExecution(input.db, input.execution, root));
       }
-      await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+      await stateMigrationStep("state_migration_box_read", () => restoreRemoteSuspendedRunnerCheckpoint(input, root));
       return;
     }
   }
@@ -9283,12 +9321,12 @@ async function restoreWarmRunnerdController(input: {
   // the same run ID. Without a retained owner, refresh it from its canonical
   // checkpoint; current-run state still belongs to the active controller.
   if (identity?.runId !== runId || (!retainedRunId && runId !== input.execution.binding.runId)) {
-    const restored = await restoreNativeRunnerCheckpoint(input.db,
-      { companyId: input.execution.binding.companyId, issueId, runId }, root, nativeSessionKey(input.execution));
+    const restored = await stateMigrationProjection(() => restoreNativeRunnerCheckpoint(input.db,
+      { companyId: input.execution.binding.companyId, issueId, runId }, root, nativeSessionKey(input.execution)));
     // A legacy file-backed root still follows its existing prior-owner checks.
     if (!restored && !identity) throw new Error("native_runner_checkpoint_missing");
   }
-  if (!retainedRunId) await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+  if (!retainedRunId) await stateMigrationStep("state_migration_box_read", () => restoreRemoteSuspendedRunnerCheckpoint(input, root));
 }
 
 async function restoreNativeControllerProjections(
@@ -9830,7 +9868,7 @@ function digestBackupDirectory(directory: string): {
 // `digestBackupDirectory` for run paths: the same digest, streamed. A harness
 // backup can hold large provider databases, and hashing it synchronously
 // blocked every lease renewal for the whole read.
-async function digestBackupDirectoryStreamed(directory: string): Promise<{
+async function digestBackupDirectoryStreamed(directory: string, counter?: { files: number }): Promise<{
   sha256: string;
   bytes: number;
 }> {
@@ -9858,6 +9896,7 @@ async function digestBackupDirectoryStreamed(directory: string): Promise<{
         const header = (size: number) => `file:${entryRelative}:${stats.mode & 0o777}:${size}\0`;
         hash.update(header(stats.size));
         let fileBytes = 0;
+        if (counter) counter.files++;
         for await (const chunk of createReadStream(entryPath)) {
           fileBytes += (chunk as Buffer).byteLength;
           hash.update(chunk as Buffer);
@@ -9925,10 +9964,12 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
   const stop = completed ? undefined : startupSignal;
+  const probe = stateMigrationProbe.getStore();
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
     backupRoot: harnessBackupRoot(root), signal: stop,
-    downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
+    downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS,
+    ...(probe ? { onDetail: detail => { probe.detail.harness = detail; } } : {}) });
 }
 
 async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecutionInput,
@@ -10106,6 +10147,20 @@ export async function verifyNativeHarnessBackupStreamed(input: {
   const candidates = input.db
     ? await recordedCompatibleNativeHarnessBackupManifests({ ...input, db: input.db })
     : compatibleNativeHarnessBackupManifests(input, candidateRoots);
+  // The whole backup tree is read and hashed here: a state migration says how many files and bytes that was.
+  const counter = { files: 0, bytes: 0, directories: 0 };
+  try {
+    return await stateMigrationStep("state_migration_backup_rehash", () => verifyCandidateBackupsStreamed(candidates, counter));
+  } finally {
+    const detail = stateMigrationProbe.getStore()?.detail;
+    if (detail) detail.backupRehash = { bytes: (detail.backupRehash?.bytes ?? 0) + counter.bytes, files: (detail.backupRehash?.files ?? 0) + counter.files,
+      directories: (detail.backupRehash?.directories ?? 0) + counter.directories, runs: (detail.backupRehash?.runs ?? 0) + 1 };
+  }
+}
+
+async function verifyCandidateBackupsStreamed(
+  candidates: Array<{ root: string; manifest: NativeHarnessBackupManifest }>, counter: { files: number; bytes: number; directories: number },
+): Promise<VerifiedHarnessBackup | null> {
   for (const {
     root: candidateRoot,
     manifest,
@@ -10119,7 +10174,9 @@ export async function verifyNativeHarnessBackupStreamed(input: {
         break;
       }
       try {
-        const digest = await digestBackupDirectoryStreamed(directoryPath);
+        counter.directories++;
+        const digest = await digestBackupDirectoryStreamed(directoryPath, counter);
+        counter.bytes += digest.bytes;
         if (
           digest.sha256 !== declared.sha256 ||
           digest.bytes !== declared.bytes
@@ -12630,7 +12687,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     // The shutdown sweep can have removed an idle owner while its remote
     // checkpoint is still being saved. The scope reservation also prevents
     // a later sweep from closing an owner this turn is about to acquire.
-    await closingWarmNativeSessions.get(sessionScopeId);
+    const closingOwner = closingWarmNativeSessions.get(sessionScopeId);
+    if (closingOwner) await createRunPreparationTiming(input.execution.binding.runId, "native.controller")("warm_close_wait", () => closingOwner);
 
     if (input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") {
       return await executePaperclipNativeSessionWithinScope(input, undefined, false, ownDiagnosticLease);
@@ -13052,6 +13110,24 @@ async function executePaperclipNativeSessionAttempt(
   };
   const timeController: typeof timeControllerPhase = (phase, work) =>
     timeControllerPhase(phase, work).finally(flushControllerTimings);
+  // The state migration is one step with many parts: they are timed inside it, and one event says what they found.
+  const stateMigrationDetail: StateMigrationDetail = { stepsMs: {} };
+  const watchStateMigration = async <T>(work: () => Promise<T>): Promise<T> => {
+    const startedAtMs = Date.now();
+    try {
+      return await stateMigrationProbe.run({ time: timeControllerPhase, detail: stateMigrationDetail }, work);
+    } finally {
+      void appendHeartbeatRunEvent(input.db, {
+        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
+        eventType: "native.state_migration_detail", stream: "system", level: "info",
+        message: "The Runner controller's state migration finished.",
+        payload: { totalMs: Date.now() - startedAtMs, stepsMs: stateMigrationDetail.stepsMs,
+          ...(stateMigrationDetail.harness ? { harness: stateMigrationDetail.harness } : {}),
+          ...(stateMigrationDetail.projections ? { projections: stateMigrationDetail.projections } : {}),
+          ...(stateMigrationDetail.backupRehash ? { backupRehash: stateMigrationDetail.backupRehash } : {}) },
+      }).catch(() => undefined);
+    }
+  };
   // The predecessor's retirement is awaited on this run's path. Its two long steps are named controller steps; this one run event
   // says which road led here and what the Runner reported for its close (whole ms by step name, nothing else).
   const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed", blockedBy?: readonly string[]) => ({
@@ -13488,7 +13564,7 @@ async function executePaperclipNativeSessionAttempt(
     }
   }
   if (input.useRunnerd) {
-    const migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
+    const migration = await timeController("state_migration", () => watchStateMigration(() => migrateRunnerdStateRootForExecution({
       db: input.db,
       execution: input.execution,
       preparedExecutionAdmission: input.preparedExecutionAdmission,
@@ -13502,7 +13578,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointUnavailableConfirmed,
       convertedRetiredRunner,
       onUnsentAttachProven,
-    }));
+    })));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
   }
@@ -13946,7 +14022,7 @@ async function executePaperclipNativeSessionAttempt(
   };
   const retireUnretainedRemoteControllerState = async () => {
     if (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote" || otherSandboxPredecessorEnded) return;
-    const migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
+    const migration = await timeController("state_migration", () => watchStateMigration(() => migrateRunnerdStateRootForExecution({
       db: input.db,
       execution: input.execution,
       preparedExecutionAdmission: input.preparedExecutionAdmission,
@@ -13960,7 +14036,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointUnavailableConfirmed,
       convertedRetiredRunner,
       onUnsentAttachProven,
-    }));
+    })));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
     const nextBinding = loadRunnerdDurableBinding(input.execution, retainedTransition);

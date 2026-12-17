@@ -380,6 +380,8 @@ async function withTransferProgressDeadline<T>(
 export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number;
+  /** Says which road the restore took: no stored backup, the local copy already matched, or the object was downloaded (its size). */
+  onDetail?: (detail: { path: "no_backup" | "local_match" | "downloaded"; bytes?: number }) => void;
 }): Promise<boolean> {
   return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
 }
@@ -387,9 +389,10 @@ export async function restoreDurableNativeHarnessBackup(input: {
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal;
+  onDetail?: (detail: { path: "no_backup" | "local_match" | "downloaded"; bytes?: number }) => void;
 }): Promise<boolean> {
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  if (!row) return false;
+  if (!row) { input.onDetail?.({ path: "no_backup" }); return false; }
   const ref = reference(row);
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
   const current = join(input.backupRoot, "current");
@@ -401,8 +404,10 @@ async function restoreCurrentNativeHarnessBackup(input: {
       !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
       targetRoot: join(current, "provider-artifacts") });
+    input.onDetail?.({ path: "local_match" });
     return true;
   }
+  input.onDetail?.({ path: "downloaded", bytes: ref.byteSize });
   const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-restore-"));
   const key = Buffer.from(wrapped.key, "base64");
   try {
