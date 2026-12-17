@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/db";
 import { assertNativeRetainedSandboxBinding } from "./native-controller-recovery.js";
 import { lostBoxOwnerAdmitted } from "./lost-box-owner.js";
-import { lostBoxAdmissionSkipsWarmRecovery, lostBoxOutboxTerminalRunIds, lostBoxProviderSessionIdentity, recordLostBoxAdmission, lostBoxRunnerStateSettled, lostBoxWorkDebt, remoteResumeProviderSessionIdentity, verifyRemoteRunnerReattachment } from "./native-session-executor.js";
+import { lostBoxAdmissionSkipsWarmRecovery, lostBoxOutboxTerminalRunIds, lostBoxHoldsResult, lostBoxProviderSessionIdentity, recordLostBoxAdmission, lostBoxRunnerStateSettled, lostBoxWorkDebt, remoteResumeProviderSessionIdentity, verifyRemoteRunnerReattachment } from "./native-session-executor.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -278,6 +278,18 @@ describe("the work a cut run still owes (judged before anything is copied, reape
     ambiguousTurnStartPending: false, pendingEvents: [], queuedEvents: [], toolBridge: { pending: {} }, goal: null, config: { provider: "pi_rpc" }, ...extra });
   it("owes nothing: the shape of a real stopped box", () => {
     expect(lostBoxWorkDebt(runner(), provider())).toBeNull();
+  });
+  // A held result is a debt unless the caller delivers it; when it does, every OTHER debt still refuses.
+  it("lets a held result through only when the caller delivers it, and nothing else with it", () => {
+    const held = provider({ activeProviderResultFingerprint: `sha256:${"a".repeat(64)}` });
+    expect(lostBoxWorkDebt(runner(), held as never, { allowHeldResult: true })).toBeNull();
+    expect(lostBoxWorkDebt(runner(), provider({ completedTurnAuthoritative: true }) as never, { allowHeldResult: true })).toBeNull();
+    expect(lostBoxWorkDebt(runner(), held as never)).toBe("result_held");
+    expect(lostBoxWorkDebt(runner(), provider({ activeProviderResultFingerprint: `sha256:${"a".repeat(64)}`, toolBridge: { pending: { c: {} } } }) as never, { allowHeldResult: true })).toBe("tool_call_pending");
+    expect(lostBoxWorkDebt(runner({ lifecycle: "running" }), held as never, { allowHeldResult: true })).toBe("runner_lifecycle");
+    expect(lostBoxWorkDebt(runner(), provider({ goal: { status: "active" }, completedTurnAuthoritative: true }) as never, { allowHeldResult: true })).toBe("active_goal");
+    expect(lostBoxHoldsResult(held as never)).toBe(true);
+    expect(lostBoxHoldsResult(provider() as never)).toBe(false);
   });
   it.each([
     ["another runner schema", runner({ schema: "other" }), provider(), "runner_schema"],
