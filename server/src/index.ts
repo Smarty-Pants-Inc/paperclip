@@ -123,6 +123,9 @@ import { connectionIntentDeliveryService } from "./services/connection-intent-de
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
+import { setLiveRunDurableOwnership } from "./http/live-run-call-admission.js";
+import { nativeExecutionLeaseHeldByThisController } from "./services/native-runtime/native-execution-lease.js";
+import { legacyControllerLeaseHeldByThisController } from "./services/legacy-controller-lease.js";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -1118,6 +1121,10 @@ async function startServerWithDatabaseTeardown(
     apiUrl: configuredApiUrl,
     httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
   });
+  // During a shutdown drain a live run's calls are admitted only while this controller still holds its lease.
+  setLiveRunDurableOwnership((runId, kind) => kind === "native"
+    ? nativeExecutionLeaseHeldByThisController(db as any, runId)
+    : legacyControllerLeaseHeldByThisController(db as any, runId));
   // Outlive reverse-proxy idle timeouts to avoid intermittent resets.
   server.keepAliveTimeout = 185000;
   server.headersTimeout = 186000;
@@ -2398,10 +2405,14 @@ async function startServerWithDatabaseTeardown(
     // An older server still serving (rollback, failed deploy) starts runs again at once:
     // the release starts when run admission closes, and shutdown waits for it below.
     let runStartRelease: Promise<void> | undefined;
+    // The runs this server still owns keep calling it through this listener (the local runtime API, and their
+    // Runners' tunnels) until the run drain below ends: it stays open for their calls only, and closes in the
+    // final teardown. Every other request is refused at the signal as new work.
     await closeHttpListenerForShutdown({ server, signal, timeoutMs: 30_000, log: logger, closeRunAdmission: () => {
       closeProcessRunAdmission();
       runStartRelease = runStartHandover?.release();
     },
+      servesLiveRunsUntilRunDrain: true,
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
     // Every step before the session close shares only preDrain.stops; the rest

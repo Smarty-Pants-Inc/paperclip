@@ -1,6 +1,7 @@
 import { markIdleIngressTracked } from "../services/idle-local-work.js";
 import type { Application, Request, RequestHandler } from "express";
 import { beginIdleTrackedWork, isIdleTaskDrainActive } from "../services/task-admission.js";
+import { isLiveRunCallDuringDrain } from "../http/live-run-call-admission.js";
 
 type RequestWork = { application: Application; pending: number; ended: boolean; closed: boolean; responseFinished: boolean; asyncRoute: boolean; routeSequence: number; active: boolean; finish: () => void };
 const requests = new WeakMap<Request, RequestWork>();
@@ -64,6 +65,12 @@ export const idleAdmissionMiddleware: RequestHandler = (req, res, next) => {
   // This exact route is synchronous and has no auth, SQL, or accepted work.
   // Probing it must not prevent an otherwise quiescent instance from draining.
   if (["/api/liveness", "/api/ready"].includes(req.path.replace(/\/$/, "")) && ["GET", "HEAD"].includes(req.method)) {
+    next();
+    return;
+  }
+  // A live run's own call during the shutdown drain is not work the request drain at the signal waits for: those
+  // calls continue until the run drain ends, and the listener closes after it.
+  if (isLiveRunCallDuringDrain(req)) {
     next();
     return;
   }
