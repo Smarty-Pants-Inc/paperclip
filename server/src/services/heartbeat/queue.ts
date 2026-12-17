@@ -6498,17 +6498,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )
       .orderBy(desc(heartbeatRuns.createdAt));
 
-    const sameScopeQueuedRun = activeRuns.find(
+    // Ours: a base preparation's run takes no other wake, whatever names its task (workspace-base-preparation.ts).
+    const joinableRuns = activeRuns.filter((candidate) => !isWorkspaceBasePreparationContext(candidate.contextSnapshot));
+    const sameScopeQueuedRun = joinableRuns.find(
       (candidate) =>
         candidate.status === "queued" &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
     );
-    const sameScopeScheduledRetryRun = activeRuns.find(
+    const sameScopeScheduledRetryRun = joinableRuns.find(
       (candidate) =>
         candidate.status === "scheduled_retry" &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
     );
-    const sameScopeRunningRun = activeRuns.find(
+    const sameScopeRunningRun = joinableRuns.find(
       (candidate) =>
         candidate.status === "running" &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
