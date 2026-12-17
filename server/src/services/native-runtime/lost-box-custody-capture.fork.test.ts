@@ -138,17 +138,53 @@ describe("the lost-box event sink: the one place that decides what the settle ma
   // The Runner's wire frame around an event: protocol, version, kind and the six identity fields, the event as its payload.
   const frameOf = (e: { runId: string; normalizedSessionId?: string }) => ({ protocol: "paperclip.prp", version: 1, kind: "event", runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: e.runId,
     normalizedSessionId: e.normalizedSessionId ?? "s", turnId: "t", itemId: "i", payload: e }) as Record<string, unknown>;
-  const framed = (options: Parameters<typeof createLostBoxEventSink>[0]) => { const raw = createLostBoxEventSink(options); return (e: never, envelope: Record<string, unknown> | null = frameOf(e)) => raw(e, envelope ?? undefined); };
+  const framed = (options: Omit<Parameters<typeof createLostBoxEventSink>[0], "vanishedTurnId"> & { vanishedTurnId?: () => string | undefined }) => { const raw = createLostBoxEventSink({ vanishedTurnId: () => "turn-1", ...options }); return (e: never, envelope: Record<string, unknown> | null = frameOf(e)) => raw(e, envelope ?? undefined); };
   const event = (eventType: string, sourceEventId: string, runId = owner) => ({ eventType, sourceEventId, sourceSeq: 1, sourceInstanceId: "runner-1", runId, normalizedSessionId: "s", payload: {} }) as never;
+  const failed = (sourceEventId: string, providerTurnId = "turn-1") => ({ ...(event("turn.failed", sourceEventId) as object), payload: { providerTurnId } }) as never;
+  const proposed = (sourceEventId: string) => ({ ...(event("run.result.proposed", sourceEventId) as object), payload: fallbackResult }) as never;
+  const ended = (sourceEventId: string) => ({ ...(event("run.terminal", sourceEventId) as object), payload: fallbackTerminal }) as never;
   const file = () => join(temp(), "events.jsonl");
   const fallbackResult = { runnerFallback: true, completionClaim: { objectiveSatisfied: false }, reportedWorkDisposition: "needs_review" };
   const fallbackTerminal = { runTerminalState: "failed", turnTerminalState: "failed", reportedWorkDisposition: "needs_review" };
   it("records the Runner's own fallback closure of the vanished turn (result proposal that claims nothing, failed terminal) whole", async () => {
     const path = file();
     const sink = framed({ file: path, ownerRunId: owner });
-    await sink({ ...(event("run.result.proposed", "a:8") as object), payload: fallbackResult } as never);
-    await sink({ ...(event("run.terminal", "a:9") as object), payload: fallbackTerminal } as never);
+    await sink(proposed("a:8"));
+    await sink(failed("a:9"));
+    await sink(ended("a:10"));
+    expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(3);
+  });
+  it("records a closure without a completion contract (the turn's failure alone), and keeps maintenance events between other events", async () => {
+    const path = file();
+    const sink = framed({ file: path, ownerRunId: owner });
+    await sink(event("session.reconciled", "a:7"));
+    await sink(failed("a:9"));
     expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(2);
+  });
+  // The tail is the vanished turn's, in the Runner's own order: proposal, failure, terminal; judged against what was kept before it (so also after a restart).
+  it.each([
+    ["a turn failure that names another turn", async (sink: ReturnType<typeof framed>) => { await sink(failed("a:9", "turn-2")); }],
+    ["a turn failure with no turn named", async (sink: ReturnType<typeof framed>) => { await sink({ ...(failed("a:9") as object), payload: {} } as never); }],
+    ["a second turn failure", async (sink: ReturnType<typeof framed>) => { await sink(failed("a:9")); await sink(failed("a:11")); }],
+    ["a result proposal after the turn failure", async (sink: ReturnType<typeof framed>) => { await sink(failed("a:9")); await sink(proposed("a:8")); }],
+    ["a second result proposal", async (sink: ReturnType<typeof framed>) => { await sink(proposed("a:8")); await sink(proposed("a:12")); }],
+    ["a turn failure with another event between it and its proposal", async (sink: ReturnType<typeof framed>) => { await sink(proposed("a:8")); await sink(event("harness.diagnostic", "a:13")); await sink(failed("a:9")); }],
+    ["a terminal with no turn failure before it", async (sink: ReturnType<typeof framed>) => { await sink(proposed("a:8")); await sink(ended("a:10")); }],
+    ["a terminal with no proposal before the failure", async (sink: ReturnType<typeof framed>) => { await sink(failed("a:9")); await sink(ended("a:10")); }],
+    ["a second terminal", async (sink: ReturnType<typeof framed>) => { await sink(proposed("a:8")); await sink(failed("a:9")); await sink(ended("a:10")); await sink(ended("a:14")); }],
+  ])("refuses %s", async (_name, run) => {
+    const path = file();
+    await expect(run(framed({ file: path, ownerRunId: owner }))).rejects.toThrow("lost_box_settle_unexpected_event");
+  });
+  it("refuses the whole closure when no turn was left open", async () => {
+    await expect(framed({ file: file(), ownerRunId: owner, vanishedTurnId: () => undefined })(failed("a:9"))).rejects.toThrow("lost_box_settle_unexpected_event");
+  });
+  it("judges a later event against what an earlier attempt kept: the tail continues across a restart", async () => {
+    const path = file();
+    await framed({ file: path, ownerRunId: owner })(proposed("a:8"));
+    await framed({ file: path, ownerRunId: owner })(failed("a:9"));
+    await framed({ file: path, ownerRunId: owner })(ended("a:10"));
+    await expect(framed({ file: path, ownerRunId: owner })(failed("a:15"))).rejects.toThrow("lost_box_settle_unexpected_event");
   });
   it.each([
     ["a result proposal that is not the Runner's fallback (a held result)", "run.result.proposed", { ...fallbackResult, runnerFallback: undefined }],
@@ -164,7 +200,7 @@ describe("the lost-box event sink: the one place that decides what the settle ma
     await expect(framed({ file: path, ownerRunId: owner })({ ...(event(eventType, "a:10") as object), payload } as never)).rejects.toThrow("lost_box_settle_unexpected_event");
     expect(existsSync(path)).toBe(false);
   });
-  it.each(["runner.reconciled", "harness.diagnostic", "session.resumed", "session.reconciled", "turn.failed"])("records the known maintenance event %s whole, once", async eventType => {
+  it.each(["runner.reconciled", "harness.diagnostic", "session.resumed", "session.reconciled"])("records the known maintenance event %s whole, once", async eventType => {
     const path = file();
     const sink = framed({ file: path, ownerRunId: owner });
     await sink(event(eventType, "a:1"));
@@ -178,37 +214,37 @@ describe("the lost-box event sink: the one place that decides what the settle ma
   });
   it.each([
     ["no frame", null],
-    ["a frame that is not an event frame", { ...frameOf(event("turn.failed", "a:11") as never), kind: "command" }],
-    ["a frame of another run", { ...frameOf(event("turn.failed", "a:11") as never), runId: "run-other" }],
-    ["a frame whose payload is another event", { ...frameOf(event("turn.failed", "a:11") as never), payload: event("turn.failed", "a:12") }],
+    ["a frame that is not an event frame", { ...frameOf(failed("a:11") as never), kind: "command" }],
+    ["a frame of another run", { ...frameOf(failed("a:11") as never), runId: "run-other" }],
+    ["a frame whose payload is another event", { ...frameOf(failed("a:11") as never), payload: failed("a:12") }],
   ] as Array<[string, Record<string, unknown> | null]>)("refuses %s and records nothing", async (_name, envelope) => {
     const path = file();
-    await expect(framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:11") as never, envelope)).rejects.toThrow("lost_box_settle_event_envelope_invalid");
+    await expect(framed({ file: path, ownerRunId: owner })(failed("a:11") as never, envelope)).rejects.toThrow("lost_box_settle_event_envelope_invalid");
     expect(existsSync(path)).toBe(false);
   });
   it("keeps a torn last line as evidence and starts the next frame on its own line, which a restart reads", async () => {
     const path = file();
     writeFileSync(path, '{"sourceEventId":"a:20","frameDigest":"torn');
     const before = readFileSync(path, "utf8");
-    await framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:21") as never);
+    await framed({ file: path, ownerRunId: owner })(failed("a:21") as never);
     const text = readFileSync(path, "utf8");
     expect(text.startsWith(before + "\n")).toBe(true);
     const lines = text.trim().split("\n");
     expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[1]!)).toMatchObject({ sourceEventId: "a:21" });
     // a restart: the intact frame is found (a replay is a no-op), the torn one is no id
-    await framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:21") as never);
+    await framed({ file: path, ownerRunId: owner })(failed("a:21") as never);
     expect(readFileSync(path, "utf8")).toBe(text);
   });
   it("refuses the same event under a different frame as a conflict", async () => {
     const path = file(), sink = framed({ file: path, ownerRunId: owner });
-    await sink(event("turn.failed", "a:13") as never);
-    await expect(sink(event("turn.failed", "a:13") as never, { ...frameOf(event("turn.failed", "a:13") as never), turnId: "other" })).rejects.toThrow("lost_box_settle_event_conflict");
+    await sink(failed("a:13") as never);
+    await expect(sink(failed("a:13") as never, { ...frameOf(failed("a:13") as never), turnId: "other" })).rejects.toThrow("lost_box_settle_event_conflict");
   });
   it("stays idempotent after a restart: it reads the ids already recorded", async () => {
     const path = file();
-    await framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:7"));
-    await framed({ file: path, ownerRunId: owner })(event("turn.failed", "a:7"));
+    await framed({ file: path, ownerRunId: owner })(failed("a:7"));
+    await framed({ file: path, ownerRunId: owner })(failed("a:7"));
     await framed({ file: path, ownerRunId: owner })(event("session.reconciled", "a:8"));
     expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(2);
   });
@@ -223,10 +259,10 @@ describe("the lost-box event sink: the one place that decides what the settle ma
   });
   it("refuses the same source id with other bytes (a conflict), and accepts the identical replay", async () => {
     const path = file(), sink = framed({ file: path, ownerRunId: owner });
-    await sink(event("turn.failed", "a:5"));
-    await sink(event("turn.failed", "a:5"));
-    await expect(sink({ ...(event("turn.failed", "a:5") as object), payload: { error: "different" } } as never)).rejects.toThrow("lost_box_settle_event_conflict");
-    await expect(framed({ file: path, ownerRunId: owner })({ ...(event("turn.failed", "a:5") as object), payload: { error: "different" } } as never)).rejects.toThrow("lost_box_settle_event_conflict");
+    await sink(failed("a:5"));
+    await sink(failed("a:5"));
+    await expect(sink({ ...(failed("a:5") as object), payload: { error: "different" } } as never)).rejects.toThrow("lost_box_settle_event_conflict");
+    await expect(framed({ file: path, ownerRunId: owner })({ ...(failed("a:5") as object), payload: { error: "different" } } as never)).rejects.toThrow("lost_box_settle_event_conflict");
     expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(1);
   });
   it("refuses an event of another run and an event with no source id", async () => {
@@ -239,11 +275,11 @@ describe("the lost-box event sink: the one place that decides what the settle ma
     const path = file();
     let calls = 0, fail = true;
     const sink = framed({ file: path, ownerRunId: owner, beforeRecord: async () => { calls += 1; if (fail) throw new Error("native_recovery_usage_source_unproven"); } });
-    await expect(sink(event("turn.failed", "a:9"))).rejects.toThrow("native_recovery_usage_source_unproven");
+    await expect(sink(failed("a:9"))).rejects.toThrow("native_recovery_usage_source_unproven");
     expect(existsSync(path)).toBe(false);
     fail = false;
-    await sink(event("turn.failed", "a:9"));
-    await sink(event("turn.failed", "a:9"));
+    await sink(failed("a:9"));
+    await sink(failed("a:9"));
     expect(calls).toBe(2);
     expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(1);
   });
