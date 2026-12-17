@@ -13872,8 +13872,7 @@ describe("native warm session supervision", () => {
         onEvent: async event => { events.push(event); } }).catch(() => undefined);
       expect(first.close).toHaveBeenCalledOnce();
     } finally { await closeIdleWarmNativeSessionsForRestart(); }
-    const spans = [...events.map(event => event.payload?.span).filter((span): span is string => typeof span === "string"),
-      ...preparationTiming.drainRunControllerPhases(`${name}-two`).map(phase => phase.name)];
+    const spans = events.map(event => event.payload?.span).filter((span): span is string => typeof span === "string");
     expect(spans).toContain("native.controller.warm_close_wait");
   });
 

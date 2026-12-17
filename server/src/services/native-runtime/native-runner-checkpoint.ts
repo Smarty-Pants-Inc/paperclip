@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -360,6 +361,9 @@ export async function loadNativeRunnerCheckpointHeader(db: Pick<Db, "select">, b
   catch { return null; }
 }
 
+/** Lets a caller learn how many stored rows and decrypted bytes a checkpoint load read, without changing what it returns. */
+export const nativeCheckpointLoadObserver = new AsyncLocalStorage<(load: { rows: number; bytes: number }) => void>();
+
 export async function loadNativeRunnerCheckpoint(db: Pick<Db, "select">, binding: Binding): Promise<DurablePrpCheckpoint | null> {
   const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
@@ -370,6 +374,7 @@ export async function loadNativeRunnerCheckpoint(db: Pick<Db, "select">, binding
   const cipher = createLocalEncryptedCipher("read");
   const parts = new Map(rows.map(row =>
     [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
+  nativeCheckpointLoadObserver.getStore()?.({ rows: rows.length, bytes: [...parts.values()].reduce((total, part) => total + part.length, 0) });
   const checkpoint = decodeDurablePrpCheckpoint(parts);
   if (checkpoint.runId !== binding.runId) throw new Error("native_runner_checkpoint_binding_mismatch");
   return checkpoint;
