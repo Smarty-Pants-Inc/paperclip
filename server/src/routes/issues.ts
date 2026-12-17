@@ -9333,6 +9333,14 @@ export function issueRoutes(
    * routes. Each field is the payload of the named single endpoint; the caller
    * has already resolved the task and authorized the read.
    */
+  /** Ours: the card a mutation returns, as an agent may read it (withheld-answers.ts): masked, or only its id and status
+   * when its ids hold a registered value. A board user gets it as stored. */
+  async function agentVisibleCard<T extends { id: string; companyId: string; issueId: string; status: string } | null>(req: Request, card: T) {
+    if (!card || req.actor.type !== "agent") return card;
+    const [visible] = await agentVisibleInteractions(db, [card], { companyId: card.companyId, issueId: card.issueId, runId: req.actor.runId ?? null });
+    return visible ?? { id: card.id, status: card.status };
+  }
+
   async function readChatBootstrapPayload(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
@@ -20402,8 +20410,15 @@ export function issueRoutes(
   async function projectResumeReviewActions(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
-    interactions: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+    stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
   ) {
+    // Ours: the one projection of a task's cards for an agent (GET .../interactions and both chat-bootstrap forms): each
+    // masked with the values registered for the task's runs and the reading run, both registries; a card whose ids hold
+    // one of them, pending or answered, is left out (withheld-answers.ts). Board users get the cards as stored, and every
+    // read receipt is still taken from the stored cards.
+    const interactions = req.actor.type === "agent"
+      ? await agentVisibleInteractions(db, stored, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+      : stored;
     return Promise.all(interactions.map(async interaction => {
       if (interaction.kind !== "request_confirmation") return interaction;
       const target = interaction.payload.target;
@@ -20451,13 +20466,8 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const listed =
+    const interactions =
       await issueThreadInteractionService(db).listForIssue(issue.id, issue);
-    // Ours: an agent reads the cards as its provider input carries them: masked, and without a card whose id holds a
-    // registered value (withheld-answers.ts).
-    const interactions = req.actor.type === "agent"
-      ? await agentVisibleInteractions(db, listed, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
-      : listed;
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.
@@ -20484,8 +20494,13 @@ export function issueRoutes(
     const reviewIssue = interactions.some(isNativeCompletionReviewInteraction)
       ? await getIssueById(req, issue.id)
       : null;
+    // Ours: with no review listed, an agent's cards still go through the agent projection (withheld-answers.ts), as
+    // projectResumeReviewActions does when one is.
     const projectReviewActions = async (items: typeof interactions) =>
-      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items) : items;
+      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items)
+        : req.actor.type === "agent"
+          ? agentVisibleInteractions(db, items, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+          : items;
     if (isCloudSupportSession(req.actor)) {
       res.json(await projectReviewActions(
         (await withoutGoogleReviewsForSupportSession(req, issue.companyId, interactions)).map(presentReviewQuestion)));
@@ -20758,7 +20773,7 @@ export function issueRoutes(
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
           },
         });
-        res.json(await interactionSvc.getById(current.id));
+        res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
       }
       if (req.body.rememberAction)
@@ -21097,7 +21112,7 @@ export function issueRoutes(
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
         });
-        res.json(await interactionSvc.getById(current.id));
+        res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
       }
       // Who the card was for, read before the answer (PAP-749 plan §6).
