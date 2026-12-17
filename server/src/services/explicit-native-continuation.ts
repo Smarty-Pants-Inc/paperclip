@@ -155,6 +155,20 @@ function processStopped(pid: number): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
+/**
+ * Ours: an expected SERVER supersession of a GitHub review. The control plane cancelled the native review run because a
+ * newer review replaced it (github_review_superseded), as a system cancellation it expected, and no person or agent asked
+ * for the stop. Such a run is never continued (a continuation could carry the old review's GitHub delivery to an old
+ * head), and its stop is not anyone's decision to make, so its recovery is never handed to the board either.
+ */
+export function isServerSupersededGitHubReview(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  const result = (run.resultJson ?? {}) as Record<string, unknown>;
+  return Boolean(cancellation?.expected) && cancellation!.source === "control_plane" && cancellation!.initiator.type === "system"
+    && result.cancelledByActorType == null && result.cancelledByUserId == null;
+}
+
 // GitHub supersession stops the stale review after it has a separate queued wake.
 // That authorized wake can predate the system cancellation.
 async function isSavedGitHubReviewReplacement(
