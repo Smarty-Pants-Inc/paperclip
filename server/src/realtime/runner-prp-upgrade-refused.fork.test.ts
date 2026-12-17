@@ -35,25 +35,47 @@ beforeAll(async () => {
 afterAll(async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(done => server.close(() => done())); });
 
 describe("a runner ingress that refuses the WebSocket upgrade", () => {
-  it("names the status and the dialed path ONCE per distinct status however many redials it takes, and never the host, a query or a credential", async () => {
-    const endpoint: RunnerIngressEndpoint = { kind: "authenticated_websocket", websocketUrl: `wss://127.0.0.1:${port}${PATH}`,
+  const endpointFor = (pathname: string): RunnerIngressEndpoint => {
+    const endpoint = { kind: "authenticated_websocket", websocketUrl: `wss://127.0.0.1:${port}${pathname}`,
       secretHeaders: [Object.freeze({ name: "x-box-token", value: "credential-value-that-must-not-appear", toJSON: () => ({ name: "x-box-token", value: "[REDACTED]" as const }) })],
-      generation: "g1", refresh: async () => endpoint, close: async () => undefined } as never;
+      generation: "g1", refresh: async () => endpoint, close: async () => undefined } as unknown as RunnerIngressEndpoint;
+    return endpoint;
+  };
+  const dial = async (pathname: string, expectedPath: string | undefined) => {
     const warn = vi.spyOn(logger, "warn").mockImplementation((() => undefined) as never);
-    const rejections: Array<{ statusCode: number; path: string }> = [];
+    const rejections: Array<{ statusCode: number; route: string }> = [];
     const states: string[] = [];
     try {
-      const handle = connectRunnerPrpIngress({ authority: {} as never, endpoint, startupDeadlineMs: 1_500, random: () => 0.5,
+      const handle = connectRunnerPrpIngress({ authority: {} as never, endpoint: endpointFor(pathname), ...(expectedPath ? { expectedPath } : {}), startupDeadlineMs: 1_500, random: () => 0.5,
         onStateChange: (state, code) => states.push(`${state}${code ? `:${code}` : ""}`), onUpgradeRejected: rejection => rejections.push(rejection) });
       await expect(handle.ready).rejects.toMatchObject({ code: "runner_ingress_unavailable" });
       await handle.close();
-      expect(upgrades, "the listener was dialed many times").toBeGreaterThan(3);
-      expect(rejections).toEqual([{ statusCode: 400, path: PATH }]);
-      const lines = warn.mock.calls.filter(call => String(call[1]).includes("refused the WebSocket upgrade"));
-      expect(lines).toHaveLength(1);
-      expect(JSON.stringify(lines[0])).not.toMatch(/127\.0\.0\.1|credential-value|x-box-token/);
-      expect(lines[0]![0]).toMatchObject({ statusCode: 400, path: PATH });
-      expect(states).toContain("failed:runner_ingress_unavailable");
+      return { rejections, states, lines: warn.mock.calls.filter(call => String(call[1]).includes("refused the WebSocket upgrade")) };
     } finally { warn.mockRestore(); }
+  };
+
+  it("names the status and whether the dialed path was the one the server built, ONCE per distinct status however many redials it takes, and never the host, a path, a query or a credential", async () => {
+    upgrades = 0;
+    const { rejections, states, lines } = await dial(PATH, PATH);
+    expect(upgrades, "the listener was dialed many times").toBeGreaterThan(3);
+    expect(rejections).toEqual([{ statusCode: 400, route: "expected" }]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]![0]).toMatchObject({ statusCode: 400, route: "expected" });
+    expect(JSON.stringify(lines[0])).not.toMatch(/127\.0\.0\.1|credential-value|x-box-token|api\/runner/);
+    expect(states).toContain("failed:runner_ingress_unavailable");
+  }, 30_000);
+
+  it("never logs a provider-supplied path: a bearer inside the path reaches neither the server log nor the callback (the run log's source), only 'other'", async () => {
+    const PRIVATE = "/preview/private-bearer-0f3a9c/runner";
+    const { rejections, lines } = await dial(PRIVATE, PATH);
+    expect(rejections).toEqual([{ statusCode: 400, route: "other" }]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]![0]).toMatchObject({ statusCode: 400, route: "other" });
+    expect(JSON.stringify([rejections, lines])).not.toMatch(/private-bearer|preview|runner"/);
+  }, 30_000);
+
+  it("without the expected path to compare with, it says 'other' (never the path)", async () => {
+    const { rejections } = await dial(PATH, undefined);
+    expect(rejections).toEqual([{ statusCode: 400, route: "other" }]);
   }, 30_000);
 });

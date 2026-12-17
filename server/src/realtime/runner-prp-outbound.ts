@@ -167,9 +167,9 @@ function validateEndpoint(endpoint: RunnerIngressEndpoint): void {
   }
 }
 
-/** The path the endpoint is dialed on: never the host, a query, a credential or a header (an unparseable URL gives a fixed word). */
-function dialedPath(endpoint: RunnerIngressEndpoint): string {
-  try { return new URL(endpoint.websocketUrl).pathname; } catch { return "unparseable"; }
+/** The path the endpoint is dialed on, ONLY to compare with the path the server built; it is never logged (a provider's path can carry a credential). An unparseable URL compares as unequal. */
+function dialedPath(endpoint: RunnerIngressEndpoint): string | null {
+  try { return new URL(endpoint.websocketUrl).pathname; } catch { return null; }
 }
 
 function endpointHeaders(endpoint: RunnerIngressEndpoint): Record<string, string> {
@@ -338,8 +338,11 @@ export function connectRunnerPrpIngress(input: {
     state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed",
     failureCode?: RunnerIngressFailureCode,
   ) => void;
-  /** Once per distinct HTTP status the runner's listener answered an upgrade with (never for a credential refresh): the status and the dialed PATH only, no host, query or header. */
-  onUpgradeRejected?: (rejection: { statusCode: number; path: string }) => void;
+  /** The connect path the server itself built for this run: the one thing a refused dial's path is compared with (the endpoint's own path is the provider's, and can carry a credential). */
+  expectedPath?: string;
+  /** Once per distinct HTTP status the runner's listener answered an upgrade with (never for a credential refresh): the status and whether the dialed path was the one the server built
+   *  ('expected') or not ('other'). Never the path itself, the host, a query or a header. */
+  onUpgradeRejected?: (rejection: { statusCode: number; route: "expected" | "other" }) => void;
 }): RunnerPrpOutboundHandle {
   const abort = new AbortController();
   const ownedWires = new Set<WsJsonWireConnection>();
@@ -442,9 +445,9 @@ export function connectRunnerPrpIngress(input: {
         // A refused upgrade is otherwise invisible: the redials are silent and the run fails a minute later with a generic code. Name the status and the dialed path once per distinct status.
         if (statusCode !== null && Number.isInteger(statusCode) && !reportedStatuses.has(statusCode)) {
           reportedStatuses.add(statusCode);
-          const path = dialedPath(endpoint);
-          logger.warn({ statusCode, path, attempt }, "the runner ingress refused the WebSocket upgrade");
-          try { input.onUpgradeRejected?.({ statusCode, path }); } catch { /* a diagnostic never changes the redial */ }
+          const route = input.expectedPath !== undefined && dialedPath(endpoint) === input.expectedPath ? "expected" as const : "other" as const;
+          logger.warn({ statusCode, route, attempt }, "the runner ingress refused the WebSocket upgrade");
+          try { input.onUpgradeRejected?.({ statusCode, route }); } catch { /* a diagnostic never changes the redial */ }
         }
         if (
           (statusCode === 401 || statusCode === 403) &&
