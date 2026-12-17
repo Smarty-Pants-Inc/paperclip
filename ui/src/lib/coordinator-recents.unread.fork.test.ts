@@ -3,7 +3,7 @@ import type { Agent } from "@paperclipai/shared";
 import { buildCoordinatorRecents } from "./coordinator-recents";
 
 const agent = (id: string) => ({ id, companyId: "company-1", name: id }) as unknown as Agent;
-const chat = (id: string, agentId: string) => ({ id, conversationAgentId: agentId, updatedAt: "2026-12-17T06:00:00.000Z" });
+const chat = (id: string, agentId: string) => ({ id, conversationAgentId: agentId, updatedAt: new Date("2026-12-17T06:00:00.000Z") });
 const recents = (excludeAgentIds: string[] = []) => buildCoordinatorRecents({
   agents: [agent("own"), agent("stranger")], chats: [chat("c1", "own"), chat("c2", "stranger")],
   recentTasks: [], projects: [], projectVisits: { scope: "s", entries: {} }, scope: "s", excludeAgentIds,
