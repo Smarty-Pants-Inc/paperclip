@@ -833,6 +833,28 @@ export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean
   return !actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && actor.isInstanceAdmin === true;
 }
 
+/**
+ * Whether `managerAgentId` is in `agentId`'s reportsTo chain (its manager, its manager's manager, ...), in one
+ * company. Bounded, and safe against a cycle.
+ */
+export async function agentReportsUpTo(db: Db | DbTransaction, companyId: string, agentId: string, managerAgentId: string) {
+  const seen = new Set<string>([agentId]);
+  let current: string | null = agentId;
+  for (let depth = 0; current && depth < 32; depth++) {
+    const [row]: Array<{ reportsTo: string | null }> = await db.select({ reportsTo: agents.reportsTo }).from(agents)
+      .where(and(eq(agents.id, current), eq(agents.companyId, companyId))).limit(1);
+    const next: string | null = row?.reportsTo ?? null;
+    if (!next || seen.has(next)) return false;
+    if (next === managerAgentId) return true;
+    seen.add(next);
+    current = next;
+  }
+  return false;
+}
+
+/** The actions an agent may take on its own manager even when that manager is a person's primary agent. */
+const MANAGER_CHAIN_ACTIONS = new Set<AuthorizationAction>(["tasks:assign", "agent:wake"]);
+
 /** "Maya Chen's" for one owner with a display name (never an email address), else "another person's". */
 function primaryAgentOwnerPossessive(owners: Array<{ name: string | null }>) {
   const name = owners.length === 1 ? owners[0]!.name?.trim() : null;
@@ -1082,6 +1104,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
+    // An agent may hand work up to its own manager (and so wake it), whoever it acts for. Only that.
+    if (input.actor.type === "agent" && input.actor.agentId && MANAGER_CHAIN_ACTIONS.has(input.action)
+      && await agentReportsUpTo(db, input.companyId, input.actor.agentId, input.agentId)) return null;
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
@@ -3095,6 +3120,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     if (userDecision.allowed) return agentDecision;
+
+    // The person's own decision refuses another person's primary agent; the agent may still hand work up to its own
+    // manager in its reportsTo chain (and so wake it), whoever it acts for. Only assigning and waking.
+    const primaryTarget = userDecision.reason === "deny_primary_agent_owner" && input.actor.agentId
+      && MANAGER_CHAIN_ACTIONS.has(input.action) ? primaryAgentControlTarget(input.action, input.resource) : null;
+    if (primaryTarget && await agentReportsUpTo(db, companyId, input.actor.agentId!, primaryTarget)) return agentDecision;
 
     const denied = deny({
       action: input.action,

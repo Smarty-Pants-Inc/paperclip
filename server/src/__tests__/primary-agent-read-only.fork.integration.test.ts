@@ -586,6 +586,42 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect((await listed(second))?.failureReason ?? null, "no reason for the author's own cancel").toBeNull();
   });
 
+  it("(2m) lets an agent assign work to its own manager, someone's primary agent, whoever it acts for; nothing else", async () => {
+    const manager = await mainAgent(owner);
+    const reportTo = async (agentId: string, to: string | null) => {
+      await server.db.update(agents).set({ reportsTo: to }).where(eq(agents.id, agentId));
+      return agentId;
+    };
+    const keyFor = async (agentId: string, userId: string) => {
+      const token = `pcp_${randomUUID()}`;
+      await server.db.insert(agentApiKeys).values({ companyId, agentId, name: "Manager chain", responsibleUserId: userId,
+        scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(token).digest("hex") });
+      return token;
+    };
+    const asKey = async (token: string, method: string, path: string, body: unknown) => {
+      const response = await fetch(`${server.apiUrl}/api${path}`, { method,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+      if (process.env.DEBUG_RO) console.log(method, path, response.status, (await response.clone().text()).slice(0, 200));
+      return response.status;
+    };
+    // A report of the owner's primary agent, acting for an instance admin (the setup account's shape) or for a member.
+    const report = await reportTo(await agent(admin), manager);
+    const deepReport = await reportTo(await agent(admin), report);
+    expect.soft(await asKey(await keyFor(report, admin), "POST", `/companies/${companyId}/issues`,
+      { title: "For my manager", assigneeAgentId: manager }), "a report, acting for the setup account, assigns to its manager").toBe(201);
+    expect.soft(await asKey(await keyFor(report, member), "POST", `/companies/${companyId}/issues`,
+      { title: "For my manager too", assigneeAgentId: manager }), "a report, acting for a member").toBe(201);
+    expect.soft(await asKey(await keyFor(deepReport, member), "POST", `/companies/${companyId}/issues`,
+      { title: "Up the chain", assigneeAgentId: manager }), "a report's report, up the chain").toBe(201);
+    // Still refused: an agent that does not report to it, and anything but assigning work.
+    const outsider = await reportTo(await agent(admin), null);
+    expect.soft(await asKey(await keyFor(outsider, member), "POST", `/companies/${companyId}/issues`,
+      { title: "Not my manager", assigneeAgentId: manager }), "an agent outside its chain").toBe(403);
+    expect.soft(await asKey(await keyFor(report, member), "PATCH", `/agents/${manager}`, { name: "Renamed by a report" }),
+      "a report edits its manager").toBe(403);
+    expect.soft(await asKey(await keyFor(report, member), "POST", `/agents/${manager}/pause`, {}), "a report pauses its manager").toBe(403);
+  });
+
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);
