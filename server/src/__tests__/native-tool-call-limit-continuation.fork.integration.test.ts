@@ -6,7 +6,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, statusDecisions } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issues, statusDecisions } from "@paperclipai/db";
+import { harnessCheckoutStatuses } from "../services/native-runtime/native-tool-call-limit.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -53,7 +54,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     /** A low-risk contract whose agent claim completes the task (completionAuthority agent_claim_policy). */
     claimPolicy?: boolean;
     /** This run follows a resource wait (workspace_busy) in a chain that already spent this many cap continuations. */
-    capContinuationsBeforeWait?: number; }) {
+    capContinuationsBeforeWait?: number;
+    /** The blocked report also asks a person for a review (an actionable attention request). */
+    reviewRequest?: boolean;
+    /** The run failed before reporting (a provider failure), with no cap notice of its own. */
+    failed?: boolean; }) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
@@ -97,21 +102,27 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         completionClaim: { contractRevision: revision, objectiveSatisfied: false,
           criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
           remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] },
-        evidence: [], verification: [], attentionRequests: [], blocker: options.blocker }
+        evidence: [], verification: [], blocker: options.blocker,
+        attentionRequests: options.reviewRequest ? [{ kind: "review", summary: "Check the half-written release notes before I go on.", ownerClass: "human" }] : [] }
       : options.plainReply
         ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "done", summary: "I stopped at the tool-call limit; Paperclip continues this task.",
           completionClaim: { contractRevision: revision, objectiveSatisfied: true,
             criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
           evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult
         : { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: revision } };
-    const terminal: PrpTerminalState = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: blocked ? "blocked" : "done" };
+    if (options.failed) Object.assign(result, { reportedWorkDisposition: "needs_review", summary: "The provider failed before the run finished.",
+      completionClaim: { contractRevision: revision, objectiveSatisfied: false, criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [] }],
+        remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] }, evidence: [], verification: [], attentionRequests: [] });
+    const terminal: PrpTerminalState = options.failed
+      ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "needs_review" }
+      : { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: blocked ? "blocked" : "done" };
     await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ status: options.failed ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const retries = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { decision: decision!, retries, issue: issue!, issueId };
+    return { decision: decision!, retries, issue: issue!, issueId, runId };
   }
 
   it("turns the agent's own block on the cap into a continuation on the same session, not a board item", async () => {
@@ -190,6 +201,37 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const { decision, retries } = await capRun({ blocker: capBlocker, capContinuationsBeforeWait: 3 });
     expect(decision.reasonCode).toBe("pi_tool_call_limit_continuation_exhausted");
     expect(retries).toHaveLength(0);
+  }, 120_000);
+
+  it("makes the person's review card for a cap block that asks for one, and schedules no cap retry", async () => {
+    const { decision, retries } = await capRun({ blocker: selfBlocker, reviewRequest: true });
+    expect(decision.reasonCode).not.toBe(CAP);
+    expect(decision.reasonCode).toBe("actionable_attention_pending");
+    expect(retries).toHaveLength(0);
+  }, 120_000);
+
+  it("stays a cap continuation through a workspace wait: a person's block then stops it, and its checkout never takes a blocked task", async () => {
+    const { retries, issueId } = await capRun({ blocker: capBlocker });
+    const scheduled = retries[0]!;
+    // The workspace wait replaces the reason and keeps the wake's context (heartbeat/retries.ts scheduleBoundedRetryForRun).
+    const waitId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: waitId, companyId, agentId, status: "scheduled_retry", retryOfRunId: scheduled.id,
+      scheduledRetryReason: "workspace_busy", scheduledRetryAttempt: 1, scheduledRetryAt: new Date(),
+      contextSnapshot: { ...(scheduled.contextSnapshot as Record<string, unknown>), retryReason: "workspace_busy", wakeReason: "workspace_busy" } });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId, runId: waitId,
+      retryReasonOverride: "workspace_busy", now: new Date() })).toMatchObject({ allowed: false, errorCode: "issue_blocked" });
+    expect(harnessCheckoutStatuses(scheduled.contextSnapshot as Record<string, unknown>)).not.toContain("blocked");
+  }, 120_000);
+
+  it("hands the cap count on when a cap continuation fails before its next cap stop", async () => {
+    const { decision, runId } = await capRun({ notice: "none", failed: true, priorContinuations: 2 });
+    expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
+    const [wake] = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+      .filter(row => String(row.idempotencyKey).endsWith(":retry") && (row.payload as Record<string, unknown>)?.nativeDecisionId === decision.id);
+    expect(wake, `the failed run's retry wake (source ${runId})`).toBeDefined();
+    const context = (wake!.payload as { _paperclipWakeContext?: Record<string, unknown> })._paperclipWakeContext;
+    expect(context?.executionRetryAccounting).toMatchObject({ toolCallLimitContinuations: 2 });
   }, 120_000);
 
   it("gives the board a plain reason once the continuations are used up", async () => {

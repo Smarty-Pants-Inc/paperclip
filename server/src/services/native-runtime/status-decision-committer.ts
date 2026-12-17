@@ -111,6 +111,7 @@ import { emitAgentTaskCompleted, emitAgentTaskRun } from "../agent-task-run-tele
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry, materializeNativeProviderCapacityRetry,
   materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-tool-call-limit.js";
+import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
@@ -989,11 +990,14 @@ async function materializeDecisionEffect(input: {
     let providerOutputObserved = false;
     let sourceTurnCompleted = false;
     let sourceTurnId: string | null = null;
+    // Fork: a failed run in a tool-call-cap chain hands its count on, so the next cap stop does not start again at 1.
+    let capAccounting: ExecutionRetryAccounting | null = null;
     if (effect.cause === "native_run_failed") {
       const [run] = await input.tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
+      if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a
@@ -1055,6 +1059,7 @@ async function materializeDecisionEffect(input: {
       contextSnapshot: {
         nativeStatusRetry: { cause: effect.cause, summary: retrySummary, sourceRunId: input.runId, sourceTurnId,
           turnSubmitted, providerOutputObserved, sourceTurnCompleted },
+        ...(capAccounting ? { executionRetryAccounting: capAccounting } : {}),
       },
     });
     return {

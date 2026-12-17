@@ -24,3 +24,14 @@ export const NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION =
   `The task needed more than ${NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS + 1} runs at the per-run tool-call limit. `
   + "Split it into smaller tasks, or retry it to give the agent more runs.";
 
+
+/**
+ * The issue statuses a run's harness checkout may take over. A workspace reconstruction takes only todo. A tool-call-cap
+ * continuation never takes a blocked task: a person who blocked it after the run was scheduled keeps the task and its
+ * unblock descriptor (the checkout would set in_progress and clear both). Others: todo, backlog or blocked, as stock.
+ */
+export function harnessCheckoutStatuses(context: Record<string, unknown>): string[] {
+  if (typeof context.workspaceReconstructionActionId === "string") return ["todo"];
+  if (context.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return ["todo", "backlog"];
+  return ["todo", "backlog", "blocked"];
+}

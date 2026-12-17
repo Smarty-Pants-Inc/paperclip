@@ -482,7 +482,9 @@ export function arbitrateNativeStatus(input: {
     : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
       : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
         && input.assessment.reportedDisposition !== "needs_review");
-  if (input.toolCallLimitStopped && toolCallLimitUnfinished && !input.nativeReviewOutcome && !input.governanceGate &&
+  // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.
+  if (input.toolCallLimitStopped && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
+    && !input.nativeReviewOutcome && !input.governanceGate &&
       !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
       input.priorIssueStatus !== "blocked") {
     if (input.hasQueuedChatRequest) {
