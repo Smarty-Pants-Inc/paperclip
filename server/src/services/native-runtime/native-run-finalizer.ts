@@ -127,7 +127,7 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
-import { chatProseBesideCardEnabled } from "../chat-prose-beside-card.js";
+import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -1342,12 +1342,17 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
-        const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
+        let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
           candidates: rows.flatMap((row) => {
             const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
             return candidate ? [candidate] : [];
           }),
         });
+        // A turn parked at its own card never reaches a final: the prose the model wrote before the card (commentary items after the person's last message) is the reply, posted once
+        // beside the card. What it would have written after the card does not exist in this turn; the answer to the card wakes the chat and that turn carries on.
+        if (!finalAgentMessage && currentConversation && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
+          finalAgentMessage = await findCommentaryBeforeOwnCard(tx, { companyId: input.companyId, runId: run.id, turnId: accepted.turnId });
+        }
         if (!finalAgentMessage && !blockedTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
@@ -1389,7 +1394,7 @@ async function recoverCommittedNativeChatResponseInScope(
         if (currentConversation && !externalChatContext && !(responseInput.interactionOwnsResponse && !responseInput.chatProseBesideCard) &&
             replyAuthorization === "internal_agent_write" && run.nativeSessionId && accepted.turnId && issue.conversationUserId &&
             resolved.decision.commentAction === "create" && resolved.decision.chosenSource === "final_agent_message" &&
-            resolved.decision.sourceEventId && rows.length < 200) {
+            resolved.decision.sourceEventId && rows.length < 200 && finalAgentMessage?.reasonCode !== COMMENTARY_BEFORE_OWN_CARD) {
           const replies = await readSteeredChatReplies(tx, {
             companyId: run.companyId, issueId: issue.id, agentId: run.agentId, userId: issue.conversationUserId,
             boundaryId: issue.conversationBoundaryCommentId, runId: run.id, sessionId: run.nativeSessionId,
