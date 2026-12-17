@@ -20091,6 +20091,8 @@ async function verifyRemoteWarmRunnerOrSettledExit(input: {
   normalizedSessionId: string;
   recoveryDeadline?: number;
   stall?: RemoteRunnerPluginStall;
+  /** A caller that owns a stricter proof for this failure returns true to keep the error for that proof. */
+  keepsFailure?: (error: unknown) => boolean;
 }): Promise<{
   adoptedProcess: Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>> | undefined;
   settledWarmRelaunch: boolean;
@@ -20117,6 +20119,7 @@ async function verifyRemoteWarmRunnerOrSettledExit(input: {
     });
     return { adoptedProcess, settledWarmRelaunch: false };
   } catch (error) {
+    if (input.keepsFailure?.(error)) throw error;
     await authorizeSettledRemoteRunnerExit({
       error,
       target: input.target,
@@ -23790,20 +23793,29 @@ async function createRunnerdBackendWithinSessionClaim(
   // writer of its recorded process lineage survives (reap-lineage); its predecessor lease row exists to take the save;
   // and both the Runner and provider journals are idle and settled at the acknowledged cut under the claimed identity,
   // which the private copy below also keeps before anything touches the box. Anything else keeps today's failure.
-  const proveExitedIdleWarmPredecessor = async (
+  const exitedIdleWarmPredecessorApplies = (
     error: unknown,
     recovery: NonNullable<typeof input.remoteWarmRecovery>,
-  ): Promise<string | null> => {
+  ): boolean => {
     const diagnostic = readRemoteRunnerRecoveryError(error);
     const identity = recovery.identity;
-    if (diagnostic?.stage !== "process_verification"
+    return !(!recovery.onExitedIdlePredecessor || diagnostic?.stage !== "process_verification"
       || (diagnostic.reason !== "process_not_running" && diagnostic.reason !== "process_generation_changed")
       || remoteTarget?.transport !== "sandbox" || remoteTarget.runnerTask || !remoteTarget.runner
       || remoteTarget.sandboxLeaseAcquisition?.outcome !== "resumed"
       || remoteTarget.sandboxLeaseAcquisition.providerLeaseId !== recovery.remote.providerLeaseId
       || recovery.portableSourceTaskId || recovery.releasedSource
       || !remoteCommandRunner || !remoteStateDirectory || !remoteBinary
-      || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => typeof identity[field] !== "string" || !identity[field])) return null;
+      || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => typeof identity[field] !== "string" || !identity[field]));
+  };
+  const proveExitedIdleWarmPredecessor = async (
+    error: unknown,
+    recovery: NonNullable<typeof input.remoteWarmRecovery>,
+  ): Promise<string | null> => {
+    const identity = recovery.identity;
+    // The shared check above already requires these; repeating them here keeps their types narrowed.
+    if (!exitedIdleWarmPredecessorApplies(error, recovery)
+      || !remoteCommandRunner || !remoteStateDirectory || !remoteBinary) return null;
     const refuse = async (reason: string) => {
       await input.onLog?.("stderr", `[paperclip-runner] The gone warm Runner was not relaunched to save its turn: ${reason}\n`);
       return null;
@@ -23852,6 +23864,9 @@ async function createRunnerdBackendWithinSessionClaim(
         remoteWarmRecovery: input.remoteWarmRecovery,
         target,
         normalizedSessionId: nativeSessionKey(input.execution),
+        // The relaunch-only-to-save proof below, not the plain settled relaunch, decides an exited idle predecessor
+        // it applies to: that relaunch would skip the lineage reap and the private copy of the unsaved turn.
+        keepsFailure: error => exitedIdleWarmPredecessorApplies(error, input.remoteWarmRecovery!),
       }).catch(async (error: unknown) => {
         // Fork (7d0232ee): an idle warm Runner that exited before its idle save, with its box
         // kept, is relaunched once only to suspend and save it, then the conversation resumes.
