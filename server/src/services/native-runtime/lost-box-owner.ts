@@ -48,10 +48,10 @@ export async function isKeptContinuationCandidate(db: Db, input: { companyId: st
 
 /**
  * The settle's one attempt per owner, shared across servers: a small record on the owner's ended lease row (`lostBoxCustody`): who claimed it, and the state it reached, in order
- * claimed -> copied -> dispatch_consumed -> saved. Every move is a compare-and-set in the database, so a second settler, on another server with another local root, finds the claim
+ * claimed -> copied -> dispatch_intent -> dispatch_consumed -> saved (the intent is committed BEFORE the external launch and the consumed state after it, so nothing between can fall back to copied). Every move is a compare-and-set in the database, so a second settler, on another server with another local root, finds the claim
  * (or the consumed dispatch) and settles nothing. The local attempt file stays the same root's own check.
  */
-export type LostBoxClaimState = "claimed" | "copied" | "dispatch_consumed" | "saved" | "abandoned";
+export type LostBoxClaimState = "claimed" | "copied" | "dispatch_intent" | "dispatch_consumed" | "saved" | "abandoned";
 type ClaimDb = Pick<Db, "update" | "select">;
 
 export async function claimLostBoxCustody(db: ClaimDb, input: { companyId: string; leaseId: string; settlerRunId: string; now?: Date }): Promise<boolean> {
@@ -78,24 +78,24 @@ export async function readLostBoxClaim(db: ClaimDb, input: { companyId: string; 
   const [row] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(eq(environmentLeases.id, input.leaseId), eq(environmentLeases.companyId, input.companyId)));
   const claim = (row?.metadata as { lostBoxCustody?: { claimedBy?: unknown; state?: unknown } } | null)?.lostBoxCustody;
   return { claimedBy: typeof claim?.claimedBy === "string" ? claim.claimedBy : null,
-    state: ["claimed", "copied", "dispatch_consumed", "saved", "abandoned"].includes(String(claim?.state)) ? claim!.state as LostBoxClaimState : null };
+    state: ["claimed", "copied", "dispatch_intent", "dispatch_consumed", "saved", "abandoned"].includes(String(claim?.state)) ? claim!.state as LostBoxClaimState : null };
 }
 
-/** True when an attempt dispatched the settle's relaunch and never saved: the box may be half settled, and nothing may go on as if the original were untouched. */
+/** True when an attempt recorded its intent to launch the settle's relaunch (the launch may have happened) or launched it, and never saved: the box may be half settled, and nothing may go on as if the original were untouched. */
 export async function lostBoxSettleIncomplete(db: ClaimDb, input: { companyId: string; ownerRunId: string }): Promise<boolean> {
   const rows = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.heartbeatRunId, input.ownerRunId)));
-  return rows.some(row => (row.metadata as { lostBoxCustody?: { state?: unknown } } | null)?.lostBoxCustody?.state === "dispatch_consumed");
+  return rows.some(row => ["dispatch_intent", "dispatch_consumed"].includes(String((row.metadata as { lostBoxCustody?: { state?: unknown } } | null)?.lostBoxCustody?.state)));
 }
 
 /**
  * The way out of the hold: a dispatched settle that never saved holds every new run of the session until a person has looked at the thread. This is the one recorded release (who,
- * when), only from dispatch_consumed; the kept original stays where it is. Returns false when the owner has no such attempt.
+ * when), only from dispatch_intent or dispatch_consumed; the kept original stays where it is. Returns false when the owner has no such attempt.
  */
 export async function abandonLostBoxSettle(db: ClaimDb, input: { companyId: string; ownerRunId: string; releasedBy: string; now?: Date }): Promise<boolean> {
   const rows = await db.update(environmentLeases).set({ metadata: sql`jsonb_set(coalesce(${environmentLeases.metadata}, '{}'::jsonb), '{lostBoxCustody}',
     (${environmentLeases.metadata}->'lostBoxCustody') || ${JSON.stringify({ state: "abandoned", releasedBy: input.releasedBy, at: (input.now ?? new Date()).toISOString() })}::jsonb)` })
     .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.ownerRunId),
-      sql`${environmentLeases.metadata}->'lostBoxCustody'->>'state' = 'dispatch_consumed'`)).returning({ id: environmentLeases.id });
+      sql`${environmentLeases.metadata}->'lostBoxCustody'->>'state' in ('dispatch_intent', 'dispatch_consumed')`)).returning({ id: environmentLeases.id });
   return rows.length >= 1;
 }
