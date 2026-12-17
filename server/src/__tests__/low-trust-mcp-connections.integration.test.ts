@@ -523,6 +523,36 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await trustOf(both.run.id)).toEqual(["mail.read"]);
   });
 
+  it("two low-trust boundaries keep the narrower of each list: tasks, agents, secret bindings and tool classes", async () => {
+    const seed = await seedCompany();
+    const [other] = await db.insert(agents).values({ companyId: seed.company.id, name: "Agent B", role: "engineer", adapterType: "process" }).returning();
+    const [plain] = await db.insert(projects).values({ companyId: seed.company.id, name: "Second" }).returning();
+    const policyOf = (boundary: Record<string, unknown>) => ({
+      authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: seed.company.id, ...boundary } },
+    });
+    const taskId = randomUUID();
+    const [b1, b2, b3] = [randomUUID(), randomUUID(), randomUUID()];
+    const firstBoundary = { issueIds: [taskId], allowedAgentIds: [seed.agent.id], allowedSecretBindingIds: [b1, b2], allowedToolClasses: ["mail.read", "git.read"] };
+    const [admitted] = await db.update(projects).set({ executionWorkspacePolicy: policyOf(firstBoundary) }).where(eq(projects.id, seed.project.id)).returning();
+    seed.project = admitted!;
+    const run = await startRun(seed, { issueId: taskId });
+    const resolved = async () => {
+      const trust = await loadRunTrust(db, { companyId: seed.company.id, agentId: seed.agent.id, runId: run.run.id });
+      if (trust.kind !== "low_trust_review") throw new Error(`trust ${trust.kind} ${JSON.stringify(trust).slice(0, 300)}`);
+      return trust.boundary;
+    };
+    // The task moves to a project whose boundary names other tasks and agents, one binding and one class, and omits nothing.
+    await db.update(projects).set({ executionWorkspacePolicy: policyOf({
+      issueIds: [taskId, randomUUID()], allowedAgentIds: [seed.agent.id, other!.id], allowedSecretBindingIds: [b2, b3], allowedToolClasses: ["mail.read", "tests.local"],
+    }) }).where(eq(projects.id, plain!.id));
+    await db.update(issues).set({ projectId: plain!.id }).where(eq(issues.id, taskId));
+    expect(await resolved()).toMatchObject({ issueIds: [taskId], allowedAgentIds: [seed.agent.id], allowedSecretBindingIds: [b2], allowedToolClasses: ["mail.read"] });
+    // A boundary that omits a list never widens the other's: the agent list and the task list keep the narrower side,
+    // and the secret-binding and tool-class lists, which are default-deny, become empty.
+    await db.update(projects).set({ executionWorkspacePolicy: policyOf({ issueIds: [taskId] }) }).where(eq(projects.id, plain!.id));
+    expect(await resolved()).toMatchObject({ issueIds: [taskId], allowedAgentIds: [seed.agent.id], allowedSecretBindingIds: [], allowedToolClasses: [] });
+  });
+
   it("RED 8: a task a low-trust run creates or assigns outside its boundary project is refused, and one inside is allowed", async () => {
     const seed = await seedCompany();
     await makeProjectLowTrust(seed, ["mail.read"]);

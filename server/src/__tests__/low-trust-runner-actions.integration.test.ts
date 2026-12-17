@@ -353,20 +353,28 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { await removePolicy(plain.id); }
   });
 
-  it("RED 13: the refusal never carries the policy's own description", async () => {
+  it("RED 13: the refusal never carries the policy's own description, whichever path refuses", async () => {
     const secret = "board note: private matter of another task";
-    const [policy] = await db.insert(toolPolicies).values({
-      companyId, name: "Rule with a private note", description: secret, policyType: "block", enabled: true,
-      selectors: { projectIds: [mailProjectId] },
-    }).returning();
-    try {
-      const { authority } = await startTask({ projectId: mailProjectId });
-      const error = await authority.execute(card("described")).then(() => null, (e: { status?: number; message?: string; details?: unknown }) => e);
-      expect(error?.status).toBe(403);
-      expect(JSON.stringify({ message: error?.message, details: error?.details })).not.toContain("private matter");
-      expect(error?.message).toContain("This action is blocked by policy");
-      expect(error?.details).toMatchObject({ reason: "deny_policy_block" });
-    } finally { await removePolicy(policy!.id); }
+    const calls = [
+      { name: "a card refused before its values are known", call: card("described"), conditions: undefined },
+      { name: "a card refused on its governed values", call: card("described-conditioned"), conditions: { arguments: { fieldEquals: { interactionKind: "checkbox" } } } },
+      { name: "a title refused by a block", call: { tool: "set_task_title", callId: "described-title", arguments: { title: "Renamed", idempotencyKey: "described-title" } }, conditions: undefined },
+      { name: "a title refused by a conditioned block", call: { tool: "set_task_title", callId: "described-title-c", arguments: { title: "Renamed", idempotencyKey: "described-title-c" } }, conditions: { arguments: { fieldEquals: { title: "Renamed" } } } },
+    ];
+    for (const { name, call, conditions } of calls) {
+      const [policy] = await db.insert(toolPolicies).values({
+        companyId, name: "Rule with a private note", description: secret, policyType: "block", enabled: true,
+        selectors: { projectIds: [mailProjectId] }, ...(conditions ? { conditions } : {}),
+      }).returning();
+      try {
+        const { authority } = await startTask({ projectId: mailProjectId });
+        const error = await authority.execute(call).then(() => null, (e: { status?: number; message?: string; details?: unknown }) => e);
+        expect(error?.status, name).toBe(403);
+        expect(JSON.stringify({ message: error?.message, details: error?.details }), name).not.toContain("private matter");
+        expect(error?.message, name).toContain("This action is blocked by policy");
+        expect(error?.details, name).toMatchObject({ reason: "deny_policy_block" });
+      } finally { await removePolicy(policy!.id); }
+    }
   });
 
   it("RED 14: a policy sees the card as the interaction service will create it, defaults and validation applied", async () => {
@@ -583,7 +591,8 @@ const support = await getEmbeddedPostgresTestSupport();
 
   // The cases of the upstream test "allows low_trust_review request_human_input for human-facing cards, rejects
   // server-owned metadata, and lets a human accept a routine-originated suggest_tasks card on the agent conversation",
-  // carried here with a boundary that names the card class. That upstream case is listed as frozen.
+  // carried here with a boundary that names the card class. That upstream case pins the old rule (a boundary with no
+  // classes may raise a card), which this change reverses on purpose; it is left unedited.
   async function lowTrustCardFixture() {
     const cid = randomUUID(), aid = randomUUID(), pid = randomUUID(), taskId = randomUUID(), runId = randomUUID();
     const conversationId = randomUUID(), userId = `user-${randomUUID()}`;
