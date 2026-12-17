@@ -78,6 +78,8 @@ const runStart = (execution: NativeExecutionInput, runnerExecutionTarget: Adapte
     runnerIngressAuthorized: true, runnerExecutionTarget });
 const INELIGIBLE = /paperclip_runner_antigravity_candidate_ineligible/;
 const COORDINATOR_CLAIM = /^native_finalization_coordinator_missing$/;
+// A remote run start asks once whether the run is a kept continuation (before anything local is replaced) and, when it fails, once more to record why; each is one read of the run's own row.
+const runRead = { table: "heartbeat_runs", locked: false };
 const coordinatorReads = [{ table: "native_run_finalizations", locked: false }, { table: "native_run_finalizations", locked: true }];
 
 let ownerFactory: MockInstance<typeof pluginTaskRuntime.createPluginRunnerTaskOwner>;
@@ -104,7 +106,7 @@ describe("Antigravity run start while the profile is pending", () => {
     grant.admitted = true;
     const db = emptyDb();
     await expect(runStart(antigravityExecution(), sandboxTarget(), db)).rejects.toThrow(COORDINATOR_CLAIM);
-    expect(db.reads).toEqual(coordinatorReads);
+    expect(db.reads).toEqual([runRead, ...coordinatorReads, runRead]);
     expect(grant.targets).toContainEqual({ platform: "linux", architecture: "x64" });
     await expect(runStart(antigravityExecution(), pluginTarget())).rejects.toThrow(INELIGIBLE);
     expect(describeTask).not.toHaveBeenCalled();
@@ -117,12 +119,12 @@ describe("Antigravity run start once the profile is released", () => {
     expect(antigravityReleasePending()).toBe(false);
     const db = emptyDb();
     await expect(runStart(antigravityExecution(), pluginTarget(), db)).rejects.toThrow(COORDINATOR_CLAIM);
-    expect(db.reads).toEqual([{ table: "environment_leases", locked: false }, ...coordinatorReads]);
+    expect(db.reads).toEqual([runRead, { table: "environment_leases", locked: false }, ...coordinatorReads, runRead]);
     const older = antigravityExecution();
     (older.provider as { profile: { agentProfileVersion: number } }).profile.agentProfileVersion -= 1;
     const olderDb = emptyDb();
     await expect(runStart(older, pluginTarget(), olderDb)).rejects.toBeInstanceOf(NativeProviderStateIncompatibleError);
-    expect(olderDb.reads).toEqual([]);
+    expect(olderDb.reads).toEqual([runRead, runRead]); // only the run's own row (never the lease or the finalization): the refusal still comes before any state is touched
   });
 
   it.each(["api_key", "sign_in"] as const)("hands a %s plugin Runner task only its typed credential", async method => {
