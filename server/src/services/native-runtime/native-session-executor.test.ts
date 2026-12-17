@@ -128,6 +128,7 @@ import {
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { prepareIsolatedCodexHome } from "../../vendor/paperclip-runner/testing.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { recordedPiPredecessorProviderDigest } from "./native-session-executor.js";
 import { forwardRemoteMcpRequest } from "./remote-mcp-relay.js";
 import { createCapabilityRunnerdProviderEnvironment } from "@paperclipai/paperclip-runner/live";
 import * as nativeSessionResume from "./native-session-resume.js";
@@ -30570,5 +30571,21 @@ describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
       await runPromise.catch(() => undefined);
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
     }
+  });
+});
+
+// The Pi model-switch rebinding of a retained predecessor no longer compares the tool-contract fingerprint (a kept Pi session survives a
+// contract change). Its first guard returns for every provider other than pi_rpc before anything else is read, so no other provider's
+// session is let through, and none is looked up in the database, whatever contract it was saved under.
+describe("the Pi model-switch rebinding is for Pi sessions only", () => {
+  it.each(["codex", "claude_managed", "opencode", "acpx"] as const)("answers nothing for a %s session and reads nothing", async kind => {
+    const select = vi.fn(() => { throw new Error("a non-Pi session must not reach the database"); });
+    const digest = await recordedPiPredecessorProviderDigest({
+      db: { select } as never,
+      execution: { binding: { runId: "run-two" }, provider: { kind } } as never,
+      identity: { runId: "run-one" } as never,
+    });
+    expect(digest).toBeUndefined();
+    expect(select).not.toHaveBeenCalled();
   });
 });

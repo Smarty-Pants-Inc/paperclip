@@ -9093,7 +9093,7 @@ function matchesRemoteWarmExecution(
 /** The retained pack's hash must name a real selection of this exact predecessor.
  * Its local binding does not name a writer run; do not search older runs or
  * manufacture provider variants to explain a digest mismatch. */
-async function recordedPiPredecessorProviderDigest(input: {
+export async function recordedPiPredecessorProviderDigest(input: {
   db: Db;
   execution: NativeExecutionInput;
   identity: RunnerdDurableIdentity;
