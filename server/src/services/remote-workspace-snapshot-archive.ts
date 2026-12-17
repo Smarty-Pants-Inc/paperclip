@@ -111,7 +111,7 @@ export async function workspaceArchive(input: {
   };
   const git = (cwd: string, args: string[], stdin?: string) => new Promise<string>((resolve, reject) => {
     check();
-    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
       signal: input.signal, timeout: gitTimeoutMs(), maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
@@ -620,6 +620,10 @@ export async function workspaceArchive(input: {
         await assertGitOperationComplete(repo);
         if (await gitStateHash(repo, "shallow") !== null
           || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true")) await gitObjectFiles(repo);
+        // The save's own connectivity check (`git fsck --connectivity-only`: every reachable object is present, refs and index included), run here so a repository git refuses is refused
+        // inside the agent's turn, not at the save. The save's heavier hashing of every loose object and pack stays at the save (it costs ~20 s on a Paperclip-sized history).
+        // A refusal is a git exit code; a killed or timed-out child is not one.
+        await git(repo, ["fsck", "--connectivity-only", "--no-dangling"]).catch((error: { code?: unknown }) => { if (typeof error?.code === "number") fail("invalid_git_repository"); throw error; });
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
         let operation: string | null = null, linkedWorktree = false;
