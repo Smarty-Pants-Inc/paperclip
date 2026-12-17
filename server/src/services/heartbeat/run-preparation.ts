@@ -2450,6 +2450,12 @@ export async function buildPaperclipWakePayload(input: {
     ? { type: "user", id: annotationReactionUserId }
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
+  // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly. Full
+  // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
+  // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
+  const maskForProvider = issueId || input.runId
+    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null })
+    : <T>(value: T): T => value;
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
@@ -2496,7 +2502,7 @@ export async function buildPaperclipWakePayload(input: {
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
       .catch(() => new Set<string>())
     : new Set<string>();
-  const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
+  const issueDescription = conversationMode ? null : maskForProvider(issueSummary?.description ?? null);
   const issueDescriptionTruncated =
     issueDescription !== null &&
     issueDescription.length > maxDescriptionChars;
@@ -2541,7 +2547,7 @@ export async function buildPaperclipWakePayload(input: {
       deletedAt || input.exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
-    const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
+    const fullBody = deletedAt ? "" : maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body);
     const body =
       fullBody.length > allowedBodyChars
         ? fullBody.slice(0, allowedBodyChars)
@@ -2692,7 +2698,7 @@ export async function buildPaperclipWakePayload(input: {
   for (const comment of comments) {
     const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
     if (!row) continue;
-    const full = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
+    const full = maskForProvider((input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
     const limit = Math.min(16_000, parkedRoom);
     if (full.length > limit && limit < 16_000) {
       parkedWithheld.push(row.id);
@@ -3099,12 +3105,8 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly:
-  // a value in a run's output registry (its resolved environment secrets) is masked too, and an unreadable registry
-  // fails the preparation instead of sending an unmasked copy.
-  return issueId || input.runId
-    ? (await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null }))(payload)
-    : payload;
+  // The whole payload once more (annotations and anything not clipped above), with the same values.
+  return maskForProvider(payload);
 }
 
 function readNonEmptyString(value: unknown): string | null {
