@@ -358,7 +358,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // Built at preparation against the row's last run; right as it stands only when that run is the selected source. A session id names a
     // conversation, not a run: a failed run can follow the selected source and write the row. When the fingerprint differs, the row's
     // compatibility gate stands (a candidate matched it) but every authorization it built is revalidated against the selected source, which
-    // must prove the same omissions or the same skill changes; on disagreement or missing proof it is dropped (fail closed).
+    // must prove the same omissions, or its own complete skill change to this run's versions (the row's change need not equal it); on disagreement or missing proof it is dropped (fail closed).
     if (!digests.savedRunId) return { connectionNoticeReplayed: [], skillVersionsReplayed: [] };
     if (storedFingerprintDiffers && digests.savedRunId === taskSession.lastRunId) return { connectionNoticeReplayed, skillVersionsReplayed };
     const sourceOmissions = (storedFingerprintDiffers ? connectionNoticeReplayed.length > 0 : true) && input.config.connectionInstructionOmissions?.length
@@ -370,9 +370,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (!storedFingerprintDiffers) return { connectionNoticeReplayed: [...sourceOmissions], skillVersionsReplayed: sourceSkills ?? [] };
     const sameOmissions = connectionNoticeReplayed.length > 0 && sourceOmissions.length === connectionNoticeReplayed.length
       && connectionNoticeReplayed.every(({ id }) => sourceOmissions.some(source => source.id === id));
-    const sameSkills = skillVersionsReplayed.length > 0 && (sourceSkills?.length ?? 0) === skillVersionsReplayed.length
-      && skillVersionsReplayed.every(({ key, from, to }) => sourceSkills?.some(source => source.key === key && source.from === from && source.to === to));
-    return { connectionNoticeReplayed: sameOmissions ? connectionNoticeReplayed : [], skillVersionsReplayed: sameSkills ? skillVersionsReplayed : [] };
+    // The row's candidate matched (the replay of the last run's versions), which gates the session as a whole. What is authorized is the selected
+    // source's own, complete change to this run's versions, proven against its record: a failed run that resolved another version before the source
+    // was selected (A v0, failed B v1, C v2) leaves the row's change (v1 to v2) different from the source's (v0 to v2). Every skill the row's change
+    // names must be changed by the source too, to the same version; a source with no record, or one that does not reach them, authorizes nothing.
+    const sourceCoversRow = skillVersionsReplayed.length > 0 && (sourceSkills?.length ?? 0) > 0
+      && skillVersionsReplayed.every(({ key, to }) => sourceSkills!.some(source => source.key === key && source.to === to));
+    return { connectionNoticeReplayed: sameOmissions ? connectionNoticeReplayed : [], skillVersionsReplayed: sourceCoversRow ? [...sourceSkills!] : [] };
   };
   const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
