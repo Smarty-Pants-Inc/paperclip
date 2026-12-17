@@ -711,6 +711,9 @@ export async function prepareManagedAiRuntime(
       attribution,
       accountName: selection.connection.name,
       accountOwnerUserId: selection.grant.subjectUserId,
+      // An organization grant: the company's own account. Its identity still names the responsible person, as on
+      // every surface; only the task-session decision may continue it for another person (managed-ai-session-personal-use.ts).
+      ...(selection.grant.kind === "organization" ? { sharedIdentity: true as const } : {}),
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,

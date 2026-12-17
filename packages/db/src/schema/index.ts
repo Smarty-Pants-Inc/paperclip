@@ -277,6 +277,10 @@ export * from "./accounting.js";
 export * from "./ai_connection_routing.js";
 export { toolConnectionAppSnapshots } from "./tool_connection_app_snapshots.js";
 export { toolConnectionAppSyncs } from "./tool_connection_app_syncs.js";
+export { personalCredentialHolders } from "./personal_credential_holders.js";
+export { personScopedReads } from "./person_scoped_reads.js";
+export { personReadTrackedRuns } from "./person_read_tracked_runs.js";
+export { taskContentWithdrawals } from "./task_content_withdrawals.js";
 export { agentCommentary } from "./agent_commentary.js";
 
 

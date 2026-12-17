@@ -1,4 +1,5 @@
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
+import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-use.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
@@ -152,6 +153,12 @@ export function applyConcurrentWorkspaceNoteToContext(
   concurrentWorkspaceNote: string | null | undefined,
 ): void {
   if (!concurrentWorkspaceNote) return;
+  // Ours (a shared AI connection): the note names another task's run and identifier, a section beyond this run's own task. It is named on
+  // the same list task-context.ts fills, where it is appended (after task preparation), so runtime selection marks the run with it
+  // (recordRunPromptSources).
+  context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = [...new Set([...(Array.isArray(context[PROMPT_SECTIONS_BEYOND_TASK_KEY])
+    ? (context[PROMPT_SECTIONS_BEYOND_TASK_KEY] as unknown[]).filter((name): name is string => typeof name === "string") : []),
+    "sharedWorkspaceHolder"])];
   const appendConcurrentWorkspaceNote = (value: unknown) => {
     const existing = typeof value === "string" ? value.trimEnd() : "";
     return existing
