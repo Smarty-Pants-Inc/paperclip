@@ -340,7 +340,11 @@ for (const viewport of phones) for (const theme of themes) {
       // default by itself; await real tray readiness, then keep geometry strict.
       await expect(queued).toBeVisible({ timeout: 30_000 });
       await capture(page, info, "queued");
-      expect.soft((await rect(queued)).bottom).toBeLessThanOrEqual((await rect(card(page))).y);
+      // The strip is fused onto the card: its bottom edge tucks under the card's top edge by at most 1 px
+      // (TaskChatComposerBar's -mb-px). The reply's status line sits above the strip, never between it and the card.
+      const queuedBox = await rect(queued);
+      expect.soft(queuedBox.bottom).toBeLessThanOrEqual((await rect(card(page))).y + 1);
+      expect.soft((await rect(page.getByTestId("task-chat-status-line").last())).bottom).toBeLessThanOrEqual(queuedBox.y);
       expect.soft(await card(page).locator('[data-testid="task-chat-queued-messages"]').count()).toBe(0);
     });
 
