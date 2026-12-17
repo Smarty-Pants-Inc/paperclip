@@ -472,6 +472,7 @@ import {
   warmRetirementDirectoryWait,
   warmSessionReleaseWait,
   nativeSessionWorkspaceScope,
+  nativeWarmReuseBlockers,
   reserveWarmNativeInstructionDirectory,
   closeIdleWarmNativeSessionsForRestart,
   WARM_IDLE_CLOSE_MAX_RETRIES,
@@ -28322,5 +28323,21 @@ describe("closeWarmNativeSessionsForEnvironment lease scoping", () => {
       await runPromise.catch(() => undefined);
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
     }
+  });
+});
+
+describe("warm Runner reuse blockers", () => {
+  const first = { ...execution, binding: { ...execution.binding, runId: "run-blockers-first" },
+    session: { ...execution.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 3_600_000 } } } as NativeExecutionInput;
+  const next = { ...first, binding: { ...first.binding, runId: "run-blockers-second" } } as NativeExecutionInput;
+  const blockers = (input: object, previous = first, digest: unknown = "recorded-process-key") =>
+    nativeWarmReuseBlockers({ execution: next, ...input } as never, previous, digest);
+
+  it("names the terms of the reuse decision that failed, and which parts of the session config changed", () => {
+    expect(blockers({})).toEqual(["process_key"]);
+    expect(blockers({ refreshTools: true })).toEqual(["process_key", "refresh_tools"]);
+    expect(blockers({ execution: { ...next, session: { ...next.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 300_000 } } } }))
+      .toEqual(["config_digest:lifecyclePolicy", "process_key"]);
+    expect(blockers({}, first, undefined)).toEqual(["process_key"]);
   });
 });
