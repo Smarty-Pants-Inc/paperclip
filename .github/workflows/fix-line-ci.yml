@@ -356,6 +356,7 @@ jobs:
         run: |
           tests=(./scripts/__tests__/run-vitest-stable-shard.test.mjs)
           if [[ -f ./scripts/__tests__/run-vitest-stable-pr-mode.test.mjs ]]; then tests+=(./scripts/__tests__/run-vitest-stable-pr-mode.test.mjs); fi
+          if [[ -f ./scripts/__tests__/run-vitest-stable-fork-native-suites.test.mjs ]]; then tests+=(./scripts/__tests__/run-vitest-stable-fork-native-suites.test.mjs); fi
           node "$CI_NODE_TEST" "${tests[@]}"
 
       - name: Test e2e shard partition

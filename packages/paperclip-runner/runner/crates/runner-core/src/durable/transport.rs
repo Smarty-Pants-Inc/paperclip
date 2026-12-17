@@ -342,13 +342,24 @@ impl RunnerTransportEndpoint {
                     ))
                 })?;
                 let expected_path = path.clone();
+                // Which test refused the upgrade (never the request's own path, query or header values), named in the failure below.
+                let refusal: std::rc::Rc<std::cell::Cell<Option<&'static str>>> =
+                    Default::default();
+                let refused = refusal.clone();
                 let mut handshake = accept_hdr_with_config(
                     stream,
                     move |request: &tungstenite::handshake::server::Request, response| {
-                        if request.uri().path() != expected_path
-                            || request.uri().query().is_some()
-                            || request.headers().contains_key("sec-websocket-extensions")
-                        {
+                        let cause = if request.uri().path() != expected_path {
+                            Some("path_mismatch")
+                        } else if request.uri().query().is_some() {
+                            Some("query")
+                        } else if request.headers().contains_key("sec-websocket-extensions") {
+                            Some("extensions")
+                        } else {
+                            None
+                        };
+                        if let Some(cause) = cause {
+                            refused.set(Some(cause));
                             let mut rejection = ErrorResponse::new(Some(
                                 "runner listener requires the configured path without extensions"
                                     .to_owned(),
@@ -375,9 +386,12 @@ impl RunnerTransportEndpoint {
                             handshake = mid_handshake.handshake();
                         }
                         Err(error) => {
-                            return Err(DurableRunnerError::invalid(format!(
-                                "runner ingress WebSocket upgrade failed: {error}"
-                            )))
+                            return Err(DurableRunnerError::invalid(match refusal.get() {
+                                Some(cause) => format!(
+                                    "runner ingress WebSocket upgrade failed: {error} (refused: {cause})"
+                                ),
+                                None => format!("runner ingress WebSocket upgrade failed: {error}"),
+                            }))
                         }
                     }
                 };
@@ -3007,3 +3021,8 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
+
+// Fork-only (pi_rpc): which test the listener refused an upgrade for.
+#[cfg(test)]
+#[path = "tests/listener_refusal_reason.rs"]
+mod listener_refusal_reason_tests;

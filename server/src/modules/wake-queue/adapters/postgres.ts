@@ -1233,6 +1233,14 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
   };
 }
 
+/** Ours. Whether a run context stamped to keep the task's Pi session still holds with every message it delivers (kept-session-authors.ts). */
+async function keptSessionStillHolds(tx: Db, companyId: string, issueId: string, context: Record<string, unknown>) {
+  const { keptDeliveryIsOnlyBy, keptSessionPerson } = await import("../../../services/native-runtime/kept-session-authors.js");
+  const commentIds = [...queuedCommentIdsFromRunContext(context), ...[context.wakeCommentId, context.commentId].filter((id): id is string => typeof id === "string"),
+    ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds.filter((id): id is string => typeof id === "string") : [])];
+  return keptDeliveryIsOnlyBy(tx, { companyId, issueId, person: await keptSessionPerson(tx, { companyId, context }), commentIds });
+}
+
 export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, admittedCompanyId: string): WakeAdmissionWriter {
   const tx = rawTx as unknown as Db;
   return {
@@ -1278,6 +1286,16 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
             || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
+      // Ours: a run stamped to keep the task's Pi session keeps it only while no message it delivers, the one joining it here included, was
+      // written by another person (kept-session-authors.ts). Checked on the final batch, in this write's transaction with the run and its wake
+      // locked; otherwise the run starts a new session, and every message is still delivered.
+      const mergedContext: Record<string, unknown> = { ...input.mergedContextSnapshot };
+      const mergedIssueId = typeof mergedContext.issueId === "string" ? mergedContext.issueId : current.issueId;
+      if (mergedContext.keptSessionContinuation === true
+        && !(mergedIssueId && await keptSessionStillHolds(tx, input.companyId, mergedIssueId, mergedContext))) {
+        const { dropKeptSession } = await import("../../../services/native-runtime/kept-session-authors.js");
+        dropKeptSession(mergedContext);
+      }
       await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
@@ -1285,7 +1303,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: withRunRedactionHistory(mergedContext, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),
@@ -1916,6 +1934,9 @@ export function createFreshIssueRunStore(
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);
+    },
+    keptSessionHolds(issueId, context) {
+      return keptSessionStillHolds(tx, companyId, issueId, context);
     },
     notifyRunMilestones(issueId) {
       return notifyChatRunMilestones(tx, { companyId, issueId });

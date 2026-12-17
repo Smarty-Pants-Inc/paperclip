@@ -3002,14 +3002,29 @@ export function heartbeatService(
           }
           context.aiRouterTaskKey = routerTaskKey;
           const savedIdentity = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity;
-          const selection = await aiConnectionRouterService(db, options.pluginWorkerManager).resolve({
+          const resolveRouter = (requireExisting: boolean) => aiConnectionRouterService(db, options.pluginWorkerManager).resolve({
             companyId: agent.companyId, poolId: requestedAiBinding.connectionId, agentId: agent.id,
             userId: responsibleUserId, adapterType: agent.adapterType, taskKey: String(context.aiRouterTaskKey),
             overrides: issueAssigneeOverrides?.adapterConfig ?? {},
             existingGrantId: typeof savedIdentity === "string" ? savedIdentity.split(":")[0] : undefined,
-            requireExisting: Boolean(taskSession?.sessionDisplayId) && !shouldResetTaskSessionForWake(context),
+            requireExisting,
             persisted: routerHasPersistedInput ? context.aiRouterSelection as AiConnectionRouterSelection | undefined : undefined,
           });
+          const requireExisting = Boolean(taskSession?.sessionDisplayId) && !shouldResetTaskSessionForWake(context);
+          let selection: Awaited<ReturnType<typeof resolveRouter>>;
+          try {
+            selection = await resolveRouter(requireExisting);
+          } catch (error) {
+            // A continuation that keeps the saved session needs the saved account in the pool (a fresh continuation never asked). When that account has left the pool the
+            // session cannot be kept: this one run starts a new session on the pool's own choice, and no longer carries the keep stamp.
+            if (!(requireExisting && context.keptSessionContinuation === true && error instanceof HttpError && error.status === 422
+              && error.message === "Reset this task session before adopting the connection pool")) throw error;
+            context.forceFreshSession = true;
+            delete context.keptSessionContinuation;
+            await db.update(heartbeatRuns).set({ contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'keptSessionContinuation') || '{"forceFreshSession":true}'::jsonb` })
+              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+            selection = await resolveRouter(false);
+          }
           aiBinding = selection.binding;
           // Provider-specific fields from the configured harness must not leak into the selected member.
           config = applyAiConnectionRouterTaskSettings(config, selection);

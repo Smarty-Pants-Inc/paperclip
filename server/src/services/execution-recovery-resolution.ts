@@ -1,4 +1,5 @@
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { keptDeliveryIsOnlyBy } from "./native-runtime/kept-session-authors.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -13,6 +14,7 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
+import { KEPT_SESSION_CONTINUATION_KEY, continuationKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { logger } from "../middleware/logger.js";
 import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
@@ -21,6 +23,7 @@ import {
   chatActions,
   environmentLeases,
   heartbeatRuns,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -619,6 +622,21 @@ export async function deliverReconciledExecutions(
           eq(issueThreadInteractions.companyId, action.companyId), eq(issueThreadInteractions.issueId, task.id),
           inArray(issueThreadInteractions.id, uuids)))).map(row => row.id) : []);
         const inputIds = owedIds.filter(id => !cardIds.has(id));
+        // A reconstruction chain stays fresh (its dispatch requires it); every other continuation keeps the task's Pi session when a person's Retry would.
+        // Ours: whichever rule keeps it, every message the continuation delivers must be the held run's own person's (kept-session-authors.ts); another
+        // person's, an agent's or an unreadable message starts a new session, still delivered.
+        const keepsSession = !parseObject(action.evidence.executionReconciliation).workspaceReconstruction
+          && await keptDeliveryIsOnlyBy(db, { companyId: action.companyId, issueId: task.id, person: retried?.responsibleUserId, commentIds: inputIds })
+          && (await continuationKeepsSession(db, { companyId: action.companyId, issueId: task.id, agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })
+            // A source that is not `failed` (a sealed system cancel) is judged by the restore rule: the same Stop and Pause vetoes, the same person equality (a system restore
+            // keeps only what the held run's own person owned, and carries no one else's message into it), the sealed-cancel check. A failed source is judged as above.
+            || await (async (ownerAgentId: string) => {
+              const authors = inputIds.length ? await db.select({ author: issueComments.authorUserId }).from(issueComments).where(and(
+                eq(issueComments.companyId, action.companyId), eq(issueComments.issueId, task.id), inArray(issueComments.id, inputIds))) : [];
+              const deliveredAuthors = inputIds.length ? (authors.length === inputIds.length && authors.every(row => row.author) ? authors.map(row => row.author!) : []) : undefined;
+              return (await import("./native-runtime/hold-release-keeps-session.js")).restoreKeepsSession(db, { companyId: action.companyId, issueId: task.id,
+                agentId: ownerAgentId, sourceRunId: decision.runId, restoredByPerson: undefined, ...(deliveredAuthors ? { deliveredAuthors } : {}) });
+            })(action.returnOwnerAgentId));
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
@@ -635,7 +653,7 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            forceFreshSession: true,
+            ...(keepsSession ? { [KEPT_SESSION_CONTINUATION_KEY]: true } : { forceFreshSession: true }),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

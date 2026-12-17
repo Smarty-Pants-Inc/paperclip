@@ -732,6 +732,40 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return Number(count ?? 0);
   }
 
+  /**
+   * Ours. Fails a queued run that would start while its task's lost-box settle is incomplete: before any work (as the chat-control gate fails an
+   * unverified automatic continuation), its wake failed too and the task's execution lock released. Nothing is delivered, so the person's message stays owed.
+   */
+  async function failNewRunOnHeldLostBox(run: typeof heartbeatRuns.$inferSelect, issueId: string, ownerRunId: string) {
+    const { LOST_BOX_SETTLE_INCOMPLETE, LOST_BOX_SETTLE_INCOMPLETE_MESSAGE } = await import("../native-runtime/lost-box-fresh-hold.js");
+    const now = new Date();
+    const error = LOST_BOX_SETTLE_INCOMPLETE_MESSAGE;
+    const settled = await db.transaction(async (tx) => {
+      await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+      await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+      await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
+      await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+      await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
+      await notifyUnsafeWorkspaceExportRunChange(tx, run);
+      const [failed] = await tx.update(heartbeatRuns).set({ status: "failed", errorCode: LOST_BOX_SETTLE_INCOMPLETE, error, finishedAt: now, updatedAt: now,
+        resultJson: { ...parseObject(run.resultJson), lostBoxSettleHold: { code: LOST_BOX_SETTLE_INCOMPLETE, ownerRunId, providerDispatched: false } } })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "queued")))
+        .returning();
+      if (!failed) return null;
+      if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "failed", error, finishedAt: now, updatedAt: now })
+        .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+          eq(agentWakeupRequests.runId, run.id), ne(agentWakeupRequests.status, "cancelled")));
+      await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+        .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));
+      return failed;
+    });
+    if (!settled) return;
+    logger.warn({ runId: settled.id, issueId, errorCode: settled.errorCode, ownerRunId }, "heartbeat run failed");
+    publishLiveEvent({ companyId: settled.companyId, type: "heartbeat.run.status",
+      payload: { runId: settled.id, agentId: settled.agentId, status: settled.status, errorCode: settled.errorCode, error: settled.error } });
+    publishRunLifecyclePluginEvent(settled);
+  }
+
   async function withChatControlRecoveryGate(
     run: typeof heartbeatRuns.$inferSelect,
     stage: "claim" | "dispatch",
@@ -1449,6 +1483,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: "native_session_cleanup_settling", cleanupBlock },
         "claimQueuedRun: queued run kept queued while the task's previous session finishes cleanup");
         return null;
+      }
+      // Ours: no new run of a task whose lost-box settle was dispatched and never saved starts. The box may be half settled, and nothing goes on as if it
+      // were untouched (lost-box-owner.ts lostBoxSettleIncomplete): a new session would reap the box a person is about to inspect, and a resume would attach
+      // to its half-settled Runner state; the keep path already refuses in the executor. Every new run passes here (a fresh fallback, a run that turns
+      // fresh only at session preparation, an ordinary resume), so this one place holds them all: the run fails before any work with
+      // lost_box_settle_incomplete, the person's message stays owed, and the chat shows the failed run with its Retry. The person's own Retry of that run
+      // is the one way out: its admission releases the hold first (lost-box-fresh-hold.ts releaseLostBoxHoldByPersonRetry).
+      {
+        const { lostBoxSettleHeldOnTask } = await import("../native-runtime/lost-box-fresh-hold.js");
+        const held = await lostBoxSettleHeldOnTask(db, { companyId: run.companyId, issueId });
+        if (held) {
+          await failNewRunOnHeldLostBox(run, issueId, held.ownerRunId);
+          return null;
+        }
       }
     }
     if (issueId) {
@@ -4222,6 +4270,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
+              // Ours: a person's own Retry of a run held by an incomplete lost-box settle is the one way out of that hold. Admitted for a person who may
+              // still change the task, it releases the hold as that person, in this admission's transaction, then goes on as any Retry
+              // (lost-box-fresh-hold.ts). A Retry Paperclip requests itself, or an agent's with a person's grant, never releases it.
+              if (!retry.initiatedBy) {
+                const { releaseLostBoxHoldByPersonRetry } = await import("../native-runtime/lost-box-fresh-hold.js");
+                await releaseLostBoxHoldByPersonRetry(tx as unknown as Db, { companyId: agent.companyId, issueId, actorId: retry.actorId,
+                  sourceRunId: retry.sourceRunId, retryIdempotencyKey: pending.idempotencyKey });
+              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
@@ -4598,7 +4654,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.requestedByActorId !== "execution-recovery" ||
               opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
-              enrichedContextSnapshot.forceFreshSession !== true ||
+              // The delivery asks for a fresh session, or is the chain's one kept-session continuation (continuationKeepsSession).
+              (enrichedContextSnapshot.forceFreshSession !== true && enrichedContextSnapshot.keptSessionContinuation !== true) ||
               payload?.issueId !== issue.id ||
               payload?.recoveryActionId !== actionId ||
               issue.assigneeAgentId !== agentId ||
@@ -4796,8 +4853,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
-          if (continuationToDeliver)
-            Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
+          if (continuationToDeliver) {
+            const keepsSession = await (await import("../native-runtime/retry-keeps-session.js")).continuationKeepsSession(tx as unknown as Db,
+              { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: continuationToDeliver.sourceRunId,
+                // A person's wake delivers it: the session is kept only for the person the held run was responsible to; another person's move-forward starts new, as before.
+                ...(opts.requestedByActorType === "user" ? { releasedByPerson: opts.requestedByActorId ?? "" } : {}) });
+            Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot, keepsSession));
+            // The keep wins over the stock fresh request a person's move-forward Retry carries (task Retry always asks fresh). A fresh session the CALLER asked
+            // for (a Board wake or Retry that sets it itself, as the Retry cleanup below also honours) is not withdrawn.
+            if (keepsSession && opts.contextSnapshot?.forceFreshSession !== true)
+              delete enrichedContextSnapshot.forceFreshSession;
+            // A run that starts fresh because the caller asked is not a kept continuation: it must not spend the chain's one resume.
+            if (enrichedContextSnapshot.forceFreshSession === true) delete enrichedContextSnapshot.keptSessionContinuation;
+          }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
@@ -5923,8 +5991,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            // Ours: a person's MESSAGE that releases the hold of a stopped Pi run keeps the task's session when the shared keep rule and the hold-release vetoes agree (the
+            // same person, no Stop or Pause evidence, a failed or sealed system-cancelled run, no external chat). A person's Retry, a wake that asked for a new session
+            // (/new, an accepted plan) and every other case keep the reset exactly as before.
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) {
+              // Only a plain message release by the person themselves: a queued send (another person's saved text sent by this one) and a saved-queue delivery start new.
+              // The authors of every message this wake delivers (read by id, company-scoped); a message whose author cannot be read passes none, which refuses the keep.
+              const deliveredIds = [...new Set([...extractWakeCommentIds(enrichedContextSnapshot), ...queuedCommentIdsFromRunContext(enrichedContextSnapshot)])];
+              const deliveredRows = deliveredIds.length ? await tx.select({ author: issueComments.authorUserId }).from(issueComments).where(and(
+                eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, deliveredIds))) : [];
+              const deliveredAuthors = deliveredRows.length === deliveredIds.length && deliveredRows.every(row => row.author) ? deliveredRows.map(row => row.author!) : [];
+              if (!opts.taskRetryRequestId && !opts.failedRunId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && enrichedContextSnapshot.forceFreshSession !== true
+                  && await (await import("../native-runtime/hold-release-keeps-session.js")).holdReleaseKeepsSession(tx as unknown as Db, {
+                    companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: explicitContinuation.previousRunId,
+                    releasedByPerson: opts.requestedByActorType === "user" ? (opts.requestedByActorId ?? "") : undefined,
+                    deliveredAuthors, queuedSend: Boolean(opts.queuedCommentInterruptId || opts.queuedCommentRequestId) })) {
+                enrichedContextSnapshot.keptSessionContinuation = true;
+                // The person the keep was decided for: session preparation drops the keep when a later wake coalesced into this run makes someone else responsible for it.
+                enrichedContextSnapshot.keptSessionPerson = opts.requestedByActorId;
+              } else enrichedContextSnapshot.forceFreshSession = true;
+            }
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
