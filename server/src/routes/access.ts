@@ -113,6 +113,7 @@ import {
   findReusableHumanJoinRequest,
 } from "../lib/join-request-dedupe.js";
 import { assertAuthenticated, assertCompanyAccess } from "./authz.js";
+import { primaryAgentManagerDenial } from "./primary-agent-gates.js";
 import {
   claimBoardOwnership,
   inspectBoardClaimChallenge
@@ -4422,12 +4423,15 @@ export function accessRoutes(
             }))
           );
 
+          // The company's root CEO is picked for the approver. When it is a person's primary agent that the approver may
+          // not name as a manager (only its owner or an instance admin may), the new agent reports to no one.
+          const reportsTo = await primaryAgentManagerDenial(db, req.actor, { companyId, managerAgentId: managerId }) ? null : managerId;
           const created = await agentsLifecycle.requestHire(companyId, {
             name: agentName,
             role: "general",
             title: null,
             status: "idle",
-            reportsTo: managerId,
+            reportsTo,
             capabilities: existing.capabilities ?? null,
             adapterType: existing.adapterType ?? "process",
             adapterConfig:

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { activityLog, agentApiKeys, agentConfigRevisions, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agentConfigRevisions, companies, invites, joinRequests, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -501,6 +501,33 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await asKey(await keyFor(byAdmin, member), "PATCH", `/agents/${byAdmin}`, { reportsTo: manager, title: "Same manager" }),
       "a report resaves its unchanged manager").toBe(200);
     expect(await managerOf(byAdmin)).toBe(manager);
+  });
+
+  it("(2t) an approved agent join request reports to the root CEO only when the approver may name it as manager", async () => {
+    // A company whose root CEO is the owner's primary agent.
+    const joinCompany = randomUUID();
+    await server.db.insert(companies).values({ id: joinCompany, name: "Join company", issuePrefix: `J${joinCompany.slice(0, 6)}`.toUpperCase(),
+      requireBoardApprovalForNewAgents: false });
+    await server.db.insert(companyMemberships).values([owner, member].map(principalId =>
+      ({ companyId: joinCompany, principalType: "user", principalId, status: "active", membershipRole: "member" })));
+    await server.db.insert(principalPermissionGrants).values([owner, member].map(principalId =>
+      ({ companyId: joinCompany, principalType: "user", principalId, permissionKey: "joins:approve" })));
+    const ceo = randomUUID();
+    await server.db.insert(agents).values({ id: ceo, companyId: joinCompany, name: "Root CEO", role: "ceo", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, status: "idle", createdByUserId: owner });
+    await server.db.insert(userCompanyPreferences).values({ companyId: joinCompany, userId: owner, primaryAgentId: ceo, primaryAgentInitialized: true });
+    const approveBy = async (userId: string) => {
+      const [invite] = await server.db.insert(invites).values({ companyId: joinCompany, tokenHash: randomUUID(),
+        expiresAt: new Date(Date.now() + 3_600_000), allowedJoinTypes: "agent" }).returning();
+      const [request] = await server.db.insert(joinRequests).values({ inviteId: invite!.id, companyId: joinCompany, requestType: "agent",
+        requestIp: "127.0.0.1", agentName: `Joiner ${randomUUID().slice(0, 6)}`, adapterType: "process" }).returning();
+      const response = await call(userId, "POST", `/companies/${joinCompany}/join-requests/${request!.id}/approve`, {});
+      expect(response.status, await response.clone().text()).toBe(200);
+      const [approved] = await server.db.select({ createdAgentId: joinRequests.createdAgentId }).from(joinRequests).where(eq(joinRequests.id, request!.id));
+      return managerOf(approved!.createdAgentId!);
+    };
+    expect.soft(await approveBy(member), "a member approves: the new agent does not report to the owner's primary agent").toBeNull();
+    expect(await approveBy(owner), "control: the owner approves: it reports to the root CEO").toBe(ceo);
   });
 
   it("(2r) a report handing a new task to its manager still needs everything else the person it acts for needs", async () => {
