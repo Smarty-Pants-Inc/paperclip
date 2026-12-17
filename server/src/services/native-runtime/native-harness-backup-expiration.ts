@@ -18,6 +18,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { assessSessionRetention } from "./native-session-retention-blockers.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
+import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
 import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -584,6 +585,9 @@ export function nativeHarnessBackupExpirationService(
     if (path.dirname(target) !== parent || !stat?.isDirectory()) {
       return skip("unsafe_path");
     }
+    // A continuity archive that holds a lost-box custody entry is the only record of a stopped box's original: it is never retired, whatever its age.
+    const custody = await fs.lstat(path.join(target, LOST_BOX_CUSTODY_ENTRY)).catch(missingPath);
+    if (custody) return skip("lost_box_custody");
     const createdAt = stampedAt > 0 && stampedAt <= context.now ? stampedAt : stat.mtimeMs;
     if (createdAt >= context.retainedBefore) {
       context.dueAt(createdAt + context.retentionMs + 1);
