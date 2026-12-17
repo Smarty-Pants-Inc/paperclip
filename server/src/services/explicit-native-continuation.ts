@@ -10,7 +10,7 @@ import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
-import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
@@ -67,8 +67,10 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "contextSnapshot" |
   "runnerProfileJson" | "processPid" | "processGroupId" | "processStartedAt" |
   "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage">;
+// `nativeQuestionCancellation` is read only as a requested stop's mark (hasRequestedStopMark).
 const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", CHAT_CONVERSATION_ID_KEY,
-  "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId"];
+  "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId",
+  "nativeQuestionCancellation"];
 const continuationContext = sql<Run["contextSnapshot"]>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
     select coalesce(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
@@ -104,26 +106,48 @@ export function isUserCommentContinuationReason(reason: string | null | undefine
   return reason === "issue_commented" || reason === "issue_reopened_via_comment" || reason === "issue_assigned";
 }
 
-/** The marks a requested stop leaves on a run, whatever its cancellation record later says. A Pause's or a
+/** The marks a requested stop leaves on a run's result, whatever its cancellation record later says. A Pause's or a
  * control-plane cancel's run can still finish with a cancellation of source `unknown`, so a mark alone means someone
- * asked: a person's Stop, interrupt or held Stop; a manual, governance or tree pause and its Resume; a reassignment; a
- * control-plane, startup or native cancel request; a retirement retry stop. */
-const REQUESTED_STOP_MARKS = ["personStop", "personStopHeld", "pauseTurnStop", "pauseStop", "treeHoldTurnStop",
-  "agentPauseResume", "executionCancellation", "startupCancellation", "nativeCancellation", "reassignmentStopRequested",
-  "retirementRetryStop", "cancelledByActorType", "cancelledByUserId", "cancelledByAgentId", "interruptedByActorType",
-  "operatorInterrupted", "queuedCommentInterruptQueueId"] as const;
+ * asked: a person's Stop, interrupt or held Stop, and its readmitted input; a manual, governance or tree pause or hold,
+ * and its Resume; a reassignment, a change to the task, or its close; a control-plane, startup, native, budget or status
+ * decision cancel; a withdrawn or cancelled question; a case hand-off's yield; a retirement retry stop; a held turn
+ * ended for a configuration change. */
+const REQUESTED_STOP_MARKS = ["personStop", "personStopHeld", "personStopReadmitted", "pauseTurnStop", "pauseStop",
+  "pauseReturnedReadmitted", "agentPauseResume", "treeHoldTurnStop", "treeHoldSuppression", "treeHoldResume",
+  "executionCancellation", "startupCancellation", "nativeCancellation", "budgetAdmissionStop",
+  "reassignmentStopRequested", "reassignmentStopConfirmed", "terminalizationStopConfirmed", "issueMutationStopId",
+  "retirementRetryStop", "caseHandoffYieldStop", "caseHandoffId", "caseHandoffExecutionReleased",
+  "heldNativeConfigurationEnd", "cancelledByActorType", "cancelledByActorId", "cancelledByUserId", "cancelledByAgentId",
+  "cancelledByIssueStatus", "cancelledIssueId", "cancelledInteractionId", "withdrawnInteractionId",
+  "withdrawnByActorType", "withdrawnByActorId", "operatorInterrupted", "interruptionSource", "interruptedByActorType",
+  "interruptedByActorId", "interruptedIssueId", "queuedCommentInterruptQueueId"] as const;
+/** The same for a mark kept in the run's context: a question's cancel request, written when the task closes or the
+ * question is withdrawn or cancelled while the run waits for input. */
+const REQUESTED_STOP_CONTEXT_MARKS = ["nativeQuestionCancellation"] as const;
+const isMarked = (value: unknown) => value != null && value !== false;
+
+/** Whether anyone asked this run to stop: a person's or an agent's cancellation, the operator interrupt, a recorded
+ * person's Stop request, an acknowledged native Stop, a person's or a Pause's turn stop, or any mark a requested stop
+ * leaves. It uses only helpers that every release branch has, so its code is the same on each. */
+function hasRequestedStopMark(run: Run): boolean {
+  const result = run.resultJson, context = run.contextSnapshot;
+  const cancellation = readRunCancellation(result);
+  return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || result?.operatorInterrupted === true || hasRecordedUserStopRequest(run) || isAcknowledgedNativeStop(run)
+    || nativeRunTurnStopRequested(result) || personStopOutcome(result) !== null
+    || REQUESTED_STOP_MARKS.some(mark => isMarked(result?.[mark]))
+    || REQUESTED_STOP_CONTEXT_MARKS.some(mark => isMarked(context?.[mark]));
+}
 
 /** A native run that ended cancelled although nobody asked it to stop: its own cancellation record says no Stop was
- * requested (the runner lost the provider session, or the provider or transport ended the turn), and it carries none
- * of the marks a requested stop leaves. */
+ * requested (the runner lost the provider session, or the provider or transport ended the turn), and it carries no
+ * requested stop's mark. */
 function isUnrequestedNativeCancellation(run: Run): boolean {
   const cancellation = readRunCancellation(run.resultJson);
-  const result = run.resultJson;
   return run.runtimeMode === "native" && run.status === "cancelled" && cancellation?.expected === false
     && ["unknown", "provider", "transport"].includes(cancellation.source)
     && ["system", "provider"].includes(cancellation.initiator.type)
-    && !nativeRunTurnStopRequested(result) && !isStoppedOnRequest(run) && personStopOutcome(result) === null
-    && !REQUESTED_STOP_MARKS.some(mark => result?.[mark] != null && result[mark] !== false);
+    && !hasRequestedStopMark(run);
 }
 
 function processStopped(pid: number): boolean {
