@@ -5,10 +5,12 @@ import { drainRunControllerPhases } from "../execution-preparation-timing.js";
  * never written to the run log by it: attachment staging runs before (or as the
  * deferred preparation of) the attempt, and span persistence is the step that
  * writes the trace itself. Their 50 ms-or-more rows are still recorded per run.
+ * The wait for an owner's close that is already running comes before the attempt too.
  */
 const UNSCOPED_CONTROLLER_STEPS = new Set([
   "native.controller.attachment_staging",
   "native.controller.span_persistence",
+  "native.controller.warm_close_wait",
 ]);
 
 type ControllerTimingSink = {

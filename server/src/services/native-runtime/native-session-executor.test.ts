@@ -13830,6 +13830,52 @@ describe("native warm session supervision", () => {
     expect(spans).toContain("native.controller.pre_backend");
   });
 
+  it("says what the controller's state migration did, step by step, in one run event", async () => {
+    const name = `state-migration-detail-${randomUUID()}`;
+    const current = { ...execution, binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name } } as NativeExecutionInputV1;
+    const events = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent").mockResolvedValue({
+      row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never);
+    try {
+      // The Runner controller's state migration runs before any backend; what follows does not matter here.
+      await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name, useRunnerd: true })
+        .catch(() => undefined);
+      const detail = events.mock.calls.map(([, event]) => event).filter(event => event.eventType === "native.state_migration_detail");
+      expect(detail).toHaveLength(1);
+      expect(detail[0]).toMatchObject({ payload: { totalMs: expect.any(Number), stepsMs: expect.any(Object) } });
+    } finally { events.mockRestore(); await closeIdleWarmNativeSessionsForRestart(); }
+  });
+
+  it("names the wait for a close that is already running when the next run starts", async () => {
+    const name = `warm-close-wait-${randomUUID()}`;
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 20 } },
+    } as NativeExecutionInputV1;
+    // The idle owner's close takes a while, and the next message arrives while it runs.
+    const first = { close: vi.fn(async () => new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 300))) };
+    const second = { close: vi.fn(async () => undefined) };
+    const result = { result: { summary: "done" }, terminal: { runTerminalState: "succeeded" },
+      turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    state.execute.mockReset()
+      .mockImplementationOnce(async options => { await options.onSession?.(first); return result; })
+      .mockImplementationOnce(async options => { await options.onSession?.(second); return result; });
+    const events: AdapterRuntimeEvent[] = [];
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name });
+      // The idle timer fires and starts the close; the next run starts while it is still running.
+      await vi.waitFor(() => expect(first.close).toHaveBeenCalled());
+      const next = { ...current, binding: { ...current.binding, runId: `${name}-two` } };
+      // The wait comes first in the run, before any backend: what follows it does not matter here.
+      await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: name, useRunnerd: true,
+        onEvent: async event => { events.push(event); } }).catch(() => undefined);
+      expect(first.close).toHaveBeenCalledOnce();
+    } finally { await closeIdleWarmNativeSessionsForRestart(); }
+    const spans = events.map(event => event.payload?.span).filter((span): span is string => typeof span === "string");
+    expect(spans).toContain("native.controller.warm_close_wait");
+  });
+
   it("puts a plugin dispatch made while the run executes, after task.prepare, into the run log", async () => {
     const name = `exec-dispatch-${randomUUID()}`;
     const current = { ...execution, binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
