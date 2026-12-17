@@ -601,6 +601,15 @@ function connectedToolErrorDetails(execution: { errorDetails?: ConnectedToolErro
   return execution?.errorDetails ?? toolResultErrorDetails(result);
 }
 
+/**
+ * The text of a policy decision that an agent may read. A policy's own description is the board's note to the
+ * approver: it can name other tasks the policy also covers, so it stays in the decision and on the approver's card
+ * and never goes into an error, a tool result or a message an agent receives.
+ */
+export function agentFacingExplanation(decision: { reasonCode: string; explanation: string }): string {
+  return decision.reasonCode === "requires_approval_policy" ? "Tool access requires approval." : decision.explanation;
+}
+
 export class ToolGatewayHttpError extends Error {
   constructor(
     public readonly status: number,
@@ -1978,7 +1987,7 @@ export function createToolGatewayService(
       await policyService.writeAudit(input, decision);
       throw new ToolGatewayHttpError(
         policyErrorStatus(decision),
-        decision.explanation,
+        agentFacingExplanation(decision),
         decision.reasonCode,
         {
           tool: input.request.toolName,
@@ -10930,7 +10939,7 @@ export function createToolGatewayService(
     if (!caller) return;
     const current = await policyService.decide(policyInputForTool({ session: caller, tool, parameters }), { admittedInvocationId: invocationId });
     if (!current.allowed && !(session.approvedInvocationId && current.decision === "require_approval")) {
-      throw new ToolGatewayHttpError(403, current.explanation, current.reasonCode);
+      throw new ToolGatewayHttpError(403, agentFacingExplanation(current), current.reasonCode);
     }
     await assertDelegatedTestCredentialAccess(session, tool);
   }
@@ -10938,7 +10947,7 @@ export function createToolGatewayService(
   async function assertCurrentGatewayIssuer(session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown, invocationId: string, approved: boolean) {
     if (!session.gatewayId || !session.originatingAgentId) return;
     const current = await policyService.decide(policyInputForTool({ session, tool, parameters }), { admittedInvocationId: invocationId, requiredGatewayAction: "tools/call" });
-    if (!current.allowed && !(approved && current.decision === "require_approval")) throw new ToolGatewayHttpError(policyErrorStatus(current), current.explanation, current.reasonCode);
+    if (!current.allowed && !(approved && current.decision === "require_approval")) throw new ToolGatewayHttpError(policyErrorStatus(current), agentFacingExplanation(current), current.reasonCode);
     await assertDelegatedTestCredentialAccess(session, tool);
   }
 
@@ -11095,7 +11104,7 @@ export function createToolGatewayService(
         await assertCurrentDelegatedTestCaller(args.session, args.tool, args.parameters, args.invocationId);
         const current = await policyService.decide(policyInputForTool({ session: args.session, tool: args.tool, parameters: args.parameters }), { admittedInvocationId: args.invocationId });
         if (!current.allowed && !(args.session.approvedInvocationId && current.decision === "require_approval")) {
-          throw new ToolGatewayHttpError(403, current.explanation, current.reasonCode);
+          throw new ToolGatewayHttpError(403, agentFacingExplanation(current), current.reasonCode);
         }
       }
       const executionTimeoutMs = timeoutMs(args.timeoutMs, args.tool);
@@ -11378,7 +11387,7 @@ export function createToolGatewayService(
         },
       );
       if (!access.allowed && access.decision !== "require_approval") {
-        throw new ToolGatewayHttpError(403, access.explanation, access.reasonCode);
+        throw new ToolGatewayHttpError(403, agentFacingExplanation(access), access.reasonCode);
       }
       const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session), value: signedPayload.arguments,
         direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore" })).summary;
@@ -11941,7 +11950,7 @@ export function createToolGatewayService(
       )
         throw new ToolGatewayHttpError(
           403,
-          currentAccess.explanation,
+          agentFacingExplanation(currentAccess),
           currentAccess.reasonCode,
         );
       // Final recheck at the last DB write before dispatch: tool and snapshot
@@ -13690,7 +13699,7 @@ export function createToolGatewayService(
           decision: "off" as const,
           invocationId,
           error: {
-            message: accessDecision.explanation,
+            message: agentFacingExplanation(accessDecision),
             reasonCode: accessDecision.reasonCode,
           },
         };
@@ -14197,7 +14206,7 @@ export function createToolGatewayService(
           if (!access.allowed && access.decision !== "require_approval")
             throw new ToolGatewayHttpError(
               403,
-              access.explanation,
+              agentFacingExplanation(access),
               access.reasonCode,
             );
         } catch (error) {
@@ -14534,7 +14543,7 @@ export function createToolGatewayService(
           if (tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) {
             const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
             if (!access.allowed && access.decision !== "require_approval")
-              throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
+              throw new ToolGatewayHttpError(policyErrorStatus(access), agentFacingExplanation(access), access.reasonCode);
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
             if (receipt) {
               // Revalidate the recovered receipt, without mutating the completed
@@ -15036,7 +15045,7 @@ export function createToolGatewayService(
         }
         if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
-            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), agentFacingExplanation(accessDecision), accessDecision.reasonCode);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -15097,7 +15106,7 @@ export function createToolGatewayService(
           });
           throw new ToolGatewayHttpError(
             policyErrorStatus(accessDecision),
-            accessDecision.explanation,
+            agentFacingExplanation(accessDecision),
             accessDecision.reasonCode,
             {
               invocationId,
@@ -15610,7 +15619,7 @@ export function createToolGatewayService(
         });
         throw new ToolGatewayHttpError(
           policyErrorStatus(accessDecision),
-          accessDecision.explanation,
+          agentFacingExplanation(accessDecision),
           accessDecision.reasonCode,
           {
             invocationId,
