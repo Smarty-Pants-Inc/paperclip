@@ -50,6 +50,12 @@ export type ObjectJournalHead = z.infer<typeof headSchema>;
 export interface ObjectJournalWriter {
   head: ObjectJournalHead;
   etag: string;
+  /**
+   * Ours: the head this writer's own conditional head write intended when its outcome was unknown (the write may have
+   * landed, or still land, after its reply was lost). This writer's next write adopts it only when the journal shows
+   * exactly that head (publishOnto).
+   */
+  pendingHead?: ObjectJournalHead;
 }
 export class ObjectJournalConflictError extends Error {
   readonly code = "object_journal_writer_conflict";
@@ -571,11 +577,13 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
         writer = await publish(intended, writer.etag, signal);
       } catch (error) {
         if (error instanceof ObjectJournalConflictError) throw error;
-        // The head write's outcome is unknown: its reply, or the re-read after it, was lost or cut by the deadline. Read
-        // the head once more on a deadline of its own and keep exactly what it holds: this writer's head before the
-        // cursor, the same head after it, or else another owner's (a conflict).
-        const observed = await head(AbortSignal.timeout(15_000));
-        if (observed?.etag === writer.etag) throw error;
+        // The head write's outcome is unknown: its reply, or the re-read after it, was lost or cut by the deadline, and
+        // it may still land later. The caller keeps the head it holds and remembers the one it intended (pendingHead).
+        // Read the head once more on a deadline of its own and keep exactly what it holds: this writer's head before the
+        // cursor (the write may still land), the same head after it, or else another owner's (a conflict).
+        onHeadPublished?.({ ...writer, pendingHead: intended });
+        const observed = await head(AbortSignal.timeout(15_000)).catch(() => undefined);
+        if (observed === undefined || observed?.etag === writer.etag) throw error;
         if (!observed || JSON.stringify(observed.head) !== JSON.stringify(intended)) throw new ObjectJournalConflictError();
         onHeadPublished?.(observed);
         throw new ObjectJournalSourcePrefixProofUnavailableError(observed);
@@ -888,15 +896,29 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
       }
       roots.push(root);
     }
-    return publish(
-      { ...writer.head, end, root: null, roots, sequence, sourceCursor },
-      writer.etag,
-      signal,
-    );
+    return publishOnto(writer, (current) => ({
+      ...current, end, root: null, roots, sequence, sourceCursor: Math.max(sourceCursor, current.sourceCursor),
+    }), signal);
   }
 
   async function close(writer: ObjectJournalWriter, signal?: AbortSignal) {
-    return publish({ ...writer.head, closed: true }, writer.etag, signal);
+    return publishOnto(writer, (current) => ({ ...current, closed: true }), signal);
+  }
+  /**
+   * Ours: publish the next head onto this writer's head. When this writer's own earlier head write had an unknown outcome
+   * (pendingHead) and the journal now refuses the old head, read the head: exactly the intended one means that write
+   * landed, so the next head is published onto it. Any other head stays a conflict.
+   */
+  async function publishOnto(writer: ObjectJournalWriter, next: (current: ObjectJournalHead) => ObjectJournalHead,
+    signal?: AbortSignal) {
+    try {
+      return await publish(next(writer.head), writer.etag, signal);
+    } catch (error) {
+      if (!(error instanceof ObjectJournalConflictError) || !writer.pendingHead) throw error;
+      const observed = await head(signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000));
+      if (!observed || JSON.stringify(observed.head) !== JSON.stringify(writer.pendingHead)) throw error;
+      return publish(next(observed.head), observed.etag, signal);
+    }
   }
   async function remove(signal?: AbortSignal) {
     let tombstone: ObjectJournalWriter | undefined;
