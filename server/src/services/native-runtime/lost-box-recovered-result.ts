@@ -1,0 +1,83 @@
+import { readFileSync } from "node:fs";
+import { and, eq, sql } from "drizzle-orm";
+import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import type { PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
+
+/**
+ * A held-result cut's filed result, completed under the continuation. The cut run's controller filed the proposal (proven twice from the kept original) and the Runner's own
+ * recovered terminal said the turn completed and succeeded; the continuation runs no turn, so that proposal and that terminal are COMPLETED UNDER THE CONTINUATION through the
+ * ordinary door (the coordinator store's completeRun: the same validation against the continuation's own completion contract, the same finalization, the same assessment). Nothing is
+ * invented: a contract that does not match, a terminal that was not recovered, or a result already completed differently refuses, and the caller falls back to the ordinary recovery.
+ */
+export const LOST_BOX_RECOVERED_RESULT_EVENT = "lost_box.result_recovered";
+
+const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** The Runner's recovered run.terminal as the event log kept it (its body), or null when none was kept or more than one was. */
+export function recoveredTerminalFromEventsLog(eventsFile: string, ownerRunId: string): PrpTerminalState | null {
+  let text: string;
+  try { text = readFileSync(eventsFile, "utf8"); } catch { return null; }
+  const terminals: Record<string, unknown>[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const frame = record(record(record(JSON.parse(line)).envelope).payload);
+      if (frame.eventType === "run.terminal" && frame.runId === ownerRunId) terminals.push(record(frame.payload));
+    } catch { /* a torn line is not an event */ }
+  }
+  return terminals.length === 1 ? terminals[0] as unknown as PrpTerminalState : null;
+}
+
+function criterionIds(contractJson: unknown): string[] | null {
+  const criteria = record(contractJson).criteria;
+  if (!Array.isArray(criteria)) return null;
+  const ids = criteria.map(criterion => record(criterion).id);
+  return ids.every(id => typeof id === "string" && id.length > 0) ? ids as string[] : null;
+}
+
+/** The continuation's own store binding, from its own run, issue and completion contract rows. */
+export async function continuationStoreBinding(db: Db, input: { companyId: string; issueId: string; runId: string; agentId: string; normalizedSessionId: string; runnerSourceInstanceId: string }):
+  Promise<NativeRunStoreBinding | null> {
+  const [row] = await db.select({ run: heartbeatRuns, contract: completionContracts }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
+    .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+    .innerJoin(completionContracts, and(eq(completionContracts.id, heartbeatRuns.completionContractId), eq(completionContracts.companyId, heartbeatRuns.companyId),
+      eq(completionContracts.issueId, heartbeatRuns.nativeIssueId)))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      eq(heartbeatRuns.runtimeMode, "native"))).limit(1);
+  const ids = row ? criterionIds(row.contract.contractJson) : null;
+  if (!row || !row.run.completionContractId || !row.run.completionContractSha256 || row.contract.canonicalSha256 !== row.run.completionContractSha256 || !ids) return null;
+  return { companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: input.agentId, normalizedSessionId: input.normalizedSessionId,
+    runnerSourceInstanceId: input.runnerSourceInstanceId, completionContractId: row.run.completionContractId, completionContractSha256: row.run.completionContractSha256,
+    completionContractRevision: String(row.contract.revision), completionContractCriterionIds: ids };
+}
+
+export type RecoveredResultOutcome = { ok: true; disposition: "committed" | "duplicate"; resultId: string } | { ok: false; reason: string };
+
+/**
+ * Complete the filed proposal under the continuation. Idempotent per owner (the dedupe key is the owner's), recorded on the continuation as a run event and a result-record merge so
+ * a later reader sees where the result came from; the owner's own run stays failed.
+ */
+export async function completeRecoveredHeldResult(db: Db, input: { binding: NativeRunStoreBinding; ownerRunId: string; custodyDirectory: string; proposal: Record<string, unknown>;
+  proposalSha256: string; terminal: PrpTerminalState; replySha256: string }): Promise<RecoveredResultOutcome> {
+  const store = new NativeRunCoordinatorStore(db, input.binding);
+  let committed: { disposition: "committed" | "duplicate"; resultId: string };
+  try {
+    committed = await store.completeRun({ result: input.proposal as never, terminal: input.terminal, callerDedupeKey: `lost-box-recovered:${input.ownerRunId}` });
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "native_result_not_committed" };
+  }
+  const provenance = { recoveredFromRunId: input.ownerRunId, custodyDirectory: input.custodyDirectory, proposalSha256: input.proposalSha256, replySha256: input.replySha256 };
+  await db.transaction(async tx => {
+    const [run] = await tx.select({ next: heartbeatRuns.nextEventSeq }).from(heartbeatRuns).where(eq(heartbeatRuns.id, input.binding.runId)).for("update");
+    const [existing] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.binding.companyId),
+      eq(heartbeatRunEvents.runId, input.binding.runId), eq(heartbeatRunEvents.eventType, LOST_BOX_RECOVERED_RESULT_EVENT))).limit(1);
+    if (existing) return;
+    await tx.insert(heartbeatRunEvents).values({ companyId: input.binding.companyId, runId: input.binding.runId, agentId: input.binding.agentId, seq: run?.next ?? 1,
+      eventType: LOST_BOX_RECOVERED_RESULT_EVENT, stream: "system", level: "info", message: "The result the earlier run had already filed was completed here; no turn ran.", payload: provenance as never });
+    await tx.update(heartbeatRuns).set({ nextEventSeq: (run?.next ?? 1) + 1,
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ lostBoxRecoveredFrom: provenance })}::jsonb` }).where(eq(heartbeatRuns.id, input.binding.runId));
+  });
+  return { ok: true, ...committed };
+}
