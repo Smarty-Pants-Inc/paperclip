@@ -103,6 +103,7 @@ import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-w
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
+import { sendableInteractionResponses } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -983,7 +984,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         nativeRuntimeContextResult,
         antigravitySwarmResult,
       ] = postInstructionInputsResult.value!;
-      const interactionResponses = maskForProvider(unwrapSettled(interactionResponsesResult));
+      // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
+      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, unwrapSettled(interactionResponsesResult),
+        { companyId: agent.companyId, runId: run.id });
       const managedProfile = unwrapSettled(managedProfileResult);
       const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
       const pinnedPlan = unwrapSettled(pinnedPlanResult);
