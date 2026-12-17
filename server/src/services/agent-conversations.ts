@@ -713,6 +713,31 @@ export async function heldConversationComments(
   return comments.length ? { hold, comments } : null;
 }
 
+/**
+ * What holds a chat message from its agent now, or null when it can be delivered: the agent cannot be invoked (paused,
+ * an invalid reporting chain, ...) or its daily limit is reached. The one check both the Send's delivery
+ * (deliverConversationComments) and the queue read's sendWouldSteer make.
+ */
+export async function conversationDeliveryBlock(
+  connection: Db,
+  issue: { companyId: string; conversationAgentId?: string | null },
+): Promise<{ reason: string; retryAt?: number } | null> {
+  if (!issue.conversationAgentId) return { reason: "no_chat_agent" };
+  const [agent] = await connection.select().from(agents).where(and(
+    eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
+  ));
+  // Match queue admission: setup may retain accepted work, but a pause or
+  // invalid reporting chain must leave the durable comment outbox untouched.
+  const invokability = await evaluateAgentInvokabilityFromDb(connection,
+    agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
+  if (!invokability.invokable) return { reason: invokability.reason };
+  if (!agent) return { reason: "agent_not_found" };
+  // A reached daily limit is a temporary hold, not a reason to consume the
+  // message: admission would record it as a terminal skip.
+  const hold = await conversationDeliveryHold(connection, agent);
+  return hold ? { reason: hold.reason, retryAt: hold.retryAt } : null;
+}
+
 /** The person's explicit Steer of a message that a delivery hold deferred, saved on the message (see rememberExplicitSteer). */
 function savedExplicitSteerRunId(comment: typeof issueComments.$inferSelect): string | null {
   const runId = comment.metadata?.chatExplicitSteer?.runId;
@@ -759,20 +784,10 @@ export async function deliverConversationComments(
 ) {
   if (!issue.conversationAgentId) return;
   const canDeliver = async (connection: Db): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
-    const [agent] = await connection.select().from(agents).where(and(
-      eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
-    ));
-    // Match queue admission: setup may retain accepted work, but a pause or
-    // invalid reporting chain must leave the durable comment outbox untouched.
-    const invokability = await evaluateAgentInvokabilityFromDb(connection,
-      agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
-    if (!invokability.invokable || !agent) return invokability;
-    // A reached daily limit is a temporary hold, not a reason to consume the
-    // message: admission would record it as a terminal skip.
-    const hold = await conversationDeliveryHold(connection, agent);
-    if (!hold) return invokability;
-    options.onDeferredDeadline?.(hold.retryAt);
-    return { invokable: false, reason: hold.reason };
+    const block = await conversationDeliveryBlock(connection, issue);
+    if (!block) return { invokable: true };
+    if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
+    return { invokable: false, reason: block.reason };
   };
   for (;;) {
     const delivered = await db.transaction(async (tx) => {
