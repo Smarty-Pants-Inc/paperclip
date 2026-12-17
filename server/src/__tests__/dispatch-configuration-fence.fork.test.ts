@@ -1,21 +1,33 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, companySecretBindings, companySecretVersions, createDb, heartbeatRunEvents,
+import { agents, authUsers, companies, companyMemberships, companySecretBindings, companySecretVersions, createDb, environments, heartbeatRunEvents,
   heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { defaultWarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { secretService } from "../services/secrets.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { readHeldNativeTurnWork } from "../services/native-runtime/held-native-turn.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 // One-shot steps that land a secret change after the turn read its configuration and
 // before the final ownership lock: right after the warm re-check, or after the budget
 // reservation that every dispatch (cold or warm) takes just before the final gate.
-const steps = vi.hoisted(() => ({ afterWarmCheck: null as null | (() => Promise<void>), afterReservation: null as null | (() => Promise<void>) }));
+const steps = vi.hoisted(() => ({ afterWarmCheck: null as null | (() => Promise<void>), afterReservation: null as null | (() => Promise<void>),
+  cloud: false }));
+// The Cloud term of the managed-sandbox floor. A whole Cloud tenant also needs Cloud storage
+// and runtime configuration that this fixture does not stand up; only the floor is switched.
+vi.mock("../services/managed-sandbox-host-floor.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/managed-sandbox-host-floor.js")>();
+  return { ...actual, managedSandboxRequired: (experimental: Parameters<typeof actual.managedSandboxRequired>[0]) =>
+    steps.cloud || actual.managedSandboxRequired(experimental) };
+});
 vi.mock("../services/heartbeat/execution-configuration-fence.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../services/heartbeat/execution-configuration-fence.js")>();
   return { ...actual, runtimeSecretManifestIsCurrent: async (...args: Parameters<typeof actual.runtimeSecretManifestIsCurrent>) => {
@@ -101,17 +113,17 @@ describePostgres("dispatch runs the locked configuration check before handoff (f
     return { companyId, agentId, issueId, userId, secretId: secret.id };
   }
 
-  async function wake(f: Awaited<ReturnType<typeof seed>>, instruction: string) {
+  async function wake(f: Awaited<ReturnType<typeof seed>>, instruction: string, driver = heartbeat) {
     const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
       authorUserId: f.userId, body: instruction }).returning();
-    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+    const run = await driver.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
       payload: { issueId: f.issueId, commentId: comment!.id }, contextSnapshot: { issueId: f.issueId, wakeCommentId: comment!.id } });
     expect(run).not.toBeNull();
     // A superseded turn is parked and prepared again by the ordinary queue; wait for it to settle.
     const deadline = Date.now() + 30_000;
     let finished: typeof heartbeatRuns.$inferSelect | undefined;
     for (;;) {
-      await heartbeat.drainActiveRunExecutions();
+      await driver.drainActiveRunExecutions();
       [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
       if (!finished || ["succeeded", "failed", "cancelled", "timed_out"].includes(finished.status) || Date.now() > deadline) break;
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -197,4 +209,53 @@ describePostgres("dispatch runs the locked configuration check before handoff (f
       expect(cold.run.error).toContain("The required secret version is missing or revoked.");
     }
   });
+
+  // A Cloud instance always requires the managed sandbox, whatever the experimental flag says.
+  // Preparation records that floor; the final gate must compare the same floor, not the flag alone.
+  it("Cloud with the managed-sandbox flag off: unchanged settings launch on the managed sandbox, cold and follow-up", async () => {
+    const managedId = randomUUID();
+    await db.insert(environments).values({ id: managedId, name: "Platform sandbox", driver: "sandbox", status: "active",
+      config: { provider: "fake", image: "fake:test" }, metadata: { managedByPaperclip: true } });
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
+    steps.cloud = true;
+    // The fake sandbox provider runs no commands itself; run its setup commands on the host.
+    const sandboxed = heartbeatService(db, { environmentRuntime: { ...environmentRuntimeService(db), execute: async input => ({
+      exitCode: 0, stdout: execFileSync(input.command, input.args ?? [], { cwd: home, input: input.stdin, encoding: "utf8", env: { ...process.env, ...input.env } }),
+      stderr: "", signal: null, timedOut: false,
+    }) } });
+    try {
+      const value = "deploy-token-cloud-flag-off-0123456789";
+      const f = await seed(value);
+      const turns: (typeof heartbeatRuns.$inferSelect)[] = [];
+      for (const instruction of ["first instruction", "follow-up instruction"]) {
+        const turn = await wake(f, instruction, sandboxed);
+        const text = await persistedText(turn.run.id);
+        expect(text).not.toContain("configuration_churn");
+        expect(text).not.toContain("configuration_superseded");
+        expect(turn.run.status, turn.run.error ?? undefined).toBe("succeeded");
+        expect(turn.launches.map(launchedToken)).toEqual([value]);
+        expect(turn.launches[0]?.context.paperclipEnvironment).toMatchObject({ id: managedId, driver: "sandbox" });
+        turns.push(turn.run);
+      }
+      // A held native turn admitted with this recorded selection, and an older admission that
+      // recorded only its environment, are unchanged by unchanged settings: no configuration end.
+      const recorded = turns[0]!.contextSnapshot as Record<string, unknown>;
+      expect(recorded.paperclipHeldConfiguration).toMatchObject({ selection: { managedSandboxOnly: true } });
+      for (const contextSnapshot of [
+        { paperclipHeldConfiguration: recorded.paperclipHeldConfiguration, paperclipEnvironment: recorded.paperclipEnvironment },
+        { paperclipEnvironment: recorded.paperclipEnvironment },
+      ]) {
+        const runId = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running",
+          runtimeMode: "native", nativeIssueId: f.issueId, contextSnapshot });
+        const held = await readHeldNativeTurnWork(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId });
+        expect(held?.endRequested, JSON.stringify(Object.keys(contextSnapshot))).toBe(false);
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      }
+    } finally {
+      await sandboxed.drainActiveRunExecutions();
+      steps.cloud = false;
+      await db.update(environments).set({ status: "archived" }).where(eq(environments.id, managedId));
+    }
+  }, 120_000);
 });
