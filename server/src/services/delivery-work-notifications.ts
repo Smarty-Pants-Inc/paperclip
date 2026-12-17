@@ -174,6 +174,7 @@ export const DELIVERY_QUEUES = {
   claimLeaseExpiry: "claim-lease-expiry",
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",
+  steeredWakeReleases: "steered-wake-releases",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
