@@ -28,7 +28,7 @@ import { readBoundAcceptedInteractionId } from "../stopped-accepted-confirmation
 import { handoffCaseSchema } from "@paperclipai/shared";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
-import { SKILL_FILE_PAGE_CHARS } from "./skill-file-pages.fork.js";
+import { SKILL_FILE_PAGE } from "./skill-file-pages.fork.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
@@ -842,7 +842,7 @@ export class PaperclipRunnerToolAuthority {
     if (SKILL_LIBRARY_SCHEMAS.has(call.tool)) {
       if (!this.definitions().some(definition => definition.name === call.tool)) throw forbidden("Tool is not available to this run");
       return executeSkillLibraryTool({ db: this.db, companyId: this.binding.companyId, tool: call.tool, arguments: call.arguments, cache: this.#skillLibraryCache,
-        pageChars: SKILL_FILE_PAGE_CHARS,
+        page: SKILL_FILE_PAGE,
         authorize: async () => { const current = await this.#boundContext({ tool: call.tool }); return this.#privacyActor(current.run); } });
     }
     if (RUNNER_BRIDGE_SCHEMAS.has(call.tool)) {
@@ -881,7 +881,7 @@ export class PaperclipRunnerToolAuthority {
         const runtimeContext = { ...this.binding.runtimeContext!, skills: this.binding.runtimeContext!.skills.filter(skill =>
           !hidden.has(skill.key) && !(savedVersions && Object.prototype.hasOwnProperty.call(savedVersions, skill.key) && !permittedKeys.has(skill.key))) };
         if (call.tool === "list_assigned_skills") return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
-        return settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, SKILL_FILE_PAGE_CHARS));
+        return settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, SKILL_FILE_PAGE));
       }
       if (call.tool === "save_api_response") {
         // Saving is a separate read tool so call_api's write path carries no
