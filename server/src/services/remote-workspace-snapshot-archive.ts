@@ -673,14 +673,15 @@ export async function workspaceArchive(input: {
     // git's builtin/fsck.c) and a whole output line naming the object (`missing <type> <oid>`) or a ref naming one (`error: <ref>: invalid
     // sha1 pointer <oid>`), with a full SHA-1 or SHA-256 object name. Git dying (128), a killed, timed-out or wrapped child, or any other fsck
     // error is not a refusal and leaves only its repository undecided; a later repository's refusal is still the answer. The fscks run while
-    // the budget lasts. With no refusal, the check ends undecided, naming (by a bounded hash) each repository it left unchecked; a check whose
+    // the budget lasts. With no refusal, the check ends undecided, naming each repository it left unchecked by its ordinal in this check's
+    // order and the count of repositories it checks (never a path, nor a hash a name could be guessed from); a check whose
     // budget ran out reads as cut by its budget. The save after the turn decides.
     let undecided: unknown, budgetSpent = false;
-    const unchecked: string[] = [];
-    for (const repository of repositories) {
+    const unchecked: number[] = [];
+    for (const [index, repository] of repositories.entries()) {
       if (deadline !== undefined && Date.now() >= deadline) {
         budgetSpent = true;
-        unchecked.push(`repoHash=${crypto.createHash("sha256").update(repository.relative || ".").digest("hex").slice(0, 12)}`);
+        unchecked.push(index + 1);
         continue;
       }
       const fsck = { stdout: "", stderr: "" };
@@ -700,7 +701,7 @@ export async function workspaceArchive(input: {
     }
     if (undecided !== undefined || unchecked.length) {
       const error = undecided instanceof Error ? undecided : new Error("remote_workspace_check_budget_spent");
-      throw Object.assign(error, { unchecked, budgetSpent });
+      throw Object.assign(error, { unchecked, repositories: repositories.length, budgetSpent });
     }
     return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
   }
@@ -1166,7 +1167,7 @@ export type RemoteWorkspaceSaveCheck = {
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && (error?.budgetSpent === true || error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs),unchecked:refusal === null && Array.isArray(error?.unchecked) ? error.unchecked.filter(value => typeof value === 'string').slice(0, 64) : []}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && (error?.budgetSpent === true || error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs),unchecked:refusal === null && Array.isArray(error?.unchecked) ? error.unchecked.filter(value => Number.isSafeInteger(value) && value > 0).slice(0, 64) : [],uncheckedCount:refusal === null && Array.isArray(error?.unchecked) ? error.unchecked.length : 0,repositories:refusal === null && Number.isSafeInteger(error?.repositories) ? error.repositories : null}));});\n`;
 }
 
 /**
@@ -1181,15 +1182,22 @@ export function remoteWorkspaceSaveCheckTimedOut(stdout: string): boolean {
 }
 
 /**
- * The repositories an undecided check left unchecked because its budget ran out, each as a bounded hash of its path in
- * the workspace (never the path). Sandbox text is untrusted: anything else is dropped.
+ * The repositories an undecided check left unchecked because its budget ran out, as their count, the count of repositories
+ * the check checks and their ordinals in its own order: "2 of 5 unchecked: #3, #5". Never a path, nor a hash a name could be
+ * guessed from. Sandbox text is untrusted: anything malformed gives null.
  */
-export function remoteWorkspaceSaveCheckUnchecked(stdout: string): string[] {
+export function remoteWorkspaceSaveCheckUnchecked(stdout: string): string | null {
   try {
     const record = JSON.parse(stdout) as Record<string, unknown> | null;
-    if (record?.ok !== false || record.refusal !== null || !Array.isArray(record.unchecked)) return [];
-    return record.unchecked.filter((value): value is string => typeof value === "string" && /^repoHash=[0-9a-f]{12}$/u.test(value)).slice(0, 64);
-  } catch { return []; }
+    if (record?.ok !== false || record.refusal !== null || !Array.isArray(record.unchecked) || !record.unchecked.length) return null;
+    const ordinals = record.unchecked as unknown[], count = record.uncheckedCount, total = record.repositories;
+    if (typeof count !== "number" || typeof total !== "number" || !Number.isSafeInteger(count) || !Number.isSafeInteger(total)
+      || ordinals.length > 64 || count < ordinals.length || count > total) return null;
+    if (!ordinals.every((ordinal, index) => typeof ordinal === "number" && Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= total
+      && (index === 0 || ordinal > (ordinals[index - 1] as number)))) return null;
+    const more = count - ordinals.length;
+    return `${count} of ${total} unchecked: ${ordinals.map(ordinal => `#${ordinal}`).join(", ")}${more ? `, and ${more} more` : ""}`;
+  } catch { return null; }
 }
 
 /**
