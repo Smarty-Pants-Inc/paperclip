@@ -297,7 +297,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       {unreadWithoutMark > 0 && <div className="design-sidebar-primary">
         <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to="/chats" icon={MessageCircle} label={`${unreadWithoutMark} unread chats`} />
       </div>}
-      <SidebarSection label="Apps" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
+      <SidebarSection label="Smarts" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
       <div className="design-sidebar-primary">
         {newTaskButton}
         <div className="design-sidebar-primary">
