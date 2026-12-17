@@ -49,9 +49,11 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
 
 /**
  * A checkbox confirmation's wake carries the selected options beside its card (checkboxSelection, issues.ts), outside the
- * continuation. A selection whose option ids hold a registered value is left out of the run's context and wake, as its card
- * is (withholdUnsendableAnswers), so the run starts and is never sent the refused option id. Masked with the same per-run
- * masking as the rest of the run's provider input. Returns the wake payload, with no selection when it was left out.
+ * continuation; a chat has no continuation, so it is the only copy of the answer the run is sent. A selected option whose id
+ * holds a registered value is left out of the run's context and wake, and the safe ones are kept, so the run starts and is
+ * never sent the refused id. The person is told once, through the card's notice (tellWithheld, keyed by the card), on either
+ * pass (before the wake is built, and after the environment resolves). It uses the same per-run masking as the rest of the
+ * provider input. Returns the wake payload with the kept selection.
  */
 export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
   context: Record<string, unknown>, wakePayload?: Payload): Promise<Payload | undefined> {
@@ -59,17 +61,32 @@ export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { company
   if (!selection || typeof selection !== "object") return wakePayload;
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return wakePayload;
-  try {
-    mask({ checkboxSelection: selection });
-    return wakePayload;
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
-  }
-  delete context.checkboxSelection;
-  const withoutSelection = <T>(holder: T): T => holder && typeof holder === "object" && "checkboxSelection" in holder
-    ? { ...holder, checkboxSelection: null } : holder;
-  if (context.paperclipWake) context.paperclipWake = withoutSelection(context.paperclipWake);
-  return withoutSelection(wakePayload);
+  const refused = (value: unknown) => {
+    try {
+      mask(value);
+      return false;
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+      return true;
+    }
+  };
+  if (!refused({ checkboxSelection: selection })) return wakePayload;
+  const current = selection as Record<string, unknown>;
+  let kept: Record<string, unknown> | null = { ...current,
+    ...(Array.isArray(current.selectedOptionIds)
+      ? { selectedOptionIds: current.selectedOptionIds.filter(id => !refused({ selectedOptionIds: [id] })) } : {}),
+    ...(Array.isArray(current.selectedOptions)
+      ? { selectedOptions: current.selectedOptions.filter(option => !refused({ selectedOptions: [option] })) } : {}) };
+  // Anything else in it that is refused (its prompt under an id key, say) leaves the whole selection out.
+  if (refused({ checkboxSelection: kept })) kept = null;
+  const interactionId = typeof context.interactionId === "string" ? context.interactionId : null;
+  if (interactionId) await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [interactionId] });
+  if (kept) context.checkboxSelection = kept;
+  else delete context.checkboxSelection;
+  const withKept = <T>(holder: T): T => holder && typeof holder === "object" && "checkboxSelection" in holder
+    ? { ...holder, checkboxSelection: kept } : holder;
+  if (context.paperclipWake) context.paperclipWake = withKept(context.paperclipWake);
+  return withKept(wakePayload);
 }
 
 /** Each item masked on its own with `mask`: one whose ids hold a registered value is left out (its id is returned). */
