@@ -2004,6 +2004,12 @@ export interface IssueFilters {
   hasPlanDocument?: boolean;
   lowTrustBoundary?: LowTrustBoundary & { companyId: string };
   readCondition?: SQL<boolean>;
+  /**
+   * For an actor whose reads are not company-wide (a low-trust reviewer, for one), the full issue:read
+   * decision over the Blocked view's recovery sources, batched. A source it refuses is neither named,
+   * searched nor counted.
+   */
+  blockedInboxOriginReadable?: (origins: BlockedInboxOriginRow[]) => Promise<Set<string>>;
   q?: string;
   limit?: number;
   offset?: number;
@@ -4271,6 +4277,7 @@ async function readIssueBlockerAttentionBatch(
     recoveryRows,
     recoveryActionRows,
     agentRows,
+    strandedRecoveryRows,
   ] = await Promise.all([
     (async () => {
       const out: Array<{ id: string }> = [];
@@ -4450,7 +4457,23 @@ async function readIssueBlockerAttentionBatch(
       }
       return out;
     })(),
+    // A stalled task whose recovery task an agent holds (blocker-stall-wakeups.ts) has live work.
+    (async () => {
+      const out: Array<{ originId: string | null }> = [];
+      for (const chunk of chunkList(explicitWaitCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+        out.push(...(await dbOrTx.select({ originId: issues.originId }).from(issues).where(and(
+          eq(issues.companyId, companyId),
+          eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery),
+          inArray(issues.originId, chunk),
+          visibleIssueCondition(),
+          notInArray(issues.status, ["done", "cancelled"]),
+          isNotNull(issues.assigneeAgentId),
+        ))));
+      }
+      return out;
+    })(),
   ]);
+  for (const row of strandedRecoveryRows) if (row.originId) activeIssueIds.add(row.originId);
 
   for (const row of activeRunRows) {
     const issueId = issueIdByExecutionRunId.get(row.id);
@@ -5660,15 +5683,35 @@ export function blockedInboxReviewWaitIssueIds(
   return [...reached].filter((issueId) => statusById.get(issueId) === "in_review");
 }
 
+/** A Blocked-view recovery source, with the fields an issue:read decision needs. */
+export type BlockedInboxOriginRow = {
+  id: string; companyId: string; projectId: string | null; parentId: string | null;
+  assigneeAgentId: string | null; assigneeUserId: string | null; status: string;
+};
+
 async function listIssueBlockedInboxAttentionMap(
   dbOrTx: any,
   companyId: string,
   issueRows: BlockedInboxIssueRow[],
   readExternalReviewWaits: ExternalReviewWaitReader = createExternalReviewWaitReader(dbOrTx, companyId),
+  /** The viewer's issue read condition: a recovery task names its source only to a viewer who may read it. */
+  viewerReadCondition?: SQL<boolean>,
+  originReadable?: IssueFilters["blockedInboxOriginReadable"],
 ): Promise<Map<string, IssueBlockedInboxAttention>> {
   const rowIssueIds = [...new Set(issueRows.map((row) => row.id))];
   const result = new Map<string, IssueBlockedInboxAttention>();
   if (rowIssueIds.length === 0) return result;
+  const strandedOriginIds = [...new Set(issueRows.flatMap((row) =>
+    row.originKind === "stranded_issue_recovery" && row.originId ? [row.originId] : []))];
+  let viewerReadableOrigins: Set<string> | null = null;
+  if ((viewerReadCondition || originReadable) && strandedOriginIds.length > 0) {
+    const origins = await dbOrTx.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
+      parentId: issues.parentId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      status: issues.status }).from(issues).where(and(eq(issues.companyId, companyId),
+      sql`${issues.id}::text in (${sql.join(strandedOriginIds.map((id) => sql`${id}`), sql`, `)})`,
+      viewerReadCondition ?? sql`true`)) as BlockedInboxOriginRow[];
+    viewerReadableOrigins = originReadable ? await originReadable(origins) : new Set(origins.map((row) => row.id));
+  }
 
   const [graphIssueRows, graphRelationRows, companyAgentRows] =
     await Promise.all([
@@ -6093,7 +6136,8 @@ async function listIssueBlockedInboxAttentionMap(
           sourceIssue = issueRef(issuesById.get(parsed.issueId));
           leafIssue = issueRef(issuesById.get(parsed.leafIssueId));
         }
-      } else if (row.originKind === "stranded_issue_recovery" && row.originId) {
+      } else if (row.originKind === "stranded_issue_recovery" && row.originId
+        && (!viewerReadableOrigins || viewerReadableOrigins.has(row.originId))) {
         sourceIssue = issueRef(issuesById.get(row.originId));
       }
       result.set(
@@ -6590,7 +6634,8 @@ async function listBlockedInboxIssues(
     blockedByMapForIssues(dbOrTx, companyId, issueIds),
     listIssueBlockerAttentionMap(dbOrTx, companyId, withRuns),
     listIssueReviewAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
-    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
+    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits, filters?.readCondition,
+      filters?.blockedInboxOriginReadable),
     includeLiveDescendantSummary
       ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)
       : Promise.resolve(new Map<string, LiveDescendantCounts>()),
@@ -6716,7 +6761,8 @@ async function countBlockedInboxIssues(
   if (rows.length === 0) return 0;
 
   const blockedInboxAttentionByIssueId =
-    await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows);
+    await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows, undefined, filters?.readCondition,
+      filters?.blockedInboxOriginReadable);
   const rawSearchInput = filters?.q?.trim() ?? "";
   const rawSearch = rawSearchInput.toLowerCase();
   const commentSearchMatchIssueIds = new Set<string>();

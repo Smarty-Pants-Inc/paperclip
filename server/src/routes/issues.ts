@@ -408,6 +408,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
+  type BlockedInboxOriginRow,
 } from "../services/issues.js";
 import {
   loadParentChainWith,
@@ -6172,6 +6173,12 @@ export function issueRoutes(
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
+  /** The batched issue:read decision over Blocked-view recovery sources, for an actor without company-wide reads. */
+  function blockedInboxOriginReadable(req: Request) {
+    return async (origins: BlockedInboxOriginRow[]) =>
+      new Set((await filterIssuesForActor(req, origins)).map((origin) => origin.id));
+  }
+
   async function actorCanReadCompanyScope(req: Request, companyId: string) {
     const decision = await access.decide({
       actor: req.actor,
@@ -9106,12 +9113,15 @@ export function issueRoutes(
           }
         : {}),
     };
+    // An actor whose reads are not company-wide gets the full read decision on each Blocked-view recovery source.
+    const withOriginReads = canReadCompanyScope ? listFilters
+      : { ...listFilters, blockedInboxOriginReadable: blockedInboxOriginReadable(req) };
     let probedResult: Awaited<ReturnType<typeof svc.list>>;
     try {
       probedResult = await time("list", () =>
         svc.list(
           companyId,
-          pageLimit === null ? listFilters : { ...listFilters, limit: pageLimit + 1 },
+          pageLimit === null ? withOriginReads : { ...withOriginReads, limit: pageLimit + 1 },
           baseListOptions,
         ),
       );
@@ -9868,6 +9878,7 @@ export function issueRoutes(
     } as const;
 
     if (!(await actorCanReadCompanyScope(req, companyId))) {
+      const limitedFilters = { ...blockedCountFilters, blockedInboxOriginReadable: blockedInboxOriginReadable(req) };
       const trustResolution =
         req.actor.type === "agent"
           ? await resolveAgentTrustForIssue(
@@ -9884,7 +9895,7 @@ export function issueRoutes(
       }
       if (trustResolution?.kind === "low_trust_review") {
         const count = await svc.count(companyId, {
-          ...blockedCountFilters,
+          ...limitedFilters,
           lowTrustBoundary: trustResolution.boundary,
         });
         res.json({ count });
@@ -9895,7 +9906,7 @@ export function issueRoutes(
       let visibleCount = 0;
       while (true) {
         const rows = await svc.list(companyId, {
-          ...blockedCountFilters,
+          ...limitedFilters,
           limit: ISSUE_LIST_MAX_LIMIT,
           offset,
         });
