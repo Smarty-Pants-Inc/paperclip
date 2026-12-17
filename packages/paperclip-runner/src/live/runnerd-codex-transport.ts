@@ -349,7 +349,36 @@ function lostBoxRunnerFallbackClosure(event: { eventType: string; payload?: Reco
 export type LostBoxTail = {
   vanishedTurnId: string;
   journal: ReadonlyArray<{ sourceSeq: number; sourceEventId?: string; eventType: string; envelope?: unknown }>;
+  /** The settle holds the owner's filed result (the proposal's reportedWorkDisposition): the cut turn ended with it, and the
+   * Runner's run.terminal on that result is admitted, on the exact held-result tail. The other shape (a lost turn's
+   * closure) is then refused. */
+  heldResult?: { proposalDisposition: string };
 };
+
+/** What the Runner emits, after a restore, for a turn that had already filed its result: it finishes the run on that
+ * result and names no new work (no turn.failed, no second result, no tool call). */
+const HELD_RESULT_TAIL = ["runner.reconciled", "harness.diagnostic", "harness.diagnostic", "session.resumed", "session.reconciled"] as const;
+const HELD_RESULT_TERMINAL_KEYS = ["provider", "reportedWorkDisposition", "runTerminalState", "schema", "turnTerminalState"];
+
+/** The run terminal of a filed result, admitted only as the Runner emits it: exactly the finished run (Pi's, succeeded, the
+ * turn completed, the proposal's disposition), once, right after the held-result tail, whose first event follows the owner's
+ * own filed proposal (never the Runner's fallback) and whose last event reconciles the vanished turn with none active. */
+function lostBoxHeldResultTerminalAdmitted(payload: Record<string, unknown>, prior: ReadonlyArray<{ eventType: string; envelope?: unknown }>,
+  tail: LostBoxTail, held: { proposalDisposition: string }, entryPayload: (entry: { envelope?: unknown }) => Record<string, unknown>): boolean {
+  if (Object.keys(payload).sort().join() !== HELD_RESULT_TERMINAL_KEYS.join()
+    || payload.provider !== "pi_rpc" || payload.runTerminalState !== "succeeded" || payload.turnTerminalState !== "completed"
+    || payload.schema !== "paperclip.prp.terminal.v1" || payload.reportedWorkDisposition !== held.proposalDisposition) return false;
+  if (prior.some(entry => entry.eventType === "run.terminal") || prior.length <= HELD_RESULT_TAIL.length) return false;
+  const run = prior.slice(-HELD_RESULT_TAIL.length);
+  if (run.some((entry, index) => entry.eventType !== HELD_RESULT_TAIL[index])) return false;
+  if (run.slice(1, 3).some(entry => entryPayload(entry).code !== "provider_startup_ownership")) return false;
+  const reconciled = entryPayload(run[4]!);
+  if (reconciled.previousProviderTurnId !== tail.vanishedTurnId || reconciled.activeProviderTurnId !== null) return false;
+  const filed = prior.at(-HELD_RESULT_TAIL.length - 1)!;
+  const proposal = entryPayload(filed);
+  return filed.eventType === "run.result.proposed" && !lostBoxRunnerFallbackClosure({ eventType: filed.eventType, payload: proposal })
+    && proposal.runnerFallback !== true && proposal.reportedWorkDisposition === held.proposalDisposition;
+}
 
 /** How a settle-only Runner disposes of a committed event: another run's event takes the ordinary routes; the
  * lost-box owner's event goes to the lost-box receiver, except the kinds that refuse. The owner's turn closure is set
@@ -372,6 +401,13 @@ export function lostBoxEventDisposition(event: { runId: string; eventType: strin
     && lostBoxRunnerFallbackClosure({ eventType: entry.eventType, payload: entryPayload(entry) });
   const isVanishedFailure = (entry: typeof previous) => entry?.eventType === "turn.failed"
     && entryPayload(entry).providerTurnId === tail?.vanishedTurnId;
+  if (tail?.heldResult !== undefined) {
+    // A held result is the other shape: the vanished turn is not failed, no fallback closes it, and nothing is proposed again.
+    if (event.eventType === "turn.failed" || event.eventType === "run.result.proposed") return "refuse";
+    if (event.eventType === "run.terminal") {
+      return lostBoxHeldResultTerminalAdmitted(event.payload ?? {}, prior, tail, tail.heldResult, entryPayload) ? "lost_box" : "refuse";
+    }
+  }
   const closesVanishedTurn = event.eventType === "turn.failed" && tail !== undefined && record(event.payload).providerTurnId === tail.vanishedTurnId;
   // The fallback proposal is followed at once by the vanished turn's failure, nothing else.
   if (isProposal(previous) && !closesVanishedTurn) return "refuse";
@@ -1922,6 +1958,11 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   lostBoxOwnerRunId?: string;
   /** settle_only: the provider turn the owner's cut left open; the owner's closure is set aside only for that turn. */
   lostBoxVanishedTurnId?: string;
+  /** settle_only: the owner's cut turn had already filed its result (the proposal's reportedWorkDisposition, proven by the
+   * caller before any relaunch). The Runner then finishes the run on that result: its run.terminal (succeeded, completed,
+   * that disposition) is handed to onLostBoxEvent, the Runner's suspension completes, and the box reads settled. Absent:
+   * a filed result's run.terminal is refused. Present: a lost turn's closure (turn.failed, a fallback proposal) is refused. */
+  lostBoxHeldResult?: { proposalDisposition: string };
   /** The next run's attachment after a lost-box settle: the owner's run and the provider turn the cut left open. Any
    * committed event of that run, naming that turn, or ending a turn or the run before this run's own first turn is
    * refused and fails the transport, so no ordering slip can charge the owner's turn to this run or file its result. */
@@ -4678,8 +4719,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // A settle-only Runner is the lost-box owner's own Pi Runner, relaunched under the successor's explicit authority (so
     // the control plane admits only maintenance commands under the owner), and only it may divert the owner's events
     // away from accounting, to a named receiver.
-    if ((options.recoveryPurpose === "settle_only" || options.lostBoxOwnerRunId !== undefined || options.onLostBoxEvent !== undefined)
+    if ((options.recoveryPurpose === "settle_only" || options.lostBoxOwnerRunId !== undefined || options.onLostBoxEvent !== undefined
+      || options.lostBoxHeldResult !== undefined)
       && (options.recoveryPurpose !== "settle_only" || options.provider !== "pi_rpc" || !options.lostBoxOwnerRunId || !options.onLostBoxEvent
+        || (options.lostBoxHeldResult !== undefined && (typeof options.lostBoxHeldResult.proposalDisposition !== "string"
+          || !options.lostBoxHeldResult.proposalDisposition.trim()))
         || options.prpIdentity?.runId !== options.lostBoxOwnerRunId
         || typeof options.lostBoxVanishedTurnId !== "string" || !options.lostBoxVanishedTurnId.trim()
         || typeof options.authorityRunId !== "string" || !options.authorityRunId.trim() || options.authorityRunId === options.lostBoxOwnerRunId)) {
@@ -7164,7 +7208,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // acknowledged, but never accounted: its run is final and was never a succeeded source. A throw commits
         // nothing and acknowledges nothing, so the settle stops there.
         const lostBox = lostBoxEventDisposition(event, this.options.lostBoxOwnerRunId, this.options.lostBoxVanishedTurnId === undefined
-          ? undefined : { vanishedTurnId: this.options.lostBoxVanishedTurnId, journal: this.#core?.store.state.committedEvents ?? [] });
+          ? undefined : { vanishedTurnId: this.options.lostBoxVanishedTurnId, journal: this.#core?.store.state.committedEvents ?? [],
+            ...(this.options.lostBoxHeldResult ? { heldResult: this.options.lostBoxHeldResult } : {}) });
         if (lostBox === "refuse") throw new Error(`native_runner_lost_box_event_refused:${event.eventType}`);
         if (lostBox === "lost_box") {
           if (!wire) throw new Error("native_runner_lost_box_event_envelope_missing");
@@ -7773,7 +7818,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // acknowledged, but never accounted: its run is final and was never a succeeded source. A throw commits
         // nothing and acknowledges nothing, so the settle stops there.
         const lostBox = lostBoxEventDisposition(event, this.options.lostBoxOwnerRunId, this.options.lostBoxVanishedTurnId === undefined
-          ? undefined : { vanishedTurnId: this.options.lostBoxVanishedTurnId, journal: this.#core?.store.state.committedEvents ?? [] });
+          ? undefined : { vanishedTurnId: this.options.lostBoxVanishedTurnId, journal: this.#core?.store.state.committedEvents ?? [],
+            ...(this.options.lostBoxHeldResult ? { heldResult: this.options.lostBoxHeldResult } : {}) });
         if (lostBox === "refuse") throw new Error(`native_runner_lost_box_event_refused:${event.eventType}`);
         if (lostBox === "lost_box") {
           if (!wire) throw new Error("native_runner_lost_box_event_envelope_missing");
