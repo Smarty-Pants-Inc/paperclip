@@ -5928,7 +5928,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation && opts.queuedCommentInterruptId && opts.contextSnapshot?.forceFreshSession !== true
               && await (await import("../native-runtime/retry-keeps-session.js")).interruptKeepsSession(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                sourceRunId: explicitContinuation.previousRunId }))
+                sourceRunId: explicitContinuation.previousRunId, queuedCommentInterruptId: opts.queuedCommentInterruptId,
+                actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
+                adoptedCommentIds: [...new Set([...(Array.isArray(enrichedContextSnapshot.wakeCommentIds) ? enrichedContextSnapshot.wakeCommentIds : []), enrichedContextSnapshot.wakeCommentId]
+                  .filter((id): id is string => typeof id === "string"))] }))
             delete enrichedContextSnapshot.forceFreshSession;
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
