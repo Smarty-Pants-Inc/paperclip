@@ -1,5 +1,6 @@
-import { agentCommentaryToolInputSchema, setIssueTitleSchema } from "@paperclipai/shared";
-import { badRequest } from "../../errors.js";
+import { agentCommentaryToolInputSchema, createIssueThreadInteractionSchema, setIssueTitleSchema } from "@paperclipai/shared";
+import { badRequest, unprocessable } from "../../errors.js";
+import { prepareCreateInteractionInput } from "../issue-thread-interactions.js";
 import { normalizeNativeRunnerFileHandoffInput, type NativeRunnerFileHandoffInput } from "./native-runner-file-handoff.js";
 
 /**
@@ -27,22 +28,6 @@ function nullableProviderId(value: unknown): string | null {
   return normalized === "null" || normalized === "undefined" ? null : normalized;
 }
 
-export function normalizeRequestHumanInputArguments(input: Record<string, unknown>) {
-  const interactionKind = requiredRunnerString(input.interactionKind);
-  return {
-    ...input,
-    interactionKind,
-    prompt: requiredRunnerString(input.prompt),
-    idempotencyKey: requiredRunnerString(input.idempotencyKey),
-    title: requiredRunnerString(input.title),
-    continuationPolicy: requiredRunnerString(input.continuationPolicy),
-    targetRevisionId: nullableProviderId(input.targetRevisionId),
-    payload: interactionKind === "project_git_authorization"
-      ? { projectGitAuthorization: { version: 1, projectId: requiredRunnerString(record(input.payload).projectId) } }
-      : record(input.payload),
-  };
-}
-
 export function normalizeSetTaskTitleArguments(input: Record<string, unknown>) {
   const parsed = setIssueTitleSchema.parse(input);
   requiredRunnerString(parsed.idempotencyKey);
@@ -52,7 +37,6 @@ export function normalizeSetTaskTitleArguments(input: Record<string, unknown>) {
 export function normalizeSetDependenciesArguments(input: Record<string, unknown>) {
   if (!Array.isArray(input.blockedByTaskIds)) throw new Error("paperclip_runner_tool_input_invalid");
   return {
-    ...input,
     idempotencyKey: requiredRunnerString(input.idempotencyKey),
     blockedByTaskIds: input.blockedByTaskIds.map(requiredRunnerString),
   };
@@ -76,23 +60,161 @@ export function deliverableFileInput(input: Record<string, unknown>): NativeRunn
   };
 }
 
+/** The deliverable as the handoff reads it, and nothing the action ignores. */
 export function normalizeRegisterDeliverableArguments(input: Record<string, unknown>) {
   return {
-    ...input,
     idempotencyKey: requiredRunnerString(input.idempotencyKey),
     ...normalizeNativeRunnerFileHandoffInput(deliverableFileInput(input)),
   };
 }
 
-/** What the policy decides on for a gated action: the arguments exactly as the action will use them. */
-export function effectiveRunnerActionArguments(tool: string, input: Record<string, unknown>): Record<string, unknown> {
-  switch (tool) {
-    case "request_human_input": return normalizeRequestHumanInputArguments(input);
-    case "set_task_title": return normalizeSetTaskTitleArguments(input);
-    case "set_dependencies": return normalizeSetDependenciesArguments(input);
-    case "submit_complaint":
-    case "submit_suggestion": return normalizeCommentaryArguments(tool, input);
-    case "register_deliverable": return normalizeRegisterDeliverableArguments(input);
-    default: return input;
+const INTERACTION_KINDS = {
+  confirmation: "request_confirmation",
+  project_git_authorization: "request_confirmation",
+  checkbox: "request_checkbox_confirmation",
+  questions: "ask_user_questions",
+  suggest_tasks: "suggest_tasks",
+  item_verdicts: "request_item_verdicts",
+} as const;
+
+/**
+ * The card request_human_input will write, prepared once: the arguments trimmed, the planning target inferred, the
+ * server-owned fields refused, and the payload validated with the interaction schema's defaults applied. The writer
+ * passes `create` on, the policy decides on `arguments`.
+ */
+export function prepareRequestHumanInputCard(input: Record<string, unknown>, issue: { id: string; workMode: string | null }) {
+  const interactionKind = requiredRunnerString(input.interactionKind);
+  const kind = INTERACTION_KINDS[interactionKind as keyof typeof INTERACTION_KINDS];
+  if (!kind) throw new Error("paperclip_runner_interaction_kind_invalid");
+  const prompt = requiredRunnerString(input.prompt);
+  const idempotencyKey = requiredRunnerString(input.idempotencyKey);
+  const title = requiredRunnerString(input.title);
+  const continuationPolicy = requiredRunnerString(input.continuationPolicy);
+  const targetRevisionId = nullableProviderId(input.targetRevisionId);
+  const suppliedPayload: Record<string, any> = interactionKind === "project_git_authorization"
+    ? { projectGitAuthorization: { version: 1, projectId: requiredRunnerString(record(input.payload).projectId) } }
+    : record(input.payload);
+  const suppliedTarget = record(suppliedPayload.target);
+  const inferredPlanningTarget = targetRevisionId !== null
+    && suppliedPayload.target === undefined
+    && kind === "request_confirmation"
+    && issue.workMode === "planning"
+    ? { type: "issue_document", issueId: issue.id, key: "plan", revisionId: targetRevisionId }
+    : null;
+  if (targetRevisionId !== null && suppliedPayload.target === undefined && inferredPlanningTarget === null) {
+    throw new Error('paperclip_runner_interaction_target_incomplete: targetRevisionId also requires payload.target = { type: "issue_document", key: "plan", revisionId } or a planning task with a plan document');
   }
+  const normalizedPayload: Record<string, any> = inferredPlanningTarget !== null
+    ? { ...suppliedPayload, target: inferredPlanningTarget }
+    : suppliedTarget.type === "issue_document"
+    ? {
+        ...suppliedPayload,
+        target: {
+          ...suppliedTarget,
+          issueId: suppliedTarget.issueId ?? issue.id,
+          revisionId: suppliedTarget.revisionId ?? targetRevisionId,
+        },
+      }
+    : suppliedPayload;
+  if (kind === "request_confirmation" && normalizedPayload.toolAction !== undefined) {
+    throw unprocessable("payload.toolAction is server-owned metadata and cannot be supplied when creating an interaction");
+  }
+  if (kind === "request_confirmation" && normalizedPayload.secretProposal !== undefined) {
+    throw unprocessable("payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction");
+  }
+  const create = prepareCreateInteractionInput({
+    kind,
+    idempotencyKey,
+    title,
+    summary: prompt,
+    ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
+    continuationPolicy,
+    payload: {
+      ...normalizedPayload,
+      version: 1,
+      prompt,
+      ...(kind === "request_confirmation" ? {
+        detailsMarkdown: normalizedPayload.detailsMarkdown ?? "",
+        acceptLabel: normalizedPayload.acceptLabel ?? "Confirm",
+        rejectLabel: normalizedPayload.rejectLabel ?? "Request changes",
+        rejectRequiresReason: normalizedPayload.rejectRequiresReason ?? false,
+        supersedeOnUserComment: normalizedPayload.supersedeOnUserComment ?? false,
+      } : {}),
+    },
+  } as never);
+  return {
+    kind,
+    interactionKind,
+    create,
+    arguments: {
+      interactionKind,
+      idempotencyKey,
+      title: create.title ?? title,
+      prompt,
+      continuationPolicy: create.continuationPolicy,
+      resolverPolicy: create.resolverPolicy,
+      targetRevisionId,
+      payload: create.payload as Record<string, unknown>,
+    } as Record<string, unknown>,
+  };
+}
+
+/** The payload keys the interaction schema declares for a card kind, or null when the schema cannot be read. */
+function declaredPayloadKeys(kind: string): Set<string> | null {
+  const options = (createIssueThreadInteractionSchema as unknown as { options?: Array<{ shape?: Record<string, any> }> }).options;
+  const option = options?.find((candidate) => candidate.shape?.kind?.value === kind);
+  const shape = option?.shape?.payload?.shape;
+  return shape && typeof shape === "object" ? new Set(Object.keys(shape)) : null;
+}
+
+const SCALAR_ARGUMENTS: Record<string, readonly string[]> = {
+  request_human_input: ["interactionKind", "idempotencyKey", "title", "prompt", "continuationPolicy", "resolverPolicy", "targetRevisionId"],
+  set_task_title: ["title", "onlyIfProvisional", "idempotencyKey"],
+  set_dependencies: ["idempotencyKey"],
+  submit_complaint: ["body", "idempotencyKey", "kind"],
+  submit_suggestion: ["body", "idempotencyKey", "kind"],
+  register_deliverable: ["idempotencyKey", "filename", "title", "byteSize", "sha256", "contentRef", "contentType"],
+};
+
+/**
+ * Whether a dotted condition path names something this action has: one of its arguments, an element of its list, or a
+ * payload key its card kind declares. A path nothing has cannot be evaluated: a policy on it would never match.
+ */
+export function runnerActionArgumentPathKnown(tool: string, effective: Record<string, unknown>): (path: string) => boolean {
+  const scalars = new Set(SCALAR_ARGUMENTS[tool] ?? []);
+  const payload = tool === "request_human_input" ? record(effective.payload) : null;
+  const kind = tool === "request_human_input"
+    ? INTERACTION_KINDS[effective.interactionKind as keyof typeof INTERACTION_KINDS] : undefined;
+  const payloadKeys = payload ? new Set([...(kind ? declaredPayloadKeys(kind) ?? [] : []), ...Object.keys(payload)]) : null;
+  return (path: string) => {
+    const [top, second, ...rest] = path.split(".");
+    if (top === undefined || top === "") return false;
+    if (scalars.has(top)) return second === undefined;
+    if (tool === "set_dependencies" && top === "blockedByTaskIds") return second === undefined || (/^\d+$/u.test(second) && rest.length === 0);
+    if (payload && top === "payload") return second === undefined || (payloadKeys?.has(second) ?? false);
+    return false;
+  };
+}
+
+export type RunnerActionDecisionArguments = {
+  arguments: Record<string, unknown>;
+  knownArgumentPath: (path: string) => boolean;
+};
+
+/** What the policy decides on for a gated action: the arguments exactly as the action will use them. */
+export function effectiveRunnerAction(
+  tool: string, input: Record<string, unknown>, issue: { id: string; workMode: string | null },
+): RunnerActionDecisionArguments {
+  const effective = ((): Record<string, unknown> => {
+    switch (tool) {
+      case "request_human_input": return prepareRequestHumanInputCard(input, issue).arguments;
+      case "set_task_title": return normalizeSetTaskTitleArguments(input);
+      case "set_dependencies": return normalizeSetDependenciesArguments(input);
+      case "submit_complaint":
+      case "submit_suggestion": return normalizeCommentaryArguments(tool, input);
+      case "register_deliverable": return normalizeRegisterDeliverableArguments(input);
+      default: return input;
+    }
+  })();
+  return { arguments: effective, knownArgumentPath: runnerActionArgumentPathKnown(tool, effective) };
 }

@@ -1160,6 +1160,14 @@ function shouldSupersedeInteractionOnUserComment(interaction: UserCommentSuperse
   return interaction.payload.supersedeOnUserComment === true;
 }
 
+/**
+ * A card as the service will store it: validated, with the schema's defaults and the service's own normalization
+ * applied. `create` runs the same function, so a caller that prepares first sees exactly what is written.
+ */
+export function prepareCreateInteractionInput(input: CreateIssueThreadInteractionInput): CreateIssueThreadInteraction {
+  return normalizeCreateInteractionInput(createIssueThreadInteractionSchema.parse(input));
+}
+
 function normalizeCreateInteractionInput(
   input: CreateIssueThreadInteraction,
 ): CreateIssueThreadInteraction {
@@ -5286,9 +5294,7 @@ export function issueThreadInteractionService(
       actor: InteractionActor,
       options: CreateInteractionOptions = {},
     ) => {
-      const data = normalizeCreateInteractionInput(
-        createIssueThreadInteractionSchema.parse(input),
-      );
+      const data = prepareCreateInteractionInput(input);
       if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
         if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
           throw unprocessable("Project GitHub authorization requires its own human consent card");

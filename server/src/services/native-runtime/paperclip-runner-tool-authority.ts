@@ -130,8 +130,8 @@ import { captureRunIdentity } from "../run-identity.js";
 import { projectedReceiptKey } from "../tool-access/connections/content-cleaning.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import {
-  deliverableFileInput, effectiveRunnerActionArguments, normalizeCommentaryArguments, normalizeRequestHumanInputArguments,
-  normalizeSetDependenciesArguments, normalizeSetTaskTitleArguments,
+  effectiveRunnerAction, normalizeCommentaryArguments, normalizeRegisterDeliverableArguments,
+  normalizeSetDependenciesArguments, normalizeSetTaskTitleArguments, prepareRequestHumanInputCard,
 } from "./runner-action-arguments.js";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import {
@@ -1461,23 +1461,23 @@ export class PaperclipRunnerToolAuthority {
    * An outward action asks the tool-access policy before it writes: the run's trust must name the
    * action's class, and no block policy may match the run's agent, project, routine or task.
    */
-  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId">, input: Record<string, unknown>) {
+  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId" | "workMode">, input: Record<string, unknown>) {
     // A policy condition reads the call's own arguments and its risk, so the decision gets both, as the gateway does.
     // The risk comes from the operation catalog: a read is read, any other side effect is a write. An action the
     // catalog does not list has no risk, and the decision then refuses any policy whose conditions need it.
     const sideEffectClass = CAPABILITY_CANONICAL_OPERATIONS.find((operation) => operation.operationId === tool)?.sideEffectClass;
     const riskLevel = sideEffectClass === undefined ? null : sideEffectClass === "read" ? "read" : "write";
-    // The arguments as the action will use them. Input the action would refuse cannot be normalized: the decision then
-    // gets none, a policy with conditions refuses as one it cannot evaluate, and the action raises its own input error.
-    let effective: Record<string, unknown> | undefined;
-    try { effective = effectiveRunnerActionArguments(tool, input); } catch { effective = undefined; }
+    // The arguments as the action will use them. Input the action would refuse cannot be prepared: the decision then
+    // applies the run's trust and the blocks without conditions, and the action raises its own input error.
+    let effective: ReturnType<typeof effectiveRunnerAction> | undefined;
+    try { effective = effectiveRunnerAction(tool, input, issue); } catch { effective = undefined; }
     const decision = await toolAccessPolicyService(this.db).decideRunnerAction({
       companyId: this.binding.companyId,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },
       // The routine, if any, is found by the decision from the run's snapshot or the task's origin.
       runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id, projectId: issue.projectId },
-      request: { toolName: tool, providerType: "paperclip_runner_action", arguments: effective, riskLevel, sideEffecting: riskLevel !== "read" },
-    });
+      request: { toolName: tool, providerType: "paperclip_runner_action", arguments: effective?.arguments, riskLevel, sideEffecting: riskLevel !== "read" },
+    }, { argumentsInvalid: effective === undefined, knownArgumentPath: effective?.knownArgumentPath });
     if (!decision.allowed) throw forbidden(`This action does not run here: ${decision.explanation}`, { reason: decision.reasonCode });
   }
 
@@ -3302,7 +3302,9 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #registerDeliverable(input: Record<string, unknown>): Promise<unknown> {
-    const idempotencyKey = requiredString(input.idempotencyKey);
+    // The file as the policy decided on it: every later read of it uses these values.
+    const deliverable = normalizeRegisterDeliverableArguments(input);
+    const idempotencyKey = deliverable.idempotencyKey;
     const workspaceRoot = this.binding.workspaceRoot?.trim();
     if (!workspaceRoot) {
       throw new Error("paperclip_runner_file_handoff_workspace_unavailable");
@@ -3312,7 +3314,7 @@ export class PaperclipRunnerToolAuthority {
       if (this.binding.dotRuntime) {
         if (!this.binding.workspaceBridge || actor.adapterConfig?.dotWorkspaceAccess !== true)
           throw forbidden("Dot workspace access is required to publish workspace files.");
-        assertRunnerWorkspacePathAllowed(typeof input.contentRef === "string" ? input.contentRef : "");
+        assertRunnerWorkspacePathAllowed(deliverable.contentRef);
         await this.binding.assertBridgeAuthority?.();
       }
     };
@@ -3328,7 +3330,7 @@ export class PaperclipRunnerToolAuthority {
       readRemoteTaskFile: this.binding.readRemoteTaskFile,
     } as const;
     const prior = record(record(current.run.resultJson).semanticToolReceipts)[idempotencyKey];
-    const verifiedFile = prior === undefined ? await readVerifiedWorkspaceFile(fileBinding, deliverableFileInput(input)) : null;
+    const verifiedFile = prior === undefined ? await readVerifiedWorkspaceFile(fileBinding, deliverable) : null;
     let publication:
       Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     let rollbackDefinitePreCommitFailure: (() => Promise<void>) | null = null;
@@ -3994,63 +3996,15 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
-    const normalized = normalizeRequestHumanInputArguments(input);
-    const interactionKind = normalized.interactionKind;
-    const interactionKinds = {
-      confirmation: "request_confirmation",
-      project_git_authorization: "request_confirmation",
-      checkbox: "request_checkbox_confirmation",
-      questions: "ask_user_questions",
-      suggest_tasks: "suggest_tasks",
-      item_verdicts: "request_item_verdicts",
-    } as const;
-    const kind = interactionKinds[
-      interactionKind as keyof typeof interactionKinds
-    ];
-    if (!kind) throw new Error("paperclip_runner_interaction_kind_invalid");
-    const prompt = normalized.prompt;
-    const idempotencyKey = normalized.idempotencyKey;
+    const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const apply = async (tx: Db, context: {
       run: typeof heartbeatRuns.$inferSelect;
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
-        const suppliedPayload: Record<string, any> = normalized.payload;
-        const targetRevisionId = normalized.targetRevisionId;
-        const suppliedTarget = record(suppliedPayload.target);
-        const inferredPlanningTarget = targetRevisionId !== null
-          && suppliedPayload.target === undefined
-          && kind === "request_confirmation"
-          && context.issue.workMode === "planning"
-          ? {
-              type: "issue_document",
-              issueId: context.issue.id,
-              key: "plan",
-              revisionId: targetRevisionId,
-            }
-          : null;
-        if (targetRevisionId !== null && suppliedPayload.target === undefined && inferredPlanningTarget === null) {
-          throw new Error('paperclip_runner_interaction_target_incomplete: targetRevisionId also requires payload.target = { type: "issue_document", key: "plan", revisionId: targetRevisionId }. Use the actual document key. If the source plan already authorized this scope, do not request approval again merely because the execution task has a new plan document.');
-        }
-        const normalizedPayload = inferredPlanningTarget !== null
-          ? { ...suppliedPayload, target: inferredPlanningTarget }
-          : suppliedTarget.type === "issue_document"
-          ? {
-              ...suppliedPayload,
-              target: {
-                ...suppliedTarget,
-                issueId: suppliedTarget.issueId ?? context.issue.id,
-                revisionId: suppliedTarget.revisionId ?? targetRevisionId,
-              },
-            }
-          : suppliedPayload;
-        if (kind === "request_confirmation" && normalizedPayload.toolAction !== undefined) {
-          throw unprocessable("payload.toolAction is server-owned metadata and cannot be supplied when creating an interaction");
-        }
-        if (kind === "request_confirmation" && normalizedPayload.secretProposal !== undefined) {
-          throw unprocessable("payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction");
-        }
+        // The card the policy decided on: prepared from the task as this transaction sees it.
+        const { kind, create } = prepareRequestHumanInputCard(input, context.issue);
         let replayAcceptedInteractionIds: string[] = [];
         try {
           const execution = parseNativeExecutionInput(record(context.run.runnerProfileJson).nativeExecutionInput);
@@ -4065,26 +4019,9 @@ export class PaperclipRunnerToolAuthority {
           }
         } catch {}
         const interaction = await issueThreadInteractionService(tx).create(context.issue, {
-          kind,
-          idempotencyKey,
+          ...create,
           sourceRunId: this.binding.runId,
           ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) } : {}),
-          title: normalized.title,
-          summary: prompt,
-          ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
-          continuationPolicy: normalized.continuationPolicy,
-          payload: {
-            ...normalizedPayload,
-            version: 1,
-            prompt,
-            ...(kind === "request_confirmation" ? {
-              detailsMarkdown: normalizedPayload.detailsMarkdown ?? "",
-              acceptLabel: normalizedPayload.acceptLabel ?? "Confirm",
-              rejectLabel: normalizedPayload.rejectLabel ?? "Request changes",
-              rejectRequiresReason: normalizedPayload.rejectRequiresReason ?? false,
-              supersedeOnUserComment: normalizedPayload.supersedeOnUserComment ?? false,
-            } : {}),
-          },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
         { replayAcceptedInteractionIds, requireAcceptedReplay });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };

@@ -347,19 +347,18 @@ export function normalizeNativeRunnerFileHandoffInput(input: NativeRunnerFileHan
   if (!isAllowedContentType(contentType)) {
     throw new Error("paperclip_runner_file_handoff_content_type_denied");
   }
-  return { filename, title, byteSize: input.byteSize, sha256, contentType, contentRef: input.contentRef.trim() };
+  return { filename, title, byteSize: input.byteSize, sha256, contentType, contentRef: requiredText(input.contentRef, "content_ref", 2_000) };
 }
 
 export async function readVerifiedWorkspaceFile(
   binding: NativeRunnerFileHandoffBinding,
   input: NativeRunnerFileHandoffInput,
 ): Promise<VerifiedWorkspaceFile> {
-  const { filename, title, sha256: expectedSha256, contentType } = normalizeNativeRunnerFileHandoffInput(input);
+  const { filename, title, sha256: expectedSha256, contentType, contentRef } = normalizeNativeRunnerFileHandoffInput(input);
 
   if (binding.executionTargetKind === "remote") {
     const readFile = binding.readRemoteTaskFile ?? binding.readRemoteWorkspaceFile;
     if (!readFile) throw new Error("paperclip_runner_file_handoff_remote_unsupported");
-    const contentRef = requiredText(input.contentRef, "content_ref", 2_000);
     if ((!binding.readRemoteTaskFile && path.posix.isAbsolute(contentRef)) || /^[a-z][a-z0-9+.-]*:/iu.test(contentRef)
       || contentRef.includes("\\") || path.posix.normalize(contentRef) === ".."
       || path.posix.normalize(contentRef).startsWith("../")) {
@@ -374,7 +373,6 @@ export async function readVerifiedWorkspaceFile(
   const workspaceRoot = await realpath(
     requiredText(binding.workspaceRoot, "workspace", 4_096),
   );
-  const contentRef = requiredText(input.contentRef, "content_ref", 2_000);
   if (path.isAbsolute(contentRef) || /^[a-z][a-z0-9+.-]*:/iu.test(contentRef)) {
     throw new Error("paperclip_runner_file_handoff_path_denied");
   }
