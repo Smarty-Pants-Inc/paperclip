@@ -1137,8 +1137,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * `liveTask`: the run's task is read from the database now, so its current project counts and the project the
    * run saved at dispatch does not. A task can move to another project while its run is live; the saved project then
    * differs from the task's, and that is not a mismatch for a call about the task as it is.
+   * `admittedProject`: the context names the project the run was admitted with (its saved project), not the task's
+   * current one. The caller's project is ignored and the task's project is not compared with it.
    */
-  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache, contextMode: { liveTask?: boolean } = {}): Promise<
+  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache, contextMode: { liveTask?: boolean; admittedProject?: boolean } = {}): Promise<
     | { ok: true; ctx: ToolAccessContext; redaction: RedactionResult }
     | { ok: false; decision: ToolAccessDecision; redaction: RedactionResult }
   > {
@@ -1146,7 +1148,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let agentId = input.actor.agentId ?? (input.actor.actorType === "agent" ? input.actor.actorId : null);
     let heartbeatRunId = input.runContext?.heartbeatRunId ?? null;
     let issueId = input.runContext?.issueId ?? null;
-    let projectId = input.runContext?.projectId ?? null;
+    let projectId = contextMode.admittedProject ? null : input.runContext?.projectId ?? null;
     let routineId = input.runContext?.routineId ?? null;
     const gatewayId = input.runContext?.gatewayId ?? null;
 
@@ -1182,7 +1184,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
-      const runProjectId = contextMode.liveTask ? null : nonBlankString(run.projectId);
+      const runProjectId = contextMode.liveTask && !contextMode.admittedProject ? null : nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
         || (projectId && runProjectId && projectId !== runProjectId)
@@ -1201,7 +1203,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      if (projectId && projectId !== issue.projectId) {
+      if (projectId && projectId !== issue.projectId && !contextMode.admittedProject) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       projectId = projectId ?? issue.projectId;
@@ -1734,6 +1736,22 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const enabledPolicies = indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true)))
         .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
+    // A task can move to another project while its run is live. The run keeps the project it was admitted with and the
+    // task's current project counts as well: a block selected by either refuses, so a move tightens and never loosens.
+    const current = runnerActionPolicyDecision(input, ctx, redaction, enabledPolicies);
+    if (!current.allowed || !ctx.heartbeatRunId) return current;
+    const admitted = await loadContext(input, undefined, { liveTask: true, admittedProject: true });
+    if (!admitted.ok) return admitted.decision;
+    if (admitted.ctx.projectId === ctx.projectId) return current;
+    return runnerActionPolicyDecision(input, admitted.ctx, redaction, enabledPolicies);
+  }
+
+  function runnerActionPolicyDecision(
+    input: ToolAccessDecisionInput,
+    ctx: ToolAccessContext,
+    redaction: RedactionResult,
+    enabledPolicies: ReturnType<typeof indexEnabledToolPolicies>,
+  ): ToolAccessDecision {
     // A condition reads the call's arguments and its risk. Without them it cannot be evaluated, and it is
     // never evaluated on a placeholder: a selected policy with conditions refuses the call, with that reason.
     if (input.request.arguments === undefined || !input.request.riskLevel) {
