@@ -16,7 +16,7 @@ import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wai
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
-  savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
+  savedFilesUnrecoverable, systemRecoveryCanAdvance, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -536,7 +536,14 @@ export async function admitExplicitNativeContinuation(input: {
         // A spent recovery budget finishes nothing by itself. Another Retry
         // starts one new recovery generation (task-retry), so name that action
         // instead of an endless finalizing wait (RC-50b, s14).
-        if (!live.length || !live.every(row => row.recoveryState === "exhausted"))
+        // Waiting is true only while something can still finish the result. A terminal_failure finalization runs
+        // nothing itself (FINISHED_COORDINATOR_PHASES), so only a recovery record that can still advance does; a
+        // record whose retries are spent finishes nothing, and parking the Retry behind it would repeat for ever.
+        // Another Retry renews it (task-retry), so it is named below like an exhausted one.
+        const finishing = coordinator.phase === "terminal_failure"
+          ? live.some(row => systemRecoveryCanAdvance(readSystemRecovery(row.evidence)))
+          : !live.length || !live.every(row => row.recoveryState === "exhausted");
+        if (finishing)
           return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
         // A save the workspace's Git state refuses cannot succeed again, and a
         // person cannot repair that state inside the sandbox (R53). Only a
