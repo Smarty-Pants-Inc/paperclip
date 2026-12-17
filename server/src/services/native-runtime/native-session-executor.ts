@@ -10673,12 +10673,18 @@ export function nativeSessionRecoveryProjection(input: {
   phase: "retryable_failure" | "terminal_failure";
   failureCode: string;
   agentId: string;
+  /**
+   * The run's driver is one whose saved session the continuation keeps (a Pi run: retryKeepsSession). Only then does the
+   * system hold a crash; for any other driver a continuation would start a new conversation, so the crash stays the
+   * board's, as it was.
+   */
+  sessionKeptOnContinuation?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
   // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
   // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
   // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
-  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED;
+  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
   return {
     exhausted,
     issueStatus:
@@ -16208,6 +16214,7 @@ async function executePaperclipNativeSessionAttempt(
         phase,
         failureCode,
         agentId: input.execution.binding.agentId,
+        sessionKeptOnContinuation: input.execution.provider.kind === "pi_rpc",
       });
       const { exhausted } = recoveryProjection;
       const integrityFailure =
