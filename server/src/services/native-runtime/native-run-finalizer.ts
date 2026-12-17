@@ -127,7 +127,7 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
-import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
+import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, acknowledgedSteersOf, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -1351,7 +1351,7 @@ async function recoverCommittedNativeChatResponseInScope(
         // A turn parked at its own card never reaches a final: the prose the model wrote before the card (commentary items after the person's last message) is the reply, posted once
         // beside the card. What it would have written after the card does not exist in this turn; the answer to the card wakes the chat and that turn carries on.
         if (!finalAgentMessage && currentConversation && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
-          finalAgentMessage = await findCommentaryBeforeOwnCard(tx, { companyId: input.companyId, runId: run.id, turnId: accepted.turnId });
+          finalAgentMessage = await findCommentaryBeforeOwnCard(tx, { companyId: input.companyId, runId: run.id, turnId: accepted.turnId, acknowledgedSteers: acknowledgedSteersOf(run.resultJson) });
         }
         if (!finalAgentMessage && !blockedTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
@@ -1475,7 +1475,9 @@ async function recoverCommittedNativeChatResponseInScope(
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
-          { authorizationReason: replyAuthorization, completionReply: true }, tx);
+          { authorizationReason: replyAuthorization, completionReply: true,
+            // Prose written before the card is display only: its key tells every "was it answered" reader to skip it.
+            ...(finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD && finalAgentMessage.replyKey ? { clientRequestId: finalAgentMessage.replyKey } : {}) }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({

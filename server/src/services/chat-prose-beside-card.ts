@@ -12,6 +12,25 @@ export const CHAT_PROSE_BESIDE_CARD_ENV = "PAPERCLIP_CHAT_PROSE_BESIDE_CARD";
 /** The reason code of a reply chosen from the commentary a turn wrote before it was parked at its own card. */
 export const COMMENTARY_BEFORE_OWN_CARD = "commentary_before_own_card";
 
+/**
+ * The client request key of the comment that carries the prose written before a card. It marks the comment as DISPLAY ONLY: the person reads it beside the card, but it never answers
+ * anything. Every reader that decides whether a person's message was answered (the owed-input rule, the steered-wake release, the conversation's settlement of a message that arrived
+ * during the turn) skips a comment with this prefix, so the words of a turn that was cut at its card never retire a question or a steered message the turn did not answer. The key is
+ * also what makes the comment once per run and turn.
+ */
+export const PROSE_BESIDE_CARD_REPLY_KEY_PREFIX = "native-prose-before-card:";
+export const proseBesideCardReplyKey = (runId: string, turnId: string) => `${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX}${runId}:${turnId}`;
+
+/** The comment ids of the person's messages the provider acknowledged into the run, with the turn each entered. */
+export function acknowledgedSteersOf(resultJson: unknown): Array<{ commentId: string; turnId: string | null }> {
+  const acks = (resultJson && typeof resultJson === "object" ? (resultJson as Record<string, unknown>).queuedSteeringAcknowledgements : null);
+  if (!acks || typeof acks !== "object" || Array.isArray(acks)) return [];
+  return Object.entries(acks as Record<string, unknown>).flatMap(([commentId, value]) => {
+    const ack = value && typeof value === "object" ? value as Record<string, unknown> : {};
+    return ack.status === "acknowledged" ? [{ commentId, turnId: typeof ack.turnId === "string" ? ack.turnId : null }] : [];
+  });
+}
+
 export function chatProseBesideCardEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env[CHAT_PROSE_BESIDE_CARD_ENV]?.trim().toLowerCase();
   return value === "1" || value === "true" || value === "on";
@@ -32,7 +51,7 @@ export function chatProseBesideCardEnabled(env: NodeJS.ProcessEnv = process.env)
  */
 export async function findCommentaryBeforeOwnCard(
   db: Pick<Db, "select">,
-  input: { companyId: string; runId: string; turnId?: string | null },
+  input: { companyId: string; runId: string; turnId?: string | null; acknowledgedSteers?: ReadonlyArray<{ commentId: string; turnId: string | null }> },
 ): Promise<(CompletedFinalAgentMessageCandidate & { reasonCode: string }) | null> {
   const rows = await db.select({ seq: heartbeatRunEvents.seq, eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents).where(and(
@@ -45,7 +64,7 @@ export async function findCommentaryBeforeOwnCard(
 
 export function selectCommentaryBeforeOwnCard(
   rowsNewestFirst: ReadonlyArray<{ seq: number; eventType: string; payload: unknown }>,
-  input: { runId: string; turnId?: string | null },
+  input: { runId: string; turnId?: string | null; acknowledgedSteers?: ReadonlyArray<{ commentId: string; turnId: string | null }> },
 ): (CompletedFinalAgentMessageCandidate & { reasonCode: string }) | null {
   const asRecord = (value: unknown): Record<string, unknown> =>
     value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -56,6 +75,14 @@ export function selectCommentaryBeforeOwnCard(
   const turnId = input.turnId ?? rowsNewestFirst.map(turnOf).find((id) => id !== null) ?? null;
   if (!turnId) return null;
   const parts: CompletedFinalAgentMessageCandidate[] = [];
+  // The input items the turn recorded for the person's messages, by the item id the provider gives them ("<turn>:input:<comment id>").
+  const inputItemSeq = new Map<string, number>();
+  for (const row of rowsNewestFirst) {
+    const prpEvent = asRecord(asRecord(row.payload).prpEvent);
+    if (prpEvent.turnId === turnId && asRecord(prpEvent.payload).kind === "userMessage" && typeof prpEvent.itemId === "string") {
+      inputItemSeq.set(prpEvent.itemId, Math.min(row.seq, inputItemSeq.get(prpEvent.itemId) ?? row.seq));
+    }
+  }
   for (const row of rowsNewestFirst) {
     const prpEvent = asRecord(asRecord(row.payload).prpEvent);
     if (prpEvent.turnId !== turnId) continue;
@@ -75,11 +102,19 @@ export function selectCommentaryBeforeOwnCard(
   }
   const last = parts[parts.length - 1];
   if (!last) return null;
+  // A message of the person that the provider acknowledged into this turn must have reached the model as an input item BEFORE this prose. One that did not (it was acknowledged while the
+  // card's tool call was running, and the turn was cut before the model read it) was not answered by words written without it: no prose is chosen, and that message keeps its wake.
+  for (const ack of input.acknowledgedSteers ?? []) {
+    if (ack.turnId !== turnId) continue;
+    const seq = inputItemSeq.get(`${turnId}:input:${ack.commentId}`);
+    if (seq === undefined || seq > parts[0]!.seq) return null;
+  }
   return {
     seq: last.seq,
     text: parts.map((part) => part.text).join("\n\n"),
     sourceEventId: last.sourceEventId,
     channel: "final",
+    replyKey: proseBesideCardReplyKey(input.runId, turnId),
     ...(parts.some((part) => part.bounded) ? { bounded: true } : {}),
     reasonCode: COMMENTARY_BEFORE_OWN_CARD,
   };

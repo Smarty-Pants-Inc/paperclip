@@ -71,7 +71,7 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
-import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
+import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
@@ -1069,7 +1069,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             chatProseBesideCardEnabled() &&
             await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) {
           finalAgentMessage = await measureRunPhase("response.resolve", () =>
-            findCommentaryBeforeOwnCard(db, { companyId: livenessRun.companyId, runId: livenessRun.id }));
+            findCommentaryBeforeOwnCard(db, { companyId: livenessRun.companyId, runId: livenessRun.id,
+              acknowledgedSteers: acknowledgedSteersOf(livenessRun.resultJson) }));
         }
         const existingRunComment = issueId
           ? await measureRunPhase("response.resolve", () => findRunIssueComment(
@@ -1213,7 +1214,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             }));
           const scope = { companyId: livenessRun.companyId, runId: livenessRun.id, issueId };
           const actor = { agentId: agent.id, runId: livenessRun.id };
-          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true };
+          // Prose written before the card is display only: its key tells every "was it answered" reader to skip it.
+          const options = { authorizationReason: presentationAuthorizationReason, completionReply: true,
+            ...(finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD && finalAgentMessage.replyKey ? { clientRequestId: finalAgentMessage.replyKey } : {}) };
           const body = resolved.text;
           const materialized = (commentId: string): RunPresentationDecision => ({
             ...presentationDecision,
