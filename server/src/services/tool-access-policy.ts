@@ -1201,6 +1201,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // The project and issue the run saved at admission, when the task has since moved to another project.
     let movedAfterAdmission: { issueId: string; admittedProjectId: string } | null = null;
     let movedToProjectId: string | null = null;
+    // The task the server bound to the run. A task id a caller supplied for a run that has none is not one.
+    let serverBoundIssueId: string | null = null;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       const [run] = await cachedRead(cache, `run:${runId}`, async () =>
