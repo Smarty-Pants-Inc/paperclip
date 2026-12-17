@@ -1,4 +1,5 @@
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
+import { notifySteeredWakeRelease } from "../steered-wake-release-notifications.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
@@ -489,6 +490,10 @@ async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresent
       || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
     updatedAt: new Date(),
   }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  // A run with steered messages nobody has decided yet: its decision is now recorded, so the steered-wake release work can decide it at once (not after its grace).
+  const [undecided] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+    sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`not (${heartbeatRuns.resultJson} ? 'steeredWakeReviewed')`)).limit(1);
+  if (undecided) await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: input.runId });
 }
 
 /** Persist the resolved presentation and wake dependents in its committing transaction. */
