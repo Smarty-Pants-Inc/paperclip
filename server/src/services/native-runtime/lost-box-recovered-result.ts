@@ -6,6 +6,8 @@ import { issueService } from "../issues.js";
 import { redactNativeReplyText } from "../../redaction.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { nativeInFlightTerminalIs } from "./native-accepted-outcome.js";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 
 /**
@@ -103,6 +105,35 @@ export async function postRecoveredReply(db: Db, input: { companyId: string; iss
     if (comment.clientRequestId !== key || comment.authorAgentId !== input.agentId || comment.createdByRunId !== input.runId) throw new Error("lost_box_recovered_reply_not_posted_exactly");
     return { commentId: comment.id, posted: true };
   });
+}
+
+const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+
+/** The messages a run took in as its own input: its queued comments, its wake comments, its first-turn queued input, and what its sent prompt delivered. */
+function runInputCommentIds(run: { id: string; contextSnapshot: unknown; runnerProfileJson?: unknown }): Set<string> {
+  const context = record(run.contextSnapshot);
+  return new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot), ...strings(context.wakeCommentIds), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : []),
+    ...(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []), ...Object.keys(record(record(run.runnerProfileJson).nativeDeliveredContinuationMessages))]);
+}
+
+const contractShape = (contractJson: unknown) => JSON.stringify({ objective: record(contractJson).objective ?? null,
+  criteria: (Array.isArray(record(contractJson).criteria) ? record(contractJson).criteria as unknown[] : []).map(criterion => ({ id: record(criterion).id ?? null, requirement: record(criterion).requirement ?? null })) });
+
+/**
+ * A held result answers the messages and the requirements the cut run had, and nothing else. The filed reply was written for the cut run's inputs: a continuation that carries a message the
+ * cut run never received would have it answered by an older reply, and a continuation whose contract has other requirements under the same criterion ids would accept a result written
+ * for different ones (the ids are not what binds; the requirements are). Either way the held path is refused (null = it binds) and the ordinary recovery runs; the newer message stays queued.
+ */
+export async function heldResultAnswersOwnerInputs(db: Db, input: { companyId: string; ownerRunId: string; runId: string }): Promise<"held_result_inputs_differ" | "held_result_contract_differs" | null> {
+  const runs = await db.select({ run: heartbeatRuns, contract: completionContracts }).from(heartbeatRuns)
+    .leftJoin(completionContracts, and(eq(completionContracts.id, heartbeatRuns.completionContractId), eq(completionContracts.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id} in (${input.ownerRunId}, ${input.runId})`));
+  const owner = runs.find(row => row.run.id === input.ownerRunId), kept = runs.find(row => row.run.id === input.runId);
+  if (!owner || !kept) return "held_result_inputs_differ";
+  const ownerInputs = runInputCommentIds(owner.run);
+  if ([...runInputCommentIds(kept.run)].some(id => !ownerInputs.has(id))) return "held_result_inputs_differ";
+  if (!owner.contract || !kept.contract || contractShape(owner.contract.contractJson) !== contractShape(kept.contract.contractJson)) return "held_result_contract_differs";
+  return null;
 }
 
 /** The refusals the store would raise, asked BEFORE anything is attached or suspended, so a result that cannot be completed under this continuation falls back to the ordinary recovery

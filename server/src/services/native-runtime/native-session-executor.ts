@@ -330,7 +330,7 @@ import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
 import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
-import { checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -15199,6 +15199,9 @@ async function executePaperclipNativeSessionAttempt(
       if (!binding) return refuseHeld("continuation_binding_unavailable");
       const mismatch = checkRecoveredCompletion(binding, held.proof.proposal, terminal);
       if (mismatch) return refuseHeld(mismatch);
+      // The filed reply answers the cut run's inputs under the cut run's requirements: a continuation that carries a newer message, or other requirements, runs the ordinary recovery (the newer message stays queued for it).
+      const unbound = await heldResultAnswersOwnerInputs(input.db, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, runId: input.execution.binding.runId });
+      if (unbound) return refuseHeld(unbound);
       if (!lostBoxCustody) return refuseHeld("custody_unavailable");
       const signal = executionContext?.signal ?? new AbortController().signal;
       const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });

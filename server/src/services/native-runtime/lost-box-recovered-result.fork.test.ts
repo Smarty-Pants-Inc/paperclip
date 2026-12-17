@@ -10,7 +10,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
-import { checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -28,7 +28,7 @@ afterAll(async () => { await temporary?.cleanup(); });
 const TERMINAL = { schema: "paperclip.prp.terminal.v1", provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", turnTerminalState: "completed" } as const;
 
 /** A task with the cut owner (failed, no result) and the continuation (running, prepared with its own completion contract on the same task). */
-async function world(options: { contractAfterOwner?: boolean } = {}) {
+async function world(options: { contractAfterOwner?: boolean; ownerContract?: "same" | "other_requirement" | "none"; keptWakeCommentIds?: string[]; ownerWakeCommentIds?: string[] } = {}) {
   const issueId = randomUUID(), ownerId = randomUUID(), keptId = randomUUID();
   await db.insert(issues).values({ id: issueId, companyId, title: "Recovered", status: "in_progress", workMode: "standard", assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId });
   await db.insert(heartbeatRuns).values({ id: ownerId, companyId, agentId, responsibleUserId: userId, status: "failed", runtimeMode: "native", nativeIssueId: issueId, errorCode: "native_provider_terminal_failed",
@@ -44,6 +44,18 @@ async function world(options: { contractAfterOwner?: boolean } = {}) {
   const proposal = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.", attentionRequests: [], artifacts: [], evidence: [], verification: [],
     completionClaim: { contractRevision: contractInput.revision, objectiveSatisfied: true,
       criteria: contractInput.criteria.map((criterion: { id: string }) => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] } };
+  // The cut owner answered the same inputs under the same contract unless a case says otherwise.
+  const ownerContract = options.ownerContract ?? "same";
+  if (ownerContract !== "none") {
+    let contractRow = contract!;
+    if (ownerContract === "other_requirement") {
+      const changed = { ...(contract!.contractJson as Record<string, unknown>), criteria: ((contract!.contractJson as { criteria: Array<Record<string, unknown>> }).criteria).map(criterion => ({ ...criterion, requirement: `${String(criterion.requirement)} (an older wording)` })) };
+      [contractRow] = await db.insert(completionContracts).values({ ...contract!, id: randomUUID(), revision: contract!.revision + 1000, contractJson: changed, canonicalSha256: `sha256:${randomUUID().replaceAll("-", "").padEnd(64, "0")}` } as never).returning();
+    }
+    await db.update(heartbeatRuns).set({ completionContractId: contractRow!.id, completionContractSha256: contractRow!.canonicalSha256 }).where(eq(heartbeatRuns.id, ownerId));
+  }
+  if (options.ownerWakeCommentIds) await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, wakeCommentIds: options.ownerWakeCommentIds } }).where(eq(heartbeatRuns.id, ownerId));
+  if (options.keptWakeCommentIds) await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true, wakeCommentIds: options.keptWakeCommentIds } }).where(eq(heartbeatRuns.id, keptId));
   const binding = (await continuationStoreBinding(db as never, { companyId, issueId, runId: keptId, agentId, normalizedSessionId: native.normalizedSessionId, runnerSourceInstanceId: native.runnerInstanceId }))!;
   return { issueId, ownerId, keptId, proposal, binding, native };
 }
@@ -113,6 +125,27 @@ describe("a held result completed under the continuation", () => {
     expect(comment!.body).not.toContain(secret);
     expect(comment!.body).toBe("The key is ***REDACTED*** and the work is done.");
   }, 90_000);
+
+  describe("the held result answers exactly the owner's inputs", () => {
+    it("binds when the continuation carries only inputs the cut run had and the same contract", async () => {
+      const a = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a, randomUUID()], keptWakeCommentIds: [a] });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBeNull();
+    }, 90_000);
+    it("refuses when the continuation carries a message the cut run never received (a newer one is answered by the older reply): it stays queued for the ordinary run", async () => {
+      const a = randomUUID(), newer = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a, newer] });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_inputs_differ");
+    }, 90_000);
+    it("refuses when the continuation's contract has other requirements under the same criterion ids (a hash of requirements, not their ids, is what binds)", async () => {
+      const w = await world({ ownerContract: "other_requirement" });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_contract_differs");
+    }, 90_000);
+    it("refuses when the cut run has no contract of its own to compare with", async () => {
+      const w = await world({ ownerContract: "none" });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_contract_differs");
+    }, 90_000);
+  });
 
   it.each([
     ["a result against another contract revision", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), contractRevision: "99" } }), "native_result_completion_contract_mismatch"],
