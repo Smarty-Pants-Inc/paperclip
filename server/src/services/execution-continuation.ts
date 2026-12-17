@@ -151,6 +151,12 @@ const object = (v: unknown): Record<string, unknown> =>
     : {};
 const string = (v: unknown) =>
   typeof v === "string" && v.length > 0 ? v : null;
+/** A session control run (Compact now, a goal control or a goal heartbeat) submits that control, never the task's opening. */
+const submitsNoTaskOpening = (context: unknown) => {
+  const snapshot = object(context);
+  return isContextCompactionRun(snapshot) || !!string(snapshot.goalControlRequestId)?.trim()
+    || snapshot.resumeSessionGoalHeartbeat === true;
+};
 const historyResult = sql<Record<string, unknown> | null>`case
   when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then (
     select coalesce(jsonb_object_agg(field.key, case
@@ -511,7 +517,10 @@ export async function buildExecutionContinuation(input: {
     && (!string(checkpoint.providerSessionId) || checkpoint.providerSessionId === input.nativeProviderSessionId)
     && (!savingEventProviderId || savingEventProviderId === input.nativeProviderSessionId)
     && !Object.hasOwn(savedReadState, "nativeSessionId") && !Object.hasOwn(savedReadState, "providerSessionId");
-  const legacyReadIds = new Set<string>(legacySameSession && Array.isArray(savedReadState.readCommentIds)
+  // Only a run that submitted the task's opening delivers anything; a session control run's witnesses prove its
+  // session, not delivery, so none of them credits it (its own receipt, its snapshot, its coverage or its reads).
+  const taskOpening = !!previousRun && !submitsNoTaskOpening(previousRun.context);
+  const legacyReadIds = new Set<string>(legacySameSession && taskOpening && Array.isArray(savedReadState.readCommentIds)
     ? (savedReadState.readCommentIds as unknown[]).filter((id): id is string => typeof id === "string") : []);
   const legacyReadAt = Date.parse(typeof savedReadState.lastRunAt === "string" ? savedReadState.lastRunAt : "");
   const legacyReadRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => legacyReadIds.has(message.id)
@@ -531,15 +540,12 @@ export async function buildExecutionContinuation(input: {
   // Only revisions its opening carried WHOLE count, from its receipt: when it had a compact prompt, a revision both
   // forms carried, since nothing records whether the Runner fell back to the bootstrap. Revisions the run itself
   // already counted as delivered (its snapshot without its own delta) stay delivered.
-  // A compaction run ("Compact now") submits only the compaction, never its opening, though its receipt was recorded
-  // before dispatch and its compaction turn is accepted: its receipt proves nothing, and only what it carried forward
-  // counts.
+  // A session control run's receipt was recorded before dispatch and proves nothing: only what it carried forward counts.
   const readStateWitness = sameGeneration && !legacySameSession && !eventOrCoverageProviderId;
   const provenWhole = new Map<string, string>();
   if (readStateWitness) {
     const profile = object(previousRun?.profile);
-    const submittedOpening = !isContextCompactionRun(previousRun?.context);
-    const delivered = submittedOpening ? object(profile.nativeDeliveredContinuationMessages) : {};
+    const delivered = taskOpening ? object(profile.nativeDeliveredContinuationMessages) : {};
     const bootstrap = object(profile.nativeBootstrapDeliveredContinuationMessages);
     const compact = typeof object(profile.nativeExecutionInput).continuationPrompt === "string";
     for (const [id, revision] of Object.entries(delivered)) {
@@ -554,7 +560,7 @@ export async function buildExecutionContinuation(input: {
       }
     }
   }
-  const omitted = accepted && input.nativeSessionId && savingSessionId === input.nativeSessionId
+  const omitted = accepted && taskOpening && input.nativeSessionId && savingSessionId === input.nativeSessionId
     && priorCoverage.nativeSessionId === input.nativeSessionId
     && input.nativeProviderSessionId && (priorCoverage.providerSessionId === input.nativeProviderSessionId
       || (!Object.hasOwn(priorCoverage, "providerSessionId") && legacySameSession))
@@ -563,7 +569,9 @@ export async function buildExecutionContinuation(input: {
   const omittedRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => omitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt);
   // Both the native delta and the read set need the same delivery witness,
   // even when the caller does not request read-state budget metadata.
-  let readEnvelope = sameGeneration && accepted ? priorEnvelope : null;
+  // A session control run proved by an event or its coverage delivered nothing: the walk-back below finds the last task
+  // run instead. Under the read-state witness its carried-forward revisions (above) are what it delivered.
+  let readEnvelope = sameGeneration && accepted && (taskOpening || readStateWitness) ? priorEnvelope : null;
   if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
     && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
     // A predecessor that proves no delivery neither delivers its snapshot nor
@@ -581,6 +589,10 @@ export async function buildExecutionContinuation(input: {
         sql`coalesce(${heartbeatRuns.nativeSessionId}::text, ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId') = ${input.nativeSessionId}`,
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         lte(heartbeatRuns.createdAt, previousRun.createdAt),
+        // Only a run that submitted the task's opening delivered its snapshot.
+        sql`nullif(btrim(coalesce(${heartbeatRuns.contextSnapshot}->>'contextCompactionRequestId', '')), '') is null`,
+        sql`nullif(btrim(coalesce(${heartbeatRuns.contextSnapshot}->>'goalControlRequestId', '')), '') is null`,
+        sql`coalesce(${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat', 'false'::jsonb) <> 'true'::jsonb`,
         input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
         sql`exists (select 1 from ${heartbeatRunEvents} any_accepted
           where any_accepted.company_id = ${companyId} and any_accepted.run_id = "heartbeat_runs"."id"
