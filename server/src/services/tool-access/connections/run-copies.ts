@@ -111,19 +111,24 @@ export function runCopiesRemainSql(run: { id: SQL; companyId: SQL; issueId: SQL;
 }
 
 export async function forgetHandoffAfterDeletedRuns(db: Db, run: { id: string; companyId: string; issueId: string | null; createdAt: Date }) {
-  if (!run.issueId) return false;
-  const cleared = await db
-    .update(heartbeatRuns)
-    .set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'paperclipSessionHandoffMarkdown'` as never })
-    .where(and(
-      eq(heartbeatRuns.id, run.id),
-      eq(heartbeatRuns.companyId, run.companyId),
-      sql`${heartbeatRuns.contextSnapshot} ? 'paperclipSessionHandoffMarkdown'`,
-      sql`exists (select 1 from heartbeat_runs earlier where earlier.company_id = ${run.companyId} and earlier.issue_id = ${run.issueId}
-        and earlier.created_at < ${run.createdAt.toISOString()}::timestamptz and earlier.result_json ? ${RUN_CONTENT_DELETED_MARKER})`,
-    ))
-    .returning({ id: heartbeatRuns.id });
-  // Ours (a shared AI connection): the handoff removed here may be in this run's conversation already.
-  if (cleared.length > 0) await recordTaskContentWithdrawn(db, { companyId: run.companyId, issueIds: [run.issueId] });
-  return cleared.length > 0;
+  const issueId = run.issueId;
+  if (!issueId) return false;
+  // Ours (a shared AI connection): the handoff removed here may be in this run's conversation already, so its removal and the
+  // withdrawal on the run's task commit together.
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const cleared = await tx
+      .update(heartbeatRuns)
+      .set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'paperclipSessionHandoffMarkdown'` as never })
+      .where(and(
+        eq(heartbeatRuns.id, run.id),
+        eq(heartbeatRuns.companyId, run.companyId),
+        sql`${heartbeatRuns.contextSnapshot} ? 'paperclipSessionHandoffMarkdown'`,
+        sql`exists (select 1 from heartbeat_runs earlier where earlier.company_id = ${run.companyId} and earlier.issue_id = ${run.issueId}
+          and earlier.created_at < ${run.createdAt.toISOString()}::timestamptz and earlier.result_json ? ${RUN_CONTENT_DELETED_MARKER})`,
+      ))
+      .returning({ id: heartbeatRuns.id });
+    if (cleared.length > 0) await recordTaskContentWithdrawn(tx, { companyId: run.companyId, issueIds: [issueId] });
+    return cleared.length > 0;
+  });
 }

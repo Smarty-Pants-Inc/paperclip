@@ -36,10 +36,10 @@ BEGIN
 		END IF;
 	ELSIF TG_TABLE_NAME = 'documents' THEN
 		IF OLD.latest_body IS DISTINCT FROM NEW.latest_body AND OLD.latest_revision_id IS NOT DISTINCT FROM NEW.latest_revision_id THEN
-			document := OLD.id;
+			company := OLD.company_id; document := OLD.id;
 		END IF;
 	ELSIF TG_TABLE_NAME = 'document_revisions' THEN
-		IF TG_OP = 'DELETE' OR OLD.body IS DISTINCT FROM NEW.body THEN document := OLD.document_id; END IF;
+		IF TG_OP = 'DELETE' OR OLD.body IS DISTINCT FROM NEW.body THEN company := OLD.company_id; document := OLD.document_id; END IF;
 	END IF;
 	IF task IS NOT NULL THEN
 		INSERT INTO task_content_withdrawals AS withdrawn (company_id, issue_id, last_withdrawn_at)
@@ -49,7 +49,7 @@ BEGIN
 		INSERT INTO task_content_withdrawals AS withdrawn (company_id, issue_id, last_withdrawn_at)
 		SELECT DISTINCT link.company_id, link.issue_id, clock_timestamp() FROM issue_documents link
 			JOIN issues ON issues.id = link.issue_id AND issues.company_id = link.company_id
-			WHERE link.document_id = document
+			WHERE link.document_id = document AND link.company_id = company
 		ON CONFLICT (company_id, issue_id) DO UPDATE SET last_withdrawn_at = GREATEST(withdrawn.last_withdrawn_at, EXCLUDED.last_withdrawn_at);
 	END IF;
 	IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;

@@ -37,6 +37,7 @@ import { getIssueContinuationSummaryDocument } from "../services/issue-continuat
 import { forgetRunCopies } from "../services/tool-access/connections/run-copies.js";
 import { issueThreadInteractions, toolActionRequests, toolApplications, toolConnections, toolInvocations } from "@paperclipai/db";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { createGoogleTechnicalInformationRetention, GOOGLE_TECHNICAL_INFORMATION_TTL_MS } from "../services/tool-access/connections/google-technical-information.js";
 
 // What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
 // newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
@@ -721,6 +722,40 @@ describe("shared AI connection: the whole native session decides, not the task r
       const observed = { tookIn, before, resultDeleted: !JSON.stringify(saved!.result).includes(marker), after: await f.continues(row, daveRuntime, f.dave) };
       console.log("OBS withdrawn-approval-result", JSON.stringify(observed));
       expect(observed).toEqual({ tookIn: true, before: true, resultDeleted: true, after: false });
+    }, 60_000);
+
+    it("RED: a Google app's error an approval saved on the task, which a clean session took in, expires after 30 days; dave does not continue", async () => {
+      const marker = `google-error-${randomUUID().slice(0, 8)}`;
+      let calledAt = new Date();
+      let tookIn = false;
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Google Workspace", type: "mcp_http" }).returning();
+        // A Google Workspace connection (its connector profile), active: the technical-information sweep runs on active connections too.
+        const [google] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id, name: "Google", uid: randomUUID(),
+          transport: "mcp_remote", status: "active", config: { oauth: { connectorProfile: "workspace.all" } } }).returning();
+        const summary = { summary: "send mail", sizeBytes: 9, sha256: "hash-9", redactedFields: [] };
+        // An approved "Ask first" Google action through the task's board gateway (no run) that failed: the app's error text is saved on the call
+        // and on the task's interaction (tool-gateway.ts).
+        const [call] = await db.insert(toolInvocations).values({ companyId: f.companyId, connectionId: google!.id, runId: null, toolName: "send_mail",
+          status: "failed", argumentsSummary: summary, errorCode: "provider_error", errorMessage: marker, createdAt: new Date(Date.now() - 30_000) }).returning();
+        calledAt = call!.createdAt;
+        const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.shared, kind: "request_confirmation",
+          status: "resolved", payload: { version: 1, prompt: "Approve?", toolAction: { version: 1, previewMarkdown: "Send mail", argumentsSummaryJson: "{}" } } as never,
+          result: { version: 1, toolAction: { version: 1, status: "failed", errorMessage: marker } } as never }).returning();
+        await db.insert(toolActionRequests).values({ companyId: f.companyId, issueId: f.shared, invocationId: call!.id, interactionId: interaction!.id,
+          status: "failed", canonicalArgumentsHash: "args-hash", canonicalArgumentsSummary: summary, signedArguments: "signed", previewMarkdown: "Send mail" });
+      }, async (f, runId) => {
+        const continuation = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.shared, agentId: f.agentId,
+          context: { issueId: f.shared }, runId, summary: null, exposeLowTrustRaw: false });
+        tookIn = JSON.stringify(continuation.interactionOutcomes ?? []).includes(marker);
+      });
+      const before = await f.continues(row, daveRuntime, f.dave);
+      // The real technical-information sweep, at the call's thirty-first day.
+      await createGoogleTechnicalInformationRetention(db).sweep(new AbortController().signal, new Date(calledAt.getTime() + GOOGLE_TECHNICAL_INFORMATION_TTL_MS + 86_400_000));
+      const [saved] = await db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.shared));
+      const observed = { tookIn, before, errorExpired: !JSON.stringify(saved!.result).includes(marker), after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-google-error", JSON.stringify(observed));
+      expect(observed).toEqual({ tookIn: true, before: true, errorExpired: true, after: false });
     }, 60_000);
 
     // What must still work: an edit that keeps the earlier text (a document's new revision), and the system rewriting its own notice
