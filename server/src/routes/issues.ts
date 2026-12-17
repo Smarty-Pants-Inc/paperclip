@@ -20409,18 +20409,26 @@ export function issueRoutes(
     return target?.type === "custom" && target.key === "native_completion_review";
   }
 
+  // Ours: the one projection of a task's cards for an agent (GET .../interactions and both chat-bootstrap forms): each
+  // masked with the values registered for the task's runs and the reading run, both registries; a card whose ids hold
+  // one of them, pending or answered, is left out (withheld-answers.ts). Board users get the cards as stored.
+  async function interactionsVisibleToActor(
+    req: Request,
+    issue: { id: string; companyId: string },
+    stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+  ) {
+    return req.actor.type === "agent"
+      ? await agentVisibleInteractions(db, stored, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+      : stored;
+  }
+
   async function projectResumeReviewActions(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
+    visible?: Awaited<ReturnType<typeof interactionsVisibleToActor>>,
   ) {
-    // Ours: the one projection of a task's cards for an agent (GET .../interactions and both chat-bootstrap forms): each
-    // masked with the values registered for the task's runs and the reading run, both registries; a card whose ids hold
-    // one of them, pending or answered, is left out (withheld-answers.ts). Board users get the cards as stored, and every
-    // read receipt is still taken from the stored cards.
-    const interactions = req.actor.type === "agent"
-      ? await agentVisibleInteractions(db, stored, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
-      : stored;
+    const interactions = visible ?? await interactionsVisibleToActor(req, issue, stored);
     return Promise.all(interactions.map(async interaction => {
       if (interaction.kind !== "request_confirmation") return interaction;
       const target = interaction.payload.target;
@@ -20468,8 +20476,13 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
+    const stored =
       await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
+    // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
+    const visible = await interactionsVisibleToActor(req, issue, stored);
+    const returned = new Set(visible.map(interaction => interaction.id));
+    const interactions = stored.filter(interaction => returned.has(interaction.id));
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.
@@ -20496,13 +20509,10 @@ export function issueRoutes(
     const reviewIssue = interactions.some(isNativeCompletionReviewInteraction)
       ? await getIssueById(req, issue.id)
       : null;
-    // Ours: with no review listed, an agent's cards still go through the agent projection (withheld-answers.ts), as
-    // projectResumeReviewActions does when one is.
+    // Ours: an agent gets the one projection above, with or without a review listed.
     const projectReviewActions = async (items: typeof interactions) =>
-      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items)
-        : req.actor.type === "agent"
-          ? agentVisibleInteractions(db, items, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
-          : items;
+      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items, req.actor.type === "agent" ? visible : undefined)
+        : req.actor.type === "agent" ? visible : items;
     if (isCloudSupportSession(req.actor)) {
       res.json(await projectReviewActions(
         (await withoutGoogleReviewsForSupportSession(req, issue.companyId, interactions)).map(presentReviewQuestion)));
