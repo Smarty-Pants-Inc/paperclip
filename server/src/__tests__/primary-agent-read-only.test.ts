@@ -4,6 +4,8 @@ import { and, eq } from "drizzle-orm";
 import { agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
+import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -210,6 +212,34 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await server.db.select({ id: issues.id }).from(issues).where(and(eq(issues.conversationAgentId, agentId), eq(issues.conversationUserId, member))),
       "no conversation opened for the member").toHaveLength(0);
     expect(await status(owner, "POST", `/companies/${companyId}/chats/${agentId}/onboarding`, {}), "control: the owner").toBe(200);
+  });
+
+  it("(2e) refuses a plugin call from a run acting for another member pausing, resuming or invoking it; the owner's run may", async () => {
+    const agentId = await mainAgent(owner);
+    const helper = await agent(admin);
+    const runFor = async (userId: string) => {
+      const id = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id, companyId, agentId: helper, status: "running", responsibleUserId: userId,
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} });
+      return id;
+    };
+    const services = buildHostServices(server.db, "read-only-test", "read-only-test",
+      { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+    const statusOf = () => server.db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId)).then(rows => rows[0]!.status);
+    try {
+      const asRun = <T>(runId: string, act: () => Promise<T>) => withPluginInteractionOrigin({ companyId, agentId: helper, runId }, act);
+      const memberRun = await runFor(member);
+      await expect(asRun(memberRun, () => services.agents.pause({ companyId, agentId })), "pause").rejects.toMatchObject({ status: 403 });
+      await expect(asRun(memberRun, () => services.agents.invoke({ companyId, agentId, prompt: "hello" })), "invoke").rejects.toMatchObject({ status: 403 });
+      expect(await statusOf(), "still running").not.toBe("paused");
+      expect(await wakeRequests(agentId), "no wake request").toBe(0);
+      const ownerRun = await runFor(owner);
+      expect((await asRun(ownerRun, () => services.agents.pause({ companyId, agentId }))).status, "control: the owner's run pauses it").toBe("paused");
+      await expect(asRun(memberRun, () => services.agents.resume({ companyId, agentId })), "resume").rejects.toMatchObject({ status: 403 });
+      // The lifecycle decides what a resume does to this fixture agent; the rule only must not refuse the owner.
+      await expect(asRun(ownerRun, () => services.agents.resume({ companyId, agentId })), "control: the owner's run may resume it")
+        .resolves.toMatchObject({ id: agentId });
+    } finally { services.dispose(); }
   });
 
   it("(3) lets a member read the owner's conversation with it, and refuses every write; the owner and an instance admin may write", async () => {

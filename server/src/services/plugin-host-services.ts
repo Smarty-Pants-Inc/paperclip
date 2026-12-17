@@ -1042,6 +1042,25 @@ export function buildHostServices(
    */
   const ensurePluginAvailableForCompany = async (_companyId: string) => {};
 
+  /**
+   * A plugin call made from an agent's run acts for that run's person: on another person's primary agent it is
+   * refused unless that person is its owner or an instance admin. A plugin acting on its own, with no run behind
+   * the call, keeps today's behaviour, as an agent under its own grants does.
+   */
+  const assertPluginOriginMayControlAgent = async (companyId: string, agentId: string, action: "agent_config:update" | "agent:wake") => {
+    const origin = currentPluginInteractionOrigin();
+    if (!origin?.agentId) return;
+    const person = origin.runId
+      ? await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, origin.runId), eq(heartbeatRuns.companyId, companyId))).then((rows) => rows[0]?.userId ?? null)
+      : null;
+    const denial = await authorization.decidePrimaryAgentControl({
+      actor: { type: "agent", agentId: origin.agentId, companyId, runId: origin.runId ?? null, onBehalfOfUserId: person },
+      action, companyId, agentId,
+    });
+    if (denial) throw new HttpError(403, denial.explanation, { reason: denial.reason });
+  };
+
   const getLocalFolderDeclaration = (folderKey: string) =>
     requireLocalFolderDeclaration(options.manifest?.localFolders, folderKey);
 
@@ -3164,6 +3183,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const agent = await agents.getById(params.agentId);
         requireInCompany("Agent", agent, companyId);
+        await assertPluginOriginMayControlAgent(companyId, params.agentId, "agent_config:update");
         return (await agentsLifecycle.pauseAgent(params.agentId)) as Agent;
       },
       async resume(params) {
@@ -3171,6 +3191,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const agent = await agents.getById(params.agentId);
         requireInCompany("Agent", agent, companyId);
+        await assertPluginOriginMayControlAgent(companyId, params.agentId, "agent_config:update");
         return (await agentsLifecycle.resumeAgent(params.agentId)) as Agent;
       },
       async invoke(params) {
@@ -3181,6 +3202,7 @@ export function buildHostServices(
         const origin = currentPluginInteractionOrigin();
         await assertAgentInteraction(db, { companyId, actorAgentId: origin?.agentId,
           operation: "assign", targetAgentId: params.agentId, texts: params.prompt ? [params.prompt] : [] });
+        await assertPluginOriginMayControlAgent(companyId, params.agentId, "agent:wake");
         const run = await heartbeat.wakeup(params.agentId, {
           source: "automation",
           triggerDetail: "system",
