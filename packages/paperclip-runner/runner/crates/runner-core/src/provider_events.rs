@@ -942,6 +942,122 @@ fn provider_performance_spans(params: &Value) -> Vec<Value> {
     }).collect()
 }
 
+/// The Pi rule-check extension's counts, as the Pi proxy sends them while their turn runs.
+pub(crate) const SMARTY_RULES_COUNTS_METHOD: &str = "paperclip/smartyRulesCounts";
+
+/// A short name, id or hash: the only strings rule-check counts may carry, as keys or values.
+fn smarty_rules_name(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:/#-".contains(&byte))
+}
+
+/// The Pi driver relay's shape check: finite numbers, booleans and names only,
+/// at most 6 levels, 64 items and 128 keys. No null and no free text.
+fn smarty_rules_shape(value: &Value, depth: usize) -> Option<&'static str> {
+    if depth > 6 {
+        return Some("too_deep");
+    }
+    match value {
+        Value::Number(number) => {
+            (!number.as_f64().is_some_and(f64::is_finite)).then_some("bad_number")
+        }
+        Value::Bool(_) => None,
+        Value::String(text) => (!smarty_rules_name(text)).then_some("bad_string"),
+        Value::Array(items) if items.len() > 64 => Some("bad_array"),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| smarty_rules_shape(item, depth + 1)),
+        Value::Object(fields) if fields.len() > 128 => Some("bad_object"),
+        Value::Object(fields) => fields.iter().find_map(|(key, item)| {
+            if smarty_rules_name(key) {
+                smarty_rules_shape(item, depth + 1)
+            } else {
+                Some("bad_key")
+            }
+        }),
+        Value::Null => Some("bad_value"),
+    }
+}
+
+/// `paperclip/smartyRulesCounts` as one content-free `harness.diagnostic`. Only
+/// the fields the driver relay sends are read; any other field is not passed on.
+/// Counts that fail the relay's own check, or exceed its 8 KB limit, become
+/// `smarty_rules_counts_dropped` with a fixed reason and the seq alone.
+fn smarty_rules_counts(params: &Value) -> Value {
+    const LIMIT: usize = 8 * 1024;
+    const REASONS: [&str; 13] = [
+        "not_text",
+        "oversize",
+        "not_json",
+        "not_object",
+        "bad_seq",
+        "bad_version",
+        "too_deep",
+        "bad_number",
+        "bad_string",
+        "bad_array",
+        "bad_object",
+        "bad_key",
+        "bad_value",
+    ];
+    let positive = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+    };
+    let dropped = |reason: &str, seq: Option<u64>, by_runner: bool| {
+        let mut payload = json!({"code": "smarty_rules_counts_dropped", "reason": reason});
+        if let Some(seq) = seq {
+            payload["seq"] = json!(seq);
+        }
+        if by_runner {
+            payload["droppedBy"] = json!("runner");
+        }
+        payload
+    };
+    match params.get("code").and_then(Value::as_str) {
+        Some("smarty_rules_counts") => {
+            let Some(counts) = params.get("counts").filter(|counts| counts.is_object()) else {
+                return dropped("not_object", None, true);
+            };
+            let Some(seq) = positive(counts.get("seq")) else {
+                return dropped("bad_seq", None, true);
+            };
+            if counts.get("v").and_then(Value::as_f64) != Some(1.0) {
+                return dropped("bad_version", Some(seq), true);
+            }
+            if serde_json::to_string(counts).map_or(true, |text| text.len() > LIMIT) {
+                return dropped("oversize", Some(seq), true);
+            }
+            if let Some(reason) = smarty_rules_shape(counts, 0) {
+                return dropped(reason, Some(seq), true);
+            }
+            let mut payload = json!({"code": "smarty_rules_counts", "counts": counts});
+            if params.get("missed").is_some() {
+                let Some(missed) = positive(params.get("missed")) else {
+                    return dropped("bad_number", Some(seq), true);
+                };
+                payload["missed"] = json!(missed);
+            }
+            payload
+        }
+        Some("smarty_rules_counts_dropped") => {
+            let reason = params.get("reason").and_then(Value::as_str);
+            let Some(reason) = reason.filter(|reason| REASONS.contains(reason)) else {
+                return dropped("bad_string", None, true);
+            };
+            let seq = positive(params.get("seq"));
+            if params.get("seq").is_some() && seq.is_none() {
+                return dropped("bad_seq", None, true);
+            }
+            dropped(reason, seq, false)
+        }
+        _ => dropped("bad_value", None, true),
+    }
+}
+
 /// A Codex reasoning item's provider-written summary parts, joined the same
 /// way the live stream separates them. `None` when the provider sent none.
 fn reasoning_summary_text(provider_item: &Value) -> Option<String> {
@@ -1084,6 +1200,13 @@ pub fn normalize_codex_notification_in(
                 );
             }
         }
+        // Never a warning: a warning is a notice people see on the run page.
+        SMARTY_RULES_COUNTS_METHOD => push(
+            &mut events,
+            "harness.diagnostic",
+            EventPriority::P1,
+            smarty_rules_counts(params),
+        ),
         "thread/compacted" => push(
             &mut events,
             "context.compacted",

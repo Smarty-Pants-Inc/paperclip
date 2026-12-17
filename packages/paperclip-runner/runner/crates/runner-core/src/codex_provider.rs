@@ -19,7 +19,7 @@ use crate::process_supervisor::{
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
 use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
-use crate::provider_events::normalized_codex_terminal_event_type;
+use crate::provider_events::{normalized_codex_terminal_event_type, SMARTY_RULES_COUNTS_METHOD};
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
 
@@ -3694,6 +3694,13 @@ impl CodexProvider {
                         "receivedTurnId": notification_turn_id(&params).map(|id| id.chars().take(256).collect::<String>()),
                     }),
                 }));
+            }
+            // Rule-check counts belong to the turn that made the calls. Counts that name any other
+            // turn are dropped here, so they never become a notice or an identity failure.
+            if method == SMARTY_RULES_COUNTS_METHOD
+                && notification_turn_id(&params) != self.active_provider_turn_id.as_deref()
+            {
+                return Ok(None);
             }
             let terminal_event_type = normalized_codex_terminal_event_type(method, &params);
             let notification_turn_id = params
