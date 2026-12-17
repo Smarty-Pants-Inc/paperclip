@@ -580,10 +580,33 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await status(admin, "DELETE", `/companies/${companyId}/schedules/${first}`), "an instance admin cancels it").toBe(200);
     const view = await listed(first);
     expect(view?.status).toBe("cancelled");
-    expect(view?.failureReason ?? "", "the author sees who cancelled it").toMatch(/^Cancelled by /);
+    expect(view?.failureReason ?? "", "the author learns someone else cancelled it, not who").toBe("Cancelled by someone else.");
+    const [cancelled] = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, first), eq(activityLog.action, "schedule.cancelled")));
+    expect(cancelled?.details, "company activity: a reason code, no name").toEqual({ target: expect.any(String), reason: "cancelled_by_other" });
     const second = await schedule("Another reminder");
     expect(await status(owner, "DELETE", `/companies/${companyId}/schedules/${second}`), "the author cancels their own").toBe(200);
     expect((await listed(second))?.failureReason ?? null, "no reason for the author's own cancel").toBeNull();
+    // Re-cancelling a post that is no longer scheduled does not claim someone else stopped it.
+    expect(await status(admin, "DELETE", `/companies/${companyId}/schedules/${second}`), "an admin re-cancels it").toBe(200);
+    expect((await listed(second))?.failureReason ?? null, "still no reason").toBeNull();
+  });
+
+  it("(3k) shows the author their own post that a now-private chat refused, naming nothing", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    // A post the member scheduled into the owner's chat before the rule; the owner then makes the chat private.
+    const [made] = await server.db.insert(scheduledBoardPosts).values({ companyId, target: chatId, issueId: chatId,
+      message: "A note from before", nextRunAt: new Date(Date.now() - 5_000), status: "scheduled", authorUserId: member }).returning();
+    expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" }), "the owner makes it private").toBe(200);
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async () => undefined }).runDueScheduledPosts();
+    const items = ((await (await call(member, "GET", `/companies/${companyId}/schedules`)).json()) as
+      { items: Array<{ id: string; status: string; target: string; failureReason?: string | null }> }).items;
+    const own = items.find(item => item.id === made!.id);
+    expect(own, "the author still sees their own schedule").toBeDefined();
+    expect(own?.status).toBe("cancelled");
+    expect(own?.failureReason).toBe("Not delivered: you can no longer post in that conversation.");
+    expect(own?.target, "not the private chat").not.toContain(chatId);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

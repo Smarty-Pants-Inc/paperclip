@@ -7,7 +7,6 @@ import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
   agents,
-  authUsers,
   channels,
   companies,
   issueComments,
@@ -158,6 +157,11 @@ function serializeInteractionRow(
 /** A post refused at delivery: its activity reason code, and the reason its author sees, which names nothing. */
 const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
 const SCHEDULE_CONVERSATION_REFUSED_TEXT = "Not delivered: you can no longer post in that conversation.";
+/** The target an author sees for their own schedule into an issue they can no longer read. */
+const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
+/** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
+const SCHEDULE_CANCELLED_BY_OTHER = "cancelled_by_other";
+const SCHEDULE_CANCELLED_BY_OTHER_TEXT = "Cancelled by someone else.";
 
 function serializeScheduleRow(
   row: typeof scheduledBoardPosts.$inferSelect,
@@ -1348,7 +1352,7 @@ export async function listSchedules(
     for (const failure of failures) {
       const details = failure.details as { message?: unknown; reason?: unknown } | null;
       if (details?.reason === SCHEDULE_CONVERSATION_REFUSED) failureReasons.set(failure.entityId, SCHEDULE_CONVERSATION_REFUSED_TEXT);
-      else if (typeof details?.message === "string") failureReasons.set(failure.entityId, details.message);
+      else if (details?.reason === SCHEDULE_CANCELLED_BY_OTHER) failureReasons.set(failure.entityId, SCHEDULE_CANCELLED_BY_OTHER_TEXT);
     }
   }
 
@@ -1362,7 +1366,14 @@ export async function listSchedules(
     }
     if (row.issueId) {
       const targetIssue = readableIssueMap.get(row.issueId);
-      if (!targetIssue) continue;
+      if (!targetIssue) {
+        // Its author still sees their own schedule, so a post that can no longer reach its target is not lost
+        // silently; the target, which they can no longer read, is not shown.
+        const ownSchedule = row.authorAgentId ? actor.agentId === row.authorAgentId
+          : row.authorUserId !== null && !actor.agentId && actor.userId === row.authorUserId;
+        if (ownSchedule) visible.push({ ...serializeScheduleRow(row, undefined, failureReasons.get(row.id)), target: UNREADABLE_SCHEDULE_TARGET });
+        continue;
+      }
       if (targetIssue.channelId) {
         const issueChannel = channelMap.get(targetIssue.channelId);
         if (!issueChannel) continue;
@@ -1447,7 +1458,7 @@ export async function cancelSchedule(
 
     // A post into a person's chat with their primary agent is cancelled only by its author, that person or an
     // instance admin; a cancel by anyone but the author tells the author who cancelled it.
-    let cancelledByOther: string | null = null;
+    let cancelledByOther = false;
     if (row.issueId) {
       const isAuthor = row.authorAgentId
         ? actor.agentId === row.authorAgentId
@@ -1459,11 +1470,8 @@ export async function cancelSchedule(
       if (conversation?.conversationAgentId && !isAuthor) {
         const denial = await authorizationService(tx as unknown as Db).decidePrimaryConversationWrite(effectiveAuthActor, conversation);
         if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
-        const [byUser] = actor.agentId || !actor.userId ? [] : await tx
-          .select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, actor.userId));
-        const [byAgent] = actor.agentId ? await tx
-          .select({ name: agents.name }).from(agents).where(eq(agents.id, actor.agentId)) : [];
-        cancelledByOther = `Cancelled by ${byUser?.name ?? byAgent?.name ?? "someone else"}`;
+        // Only a cancel that stops a scheduled post explains it to its author; re-cancelling a finished one does not.
+        cancelledByOther = row.status === "scheduled";
       }
     }
 
@@ -1491,7 +1499,8 @@ export async function cancelSchedule(
       entityId: row.id,
       details: {
         target: row.target,
-        ...(cancelledByOther ? { message: cancelledByOther } : {}),
+        // A reason code only: company activity names no one and no conversation.
+        ...(cancelledByOther ? { reason: SCHEDULE_CANCELLED_BY_OTHER } : {}),
       },
     });
   });
