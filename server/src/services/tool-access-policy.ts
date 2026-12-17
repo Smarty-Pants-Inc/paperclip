@@ -1133,7 +1133,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return entry.companyId === companyId ? entry : null;
   }
 
-  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache): Promise<
+  /**
+   * `liveTask`: the run's task is read from the database now, so its current project counts and the project the
+   * run saved at dispatch does not. A task can move to another project while its run is live; the saved project then
+   * differs from the task's, and that is not a mismatch for a call about the task as it is.
+   */
+  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache, options: { liveTask?: boolean } = {}): Promise<
     | { ok: true; ctx: ToolAccessContext; redaction: RedactionResult }
     | { ok: false; decision: ToolAccessDecision; redaction: RedactionResult }
   > {
@@ -1177,7 +1182,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
-      const runProjectId = nonBlankString(run.projectId);
+      const runProjectId = options.liveTask ? null : nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
         || (projectId && runProjectId && projectId !== runProjectId)
@@ -1713,7 +1718,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * Anything else is allowed, as it was before this check.
    */
   async function decideRunnerAction(input: ToolAccessDecisionInput): Promise<ToolAccessDecision> {
-    const loaded = await loadContext(input);
+    const loaded = await loadContext(input, undefined, { liveTask: true });
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
     if (ctx.actorType === "agent" && ctx.heartbeatRunId && ctx.agentId) {
