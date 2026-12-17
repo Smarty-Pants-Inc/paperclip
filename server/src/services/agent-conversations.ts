@@ -452,6 +452,18 @@ export async function settleConversationTurn(
                   and reply.deleted_at is null
                 where answering_run.id = ${run.id} and answering_run.company_id = ${run.companyId}
                   and receipt.value->'questionCommentIds' ? ${issueComments.id}::text)`,
+              // ONE reply the run saved AFTER the provider acknowledged this message (so the model had read it) answers it too, without a receipt naming it: the run's single final covers
+              // every message acknowledged before it. A reply from before the acknowledgement answers nothing new.
+              sql`not exists (select 1 from ${heartbeatRuns} acked_run
+                cross join lateral jsonb_each(case when jsonb_typeof(acked_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                  then acked_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                join ${issueComments} later_reply on later_reply.company_id = acked_run.company_id and later_reply.issue_id = ${issueId}
+                  and later_reply.created_by_run_id = acked_run.id and later_reply.author_agent_id = ${issue.conversationAgentId}
+                  and later_reply.deleted_at is null and btrim(later_reply.body) <> ''
+                  and later_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
+                  and later_reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz
+                where acked_run.id = ${run.id} and acked_run.company_id = ${run.companyId}
+                  and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged')`,
             ),
           )
           .limit(1)
