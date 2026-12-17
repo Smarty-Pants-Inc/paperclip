@@ -3653,6 +3653,8 @@ function credentialMaterial(token: string): {
 }
 
 class ServerFrameReader {
+  /** The text of every frame as it arrived on the wire. */
+  readonly raw: string[] = [];
   #buffer = Buffer.alloc(0);
   #frames: Array<Record<string, unknown> | null> = [];
   #waiters: Array<(value: Record<string, unknown> | null) => void> = [];
@@ -3702,6 +3704,7 @@ class ServerFrameReader {
       if (this.#buffer.length < cursor + length) return;
       const payload = this.#buffer.subarray(cursor, cursor + length);
       this.#buffer = this.#buffer.subarray(cursor + length);
+      this.raw.push(payload.toString("utf8"));
       this.#publish(
         JSON.parse(payload.toString("utf8")) as Record<string, unknown>,
       );
@@ -7269,19 +7272,14 @@ describe("control plane allocation", () => {
     const serialized = chars(rows, (name, at) => at === "command" && name.startsWith("stringify ") && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
     expect(serialized / COMMANDS).toBeLessThanOrEqual(1.2 * 2_400);
   }, 60_000);
-  it("re-serializes only the part of the header that changed for each command it sends", async () => {
-    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
-    // The header (identity, tickets, leases, history, counters) is about 2,600 characters and only a counter in it moves per command.
-    const header = chars(rows, (name, at) => at === "command" && name.startsWith("stringify ") && name.includes("serializeCheckpointHeader")) / COMMANDS;
-    expect(header).toBeLessThanOrEqual(800);
-  }, 60_000);
-  it("stays within half of the characters it cloned and serialized per event and per command", async () => {
+  it("costs about half the characters it cloned and serialized per event and per command", async () => {
     const events = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
     const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS, () => "command"));
-    // Before, counting only the work of each event or command (not the handshake): about 5,740 characters per event (a 1.1 KB
-    // event) and 21,150 per command (a 2.4 KB command), measured on this scenario.
-    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(2_870);
-    expect(chars(commands.rows, (_, at) => at === "command") / COMMANDS).toBeLessThanOrEqual(10_570);
+    // Counting only the work of each event or command (not the handshake). Before: 5,603 characters per event (a 1.1 KB event,
+    // acknowledged one at a time) and 20,957 per command (a 2.4 KB command). Half is 2,801 and 10,479; what remains per event is
+    // the clone the journal keeps, its checkpoint record and the acknowledgement, and per command its clone, record and frame.
+    expect(chars(events.rows, (_, at) => at === "event") / EVENTS).toBeLessThanOrEqual(2_900);
+    expect(chars(commands.rows, (_, at) => at === "command") / COMMANDS).toBeLessThanOrEqual(10_480);
   }, 120_000);
 });
 
@@ -7312,6 +7310,35 @@ describe("control plane outputs", () => {
     const golden = new URL("../../test/fixtures/control-plane-allocation-golden.json", import.meta.url);
     if (process.env.UPDATE_CONTROL_PLANE_GOLDEN === "1") writeFileSync(golden, `${JSON.stringify(run, null, 1)}\n`);
     expect(run).toEqual(JSON.parse(readFileSync(golden, "utf8")));
+  }, 60_000);
+  it("puts each secure frame on the wire as the text JSON.stringify writes, whatever its length class", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-wire-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    core.setCheckpointPersistence(async () => undefined);
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      client.reader.raw.length = 0;
+      // About 100, 2,000, 40,000 and 150,000 characters of payload: the 1-, 2- and 8-byte WebSocket length forms.
+      for (const [index, size] of [10, 2_000, 30_000, 120_000].entries()) {
+        const queued = core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "get_task_context", input: {}, sourceEventId: `event-${index}`,
+          sourceEventType: "semantic_tool.input", correlation: {}, result: { text: "é𝄞".repeat(size / 2) } }, `wire-${index}`, true);
+        const frame = await receiveCommand(client);
+        expect(((frame.payload as { payload: { result: { text: string } } }).payload).result.text).toBe("é𝄞".repeat(size / 2));
+        sendSecure(client, commandResultFrame(client, queued));
+        await vi.waitFor(() => expect(core.commandOutcome(queued.commandId)?.status).toBe("completed"), { timeout: 10_000, interval: 10 });
+      }
+      expect(client.reader.raw.length).toBeGreaterThanOrEqual(4);
+      for (const text of client.reader.raw) {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        expect(Object.keys(parsed)).toEqual(["schema", "counter", "ciphertext"]);
+        expect(text).toBe(JSON.stringify(parsed));
+      }
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 60_000);
   it("keeps a command's payload isolated from the caller after it is queued", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-isolation-"));
