@@ -231,6 +231,21 @@ const support = await getEmbeddedPostgresTestSupport();
     return { ids, run: run!, issue: freshIssue!, userId };
   }
 
+  // The board offers what the locked action takes: while a steered message in the run is unanswered, a second message is not steered (the worker holds
+  // it, and a person's Steer is refused), so the queue marks it for its own turn and offers no Steer.
+  it("marks a message held behind an unanswered steered one for its own turn, and offers no Steer", async () => {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+      [randomUUID()]: { status: "acknowledged", turnId: "turn-1", queueId: randomUUID(), acknowledgedAt: new Date().toISOString(), afterEventSeq: 2 } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const queue = await readBoardQueuedComments({ executor: db, issue: issue as never, activeRun: run as never,
+      actor: { actorType: "user", actorId: f.userId, userId: f.userId } as never });
+    const kiwi = queue.entries.find(entry => entry.comment.id === f.kiwiId);
+    expect({ hold: kiwi?.automaticHold ?? null, steer: queue.steeringDisposition }).toEqual({ hold: "next_run", steer: "unsupported" });
+  }, 60_000);
+
   it("marks a message saved before the run was created as held for the next run, and the one behind it as behind it", async () => {
     const f = await backlog();
     const queue = await readBoardQueuedComments({ executor: db, issue: f.issue as never, activeRun: f.run as never,
