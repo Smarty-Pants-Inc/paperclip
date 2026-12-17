@@ -5,6 +5,7 @@ import { agents, companies, createDb, toolApplications, toolCatalogEntries, tool
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { createToolProfileService } from "../services/tool-access/profiles/service.js";
 import { createOAuthCatalogCompletion } from "../services/tool-access/oauth/catalog-completion.js";
 
 // A catalog refresh that adds a NEW tool whose risk is write or destructive must not admit it active by itself. Discovery used to store
@@ -134,6 +135,27 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
       reviewedCatalogEntryIds: [held.id], access: "all_agents" }, { actorType: "user", actorId: "board" });
 
     expect(await entries()).toMatchObject({ update_issue_status: { status: "active", reason: null } });
+  });
+
+  // The person's release path is the connection's finish (POST .../tools/apps/:connectionId/finish, reviewedCatalogEntryIds): a tool listed there is
+  // released, a tool left out stays quarantined. The profile new-tools review (POST /tool-profiles/:id/new-tools/review) only covers ACTIVE entries, so it
+  // neither lists nor releases a held new write tool.
+  it("a person's review that leaves the new write tool out keeps it quarantined, and the profile new-tools review neither lists nor releases it", async () => {
+    const service = serviceWithTools([read("get_issue")]);
+    await service.refreshCatalog(connectionId);
+    const profiles = createToolProfileService(db);
+    const profile = await profiles.createProfile(companyId, { profileKey: `p-${randomUUID()}`, name: "Review profile", status: "active", defaultAction: "deny", entries: [], bindings: [] } as never);
+    await serviceWithTools([read("get_issue"), write("update_issue_status")]).refreshCatalog(connectionId);
+    const [held] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "update_issue_status")));
+    const [other] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "get_issue")));
+
+    expect((await profiles.listProfileNewTools(profile.id, companyId)).tools.map(tool => tool.catalogEntryId)).not.toContain(held!.id);
+    // Another action is held for review (an ordinary setup hold); the person reviews that one and leaves the new write tool out.
+    await db.update(toolCatalogEntries).set({ status: "quarantined", quarantineReason: "pending_review", quarantinedAt: new Date() }).where(eq(toolCatalogEntries.id, other!.id));
+    await service.finishGalleryAppConnection(companyId, connectionId, { enabledCatalogEntryIds: [other!.id], askFirstCatalogEntryIds: [],
+      reviewedCatalogEntryIds: [other!.id], access: "all_agents" }, { actorType: "user", actorId: "board" });
+
+    expect(await entries()).toMatchObject({ get_issue: { status: "active" }, update_issue_status: { status: "quarantined", reason: "new_write_tool" } });
   });
 
   it("control: a connection whose template quarantines new entries still quarantines a new read tool, as before", async () => {
