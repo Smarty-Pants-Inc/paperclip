@@ -72,13 +72,17 @@ function piExecution(run: string, cwd: string): NativeExecutionInputV1 {
 }
 const runIdentity = (run: string) => ({ runId: `${run}-run`, sessionId: "cut-turn-session", companyId: "cut-turn-company", issueId: "cut-turn-issue", agentId: "cut-turn-agent" });
 
-async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: boolean; completionContract?: boolean; providerCommand?: boolean; driver?: boolean; ownerClosesAfterCut?: boolean } = {}) {
+async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: boolean; finalReply?: string; completionContract?: boolean; providerCommand?: boolean; driver?: boolean; ownerClosesAfterCut?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "runnerd-pi-cut-turn-"));
   const callsPath = join(root, "calls.log");
   const proxy = join(root, "pi-proxy");
+  const piSessionFile = join(root, "pi-session.jsonl");
+  if (options.finalReply) await writeFile(piSessionFile, `${JSON.stringify({ type: "session", version: 3, id: "codex-thread-1", cwd: root })}\n`);
   const providerArgs = [fakeCodex, ...fakeCodexArgs(root, "--call-log", callsPath, "--record-process-start",
     "--durable-turn-ids", "--linger-after-turn-start", ...(options.pendingToolCall ? ["--emit-tool-call"] : []),
     ...(options.heldResult ? ["--proxy-run-result-file", join(root, "report.json")] : []),
+    // The Pi session file where Pi keeps it: its final assistant reply is written as the result is filed.
+    ...(options.heldResult && options.finalReply ? ["--pi-session-file", piSessionFile, "--pi-session-final-reply", options.finalReply] : []),
     ...(options.providerCommand ? ["--start-provider-command-on-first-turn", join(root, "provider-command.log")] : []),
     // Pi reports its session as the thread itself; the driver's recovery checks the checkpoint against that.
     ...(options.driver ? ["--account-session-is-thread"] : []))];
@@ -194,7 +198,7 @@ async function cutPiTurn(options: { pendingToolCall?: boolean; heldResult?: bool
     // The provider process that comes back knows no active turn.
     const fakeState = join(root, "fake-codex-state.json");
     await writeFile(fakeState, JSON.stringify({ ...await readJson(fakeState), activeTurnId: null }));
-    return { root, thread, checkpoint, paths, readJson, callLog, calls, accounting, open, cleanup, cutJournal, cutProvider };
+    return { root, thread, checkpoint, paths, piSessionFile, readJson, callLog, calls, accounting, open, cleanup, cutJournal, cutProvider };
   } catch (error) {
     await cleanup();
     throw error;
@@ -361,6 +365,122 @@ it("a settle refuses a cut turn that had already filed its result: the owner's r
     expect(received).not.toContain("run.terminal");
     expect(journal.committedEvents?.map(event => event.eventType)).not.toContain("run.terminal");
     await expectBoxNotSettled(cut, "run.terminal");
+    expect(cut.accounting["settle:run"] ?? []).toEqual([]);
+    expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+const FINAL_REPLY = "The output is ready: the long command finished.";
+
+/** A value's shape: every key, and at each leaf its type ("null" for null). */
+const keyTree = (value: unknown): unknown => Array.isArray(value) ? value.map(keyTree)
+  : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, keyTree(entry)]))
+  : value === null ? "null" : typeof value;
+
+/** Every event of the tail, as the Runner emits it: the frame around the event, and the event's own payload. */
+const FRAME_TREE = { environmentLeaseId: "string", itemId: "string", kind: "string", normalizedSessionId: "string", protocol: "string",
+  runId: "string", runnerInstanceId: "string", turnId: "string", version: "number",
+  payload: { emittedAt: "string", eventType: "string", generation: "number", itemId: "string", normalizedSessionId: "string", priority: "number",
+    runId: "string", schema: "string", schemaVersion: "number", sourceEventId: "string", sourceInstanceId: "string", sourceKind: "string",
+    sourceSeq: "number", turnId: "string", payload: "(the event's body: HELD_RESULT_TAIL)" } };
+const startupOwnership = (phase: "intent" | "spawned") => ({ code: "string", startup: {
+  attemptedProcessGeneration: "number", authenticatedThreadId: "null", ...(phase === "intent" ? { beforeSpawn: "boolean" } : {}),
+  command: { commandId: "string", commandType: "string", controllerSeq: "number" }, configurationFingerprint: "string",
+  directChildExitObserved: "boolean", exitCode: "null", failedStage: "null", launchId: "string",
+  origin: { itemId: "string", normalizedSessionId: "string", runId: "string", runnerInstanceId: "string", turnId: "string" },
+  phase: "string", processGroupId: phase === "intent" ? "null" : "number", processId: phase === "intent" ? "null" : "number",
+  processTreeRetired: "boolean", requestedThreadId: "string", schema: "string", signal: "null", trigger: "string" } });
+/** What a relaunched Runner emits for a cut turn that had already filed its result: no turn.failed, no new result, no
+ * fallback; the filed result is the cut run's (run.result.proposed in its journal) and the Runner finishes the run on it. */
+const HELD_RESULT_TAIL: Array<[string, unknown]> = [
+  ["runner.reconciled", { outcome: "string" }],
+  ["harness.diagnostic", startupOwnership("intent")],
+  ["harness.diagnostic", startupOwnership("spawned")],
+  ["session.resumed", { processId: "number", provider: "string", providerAccountSessionId: "string", providerSessionId: "string" }],
+  ["session.reconciled", { activeProviderTurnId: "null", previousProviderTurnId: "string", provider: "string", providerSessionId: "string" }],
+  ["run.terminal", { provider: "string", reportedWorkDisposition: "string", runTerminalState: "string", schema: "string", turnTerminalState: "string" }],
+];
+const TERMINAL_BODY = { provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed" };
+
+it("a held-result cut leaves the filed result in the Runner's provider state and the final assistant reply in the Pi session file", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    const entries = (await readFile(cut.piSessionFile, "utf8")).trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+    expect(entries[0]).toMatchObject({ type: "session", version: 3, id: "codex-thread-1" });
+    expect(entries.at(-1)).toMatchObject({ type: "message", parentId: null,
+      message: { role: "assistant", content: [{ type: "text", text: FINAL_REPLY }], stopReason: "stop" } });
+    // The reply is on disk before the result is filed, so it is there whenever the filed result is visible.
+    const calls = await cut.callLog();
+    expect(calls).toContain("pi-session-final-reply:written");
+    expect(calls.indexOf("pi-session-final-reply:written")).toBeLessThan(calls.indexOf("proxy-run-result:sent"));
+    // The Runner's provider state holds the filed result (fingerprint and disposition); its turn is still open, and the
+    // Runner never saw the reply: only the Pi session file has it.
+    expect(cut.cutProvider).toMatchObject({ lifecycle: "turn_active", activeProviderResultDisposition: "done",
+      activeProviderResultFingerprint: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) });
+    expect(cut.cutProvider.lastAgentMessage ?? null).toBeNull();
+    // The filed result itself (its body) is in the cut run's journal.
+    const journal = await cut.readJson<{ committedEvents?: Array<{ eventType: string; envelope?: { payload?: { payload?: Record<string, unknown> } } }> }>(cut.paths.journal);
+    expect(journal.committedEvents?.find(event => event.eventType === "run.result.proposed")?.envelope?.payload?.payload)
+      .toMatchObject({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done." });
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("the cut run's own Runner, relaunched on a held-result cut, finishes the run on the filed result: the tail, in order, with its key trees", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    type Entry = { sourceSeq: number; eventType: string; envelope: { payload: { payload: unknown } } };
+    const before = (await cut.readJson<{ committedEvents: Entry[] }>(cut.paths.journal)).committedEvents;
+    expect(before.map(event => event.eventType).at(-1)).toBe("run.result.proposed");
+    const owner = cut.open("cut", "owner");
+    await owner.transport.request("thread/read", { threadId: cut.thread.id });
+    await owner.transport.close();
+    const journal = await cut.readJson<{ committedEvents: Entry[] }>(cut.paths.journal);
+    const tail = journal.committedEvents.slice(before.length);
+    // In order, no gap: the Runner's next source sequence numbers.
+    expect(tail.map(event => event.eventType)).toEqual(HELD_RESULT_TAIL.map(([type]) => type));
+    expect(tail.map(event => event.sourceSeq)).toEqual(tail.map((_, index) => before.at(-1)!.sourceSeq + 1 + index));
+    expect(tail.map(event => keyTree(event.envelope.payload.payload))).toEqual(HELD_RESULT_TAIL.map(([, tree]) => tree));
+    for (const event of tail) expect(keyTree({ ...event.envelope, payload: { ...event.envelope.payload, payload: "(the event's body: HELD_RESULT_TAIL)" } })).toEqual(
+      { ...FRAME_TREE, payload: { ...FRAME_TREE.payload, payload: "string" } });
+    expect(tail.at(-1)!.envelope.payload.payload).toEqual(TERMINAL_BODY);
+    expect(tail[0]!.envelope.payload.payload).toEqual({ outcome: "same_durable_session_resumed" });
+    expect(tail.slice(1, 3).map(event => (event.envelope.payload.payload as { code: string; startup: { phase: string; trigger: string } })))
+      .toEqual([expect.objectContaining({ code: "provider_startup_ownership", startup: expect.objectContaining({ phase: "intent", trigger: "restore" }) }),
+        expect.objectContaining({ code: "provider_startup_ownership", startup: expect.objectContaining({ phase: "spawned", trigger: "restore" }) })]);
+    expect(tail[4]!.envelope.payload.payload).toMatchObject({ activeProviderTurnId: null, previousProviderTurnId: String(cut.cutProvider.activeProviderTurnId) });
+    // No second provider turn, no tool call: the filed result stands, and the Runner ends suspended with nothing owed.
+    expect(await cut.calls("turn/start")).toBe(1);
+    const box = await cut.readJson<{ lifecycle?: string; outbox?: unknown[]; pendingTerminalDelivery?: unknown }>(cut.paths.runnerState);
+    expect(box).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
+    // The Pi session file is untouched by the relaunch: its last line is still the final reply.
+    expect(JSON.parse((await readFile(cut.piSessionFile, "utf8")).trim().split("\n").at(-1)!)).toMatchObject({ message: { role: "assistant" } });
+  } finally {
+    await cut.cleanup();
+  }
+}, 120_000);
+
+it("a settle-only relaunch of a held-result cut is handed the tail up to the Runner's run.terminal, which waits, whole, in the Runner's outbox", async () => {
+  const cut = await cutPiTurn({ heldResult: true, finalReply: FINAL_REPLY });
+  try {
+    const received: Array<{ type: string; envelope: Record<string, unknown> }> = [];
+    const settle = openSettle(cut, async (event, envelope) => { received.push({ type: event.eventType, envelope }); });
+    await settle.transport.request("thread/read", { threadId: cut.thread.id }).catch(() => undefined);
+    await expect(settle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    await vi.waitFor(() => expect(liveProcesses(cut.root)).toBe(0), { timeout: 20_000 });
+    // Everything before the terminal is handed over, in the Runner's order, each with its whole frame.
+    expect(received.map(entry => entry.type)).toEqual(HELD_RESULT_TAIL.slice(0, -1).map(([type]) => type));
+    expect(received.map(entry => keyTree((entry.envelope.payload as { payload: unknown }).payload))).toEqual(HELD_RESULT_TAIL.slice(0, -1).map(([, tree]) => tree));
+    // The terminal is the Runner's own, not yet delivered: whole in its outbox, with the Runner suspended around it.
+    const box = await cut.readJson<{ lifecycle?: string; outbox?: Array<{ eventType: string; sourceSeq: number; envelope?: { payload?: { payload?: unknown } } }>; pendingTerminalDelivery?: { commandType?: string } }>(cut.paths.runnerState);
+    expect(box.lifecycle).toBe("suspended");
+    expect(box.outbox?.map(item => item.eventType)).toEqual(["run.terminal"]);
+    expect(box.outbox?.[0]?.sourceSeq).toBe(received.length + (cut.cutJournal.committedEvents?.length ?? 0) + 1);
+    expect(box.outbox?.[0]?.envelope?.payload?.payload).toEqual(TERMINAL_BODY);
+    expect(box.pendingTerminalDelivery?.commandType).toBe("runner.suspend");
     expect(cut.accounting["settle:run"] ?? []).toEqual([]);
     expect(cut.accounting["settle:recovery"] ?? []).toEqual([]);
   } finally {
