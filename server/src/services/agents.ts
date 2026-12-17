@@ -12,6 +12,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 
 import {
   agentRecordQueries,
@@ -144,7 +145,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
         await notifyAttentionRetentionWork(tx, { companyId: current.companyId });
-        return tx
+        const saved = await tx
         .update(agents)
         .set({
           permissions: normalizeAgentPermissions({ ...current.permissions, ...protectedPermissions }, { role: current.role }),
@@ -153,6 +154,11 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(agents.id, id))
         .returning()
         .then((rows) => rows[0] ?? null);
+        // Fork: a permission edit that lifts the agent's restriction retires its inbox:read grant.
+        if (saved) await retireInboxReadWhenRestrictionLifted(tx as unknown as Db, {
+          companyId: current.companyId, agentId: id, before: current.permissions, after: saved.permissions, source: "permission_edit",
+        });
+        return saved;
       });
 
       return updated ? getById(updated.id) : null;

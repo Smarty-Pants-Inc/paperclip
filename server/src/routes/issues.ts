@@ -447,9 +447,11 @@ import {
   type IssueParentDepthPolicy,
   type ParentPlacement,
 } from "../services/issue-hierarchy.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import {
   authorizationDeniedDetails,
   issueReadSqlCondition,
+  readInstanceAdmin,
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
@@ -4987,6 +4989,8 @@ export function issueRoutes(
     resumeRequested?: boolean;
     reopened?: boolean;
     blockedToTodoRecovery?: boolean;
+    /** The caller reads on someone's behalf: say what the stale action's projection is, change nothing. */
+    projectOnly?: boolean;
   }) {
     const activeRecoveryAction =
       input.activeRecoveryAction === undefined
@@ -5015,6 +5019,7 @@ export function issueRoutes(
 
     const resolutionNote = await classifySourceRecoveryRevalidation(input);
     if (!resolutionNote) return activeRecoveryAction;
+    if (input.projectOnly) return null;
 
     const resolved = await recoveryActionsSvc.resolveActiveForIssue({
       companyId: input.issue.companyId,
@@ -9405,6 +9410,8 @@ export function issueRoutes(
       timing?: ReturnType<typeof createIssueListTiming>;
       deferAttention?: boolean;
       skipEtag?: boolean;
+      /** Fork: a read on someone's behalf only projects stale recovery actions away; it never cancels one. */
+      projectRecoveryOnly?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -9586,6 +9593,7 @@ export function issueRoutes(
               trigger: "read_projection",
               actor,
               activeRecoveryAction,
+              projectOnly: options.projectRecoveryOnly === true,
             });
             if (revalidated) recoveryActionByIssue.set(issue.id, revalidated);
             else recoveryActionByIssue.delete(issue.id);
@@ -9628,20 +9636,31 @@ export function issueRoutes(
     };
   }
 
-  async function handleInboxMineSnapshot(req: Request, res: Response, companyId: string) {
+  /**
+   * `viewAs` (fork): build the snapshot as the named person would read it. The caller has already
+   * authorized the reading agent (action inbox:read). Request coordination, throttling and logging
+   * stay on the real request; every read, filter and redaction runs as the person.
+   */
+  async function handleInboxMineSnapshot(
+    req: Request,
+    res: Response,
+    companyId: string,
+    viewAs?: { userId: string; actor: Request["actor"]; onRead?: (body: { issues: unknown[] }) => Promise<void> },
+  ) {
     const startedAt = Date.now();
     const timing = createInboxMineTiming();
-    assertBoard(req);
+    if (!viewAs) assertBoard(req);
     assertCompanyAccess(req, companyId);
     if (Object.keys(req.query).length > 0) {
       res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
       return;
     }
-    const userId = req.actor.userId;
+    const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
+    const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
     const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, req.actor),
-      actorCanReadCompanyScope(req, companyId),
+      issueReadSqlCondition(db, readerReq.actor),
+      actorCanReadCompanyScope(readerReq, companyId),
     ]));
     const listFilters: IssueFilters = {
       readCondition, touchedByUserId: userId, touchedCandidates: "participation", inboxArchivedByUserId: userId,
@@ -9650,16 +9669,17 @@ export function issueRoutes(
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
     const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
-      const prepared = await prepareIssueListForActor(req, companyId, filters, projection, {
+      const prepared = await prepareIssueListForActor(readerReq, companyId, filters, projection, {
         listOptions,
         canReadCompanyScope,
         deferAttention: true,
         skipEtag: true,
+        projectRecoveryOnly: Boolean(viewAs),
       });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: { view: "mine-snapshot" }, route: "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -9675,7 +9695,7 @@ export function issueRoutes(
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
             if (runs.length === 0) return [];
             const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
-            const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+            const viewerUserId = readerReq.actor.type === "board" ? getActorInfo(readerReq).actorId : null;
             const redactPromise = runRedactions.prepareRedactorForRuns(
               companyId,
               runs.map((run) => run.id),
@@ -9684,10 +9704,10 @@ export function issueRoutes(
             );
             redactPromise.catch(() => {});
             const [decisions, hiddenRuns] = await Promise.all([
-              getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
+              getHeartbeatRunReadDecisions(db, access, readerReq.actor, runs, {
                 verifiedCompanyScopeReadId: companyId,
               }),
-              runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id)),
+              runsHiddenFromSupportSession(db, readerReq.actor, companyId, runs.map((run) => run.id)),
             ]);
             const authorizedRuns = runs.map((run, index) =>
               decisions[index] && !hiddenRuns.has(run.id) ? run : redactHeartbeatRunListRow(run),
@@ -9710,7 +9730,7 @@ export function issueRoutes(
         }) };
         // One attention authorization batch for the entire response, including failed-run context.
         // No ETag or response cache is built from the deferred, unredacted projections.
-        const safeRows = await attentionVisibility.redactRows(req.actor, companyId, [...body.issues, ...body.contextIssues]);
+        const safeRows = await attentionVisibility.redactRows(readerReq.actor, companyId, [...body.issues, ...body.contextIssues]);
         const safeBody = {
           ...body,
           issues: safeRows.slice(0, body.issues.length),
@@ -9731,6 +9751,8 @@ export function issueRoutes(
       return;
     }
     const serializedBody = JSON.stringify(coordinated.response.body);
+    // Fork: the read is on the record before the person's inbox leaves the server.
+    if (viewAs?.onRead && coordinated.response.kind === "inbox") await viewAs.onRead(coordinated.response.body as { issues: unknown[] });
     logIssueListRequest({ req, res, companyId, requestKey, startedAt, cacheStatus: coordinated.cacheStatus,
       bodyBytes: Buffer.byteLength(serializedBody, "utf8"), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
     res.type("application/json").send(serializedBody);
@@ -9763,6 +9785,87 @@ export function issueRoutes(
 
   router.get("/companies/:companyId/inbox/mine", async (req, res) => {
     await handleInboxMineSnapshot(req, res, req.params.companyId as string);
+  });
+
+  // Fork: read-only. An agent holding the inbox:read grant reads a person's Mine snapshot, the same
+  // body and order that person gets from the route above. Every read, and every refusal, is logged.
+  router.get("/agents/me/inboxes/:userId", async (req, res) => {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.companyId) {
+      throw new HttpError(401, "Agent authentication required");
+    }
+    const companyId = req.actor.companyId;
+    const targetUserId = String(req.params.userId ?? "").trim();
+    const reader = getActorInfo(req);
+    // A refused read is on the record too: whose inbox, which agent, why. Never any contents.
+    const recordDenial = (reason: string) => logActivity(db, {
+      companyId,
+      actorType: "agent",
+      actorId: reader.actorId,
+      agentId: reader.agentId,
+      runId: reader.runId,
+      agentApiKeyId: reader.agentApiKeyId,
+      action: "inbox.read_by_agent_denied",
+      entityType: "user",
+      entityId: targetUserId.slice(0, 200) || "unknown",
+      details: { reason },
+    });
+    const refuse = async (reason: string, message: string, details?: ReturnType<typeof authorizationDeniedDetails>): Promise<never> => {
+      await recordDenial(reason);
+      throw forbidden(message, details);
+    };
+    if (isTaskBridgeKeyActor(req) || isSkillTestScopedActor(req)) {
+      await refuse("key_scope", "This key cannot read inboxes");
+    }
+    // An agent acting for a person who is suspended or gone is refused by the company-access check, which the
+    // snapshot handler would otherwise run outside this route's refusals: run it here so that refusal is on the
+    // record too (one row, then the same 403 the check raises).
+    try {
+      assertCompanyAccess(req, companyId);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) {
+        const code = (error.details as { code?: unknown } | null | undefined)?.code;
+        await recordDenial(typeof code === "string" ? code.toLowerCase() : "company_access");
+      }
+      throw error;
+    }
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "inbox:read",
+      resource: { type: "company", companyId },
+      scope: { userId: targetUserId },
+    });
+    if (!decision.allowed) await refuse(decision.reason, decision.explanation, authorizationDeniedDetails(decision));
+    const membership = await access.getMembership(companyId, "user", targetUserId);
+    // The person's own read applies their admin rights. On a cloud-managed instance that elevation comes
+    // from the request's stack role, which is not stored for the person, so the delegated view carries
+    // none: it can be narrower than the person's own, never wider.
+    const cloudManaged = isCloudManagedInstance();
+    const viewer: Request["actor"] = {
+      type: "board",
+      source: "session",
+      userId: targetUserId,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: membership?.membershipRole ?? null, status: "active" }],
+      isInstanceAdmin: cloudManaged ? false : await readInstanceAdmin(db, targetUserId),
+      ...(cloudManaged ? { ignoreInstanceAdmin: true } : {}),
+    };
+    await handleInboxMineSnapshot(req, res, companyId, {
+      userId: targetUserId,
+      actor: viewer,
+      // Whose inbox, read by which agent in which run: no item contents, only how many items.
+      onRead: (body) => logActivity(db, {
+        companyId,
+        actorType: "agent",
+        actorId: reader.actorId,
+        agentId: reader.agentId,
+        runId: reader.runId,
+        agentApiKeyId: reader.agentApiKeyId,
+        action: "inbox.read_by_agent",
+        entityType: "user",
+        entityId: targetUserId,
+        details: { itemCount: body.issues.length },
+      }).then(() => undefined),
+    });
   });
 
   router.get("/companies/:companyId/issues", async (req, res) => {
