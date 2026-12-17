@@ -139,6 +139,7 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-usage-delivery.integration.test.ts",
   "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts",
   "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts",
+  "server/src/services/native-runtime/native-warm-owner-handover.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-release-resume-cached.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-release-resume-adopted.integration.test.ts",
