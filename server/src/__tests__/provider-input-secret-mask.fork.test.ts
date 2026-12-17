@@ -4,7 +4,8 @@
 // turn.steer (routes/issues.ts -> automatic-goal-comment-steering.ts): it carried the stored body as is. (b) A native
 // question's saved answers are queued to the provider as request.resolve (native-question-bridge.ts): they carried the
 // person's written text as is. When the values cannot be read, (a) sends nothing and takes its boundary wake, and (b)
-// keeps the saved answer for the session recovery. (c) A wake's own comments (heartbeat/run-preparation.ts) and (d) the
+// sends nothing either: its delivery fails and is retried a bounded number of times, then the person is told the answer
+// was not sent (it stays on its card). (c) A wake's own comments (heartbeat/run-preparation.ts) and (d) the
 // messages a run's first turn takes (first-turn-queued-input.ts) were masked with the issue's run registry only: a value
 // in a run's OUTPUT registry (its resolved environment secrets) reached the provider. They take the same union, read
 // strictly: an unreadable registry fails the preparation rather than sending an unmasked copy. (c) also covers the other
@@ -133,13 +134,15 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       .toEqual({ sent: 1, registered: false, outputOnly: false, keepsTheRest: true });
   }, 60_000);
 
-  it("(b) a native question's answer is held, not sent, when the values cannot be read", async () => {
+  it("(b) a native question's answer is not sent when the values cannot be read: its delivery fails, to be retried", async () => {
     const f = await task();
     const q = await answeredQuestion(f, `the key is ${OUTPUT_ONLY}`);
     await f.breakRegistry();
     let outcome: string;
-    try { outcome = await deliverNativeQuestionResponse(ctx.db, q.interaction as never); } finally { q.unregister(); }
-    expect({ outcome, sent: q.sent.length }).toEqual({ outcome: "pending", sent: 0 });
+    try {
+      outcome = await deliverNativeQuestionResponse(ctx.db, q.interaction as never).then(String, (error: Error) => `error:${error.message}`);
+    } finally { q.unregister(); }
+    expect({ outcome, sent: q.sent.length }).toEqual({ outcome: "error:provider_input_unmaskable", sent: 0 });
   }, 60_000);
 
   it("(c) a wake's own comment is masked with the run's output registry too", async () => {

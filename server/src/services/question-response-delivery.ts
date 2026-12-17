@@ -1,4 +1,5 @@
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
+import { PROVIDER_INPUT_UNMASKABLE, postUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1160,7 +1161,7 @@ export function questionResponseDeliveryService(
           "native question response delivery will retry",
         );
         if (!exhausted) return null;
-        return recordTerminal({
+        const failed = await recordTerminal({
           delivery: claimed,
           interaction,
           status: "failed",
@@ -1169,6 +1170,12 @@ export function questionResponseDeliveryService(
           adapter,
           errorCode,
         });
+        // Ours: an answer that could not be masked is never sent; the person learns it was not.
+        if (errorCode === PROVIDER_INPUT_UNMASKABLE) {
+          await postUnmaskableAnswerNotice(db, { companyId: interaction.companyId, issueId: interaction.issueId,
+            interactionId: interaction.id }).catch((err) => logger.warn({ err, interactionId }, "could not post the answer-not-sent notice"));
+        }
+        return failed;
       }
     }
 
