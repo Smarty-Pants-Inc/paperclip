@@ -337,10 +337,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
   // answers keep their text, and ids and revision receipts are not text a value can match.
   const maskForProvider = await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef?.id ?? null, runId: run.id });
-  const { issueRef, executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
-    issueRef: input.task.issueRef, executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
+  const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
+    executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
     safeWakeCommentContext: input.task.safeWakeCommentContext, paperclipWakePayload: input.task.paperclipWakePayload,
   });
+  // The task row: only its text (title, description); its ids, mode and status are read as they are.
+  const issueRef = input.task.issueRef && { ...input.task.issueRef, title: maskForProvider(input.task.issueRef.title),
+    description: maskForProvider(input.task.issueRef.description) };
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
@@ -810,7 +813,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               interactionId: readNonEmptyString(context.interactionId),
             })
           : null;
-      const pinnedPlanMarkdown = pinnedPlan?.body ?? "";
+      // The plan's text and its review context (a person's annotations, selected text, rejection reasons) are masked;
+      // planningContext.sha256 below stays the stored plan's receipt.
+      const storedPlanMarkdown = pinnedPlan?.body ?? "";
+      const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
       const museBinding = nativeRuntimeResolution.profile.backend === "muse_external"
         ? await museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(parseObject(agent.adapterConfig).museBindingId ?? "")) : undefined;
       const dotBinding = ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
@@ -829,7 +835,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         runtimeSkillEntries,
         instructionWorkingCopy: instructionCopy ? { rootPath: instructionCopy.executionRoot, entryPath: instructionCopy.entryFile, ...(isAgentDirectoryCopy(instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       }));
-      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
+      // The handoff re-reads earlier messages, answers and documents; the runner prepends it to the first turn. Mask it
+      // like every other provider-facing copy.
+      getNativeFreshSessionHandoff = nativeReviewRequest || !getFreshSessionHandoff ? undefined
+        : async () => maskForProvider(await getFreshSessionHandoff());
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
@@ -959,12 +968,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                         pinnedPlan?.latestRevisionNumber ?? 0,
                       markdown: pinnedPlanMarkdown,
                       sha256: createHash("sha256")
-                        .update(pinnedPlanMarkdown)
+                        .update(storedPlanMarkdown)
                         .digest("hex"),
                       reviewContext: pinnedReviewContext
-                        ? (structuredClone(
+                        ? (maskForProvider(structuredClone(
                             pinnedReviewContext,
-                          ) as unknown as Record<string, unknown>)
+                          )) as unknown as Record<string, unknown>)
                         : {},
                     }
                   : null,
