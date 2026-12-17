@@ -185,6 +185,61 @@ fn save_state_with_write(
     saved
 }
 
+/// Pi's version-3 assistant message entry for `text`, appended to the Pi session file as Pi appends the model's final
+/// answer: its parent is the last entry that has an id (the header's id is the session's, not an entry's).
+fn append_pi_session_final_reply(path: &Path, text: &str) -> io::Result<()> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let parent_id = existing
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(Value::as_str) != Some("session"))
+        .find_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    let (days, ms_of_day) = (now_ms.div_euclid(86_400_000), now_ms.rem_euclid(86_400_000));
+    // Civil date from days since 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let timestamp = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms_of_day / 3_600_000,
+        ms_of_day / 60_000 % 60,
+        ms_of_day / 1_000 % 60,
+        ms_of_day % 1_000
+    );
+    let entry = json!({
+        "type": "message",
+        "id": format!("fake{:04x}", existing.lines().count()),
+        "parentId": parent_id,
+        "timestamp": timestamp,
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "api": "fake", "provider": "fake", "model": "fake",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": "stop",
+            "timestamp": now_ms
+        }
+    });
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{entry}")
+}
+
 fn log_call(path: Option<&Path>, method: &str) -> io::Result<()> {
     let Some(path) = path else { return Ok(()) };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -776,6 +831,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
         })
         .transpose()?;
+    // A Pi proxy's session file, and the final assistant reply Pi writes there as the turn's result is filed: the reply
+    // is on disk before the result is visible, and the Runner never sees it (only the file has it).
+    let pi_session_file = argument(&args, "--pi-session-file").map(PathBuf::from);
+    let pi_session_final_reply = argument(&args, "--pi-session-final-reply");
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -2325,6 +2384,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }))?;
                     }
                 } else if let Some(result) = proxy_run_result.as_ref() {
+                    if let (Some(path), Some(text)) = (
+                        pi_session_file.as_deref(),
+                        pi_session_final_reply.as_deref(),
+                    ) {
+                        append_pi_session_final_reply(path, text)?;
+                        log_call(call_log.as_deref(), "pi-session-final-reply:written")?;
+                    }
                     send(json!({
                         "method": "paperclip/runResult",
                         "params": { "threadId": state.thread_id, "turnId": provider_turn_id, "result": result }
