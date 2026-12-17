@@ -1034,8 +1034,16 @@ export function githubChatReviewService(
       { context: GitHubReviewEventContext } | undefined;
     // A repository can merge a change before its review finishes. The merged
     // head is the reviewed head, so its review still finishes and publishes.
-    if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true)))
-      throw await supersededAutomaticReview(source, automatic.context.headSha, pull);
+    if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true))) {
+      const refusal = await supersededAutomaticReview(source, automatic.context.headSha, pull);
+      // begin_review is a repeatable preflight, and the run was just stopped
+      // here. A thrown refusal is recorded as a failed write, which the
+      // recovery fence reads as an unconfirmed outcome for every linked
+      // successor. Return the refusal as the call's definitive result.
+      if (name === "begin_review")
+        return { status: "superseded", message: refusal.message, ...(refusal.details as Record<string, unknown>) };
+      throw refusal;
+    }
     if (name === "read_pull_request") {
       const parsed = readSchema.parse(input);
       if (parsed.section === "metadata") {
