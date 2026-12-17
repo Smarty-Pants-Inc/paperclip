@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import {
-  completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
+  completionContracts, nativeRunResults, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import {
@@ -283,7 +283,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
-    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--linger-after-turn-start", "--account-session-is-thread"] });
+    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: finish === "executor" ? ["--linger-first-process-only"] : ["--linger-after-turn-start"] });
     process.stdout.write(`RUNNERD_UNDER_TEST sha256=${box.runnerdSha256} path=${box.runnerBinary}\n`);
     const logs: string[] = [];
     try {
@@ -377,25 +377,34 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       if (finish === "executor") {
         // H's real path: ONE executePaperclipNativeSession(H) on the restored box does the inspection, the settle, the restore of B's suspended checkpoint, the rotation to H, and H's own turn.
         const events: string[] = [];
-        // The fake lingers after a turn starts (the flag the cut needs), so H's own turn never finishes on this box: the call is not awaited to its end. What is measured is everything up
-        // to H's turn start: the settle, the restore, the rotation, H's resume and H's turn/start, per provider process.
-        transportOptions.built.length = 0;
-        let ended: { error?: Error } | undefined;
+        // With --linger-first-process-only the fake lingers in B's process (the cut needs it) and ONLY there: the settle's process and H's complete their turns, so the executor call runs to
+        // its end. What is measured: the settle, the restore, the rotation, H's resume and H's turn, per provider process, and H's turn FINISHING.
+        let ended: { error?: Error; result?: unknown } | undefined;
         const running = executePaperclipNativeSession({ db, execution, runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true, leaseOwner,
           runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
           runnerEnvironment: { PATH: "/usr/local/bin:/usr/bin:/bin" },
           onEvent: async (event: { eventType?: string }) => { events.push(String(event.eventType)); },
-          onLog: async (_stream: string, line: string) => { logs.push(line); } } as never).then(() => { ended = {}; }, (error: Error) => { ended = { error }; });
+          onLog: async (_stream: string, line: string) => { logs.push(line); } } as never).then(result => { ended = { result }; }, (error: Error) => { ended = { error }; });
+        transportOptions.built.length = 0;
         void running;
         const sampleCounts = async () => ({ start: await box.callsByProcess("thread/start"), resume: await box.callsByProcess("thread/resume"), turn: await box.callsByProcess("turn/start") });
         let perProcess = await sampleCounts();
-        for (let i = 0; i < 1_200 && !ended && !((perProcess.turn[2] ?? 0) >= 1); i++) {
+        for (let i = 0; i < 1_800 && !ended; i++) {
           await new Promise(done => setTimeout(done, 100));
           perProcess = await sampleCounts();
         }
+        perProcess = await sampleCounts();
         const hAccounting = events.filter(type => ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"].includes(type));
-        process.stdout.write(`CASE4 ended=${ended ? (ended.error ? `ERROR ${ended.error.message.slice(0, 300)}` : "returned") : "still running (H's turn lingers)"} perProcess=${JSON.stringify(perProcess)} H events of B's closure=[${hAccounting.join(",")}]\n`);
-        expect(ended?.error?.message, "H's executor reached its own turn").toBeUndefined();
+        process.stdout.write(`CASE4 ended=${ended ? (ended.error ? `ERROR ${ended.error.message.slice(0, 300)}` : `returned ${JSON.stringify(ended.result).slice(0, 200)}`) : "STILL RUNNING after 180 s"} perProcess=${JSON.stringify(perProcess)} H events=${events.filter(type => type !== "run.performance.span").join(",").slice(0, 600)}\n`);
+        const owned = await db.select({ runId: nativeRunResults.runId }).from(nativeRunResults).where(eq(nativeRunResults.issueId, issueId));
+        process.stdout.write(`CASE4 native run results by run: ${owned.map(row => (row.runId === keptId ? "H" : row.runId === ownerId ? "B" : "other")).join(",") || "none"}\n`);
+        expect(ended, "H's executor call ended (its turn finished on the box)").toBeDefined();
+        // COMPLETION and receipts, not only starts: H's own turn completed, the executor returned success, H holds a native result row and B (already finalized as a failure) holds none:
+        // the owner's fallback closure was never filed as a result.
+        expect(events, "H's own turn completed").toContain("turn.completed");
+        expect((ended!.result as { exitCode?: number } | undefined)?.exitCode, "H's executor call succeeded").toBe(0);
+        expect(owned.map(row => row.runId), "only H has a native result; B's fallback was never filed").toEqual([keptId]);
+        expect(ended?.error?.message, "H's executor call did not fail").toBeUndefined();
         expect(perProcess.start).toEqual([1, 0, 0]);
         expect(perProcess.resume).toEqual([0, 1, 1]);
         expect(perProcess.turn).toEqual([1, 0, 1]);
@@ -451,7 +460,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       process.stdout.write(`CASE3 H accounting during the settle: [${accounting.join(",")}]\n`);
       expect(accounting.filter(type => ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"].includes(type)), "none of the owner's closure is charged to H's accounting").toEqual([]);
       expect(recovered.recovered, "the settle's recovery recovered the cut session").toBe(true);
-      if (!recovered.recovered) throw new Error("unreachable: asserted above");
+      if (!recovered.recovered || !recovered.session) throw new Error("unreachable: asserted above");
       await recovered.session.close({ reason: "settle the stopped box's owner" });
       const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
       // The custody log of the owner's events: kept, never delivered. It holds the owner's closure (the settle's reconcile of the vanished turn) and none of it is H's.
