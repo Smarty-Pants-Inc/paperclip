@@ -108,8 +108,9 @@ describe("read_previous_session", () => {
       // This run started over on a new skill version: a reset with the task pointer kept, and NO fresh-session record
       // (sessionContinuity) on the run. It still reads exactly the session its start-over line names.
       { ...native, ...on(ids.task), status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: randomUUID(), createdAt: at(20) },
-      // A run that keeps the previous native session: nothing started over.
-      { ...native, ...on(ids.task), status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, createdAt: at(21) },
+      // A run that resumed the previous Pi session (its checkpoint names it): nothing started over.
+      { ...native, ...on(ids.task), status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, createdAt: at(21),
+        runnerProfileJson: { sessionCheckpoint: { providerSessionId: ids.piSession } } },
       { ...native, ...on(ids.task), companyId: ids.company, agentId: ids.otherAgent, nativeSessionId: ids.otherNativeSession, sessionIdAfter: ids.otherPiSession, createdAt: at(5) },
       { ...native, scopeKind: "company" as const, companyId: ids.otherCompany, agentId: stranger!.id, nativeSessionId: randomUUID(), sessionIdAfter: randomUUID(), createdAt: at(5) },
       // The agent's run on another task, with no earlier session there.
@@ -210,6 +211,16 @@ describe("read_previous_session", () => {
       expect(String(result.message)).toMatch(/only the session this conversation started over from/);
     }
     expect(requests).toEqual([]);
+  });
+
+  it("a run that keeps the native session id but started a NEW Pi session on a fresh box reads the previous one", async () => {
+    const [freshBox] = await db.insert(schema.heartbeatRuns).values({ status: "running", scopeKind: "issue", runtimeMode: "native",
+      driverKind: "pi_rpc", issueId: ids.task, nativeIssueId: ids.task, companyId: ids.company, agentId: ids.agent,
+      nativeSessionId: ids.nativeSession, createdAt: new Date(Date.UTC(2026, 11, 17, 6, 23)),
+      runnerProfileJson: { sessionCheckpoint: { providerSessionId: randomUUID() } } }).returning();
+    const result = await call(freshBox!.id, {});
+    expect(result.outcome).toBeUndefined();
+    expect(requests).toMatchObject([{ runId: ids.previous, sessionId: ids.piSession, signed: true }]);
   });
 
   it("withholds the session when the run's actor may not read its runs now", async () => {
