@@ -71,6 +71,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -630,6 +631,10 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
+          // A replace overwrites an existing agent's configuration: not another person's primary agent.
+          assertMayReplaceAgents: async (companyId, agentIds) => {
+            for (const agentId of agentIds) await assertMayControlPrimaryAgent(db, req, { companyId, agentId });
+          },
         });
         // The import is committed. Settlement (hooks) runs before the
         // best-effort audit entry so a logging failure cannot make a

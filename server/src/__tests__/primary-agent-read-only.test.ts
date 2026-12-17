@@ -143,6 +143,28 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     }
   });
 
+  it("(1e) refuses a company import that replaces it; the owner's import may", async () => {
+    const agentId = await mainAgent(owner);
+    const [{ name }] = await server.db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
+    const exported = await call(owner, "POST", `/companies/${companyId}/export`,
+      { include: { company: false, agents: true, projects: false, issues: false }, agents: [agentId] });
+    expect(exported.status, "the owner exports it").toBe(200);
+    const bundle = await exported.json() as { rootPath: string; files: Record<string, unknown> };
+    const replace = (userId: string) => call(userId, "POST", "/companies/import", {
+      source: { type: "inline", rootPath: bundle.rootPath, files: bundle.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId }, agents: "all", collisionStrategy: "replace",
+    });
+    const refused = await replace(member);
+    if (process.env.DEBUG_RO) console.log("import", refused.status, (await refused.clone().text()).slice(0, 300));
+    expect.soft(refused.status, "a member's import replacing it").toBe(403);
+    const [after] = await server.db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
+    expect(after?.name, "unchanged").toBe(name);
+    const allowed = await replace(owner);
+    if (process.env.DEBUG_RO) console.log("owner import", allowed.status, (await allowed.clone().text()).slice(0, 300));
+    expect(allowed.status, "control: the owner's import").toBe(200);
+  });
+
   it("(1b) refuses a non-owner stopping its run; the owner may", async () => {
     const agentId = await mainAgent(owner);
     const [run] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand" }).returning();
