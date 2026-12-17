@@ -35,7 +35,7 @@ import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePrese
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
-import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
+import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
@@ -43,6 +43,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRun
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -2146,6 +2147,9 @@ export async function finalizeNativeRun(input: {
     const clearedMonitorWaitCandidate = clearedMonitorWaitBeforeGovernance && !governanceGate;
     unwrapSettled(cancelContinuationSettled);
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
+    // Fork: the Pi driver's per-run tool-call cap, verified from the Runner's diagnostic on this run's turn.
+    const toolCallLimitStopped = ownsProviderFailureDecision && !reviewContext && !stopRequested
+      && await readPersistedNativeToolReceiptLimitStop(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE);
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
@@ -2166,6 +2170,8 @@ export async function finalizeNativeRun(input: {
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
+      toolCallLimitStopped,
+      toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
@@ -2385,6 +2391,8 @@ export async function finalizeNativeRun(input: {
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
+          || decision.reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE
+          || decision.reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE

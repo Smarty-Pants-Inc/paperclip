@@ -4,6 +4,8 @@ import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
@@ -306,6 +308,10 @@ export function arbitrateNativeStatus(input: {
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
+  /** Fork: the run's turn carries the Runner's verified pi_tool_call_limit_reached notice. */
+  toolCallLimitStopped?: boolean;
+  /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
+  toolCallLimitContinuationCount?: number;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -454,6 +460,48 @@ export function arbitrateNativeStatus(input: {
         { kind: "schedule_retry", cause: NATIVE_TOOL_RECEIPT_LIMIT_CODE, summary: "Continue the task in a fresh session.", agentId: input.agentId },
         ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
       ],
+    };
+  }
+  // Fork: the Pi driver's per-run tool-call cap stopped the run before the task was finished. Paperclip continues
+  // the task on the same session. A blocker the agent reports for its own run (an agent, system or unnamed owner,
+  // not a person and not another agent) is that limit, not a board item; a blocker for a person still binds below.
+  const toolCallLimitBlocker = input.assessment.blocker;
+  const toolCallLimitUnfinished = input.assessment.reportedDisposition === "blocked"
+    ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId
+      && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
+      && ["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
+    : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
+      : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
+        && input.assessment.reportedDisposition !== "needs_review";
+  if (input.toolCallLimitStopped && toolCallLimitUnfinished && !input.nativeReviewOutcome && !input.governanceGate &&
+      !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
+      input.priorIssueStatus !== "blocked") {
+    if (input.hasQueuedChatRequest) {
+      // A newer chat request runs next on the same session, with the task's history.
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE, unblockDescriptor: null,
+        effects: [{ kind: "release_checkout" }],
+      };
+    }
+    if ((input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: NATIVE_TOOL_CALL_LIMIT_CODE, unblockDescriptor: null,
+        effects: [
+          { kind: "schedule_retry", cause: NATIVE_TOOL_CALL_LIMIT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId },
+          ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
+        ],
+      };
+    }
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "blocked", toStatus: "blocked",
+      reasonCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+      unblockDescriptor: { owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION },
+      effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }],
     };
   }
   if (input.nativeReviewOutcome) {

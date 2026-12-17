@@ -1,0 +1,136 @@
+// test-budget:allow-standalone-db: fork-only caught RED for the fork's tool-call cap continuation (the Pi driver's per-run tool-call cap); the owning finalizer suites are upstream files that fork cases may not extend
+// Fork: when the Pi driver's per-run tool-call cap stops a run, Paperclip continues the task itself on the same task
+// session, as it does for the Runner's receipt limit, instead of binding the agent's block on its own limit to the board.
+// Real PostgreSQL, the real control-plane port (the Runner's notice and the run result are appended through it), the
+// real finalizer, arbiter and committer; nothing is mocked.
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, statusDecisions } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../vendor/paperclip-runner/index.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
+import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
+
+const CAP = "pi_tool_call_limit_reached";
+type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
+
+describe("the Pi driver's per-run tool-call cap continues the task on the same session (fork)", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), agentName = "Shipping worker";
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("native-tool-call-limit-");
+    db = createDb(temporary.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Tool-call cap", issuePrefix: "TCC" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentName, status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "test-model" } });
+  }, 180_000);
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
+  }, 60_000);
+
+  // The agent's own block on the cap, as in the reported run: current_track, naming itself.
+  const selfBlocker: Blocker = { owner: { kind: "agent", name: agentName }, scope: "current_track", reasonCode: "run_tool_call_limit_reached",
+    unblockAction: "Continue the task in a new run: this run reached its tool-call limit." };
+  const personBlocker: Blocker = { owner: { kind: "user", name: "board" }, scope: "task_wide", reasonCode: "credential_missing",
+    unblockAction: "Add the deploy credential to the company secrets." };
+
+  /** One finished Pi run of a task, its result and (optionally) the Runner's cap notice, appended through the real port. */
+  async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number }) {
+    const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
+    const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
+    const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
+    await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "in_progress", workMode: "standard",
+      assigneeAgentId: agentId });
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "tool-call-cap", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision, objective: "Ship the release notes", criteria: [{ id: "objective", requirement: "Complete the task" }] },
+      canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test" });
+    const prior = options.priorContinuations ?? 0;
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", driverKind: "pi_rpc",
+      nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId, completionContractId: contractId, completionContractSha256: contractSha256,
+      contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: prior > 0 ? CAP : "issue_assigned" },
+      ...(prior > 0 ? { scheduledRetryReason: CAP, scheduledRetryAttempt: prior } : {}) });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
+      completionContractSha256: contractSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "tool-call-cap-test" });
+    await port.openRun({ identity: { companyId, agentId, issueId, runId, sessionId }, backendKind: "mock", sourceInstanceId: runnerInstanceId });
+    if ((options.notice ?? "bound") !== "none") {
+      // The Runner's relay of the proxy's warning on a bound Pi turn (runner-core provider_backend.rs).
+      const schemaVersion = 1;
+      const notice = {
+        schema: `paperclip.prp.event.v${schemaVersion}`, schemaVersion,
+        sourceKind: "runner", sourceInstanceId: runnerInstanceId, sourceEventId: `${runnerInstanceId}:1`, sourceSeq: 1,
+        runId, normalizedSessionId: sessionId, turnId: options.notice === "other_turn" ? `${turnId}-earlier` : turnId, itemId: "codex-warning",
+        eventType: "provider.notice.recorded", priority: 0, emittedAt: new Date().toISOString(),
+        payload: { schema: `paperclip.provider.notice.v${schemaVersion}`, noticeId: "codex-warning", severity: "warning", category: CAP, scope: "turn",
+          recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." },
+      } as unknown as PrpEvent;
+      expect((await port.appendEvent(notice)).disposition).toBe("committed");
+    }
+    const blocked = options.blocker !== undefined;
+    const result: PrpStructuredRunResult = blocked
+      ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked", summary: "Reached the tool-call limit; release notes half written.",
+        completionClaim: { contractRevision: revision, objectiveSatisfied: false,
+          criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
+          remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] },
+        evidence: [], verification: [], attentionRequests: [], blocker: options.blocker }
+      : { ...CONTROL_PLANE_CONFORMANCE_RESULT };
+    const terminal: PrpTerminalState = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: blocked ? "blocked" : "done" };
+    await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    const retries = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    return { decision: decision!, retries, issue: issue! };
+  }
+
+  it("turns the agent's own block on the cap into a continuation on the same session, not a board item", async () => {
+    const { decision, retries, issue } = await capRun({ blocker: selfBlocker });
+    expect(decision).toMatchObject({ reasonCode: CAP, toStatus: "in_progress" });
+    expect(issue.status).toBe("in_progress");
+    expect(issue.unblockDescriptor ?? null).toBeNull();
+    expect(retries).toHaveLength(1);
+    const [retry] = retries;
+    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: CAP, scheduledRetryAttempt: 1 });
+    const context = retry!.contextSnapshot as Record<string, unknown>;
+    expect(context).toMatchObject({ wakeReason: CAP, livenessContinuationReason: CAP });
+    expect(String(context.livenessContinuationInstruction)).toContain("do not report a blocker for the tool-call limit");
+    // The same task session: the continuation does not ask for a fresh one.
+    expect(context).not.toHaveProperty("forceFreshSession");
+    expect(shouldResetTaskSessionForWake(context)).toBe(false);
+  }, 120_000);
+
+  it("binds the same block as before when the run carries no cap notice on its turn", async () => {
+    for (const notice of ["none", "other_turn"] as const) {
+      const { decision, retries } = await capRun({ blocker: selfBlocker, notice });
+      expect(decision.reasonCode).toBe("current_track_blocker_waiting");
+      expect(retries).toHaveLength(0);
+    }
+  }, 120_000);
+
+  it("still binds a blocker that only a person can resolve, and lets a finished task finish", async () => {
+    const person = await capRun({ blocker: personBlocker });
+    expect(person.decision.reasonCode).not.toBe(CAP);
+    expect(person.issue.status).toBe("blocked");
+    expect(person.retries).toHaveLength(0);
+    const done = await capRun({});
+    expect(done.decision.reasonCode).not.toBe(CAP);
+    expect(done.retries).toHaveLength(0);
+  }, 120_000);
+
+  it("gives the board a plain reason once the continuations are used up", async () => {
+    const { decision, retries, issue } = await capRun({ blocker: selfBlocker, priorContinuations: 3 });
+    expect(decision).toMatchObject({ reasonCode: "pi_tool_call_limit_continuation_exhausted", toStatus: "blocked" });
+    expect(issue.status).toBe("blocked");
+    expect(JSON.stringify(issue.unblockDescriptor)).toContain("The task needed more than 4 runs at the per-run tool-call limit.");
+    expect(retries).toHaveLength(0);
+  }, 120_000);
+});

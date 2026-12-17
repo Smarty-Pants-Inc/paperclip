@@ -109,7 +109,8 @@ import {
 } from "../activity-log.js";
 import { emitAgentTaskCompleted, emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry, materializeNativeProviderCapacityRetry,
-  materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+  materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
@@ -969,8 +970,10 @@ async function materializeDecisionEffect(input: {
   if (effect.kind === "schedule_retry") {
     failAt("continuation_materialization", input.failpoint);
     if (effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE || effect.cause === NATIVE_TOOL_RECEIPT_LIMIT_CODE
-        || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE) {
+        || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
+        || effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE) {
       const materialize = effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE ? materializeNativeProviderCapacityRetry
+        : effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE ? materializeNativeToolCallLimitContinuation
         : effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE ? materializeNativeEnvironmentBlockerRetry
           : effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE ? materializeNativeAgentBlockerContinuation
             : materializeNativeToolReceiptLimitContinuation;
@@ -1891,6 +1894,7 @@ export async function commitNativeStatusDecision(input: {
   }
   if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
+      || reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
       || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");

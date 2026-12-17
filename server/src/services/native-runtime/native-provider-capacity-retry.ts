@@ -11,6 +11,8 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_HINT, NATIV
   NATIVE_ENVIRONMENT_BLOCKER_RETRY_DELAY_MS } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATION_DELAY_MS, NATIVE_AGENT_BLOCKER_HINT,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
+  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { NATIVE_RESUME_REFUSAL_REASONS, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
@@ -66,6 +68,25 @@ export async function materializeNativeToolReceiptLimitContinuation(input: Nativ
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_TOOL_RECEIPT_LIMIT_CODE,
       livenessContinuationInstruction: NATIVE_TOOL_RECEIPT_LIMIT_HINT,
+    }),
+  });
+}
+
+/** Fork: the Pi driver's per-run tool-call cap. The task continues on the same task session. */
+export async function materializeNativeToolCallLimitContinuation(input: NativeRetryTarget) {
+  return materializeNativeFreshSessionRetry(input, {
+    reason: NATIVE_TOOL_CALL_LIMIT_CODE,
+    maxRetries: NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS,
+    delayMs: () => NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS,
+    message: NATIVE_TOOL_CALL_LIMIT_MESSAGE,
+    idempotencyPrefix: "native-tool-call-limit",
+    exhaustedError: "native_tool_call_limit_continuation_exhausted",
+    refuseStopped: true,
+    keepTaskSession: true,
+    context: run => ({
+      livenessContinuationSourceRunId: run.id,
+      livenessContinuationReason: NATIVE_TOOL_CALL_LIMIT_CODE,
+      livenessContinuationInstruction: NATIVE_TOOL_CALL_LIMIT_HINT,
     }),
   });
 }

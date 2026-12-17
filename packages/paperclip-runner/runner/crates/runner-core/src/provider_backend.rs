@@ -917,6 +917,15 @@ fn normalize_provider_notification(
                                 json!("Pi did not confirm context compaction.");
                         }
                     }
+                    // Fork: the Pi driver's per-run tool-call cap. Its proxy sends one warning with this code on the
+                    // bound turn; the code stays the notice's category, so Core continues the task on the same session.
+                    if bound_pi_turn
+                        && method == "warning"
+                        && event.event_type == "provider.notice.recorded"
+                        && params["code"].as_str() == Some("pi_tool_call_limit_reached")
+                    {
+                        event.payload["category"] = json!("pi_tool_call_limit_reached");
+                    }
                     if provider == "pi_rpc" && event.event_type == "usage.reported" {
                         if let Some(context) = pi_context_usage(params) {
                             event.payload["context"] = context;

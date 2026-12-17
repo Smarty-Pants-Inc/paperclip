@@ -40,12 +40,16 @@ export async function readPersistedNativeToolReceiptLimitStop(
   db: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "runnerInstanceId" | "nativeSessionId">,
   turnId: string | null,
+  // Fork: the same verified read serves the Pi driver's tool-call limit (native-tool-call-limit.ts), which the Runner
+  // relays as a provider notice whose category is the code.
+  match: { eventType: "harness.diagnostic" | "provider.notice.recorded"; field: "code" | "category"; value: string }
+    = { eventType: "harness.diagnostic", field: "code", value: NATIVE_TOOL_RECEIPT_LIMIT_CODE },
 ): Promise<boolean> {
   if (run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || !turnId) return false;
   const rows = await db.select().from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, "harness.diagnostic"),
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'code' = ${NATIVE_TOOL_RECEIPT_LIMIT_CODE}`,
+    eq(heartbeatRunEvents.sourceInstanceId, run.runnerInstanceId), eq(heartbeatRunEvents.eventType, match.eventType),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>${match.field} = ${match.value}`,
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`,
   )).limit(4);
   return rows.some(row => {
