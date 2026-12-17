@@ -156,6 +156,20 @@ describe("read_previous_session", () => {
     expect(result.sessionId).toBe(ids.piSession);
   });
 
+  it("masks a value cut at the 4,000-character edge, then marks the cut after the mask", async () => {
+    // The service cuts without a marker and says how much it cut; the cut ends inside a registered value.
+    const cutText = `${"y".repeat(3_985)}${PREVIOUS_RUN_VALUE.slice(0, 15)}`;
+    answer = body => ({ status: 200, body: { ...page(String(body.sessionId)), entries: [
+      { index: 5, kind: "tool_result", ts: "2026-12-17T06:12:00.000Z", text: cutText, truncated: true, cutChars: 120,
+        toolName: "bash", toolCallId: "call_7", isError: false }] } });
+    const result = await call(ids.caller, {});
+    const [entry] = result.entries as Array<Record<string, unknown>>;
+    expect(entry!.text).toBe(`${"y".repeat(3_985)}${REDACTED_EVENT_VALUE}…[cut: 120 more characters]`);
+    expect(entry).toMatchObject({ truncated: true, toolCallId: "call_7" });
+    expect(entry).not.toHaveProperty("cutChars");
+    expect(JSON.stringify(result)).not.toContain(PREVIOUS_RUN_VALUE.slice(0, 8));
+  });
+
   it("accepts the previous session by its Paperclip native id too, and reads the same Pi session", async () => {
     const result = await call(ids.caller, { sessionId: ids.nativeSession, from: 0, limit: 2 });
     expect(result.outcome).toBeUndefined();
