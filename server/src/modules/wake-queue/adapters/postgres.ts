@@ -1912,6 +1912,12 @@ export function createFreshIssueRunStore(
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);
     },
+    async keptSessionHolds(issueId, context) {
+      const { keptDeliveryIsOnlyBy, keptSessionPerson } = await import("../../../services/native-runtime/kept-session-authors.js");
+      const commentIds = [...queuedCommentIdsFromRunContext(context), ...[context.wakeCommentId, context.commentId].filter((id): id is string => typeof id === "string"),
+        ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds.filter((id): id is string => typeof id === "string") : [])];
+      return keptDeliveryIsOnlyBy(tx, { companyId, issueId, person: await keptSessionPerson(tx, { companyId, context }), commentIds });
+    },
     notifyRunMilestones(issueId) {
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
