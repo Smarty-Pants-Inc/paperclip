@@ -261,13 +261,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Sessions saved while the run's availability notice was part of the standing connection
   // instructions match the same instructions composed that way; their next publication saves the new composition.
   // Only omissions verified to mean the same connections the saved notice named (by connection id; the notice holds names).
-  // Verified whatever the fingerprint comparison says: a run that was live across an install and finished under a new controller
-  // leaves the row republished in the new composition (equal fingerprints) while its checkpoint still holds the old one, and the
-  // native gate needs this authorization to accept that checkpoint.
-  const omissions = taskSession && input.config.connectionInstructionOmissions?.length
+  const omissions = storedFingerprintDiffers && input.config.connectionInstructionOmissions?.length
     ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
-      savedRunId: taskSession.lastRunId }) : [];
-  if (storedFingerprintDiffers && omissions.length) {
+      savedRunId: taskSession?.lastRunId }) : [];
+  if (omissions.length) {
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .flatMap(candidate => { const prior = priorConnectionInstructionComposition(candidate, omissions); return prior ? [prior] : []; }));
   }
@@ -276,12 +273,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // of the same selected skills therefore reaches the saved session; replaying the saved
   // versions keeps it. A warm process holding the old lease is never reattached: its
   // native config digest differs, so the native layer retires it and resumes cold.
-  // Read whatever the fingerprint comparison says, for the same reason as the notice above: a row republished in the new composition
-  // by the controller that finished the run can hold the new versions while the saved native context holds the old ones.
-  const skillVersionChanges = piSession && taskSession && storedConfig?.version === sessionConfigMetadata.version
+  const skillVersionChanges = piSession && taskSession && storedFingerprintDiffers && storedConfig?.version === sessionConfigMetadata.version
     ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries)
     : null;
-  if (storedFingerprintDiffers && skillVersionChanges) {
+  if (skillVersionChanges) {
     const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
   }
@@ -313,16 +308,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
-  const keptBySkillVersionReplay = Boolean(skillVersionChanges && storedConfig && (!storedFingerprintDiffers || compatibleCandidateInputs.some((candidate, index) =>
+  const keptBySkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
-      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint)));
+      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   // The saved session matched only under the previous connection-instruction composition (its digest differs from this run's).
   const instructionsDigest = (candidate: SessionMetadataInput) =>
     (candidate.effectiveAdapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined)?.digest ?? null;
-  const keptByPriorConnectionComposition = Boolean(omissions.length && storedConfig && (!storedFingerprintDiffers || compatibleCandidateInputs.some((candidate, index) =>
+  const keptByPriorConnectionComposition = Boolean(omissions.length && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     instructionsDigest(candidate) !== instructionsDigest(sessionConfigMetadataInput)
       && compatibleConfigMetadata[index]!.version === storedConfig.version
-      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint)));
+      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   if (willForceFreshForToolRefresh) {
@@ -374,6 +369,28 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const instructionsReplayed = !resetTaskSession && (sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions");
   // Only a candidate, as for skills: the native layer resumes only this exact saved session under it.
   const connectionNoticeReplayed = !resetTaskSession && keptByPriorConnectionComposition ? [...omissions] : [];
+  /**
+   * Fork: the authorizations for a saved native context that the fingerprint did not account for. A run that was live across an install
+   * and finished under a new controller leaves the row republished in the NEW composition while its checkpoint still holds the OLD one
+   * (the notice in its connection instructions, or the skill versions it started with): the fingerprints are equal, so the candidates
+   * above built nothing, and the native gate refused the saved context. The native layer holds both runtime-context digests; only when
+   * they differ does it call this, and only then are the verified omissions and the previous run's skill versions read, so a run whose
+   * saved context equals its own costs no statement. It answers with what preparation already built when the fingerprints differed.
+   * The native gate still accepts only a saved block that is exactly the standing block with this run's notice, and skill changes only
+   * when versions are all that changed.
+   */
+  const authorizeSavedContext = async (digests: { saved: string | null | undefined; current: string | null | undefined }) => {
+    if (resetTaskSession || !taskSession || (digests.saved && digests.saved === digests.current)) {
+      return { connectionNoticeReplayed, skillVersionsReplayed };
+    }
+    if (storedFingerprintDiffers) return { connectionNoticeReplayed, skillVersionsReplayed };
+    const lateOmissions = input.config.connectionInstructionOmissions?.length
+      ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
+        savedRunId: taskSession.lastRunId }) : [];
+    const lateSkills = piSession && storedConfig?.version === sessionConfigMetadata.version
+      ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries) : null;
+    return { connectionNoticeReplayed: [...lateOmissions], skillVersionsReplayed: lateSkills ?? [] };
+  };
   const taskSessionCredentialCompatible = !managedAiRuntime || (managedAiSession
     ? managedAiSession.compatible
     : managedAiSessionIdentityCompatible(
@@ -425,7 +442,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {
