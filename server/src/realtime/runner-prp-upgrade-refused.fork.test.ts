@@ -4,7 +4,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import type { Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { logger } from "../middleware/logger.js";
@@ -15,7 +15,7 @@ const PATH = "/api/runner/v1/connect/run-listened-on-elsewhere";
 let server: Server;
 let port = 0;
 let upgrades = 0;
-const sockets = new Set<Socket>();
+const sockets = new Set<Duplex>();
 
 beforeAll(async () => {
   const directory = await mkdtemp(join(tmpdir(), "upgrade-refused-cert-"));
