@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -405,6 +405,43 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       expect(await commentCount()).toBe(comments + 2);
       await asRun(await runFor(owner), () => services.issueDocuments.upsert({ companyId, issueId: chatId, key: "notes", body: "From the owner's run" }));
     } finally { services.dispose(); }
+  });
+
+  it("(2j) refuses a non-owner withdrawing its decision cards or questions in the owner's chat; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const runId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", responsibleUserId: owner,
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: chatId } });
+    const previousSecret = process.env.PAPERCLIP_DECISION_SIGNING_SECRET;
+    process.env.PAPERCLIP_DECISION_SIGNING_SECRET ??= "0123456789abcdef0123456789abcdef";
+    try {
+      const newCard = () => decisionService(server.db, { wakeOriginAgent: async () => undefined }).create({
+        companyId, agentId, runId, title: "Send the update?", body: "Your weekly update is ready.", continuationPolicy: "wake_origin_agent",
+        actor: { type: "agent", companyId, agentId, runId, source: "agent_jwt", onBehalfOfUserId: owner,
+          onBehalfOfMemberships: [{ companyId, membershipRole: "member", status: "active" }] },
+        options: [{ id: "yes", label: "Yes", effects: [{ type: "comment_on_issue", targetIssueId: chatId, staleness: "lenient", bodyMarkdown: "Approved." }] }],
+      });
+      const cardStatus = (id: string) => server.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, id)).then(rows => rows[0]?.status);
+      const card = await newCard();
+      const [question] = await server.db.insert(issueThreadInteractions).values({ companyId, issueId: chatId,
+        kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Proceed?" } }).returning();
+      expect.soft(await status(member, "POST", `/decisions/${card.id}/cancel`, {}), "cancel its card").toBe(403);
+      expect.soft(await status(member, "POST", `/companies/${companyId}/attention/decision/${card.id}/close`, { mode: "withdraw" }),
+        "withdraw its card").toBe(403);
+      expect.soft(await status(member, "POST", `/companies/${companyId}/attention/issue_thread_interaction/${question!.id}/close`, { mode: "withdraw" }),
+        "withdraw its question in the owner's chat").toBe(403);
+      expect(await cardStatus(card.id), "card still open").toBe("open");
+      expect((await server.db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.id, question!.id)))[0]?.status, "question still pending").toBe("pending");
+      // controls: the owner withdraws a card both ways
+      expect(await status(owner, "POST", `/decisions/${card.id}/cancel`, {}), "the owner cancels").toBe(200);
+      const second = await newCard();
+      expect(await status(owner, "POST", `/companies/${companyId}/attention/decision/${second.id}/close`, { mode: "withdraw" }), "the owner withdraws").toBeLessThan(300);
+    } finally {
+      if (previousSecret === undefined) delete process.env.PAPERCLIP_DECISION_SIGNING_SECRET;
+      else process.env.PAPERCLIP_DECISION_SIGNING_SECRET = previousSecret;
+    }
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

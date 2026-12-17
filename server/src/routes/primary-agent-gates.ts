@@ -1,7 +1,7 @@
 import { Router, type Request } from "express";
 import { eq, type SQL } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
-import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
+import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
 
@@ -88,6 +88,28 @@ export async function assertMayWriteConversation(db: Db, req: Request, issue: Ga
   } });
   if (!read.allowed) throw notFound("Issue not found");
   throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+}
+
+/**
+ * Answering, dismissing or withdrawing a decision card directs its origin agent (each wakes it), and an answer writes
+ * the chosen option's effects as the person answering. For another person's primary agent, or into a person's chat
+ * with their primary agent, or assigning to such an agent, that is theirs to decide.
+ */
+export async function assertMayAnswerDecision(
+  db: Db,
+  req: Request,
+  decision: { companyId: string; originAgentId: string; options: DecisionOption[] },
+  optionId?: string,
+) {
+  if (primaryAgentRuleAlwaysAllows(req.actor)) return;
+  await assertMayControlPrimaryAgent(db, req, { companyId: decision.companyId, agentId: decision.originAgentId }, "agent:wake");
+  for (const effect of decision.options.find((option) => option.id === optionId)?.effects ?? []) {
+    const written = [effect.targetIssueId, ...(effect.type === "create_issue" && effect.draft.parentId ? [effect.draft.parentId] : [])];
+    for (const issueId of written) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
+    const assigneeAgentId = effect.type === "assign_issue" ? effect.assigneeAgentId
+      : effect.type === "create_issue" ? effect.draft.assigneeAgentId : null;
+    await assertMayControlPrimaryAgent(db, req, { companyId: decision.companyId, agentId: assigneeAgentId }, "tasks:assign");
+  }
 }
 
 /** POSTs under /issues/:id that only read, and the reader's own read and inbox state. */
