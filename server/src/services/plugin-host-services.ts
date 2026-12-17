@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -3395,11 +3396,13 @@ export function buildHostServices(
           : null;
         const allowedJoinTypes = params.allowedJoinTypes ?? "both";
         const humanRole = allowedJoinTypes === "agent" ? null : params.humanRole ?? "operator";
+        // Fork: an invitation never carries inbox:read, plugin-made ones included.
+        const strippedDefaults = stripInboxReadFromDefaults(params.defaultsPayload ?? null);
         const insertValues = {
           companyId,
           inviteType: "company_join" as const,
           allowedJoinTypes,
-          defaultsPayload: mergeInviteDefaults(params.defaultsPayload ?? null, normalizedAgentMessage, humanRole),
+          defaultsPayload: mergeInviteDefaults(strippedDefaults.defaults, normalizedAgentMessage, humanRole),
           expiresAt: new Date(Date.now() + COMPANY_INVITE_TTL_MS),
           invitedByUserId: null,
         };
@@ -3432,9 +3435,10 @@ export function buildHostServices(
             allowedJoinTypes: created.allowedJoinTypes,
             expiresAt: created.expiresAt.toISOString(),
             hasAgentMessage: Boolean(normalizedAgentMessage),
+            ...(strippedDefaults.dropped ? { inboxReadDropped: true } : {}),
           },
         });
-        return { ...redactInvite(created), token };
+        return { ...redactInvite(created), token, ...(strippedDefaults.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {}) };
       },
       async revokeInvite(params) {
         const companyId = ensureCompanyId(params.companyId);

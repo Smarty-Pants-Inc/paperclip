@@ -84,11 +84,33 @@ export async function assertNoInboxReadWidening(
   }
 }
 
-/** Does this raw invite or package payload carry an inbox:read grant anywhere? */
-export function mentionsInboxReadGrant(value: unknown, depth = 0): boolean {
-  if (depth > 8 || value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some((entry) => mentionsInboxReadGrant(entry, depth + 1));
-  const record = value as Record<string, unknown>;
-  if (record.permissionKey === INBOX_READ_PERMISSION) return true;
-  return Object.values(record).some((entry) => mentionsInboxReadGrant(entry, depth + 1));
+export const INBOX_READ_DROPPED_WARNING =
+  "inbox:read was removed: it is granted only by a person with permission management, one agent at a time (PATCH /agents/:id/permission-grants), never through invitation defaults or a package import.";
+
+/**
+ * Invitation defaults never carry inbox:read, whoever creates them (a person, an agent or a plugin).
+ * Returns the defaults without any inbox:read entry, and whether one was removed.
+ */
+export function stripInboxReadFromDefaults<T>(defaults: T): { defaults: T; dropped: boolean } {
+  let dropped = false;
+  const walk = (value: unknown, depth: number): unknown => {
+    if (depth > 8 || value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      const kept: unknown[] = [];
+      for (const entry of value) {
+        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)
+          && (entry as Record<string, unknown>).permissionKey === INBOX_READ_PERMISSION) {
+          dropped = true;
+          continue;
+        }
+        kept.push(walk(entry, depth + 1));
+      }
+      return kept;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) out[key] = walk(entry, depth + 1);
+    return out;
+  };
+  const result = walk(defaults, 0) as T;
+  return { defaults: dropped ? result : defaults, dropped };
 }
