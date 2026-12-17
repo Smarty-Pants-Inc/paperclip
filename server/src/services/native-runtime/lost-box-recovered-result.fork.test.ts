@@ -1,0 +1,124 @@
+// test-budget:allow-standalone-db: fork-only real-Postgres cases kept out of the upstream finalizer suites so upstream syncs merge clean
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, companyMemberships, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { buildNativeCompletionContract } from "./completion-contracts.js";
+import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+
+let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+let db: ReturnType<typeof createDb>;
+const companyId = randomUUID(), agentId = randomUUID(), userId = "recovered-result-user";
+beforeAll(async () => {
+  temporary = await startEmbeddedPostgresTestDatabase("lost-box-recovered-result-");
+  db = createDb(temporary.connectionString);
+  await db.insert(companies).values({ id: companyId, name: "Recovered result", issuePrefix: "RCV" });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" } });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+}, 60_000);
+afterAll(async () => { await temporary?.cleanup(); });
+
+const TERMINAL = { schema: "paperclip.prp.terminal.v1", provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", turnTerminalState: "completed" } as const;
+
+/** A task with the cut owner (failed, no result) and the continuation (running, prepared with its own completion contract on the same task). */
+async function world(options: { contractAfterOwner?: boolean } = {}) {
+  const issueId = randomUUID(), ownerId = randomUUID(), keptId = randomUUID();
+  await db.insert(issues).values({ id: issueId, companyId, title: "Recovered", status: "in_progress", workMode: "standard", assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId });
+  await db.insert(heartbeatRuns).values({ id: ownerId, companyId, agentId, responsibleUserId: userId, status: "failed", runtimeMode: "native", nativeIssueId: issueId, errorCode: "native_provider_terminal_failed",
+    startedAt: new Date(Date.now() - 600_000), finishedAt: new Date(Date.now() - 300_000), contextSnapshot: { issueId } });
+  await db.insert(heartbeatRuns).values({ id: keptId, companyId, agentId, responsibleUserId: userId, contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true } });
+  const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+  const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() }).where(eq(heartbeatRuns.id, keptId)).returning();
+  await db.update(issues).set({ executionRunId: keptId }).where(eq(issues.id, issueId));
+  const native = await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
+  await db.insert(nativeRunFinalizations).values({ runId: keptId, companyId, issueId, phase: "observed" });
+  const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+  const contractInput = buildNativeCompletionContract(issue, { revision: contract!.revision });
+  const proposal = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.", attentionRequests: [], artifacts: [], evidence: [], verification: [],
+    completionClaim: { contractRevision: contractInput.revision, objectiveSatisfied: true,
+      criteria: contractInput.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] } };
+  const binding = (await continuationStoreBinding(db as never, { companyId, issueId, runId: keptId, agentId, normalizedSessionId: native.normalizedSessionId, runnerSourceInstanceId: native.runnerInstanceId }))!;
+  return { issueId, ownerId, keptId, proposal, binding, native };
+}
+
+describe("a held result completed under the continuation", () => {
+  it("builds the continuation's own binding from its own contract", async () => {
+    const w = await world();
+    expect(w.binding).toMatchObject({ runId: w.keptId, completionContractRevision: expect.any(String), completionContractCriterionIds: expect.any(Array) });
+    expect(w.binding.completionContractCriterionIds.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("commits the filed proposal as the continuation's result through the ordinary door, once, with its provenance; the owner stays failed", async () => {
+    const w = await world();
+    const done = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "custody-dir", proposal: w.proposal, proposalSha256: "p".repeat(64),
+      terminal: TERMINAL as never, replySha256: "r".repeat(64) });
+    expect(done).toMatchObject({ ok: true, disposition: "committed" });
+    const again = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "custody-dir", proposal: w.proposal, proposalSha256: "p".repeat(64),
+      terminal: TERMINAL as never, replySha256: "r".repeat(64) });
+    expect(again).toMatchObject({ ok: true, disposition: "duplicate", resultId: (done as { resultId: string }).resultId });
+    const results = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId));
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ schemaStatus: "accepted", callerDedupeKey: `lost-box-recovered:${w.ownerId}` });
+    // the owner has no result and stays failed
+    expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.ownerId))).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, w.ownerId)))[0]).toMatchObject({ status: "failed" });
+    // provenance: one run event of the continuation and the result-record merge
+    const events = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, w.keptId), eq(heartbeatRunEvents.eventType, LOST_BOX_RECOVERED_RESULT_EVENT)));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.payload).toMatchObject({ recoveredFromRunId: w.ownerId, custodyDirectory: "custody-dir" });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, w.keptId)))[0]!.resultJson).toMatchObject({ lostBoxRecoveredFrom: { recoveredFromRunId: w.ownerId } });
+  }, 90_000);
+
+  it("finalizes through the ordinary finalizer: a status decision, the task settled from the filed result", async () => {
+    const w = await world();
+    expect(await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: w.proposal, proposalSha256: "p", terminal: TERMINAL as never, replySha256: "r" }))
+      .toMatchObject({ ok: true });
+    const finalized = await finalizeNativeRun({ db: db as never, runId: w.keptId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    expect(finalized?.phase).toBe("committed");
+    const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, w.keptId));
+    expect(decisions).toHaveLength(1);
+    const comments = await db.select().from(issueComments).where(and(eq(issueComments.issueId, w.issueId), eq(issueComments.companyId, companyId)));
+    // The task is settled from the filed result like any run's; the finalizer posts no comment of its own for a run that had no turn (the reply is delivered separately).
+    expect((await db.select().from(issues).where(eq(issues.id, w.issueId)))[0]).toMatchObject({ status: "done" });
+    expect(comments).toEqual([]);
+  }, 90_000);
+
+  it.each([
+    ["a result against another contract revision", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), contractRevision: "99" } }), "native_result_completion_contract_mismatch"],
+    ["a result whose criteria are not the continuation's", (p: Record<string, unknown>) => ({ ...p, completionClaim: { ...(p.completionClaim as object), criteria: [{ criterionId: "other", status: "satisfied", evidenceRefs: [] }] } }), "native_result_completion_contract_mismatch"],
+    ["a result that is not a result", (p: Record<string, unknown>) => ({ ...p, schema: "nope" }), "native_result_schema_invalid"],
+  ] as Array<[string, (p: Record<string, unknown>) => Record<string, unknown>, string]>)("refuses %s, committing nothing", async (_name, mutate, reason) => {
+    const w = await world();
+    const outcome = await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: mutate(w.proposal), proposalSha256: "p", terminal: TERMINAL as never, replySha256: "r" });
+    expect(outcome).toEqual({ ok: false, reason: expect.stringContaining(reason) });
+    expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId))).toEqual([]);
+    expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, w.keptId), eq(heartbeatRunEvents.eventType, LOST_BOX_RECOVERED_RESULT_EVENT)))).toEqual([]);
+  }, 90_000);
+
+  it("refuses a terminal whose disposition is not the filed proposal's, committing nothing", async () => {
+    const w = await world();
+    expect(await completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: w.proposal, proposalSha256: "p",
+      terminal: { ...TERMINAL, reportedWorkDisposition: "needs_review" } as never, replySha256: "r" })).toEqual({ ok: false, reason: expect.stringContaining("native_result_terminal_disposition_mismatch") });
+    expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId))).toEqual([]);
+  }, 90_000);
+
+  it("reads the Runner's recovered terminal from the event log: exactly one, of the owner", () => {
+    const dir = mkdtempSync(join(tmpdir(), "recovered-terminal-"));
+    try {
+      const line = (runId: string, type: string, body: unknown, id: string) => JSON.stringify({ sourceEventId: id, envelope: { kind: "event", runId, payload: { eventType: type, runId, payload: body } } });
+      const file = join(dir, "events.jsonl");
+      writeFileSync(file, [line("o", "session.reconciled", {}, "1"), line("o", "run.terminal", TERMINAL, "2"), '{"torn'].join("\n"));
+      expect(recoveredTerminalFromEventsLog(file, "o")).toMatchObject({ runTerminalState: "succeeded", turnTerminalState: "completed" });
+      expect(recoveredTerminalFromEventsLog(file, "another")).toBeNull();
+      writeFileSync(file, [line("o", "run.terminal", TERMINAL, "2"), line("o", "run.terminal", TERMINAL, "3")].join("\n"));
+      expect(recoveredTerminalFromEventsLog(file, "o")).toBeNull();
+      expect(recoveredTerminalFromEventsLog(join(dir, "missing.jsonl"), "o")).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
