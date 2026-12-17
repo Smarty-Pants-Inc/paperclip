@@ -16,6 +16,7 @@ import { settleProviderReturnedStopInput } from "../services/person-stop-before-
 import { settleConversationTurn } from "../services/agent-conversations.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
 import { withOnlyKeptRunKeys } from "../services/tool-access/connections/content-cleaning.js";
 import { readSteeredChatReplies } from "../services/native-runtime/native-steered-chat-replies.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -499,6 +500,32 @@ const support = await getEmbeddedPostgresTestSupport();
       // The terminal projection every writer goes through (it settles the run's wake and tells the work).
       await db.transaction(async tx => { await settleNativeTerminalWake(tx as never, row!); });
       expect(await eventually(async () => owners(await f.deliveries()) === 1)).toBe(true);
+    });
+  }, 60_000);
+
+  // The live completion path: run-completion.ts ends a run through the wake queue's release (releaseIssueExecutionAndPromote), not through the terminal projection, and its presentation
+  // can fail (the decision is then never recorded). The release itself must tell the work about a run it cannot decide yet.
+  it("a succeeded run whose presentation failed, ended through the live completion path's release, is decided by the registered work without a restart", async () => {
+    await withRegisteredWork(async () => {
+      const f = await ended({ status: "succeeded", reply: "none" });
+      // Its end was committed long ago (the grace is over), and the presentation decision was never written.
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - PRESENTATION_GRACE_MS - 60_000) }).where(eq(heartbeatRuns.id, f.runId));
+      await f.end();
+      expect(await eventually(async () => owners(await f.deliveries()) === 1), "the message keeps its one delivery").toBe(true);
+    });
+  }, 60_000);
+
+  it("a presentation decision recorded late tells the registered work, which decides the run at once", async () => {
+    await withRegisteredWork(async () => {
+      const f = await ended({ status: "succeeded", reply: "none" });
+      // The run's end found no decision yet (inside its grace): nothing was released.
+      await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await f.end();
+      expect(owners(await f.deliveries())).toBe(0);
+      // The presentation is decided now (no reply: the run's own card presents it), through the live writer.
+      await recordRunPresentationDecision(db, { companyId: f.companyId, runId: f.runId, issueId: f.issueId,
+        decision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "none", commentAction: "none", reasonCodes: [] } as never });
+      expect(await eventually(async () => owners(await f.deliveries()) === 1), "decided without waiting for the grace").toBe(true);
     });
   }, 60_000);
 
