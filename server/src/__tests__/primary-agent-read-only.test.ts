@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
+import { decisionService } from "../services/decisions.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -277,6 +278,55 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await assigneeOf(), "still the shared agent").toBe(shared);
     expect(await status(owner, "POST", `/routines/${routine.id}/revisions/${firstRevision}/restore`, {}), "control: the owner restores it").toBe(200);
     expect(await assigneeOf()).toBe(agentId);
+  });
+
+  it("(2g) refuses a non-owner answering a decision card from it; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const runId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", responsibleUserId: owner,
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: chatId } });
+    const previousSecret = process.env.PAPERCLIP_DECISION_SIGNING_SECRET;
+    process.env.PAPERCLIP_DECISION_SIGNING_SECRET ??= "0123456789abcdef0123456789abcdef";
+    try {
+      const card = await decisionService(server.db, { wakeOriginAgent: async () => undefined }).create({
+        companyId, agentId, runId, title: "Send the update?", body: "Your weekly update is ready.", continuationPolicy: "wake_origin_agent",
+        actor: { type: "agent", companyId, agentId, runId, source: "agent_jwt", onBehalfOfUserId: owner,
+          onBehalfOfMemberships: [{ companyId, membershipRole: "member", status: "active" }] },
+        options: [{ id: "yes", label: "Yes", effects: [{ type: "comment_on_issue", targetIssueId: chatId, staleness: "lenient", bodyMarkdown: "Approved." }] }],
+      });
+      const commentsBy = (userId: string) => server.db.select({ id: issueComments.id }).from(issueComments)
+        .where(and(eq(issueComments.issueId, chatId), eq(issueComments.authorUserId, userId))).then(rows => rows.length);
+      const memberBefore = await commentsBy(member);
+      expect.soft(await status(member, "POST", `/decisions/${card.id}/decide`, { optionId: "yes" }), "answer its card").toBe(403);
+      expect.soft(await status(member, "POST", `/decisions/${card.id}/dismiss`, {}), "dismiss its card").toBe(403);
+      expect(await commentsBy(member), "nothing written in the owner's chat as the member").toBe(memberBefore);
+      expect(await status(owner, "POST", `/decisions/${card.id}/decide`, { optionId: "yes" }), "control: the owner answers it").toBe(200);
+
+      // A shared agent's card is checked per target: writing in the owner's chat, or assigning to the owner's agent.
+      const helper = await agent(admin);
+      const helperRun = randomUUID();
+      const own = await call(member, "POST", `/companies/${companyId}/issues`, { title: "The member's own task" });
+      const ownId = ((await own.json()) as { id: string }).id;
+      await server.db.insert(heartbeatRuns).values({ id: helperRun, companyId, agentId: helper, status: "running", responsibleUserId: member,
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: ownId } });
+      const sharedCard = await decisionService(server.db, { wakeOriginAgent: async () => undefined }).create({
+        companyId, agentId: helper, runId: helperRun, title: "Which?", body: "Pick one.",
+        actor: { type: "agent", companyId, agentId: helper, runId: helperRun, source: "agent_jwt", onBehalfOfUserId: member,
+          onBehalfOfMemberships: [{ companyId, membershipRole: "member", status: "active" }] },
+        options: [
+          { id: "comment", label: "Comment", effects: [{ type: "comment_on_issue", targetIssueId: chatId, staleness: "lenient", bodyMarkdown: "From someone else." }] },
+          { id: "assign", label: "Assign", effects: [{ type: "assign_issue", targetIssueId: ownId, staleness: "lenient", assigneeAgentId: agentId }] },
+        ],
+      });
+      expect.soft(await status(member, "POST", `/decisions/${sharedCard.id}/decide`, { optionId: "comment" }), "write in the owner's chat").toBe(403);
+      expect.soft(await status(member, "POST", `/decisions/${sharedCard.id}/decide`, { optionId: "assign" }), "assign to the owner's agent").toBe(403);
+      expect((await server.db.select({ id: issues.assigneeAgentId }).from(issues).where(eq(issues.id, ownId)))[0]?.id).not.toBe(agentId);
+      expect(await commentsBy(member), "still nothing written as the member").toBe(memberBefore);
+    } finally {
+      if (previousSecret === undefined) delete process.env.PAPERCLIP_DECISION_SIGNING_SECRET;
+      else process.env.PAPERCLIP_DECISION_SIGNING_SECRET = previousSecret;
+    }
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
