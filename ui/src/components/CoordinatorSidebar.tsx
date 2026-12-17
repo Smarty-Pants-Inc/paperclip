@@ -208,7 +208,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
       <SidebarPrimaryAgents companyId={companyId} userId={userId} agents={agentList} />
-      <SidebarSection label="Apps" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
+      <SidebarSection label="Smarts" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
       <div className="design-sidebar-primary">
         {newTaskButton}
         <div className="design-sidebar-primary">
