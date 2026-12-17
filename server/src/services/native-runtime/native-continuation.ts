@@ -65,8 +65,13 @@ export function buildNativeContinuationPrompt(input: {
   const framedWake = (KEPT_SESSION_FRAMED_WAKE_REASONS as readonly string[]).includes(wake.reason ?? "");
   // Other provider, attachment, question, approval, and recovery paths keep
   // their specialized framing. A matching prior run still gates every delta.
-  // A wake input that cut a comment (or the comment window) does not: the compact turn carries each new comment's
-  // own row, whole, and names any wake comment it does not carry.
+  // A wake input that only clipped comment bodies keeps the compact turn, which carries each clipped comment's own row
+  // whole. Any other cut (a comment left out of the batch, a missing comment, a clipped description) keeps the full
+  // framing, which names what to fetch: the wake input never looked up a cut comment's files.
+  const clippedBodies = wake.comments.filter((comment) => comment.bodyTruncated);
+  const onlyClippedBodies = wake.cutCount === 0 && wake.missingCount === 0 && !wake.issue?.descriptionTruncated &&
+    clippedBodies.length > 0 && clippedBodies.every((comment) => delta.messages.some((message) => message.id === comment.id));
+  if ((wake.fallbackFetchNeeded || wake.truncated) && !onlyClippedBodies) return null;
   if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
     (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !framedWake &&
       !(externalChat && wake.reason === "External chat message received")) ||
