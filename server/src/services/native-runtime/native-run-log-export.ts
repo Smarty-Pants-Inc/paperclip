@@ -286,8 +286,24 @@ async function recordOptionalSourceProof(input: {
   try {
     await input.store.recordVerifiedSourcePrefix?.(input.handle, cursor);
   } catch (error) {
-    logger.warn({ runId: input.runId, err: error }, "Run log source proof was not recorded; the next writer re-reads the log");
+    logger.warn(
+      { runId: input.runId, error: proofWriteErrorDiagnostics(error) },
+      "Run log source proof was not recorded; the next writer re-reads the log",
+    );
   }
+}
+
+/**
+ * Only the error's name and code. A storage SDK error's message, cause or stack can hold the request URL with its
+ * credentials, so none of them reaches the log.
+ */
+function proofWriteErrorDiagnostics(error: unknown): { name?: string; code?: string | number } {
+  if (!error || typeof error !== "object") return {};
+  const { name, code } = error as { name?: unknown; code?: unknown };
+  return {
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof code === "string" || typeof code === "number" ? { code } : {}),
+  };
 }
 
 /** Validate committed provenance, or prove an older unwatermarked source prefix. */
