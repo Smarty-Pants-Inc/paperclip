@@ -23,6 +23,7 @@ import { nativeSha256 } from "./canonical.js";
 import { recordNativeAttentionAssessment } from "./work-assessments.js";
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor } from "../provider-input-redaction.js";
+import { withholdLegacyAnswer } from "../withheld-answers.js";
 import { findSatisfiedConnection } from "../satisfied-connection-intents.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -492,8 +493,11 @@ export async function materializeLegacyQuestionResponseWakeProjection(input: {
   try {
     masked = mask(response);
   } catch (error) {
-    if (error instanceof Error && error.message === PROVIDER_INPUT_ID_HOLDS_VALUE) return null;
-    throw error;
+    if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+    // Left out, and the person is told once (a chat's run has no continuation to tell them).
+    await withholdLegacyAnswer(input.db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId,
+      interactionId: input.interactionId });
+    return null;
   }
   const summaryMarkdown = record(masked.response.result).summaryMarkdown;
   if (typeof summaryMarkdown !== "string" || summaryMarkdown.trim().length === 0) return null;
