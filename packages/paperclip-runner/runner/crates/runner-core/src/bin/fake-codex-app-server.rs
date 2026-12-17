@@ -910,7 +910,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let hold_turn = args.iter().any(|value| value == "--hold-turn") || linger_after_turn_start;
     // Fork flag, default OFF: a provider that is not held ends its turn once a proxy result is filed (Pi's turn ends after its final reply). Without it the turn stays open, as the
     // flag --proxy-run-result-file alone has always left it.
-    let finish_turn_after_proxy_result = args.iter().any(|value| value == "--finish-turn-after-proxy-result");
+    let finish_turn_after_proxy_result = args
+        .iter()
+        .any(|value| value == "--finish-turn-after-proxy-result");
     let held_output_count = argument(&args, "--held-output-count")
         .map(|value| value.parse::<usize>())
         .transpose()?
