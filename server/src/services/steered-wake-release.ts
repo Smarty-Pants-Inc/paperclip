@@ -1,69 +1,190 @@
-import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
-
-const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifySteeredWakeRelease } from "./steered-wake-release-notifications.js";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
+
+/**
+ * A message the run's Stop path already owns: it went back to the stopper's input box (personStop.returned / returnedProvider), was admitted again as its own wake (personStopReadmitted,
+ * pauseReturnedReadmitted), or is held for a Resume (treeHoldReturned). And every message a run with a person's Stop (pending or confirmed) had already taken: it stays in the thread and
+ * is not run again (the Stop's product rule), whatever status the run ends with (a confirmed Pi Stop can end it succeeded). The release never reopens it.
+ */
+function stopOwns(result: Record<string, unknown>, commentId: string): boolean {
+  const stop = record(result.personStop);
+  if (typeof stop.requestedAt === "string") return true;
+  const lists = [stop.returned, stop.returnedProvider, result.treeHoldReturned];
+  return lists.some(list => Array.isArray(list) && list.some(id => typeof id === "string" && id.toLowerCase() === commentId.toLowerCase()))
+    || Boolean(record(result.personStopReadmitted)[commentId]) || Boolean(record(result.pauseReturnedReadmitted)[commentId]);
+}
 
 /**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
  * and no wake.
  *
- * Covered means: the run's exact reply receipt names it (continuousReplies), or the run saved a reply of its own AFTER the acknowledgement (the model saw the message when it wrote it).
- * A reply saved before the acknowledgement was written without it and covers nothing new.
+ * Covered means: the run's exact reply receipt names it (continuousReplies), or one reply the run saved AFTER the acknowledgement answers it (steered-reply-coverage.ts: a reply bound to a final
+ * the model wrote after the message entered its turn; a progress note, a final written before the entry, or a suppressed final covers nothing).
  *
  * For each acknowledged message that is not covered, its cancelled wake is released ONCE: the wake goes back to `deferred_issue_execution` and the release drain that follows the run's end
  * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). The run records the release
  * (`steeredWakeReleases`), so a second end of the same run releases nothing. Returns the comment ids released.
  */
-export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date }): Promise<string[]> {
+export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date;
+  /** The presentation grace: a succeeded run with no presentation decision is decided once this long has passed since it finished, read under the run's lock. */
+  graceMs?: number }): Promise<string[]> {
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
-    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson })
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+      finishedAt: heartbeatRuns.finishedAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
     if (!run) return [];
     const result = record(run.resultJson);
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
-    if (acknowledgements.length === 0) return [];
+    // An open failure record is settled, never erased: its first and last codes and its count stay as the run's history.
+    const openFailure = record(result.steeredWakeReleaseFailure);
+    const failureOpen = result.steeredWakeReleaseFailure != null && openFailure.settledAt == null;
+    const settledFailure = failureOpen ? { steeredWakeReleaseFailure: { ...openFailure, settledAt: now.toISOString() } } : {};
+    const settleFailureMark = async () => {
+      if (!failureOpen) return;
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, ...settledFailure }, updatedAt: now })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
+    };
+    if (acknowledgements.length === 0) { await settleFailureMark(); return []; }
+    if (result.steeredWakeReviewed) return [];
+    // One eligibility rule, read under the run's lock before any wake changes: a succeeded run is decided only after its reply is presented (its presentation decision is recorded), or when the
+    // caller's grace has passed since the run finished, as read HERE under the lock (a caller's earlier read may be stale: the run's end can be recorded again in between). Until then
+    // nothing is released: a reply still being written, or one whose decision write failed, would otherwise be answered a second time by the released wake. The scheduler's work decides
+    // it when the decision is recorded or after the grace.
+    const terminal = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
+    const graceOver = input.graceMs !== undefined && run.finishedAt != null && run.finishedAt.getTime() + input.graceMs <= now.getTime();
+    const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || graceOver);
+    if (run.status === "succeeded" && !decided) {
+      // Not decidable yet: the run's end (the live completion path ends through here, not through the terminal projection) tells the work, in this transaction, so the run is decided
+      // when its presentation is recorded or its grace ends, without waiting for the next server start.
+      await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: run.id });
+      return [];
+    }
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
+    const byWake = new Map<string, { wake: { id: string; status: string; payload: unknown }; ids: string[] }>();
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
-      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments).where(and(
+      if (stopOwns(result, ack.commentId)) continue;
+      // Only a bound chat's message gets its wake back: an ordinary task's run can answer its input without a prose final (an accepted semantic summary), so a restored wake there
+      // could deliver answered input again.
+      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
+        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
+        .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
       if (!message) continue;
-      const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, message.issueId), eq(issueComments.createdByRunId, run.id),
-        eq(issueComments.authorAgentId, run.agentId), isNull(issueComments.deletedAt), gt(issueComments.createdAt, ack.acknowledgedAt),
-        sql`btrim(${issueComments.body}) <> ''`, sql`${issueComments.body} <> ${NO_SUMMARY_PLACEHOLDER}`)).limit(1);
-      if (reply) continue;
+      const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
+        agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
+      if ((covered as unknown as Array<{ covered: boolean }>)[0]?.covered === true) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
+      // A wake that was cancelled by the ACK, or one that is still deferred, can take the message back; a wake that was already promoted into a run belongs to that run.
       if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) continue;
-      // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
-      // wake's saved ids are stale (a Discard of the last one left empties it and keeps them), so it takes only the message this release owes. Either way the ids are rebuilt from the messages
-      // that still exist: a deleted message is never put back, and the rest are in creation order.
-      const wanted = [...new Set([...(wake.status === "deferred_issue_execution" ? queuedCommentIdsFromWakePayload(wake.payload) : []), ack.commentId])];
-      const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
-        inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
-      if (!live.some(row => row.id === ack.commentId)) continue;
-      const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, live.map(row => row.id));
-      await tx.update(agentWakeupRequests).set({
-        status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now, payload,
-      }).where(eq(agentWakeupRequests.id, wake.id));
+      const group = byWake.get(wake.id) ?? { wake, ids: [] as string[] };
+      group.ids.push(ack.commentId);
+      byWake.set(wake.id, group);
       released[ack.commentId] = { wakeId: wake.id, at: now.toISOString() };
       done.push(ack.commentId);
     }
-    if (done.length > 0) {
-      await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: released }, updatedAt: now })
+    // The release is per MESSAGE and the wake gets every released id back, in the order they were saved. The ACK writer rewrites a merged wake to its REMAINING ids as each message is
+    // acknowledged, so a cancelled wake names only the last one: without the ids written back, the earlier messages would have a release marker and no wake or run naming them.
+    for (const { wake, ids } of byWake.values()) {
+      const wakeContext = record(record(wake.payload)._paperclipWakeContext);
+      const existing = wake.status === "deferred_issue_execution"
+        ? (Array.isArray(wakeContext.wakeCommentIds) ? wakeContext.wakeCommentIds.filter((id): id is string => typeof id === "string")
+          : typeof record(wake.payload).commentId === "string" ? [record(wake.payload).commentId as string] : [])
+        : [];
+      const wanted = [...new Set([...existing, ...ids])];
+      // Rebuilt from the messages that still exist, in creation order: a message the person deleted meanwhile is never put back.
+      const saved = await tx.select({ id: issueComments.id }).from(issueComments)
+        .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, wanted), isNull(issueComments.deletedAt)))
+        .orderBy(issueComments.createdAt, issueComments.id);
+      const ordered = saved.map(row => row.id);
+      if (ordered.length === 0) continue;
+      await tx.update(agentWakeupRequests).set({
+        status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
+        payload: withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, ordered),
+      }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, input.companyId)));
+      // The wake is a saved row again: tell the deferred-wake worker in this same transaction, or an idle chat keeps it until unrelated work happens to look.
+      await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
+    }
+    // Every acknowledged message of a finished run is decided once: released, covered, or owned by the Stop path (the rule above).
+    if (done.length > 0 || decided || failureOpen) {
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, ...settledFailure, ...(done.length > 0 ? { steeredWakeReleases: released } : {}),
+        ...(decided ? { steeredWakeReviewed: now.toISOString() } : {}) }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     }
     return done;
+  });
+}
+
+/**
+ * A release that failed is visible on the run, not only in a log: the run's result names it, so a person or a sweeper can find the message that was left without an owner. The mark also
+ * tells the scheduler's work to look at the run again (`notify`, on by default; the work itself passes false: its own failure backoff retries it).
+ */
+/** How many failed releases of one run the scheduler's work retries before it records that it gave up. */
+export const STEERED_WAKE_RELEASE_MAX_FAILURES = 5;
+
+/**
+ * A failed release's stored reason: a fixed code, never an error's text (a driver's message can quote a connection string or
+ * a value). A database error keeps its SQLSTATE; an error whose whole message is one of our snake_case codes keeps that code.
+ */
+export function steeredWakeReleaseFailureCode(error: unknown): string {
+  for (let current: unknown = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return `sqlstate_${code}`;
+  }
+  const message = error instanceof Error ? error.message : "";
+  return /^[a-z][a-z0-9_]{2,80}$/.test(message) ? message : "steered_wake_release_failed";
+}
+
+/** Whether the run's open failure record says the work gave up on it (a person or a repair takes it from there). */
+export function steeredWakeReleaseGaveUp(resultJson: unknown): boolean {
+  const failure = record(record(resultJson).steeredWakeReleaseFailure);
+  return typeof failure.gaveUpAt === "string" && failure.settledAt == null;
+}
+
+/**
+ * Records a failed release on the run, keeping its history: the first failure, the last one and the count (a second failure never
+ * replaces the first). At STEERED_WAKE_RELEASE_MAX_FAILURES the record says the work gave up. Returns whether it has.
+ */
+export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date; notify?: boolean }): Promise<boolean> {
+  const now = input.now ?? new Date();
+  const code = steeredWakeReleaseFailureCode(input.error);
+  return db.transaction(async tx => {
+    const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
+    if (!run) return false;
+    const previous = record(record(run.resultJson).steeredWakeReleaseFailure);
+    // A settled record starts a new episode; its history is kept under the new one.
+    const open = Object.keys(previous).length > 0 && previous.settledAt == null;
+    const count = (open && typeof previous.count === "number" ? previous.count : 0) + 1;
+    const gaveUp = count >= STEERED_WAKE_RELEASE_MAX_FAILURES;
+    const failure = {
+      firstAt: open && typeof previous.firstAt === "string" ? previous.firstAt : now.toISOString(),
+      firstCode: open && typeof previous.firstCode === "string" ? previous.firstCode : code,
+      lastAt: now.toISOString(), lastCode: code, count,
+      ...(gaveUp ? { gaveUpAt: open && typeof previous.gaveUpAt === "string" ? previous.gaveUpAt : now.toISOString() } : {}),
+      // The episode before a settled one is kept (without its own earlier one), with the number of episodes so far.
+      episode: (typeof previous.episode === "number" ? previous.episode : Object.keys(previous).length > 0 ? 1 : 0) + (open ? 0 : 1),
+      ...(!open && Object.keys(previous).length > 0 ? { earlier: { ...previous, earlier: undefined } } : open && previous.earlier ? { earlier: previous.earlier } : {}),
+    };
+    await tx.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: failure })}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    if (input.notify !== false && !gaveUp) await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: input.runId });
+    return gaveUp;
   });
 }
