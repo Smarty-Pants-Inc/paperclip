@@ -113,7 +113,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const now = new Date();
     const [incident] = await server.db.insert(budgetIncidents).values({ companyId, policyId: policy!.id, scopeType: "agent", scopeId: agentId,
       metric: policy!.metric, windowKind: policy!.windowKind, windowStart: now, windowEnd: new Date(now.getTime() + 86_400_000),
-      thresholdType: "hard", amountLimit: 5000, amountObserved: "5000" }).returning();
+      thresholdType: "hard", amountLimit: 5000, amountObserved: 5000 }).returning();
     expect.soft(await status(member, "POST", `/companies/${companyId}/budget-incidents/${incident.id}/resolve`, { action: "keep_paused" }),
       "decide its budget stop").toBe(403);
     expect(await status(owner, "POST", `/companies/${companyId}/budget-incidents/${incident.id}/resolve`, { action: "keep_paused" }),
