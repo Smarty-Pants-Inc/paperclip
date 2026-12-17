@@ -77,4 +77,26 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     expect(saved).toBe("refused");
     expect(checked).toBe("refused");
   }, 60_000);
+
+  // The sharper shape: a SHALLOW repository whose graph is intact on disk but was written before a fetch that moved the shallow boundary: no flipped bytes, git itself calls it inconsistent.
+  async function staleShallowRepository() {
+    const upstream = path.join(root, "upstream");
+    await fs.mkdir(upstream);
+    const up = (args: string[]) => execute("git", ["-C", upstream, ...args], { env: gitEnv }).then(result => result.stdout.trim());
+    await up(["init", "-q", "-b", "main"]);
+    for (let index = 0; index < 8; index++) { await fs.writeFile(path.join(upstream, "work.txt"), `change ${index}\n`); await up(["add", "."]); await up(["commit", "-qm", `change ${index}`]); }
+    const cwd = path.join(root, "source");
+    await execute("git", ["clone", "-q", `file://${upstream}`, cwd], { env: gitEnv });
+    const git = (args: string[]) => execute("git", ["-C", cwd, ...args], { env: gitEnv }).then(result => result.stdout.trim());
+    await git(["commit-graph", "write", "--reachable"]);
+    // The shallow boundary moves in AFTER the graph was written (the graph still lists the parents the boundary now cuts).
+    await git(["fetch", "-q", "--depth", "2", "origin"]);
+    return { cwd, git };
+  }
+
+  it("saves a shallow repository whose commit-graph is stale against the moved shallow boundary, and the check passes it", async () => {
+    const { cwd } = await staleShallowRepository();
+    await expect(saveFrom(cwd, "capture")).resolves.toMatchObject({ schema: "paperclip.remote-workspace-archive.v1" });
+    await expect(saveFrom(cwd, "check")).resolves.toBeDefined();
+  }, 60_000);
 });
