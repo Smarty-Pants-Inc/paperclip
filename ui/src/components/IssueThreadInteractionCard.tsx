@@ -254,6 +254,26 @@ function sameAsk(a: string | null | undefined, b: string | null | undefined): bo
   return left.length > 0 && left === key(b);
 }
 
+const ASK_STOPWORDS = new Set("a an the or and to of on in is it as yes no your our this that be may should we you".split(" "));
+
+function askWords(text: string): Set<string> {
+  return new Set(text.replace(/^\s*(?:decision|question|q)\s*:\s*/i, "").toLowerCase().replace(/['’]/g, "")
+    .split(/[^\p{L}\p{N}]+/u).filter(word => word && !ASK_STOPWORDS.has(word)));
+}
+
+/**
+ * Whether a card's title only restates its one question, so the question can head the card alone: the same ask, or
+ * sharing at least 60% of the shorter one's content words. A title that adds context ("Deploy to production" over
+ * "Proceed?") is not a restatement and keeps heading the card.
+ */
+function titleRestatesAsk(title: string, prompt: string): boolean {
+  if (sameAsk(title, prompt)) return true;
+  const [a, b] = [askWords(title), askWords(prompt)];
+  const [shorter, longer] = a.size <= b.size ? [a, b] : [b, a];
+  if (shorter.size === 0) return false;
+  return [...shorter].filter(word => longer.has(word)).length / shorter.size >= 0.6;
+}
+
 function CompactDecisionNote({ note }: { note: string | null }) {
   return note ? <div data-decision-note className="text-sm text-muted-foreground"><PromptText>{note}</PromptText></div> : null;
 }
@@ -1348,10 +1368,15 @@ function AskUserQuestionsCard({
   const onlyPrompt = (questionSet ? questionSet.questions : questions).length === 1
     ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt)?.trim() || null
     : null;
-  // With one question, its prompt is the heading and the panel does not repeat it: a title only restates or
-  // paraphrases that question. The title heads a card with several questions, or one without a prompt.
-  const compactAsk = onlyPrompt ?? questionSet?.title ?? interaction.payload.title ?? interaction.title ?? "Answer these questions";
-  const promptStated = onlyPrompt != null;
+  // With one question whose title only restates it, the question is the heading and the panel does not repeat it.
+  // A title that adds context heads the card above the question, as does the title of a card with several questions.
+  const title = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? null;
+  const promptStated = onlyPrompt != null && (title == null || titleRestatesAsk(title, onlyPrompt));
+  const compactAsk = (promptStated ? onlyPrompt : title ?? onlyPrompt) ?? "Answer these questions";
+  // The note is dropped only when it repeats text the card draws: a question's header is never drawn here.
+  const drawnTexts = questionSet
+    ? [questionSet.description, ...questionSet.questions.flatMap(entry => [entry.prompt, entry.helpText])]
+    : questions.flatMap(entry => [entry.prompt, entry.helpText]);
 
   return (
     <div className="space-y-4">
@@ -1367,7 +1392,7 @@ function AskUserQuestionsCard({
         </span>
       </div> : interaction.status === "pending" ? <div className="space-y-3">
         <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
-        <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, questionSet?.description, ...questions.flatMap(entry => [entry.prompt, entry.helpText])])} />
+        <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, ...drawnTexts])} />
       </div> : null}
 
       {interaction.status === "pending" && (interaction.payload.questionSet || isOnboardingWelcomeChoice(interaction)) ? (
@@ -1386,11 +1411,11 @@ function AskUserQuestionsCard({
         <div ref={legacyPanel} className="space-y-4">
           {compact ? <DecisionPanel>{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
-              <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only")}>
-                <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
+              <div className="text-(length:--text-compact) leading-5">
+                <div id={`${interaction.id}-${question.id}-prompt`} className={cn("font-medium text-foreground", promptStated && "sr-only")}>
                   {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
                 </div>
-                <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span>
+                <span aria-hidden className="text-muted-foreground">{promptStated ? "" : " · "}{question.required ? "Required" : "Optional"}</span>
               </div>
               {question.helpText ? <span className="text-xs leading-4.5 text-muted-foreground">{question.helpText}</span> : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
