@@ -41,7 +41,8 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
-  | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection";
+  | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection"
+  | "warm_predecessor_checkpoint_wait" | "warm_owner_settle_wait" | "plugin_task_describe" | "pre_backend";
 
 export type ExecutionPhase =
   | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
