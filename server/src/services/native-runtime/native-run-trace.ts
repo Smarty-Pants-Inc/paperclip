@@ -213,6 +213,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
   "bytesTransferred",
+  "catalogDigest",
   "check",
   "inputBytes", "toolSchemaBytes", "toolCount", "contextReused", "tokenDataAvailable",
   "connectionOwner",
@@ -234,6 +235,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "stateSource",
   "strategy",
   "target",
+  "toolsUnchanged",
 ]);
 
 export function nativeRunFailureCheck(error: unknown): string | undefined {
