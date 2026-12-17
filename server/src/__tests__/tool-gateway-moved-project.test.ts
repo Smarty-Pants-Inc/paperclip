@@ -1,5 +1,5 @@
 /**
- * #27640 fault (a): a task is moved to another project after its run was admitted. The run's saved context still
+ * A task is moved to another project after its run was admitted. The run's saved context still
  * names the project it was admitted with; the product otherwise lets that run finish on its admitted context and
  * applies the move at the next admission (execution-workspaces.ts). The tool gateway compared the saved project
  * with the task's CURRENT project and refused the run with 403 run_context_mismatch, which failed the setup read of
