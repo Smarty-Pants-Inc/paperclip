@@ -2913,6 +2913,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       // a lower priority number must not be read first and win over it (the loop below returns the first match).
       if (movedBlocks.length > 0) {
         const [first] = movedBlocks;
+        // A fixed text: a policy's own description is a hidden note that must not reach the model.
         return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
           effectiveProfileIds, movedBlocks.map(({ policy }) => policy.id), { redactionPlan: redaction.redactionPlan,
             policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
