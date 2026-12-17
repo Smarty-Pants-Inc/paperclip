@@ -38,7 +38,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -157,6 +157,7 @@ function serializeInteractionRow(
 function serializeScheduleRow(
   row: typeof scheduledBoardPosts.$inferSelect,
   cursor?: string,
+  failureReason?: string | null,
 ): ScheduleView {
   return {
     id: row.id,
@@ -168,6 +169,7 @@ function serializeScheduleRow(
     untilAt: row.untilAt ? row.untilAt.toISOString() : null,
     post: row.postOnly,
     status: row.status,
+    ...(failureReason ? { failureReason } : {}),
     ...(cursor ? { cursor } : {}),
     createdAt: row.createdAt.toISOString(),
   };
@@ -1110,7 +1112,11 @@ export async function createSchedule(
   companyId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
-  opts: { authActor?: AuthorizationActor } = {},
+  opts: {
+    authActor?: AuthorizationActor;
+    /** Runs before any write with the target issue of a post to an issue; throws to refuse. */
+    assertMayPostToIssue?: (issueId: string) => Promise<void>;
+  } = {},
 ): Promise<ScheduleView> {
   const input = SchedulePostSchema.parse(rawInput ?? {});
   enforceHeadlessScopes(actor, { action: "schedules.create" });
@@ -1170,6 +1176,7 @@ export async function createSchedule(
         "issue:comment",
       );
       await assertIssueChannelScopeAccess(tx, issue, actor);
+      await opts.assertMayPostToIssue?.(issue.id);
       targetIssueId = issue.id;
       normalizedTarget = issue.identifier ?? issue.id;
     } else {
@@ -1324,6 +1331,21 @@ export async function listSchedules(
       : [];
   const channelMap = new Map(channelRows.map((c) => [c.id, c]));
 
+  const failedIds = rows.filter((r) => r.status === "cancelled").map((r) => r.id);
+  const failureReasons = new Map<string, string>();
+  if (failedIds.length > 0) {
+    const failures = await db
+      .select({ entityId: activityLog.entityId, details: activityLog.details })
+      .from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "scheduled_board_post"),
+        eq(activityLog.action, "schedule.failed"), inArray(activityLog.entityId, failedIds)))
+      .orderBy(asc(activityLog.createdAt));
+    for (const failure of failures) {
+      const message = (failure.details as { message?: unknown } | null)?.message;
+      if (typeof message === "string") failureReasons.set(failure.entityId, message);
+    }
+  }
+
   const visible: ScheduleView[] = [];
   for (const row of rows) {
     if (row.channelId) {
@@ -1344,7 +1366,7 @@ export async function listSchedules(
         continue;
       }
     }
-    visible.push(serializeScheduleRow(row));
+    visible.push(serializeScheduleRow(row, undefined, failureReasons.get(row.id)));
   }
 
   return visible;
@@ -1459,6 +1481,36 @@ export interface ScheduledPostWakeup {
   authorUserId: string | null;
 }
 
+/**
+ * The denial, if any, for delivering a scheduled post into a person's chat with their primary agent, decided as the
+ * person who scheduled it: its author, or the person its author agent acted for when it was scheduled.
+ */
+async function scheduledPostConversationRefusal(
+  tx: DbOrTx,
+  row: typeof scheduledBoardPosts.$inferSelect,
+  issue: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
+) {
+  if (!issue.conversationAgentId) return null;
+  let actor: AuthorizationActor;
+  if (row.authorAgentId) {
+    const [created] = await tx
+      .select({ responsibleUserId: activityLog.responsibleUserId })
+      .from(activityLog)
+      .where(and(eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "scheduled_board_post"),
+        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created")))
+      .limit(1);
+    actor = { type: "agent", agentId: row.authorAgentId, companyId: row.companyId, onBehalfOfUserId: created?.responsibleUserId ?? null };
+  } else if (row.authorUserId) {
+    actor = { type: "board", userId: row.authorUserId, companyIds: [row.companyId], source: "session" };
+  } else {
+    return null;
+  }
+  const authorization = authorizationService(tx as unknown as Db);
+  return await authorization.decidePrimaryConversationWrite(actor, issue)
+    ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
+      companyId: issue.companyId, agentId: issue.conversationAgentId });
+}
+
 export function createScheduledBoardPostsWorker(
   db: Db,
   opts: {
@@ -1551,6 +1603,28 @@ export function createScheduledBoardPostsWorker(
                   eq(issues.companyId, row.companyId),
                 ),
               );
+
+            // A person's chat with their primary agent is written only by that person and instance admins. Asked again
+            // at delivery, as the person who scheduled the post: a refusal cancels the schedule, records the reason
+            // (schedule.failed, shown as its failureReason), and posts and wakes nothing.
+            const refusal = issue ? await scheduledPostConversationRefusal(tx, row, issue) : null;
+            if (refusal) {
+              await tx
+                .update(scheduledBoardPosts)
+                .set({ lastRunAt: now, status: "cancelled", updatedAt: now })
+                .where(eq(scheduledBoardPosts.id, row.id));
+              await tx.insert(activityLog).values({
+                companyId: row.companyId,
+                actorType: "system",
+                actorId: "scheduler",
+                agentId: row.authorAgentId ?? null,
+                action: "schedule.failed",
+                entityType: "scheduled_board_post",
+                entityId: row.id,
+                details: { target: row.target, issueId: issue!.id, reason: refusal.reason, message: `Not delivered: ${refusal.explanation}` },
+              });
+              continue;
+            }
 
             if (issue) {
               let channelPath: string | null = null;

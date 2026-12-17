@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
+import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, scheduledBoardPosts, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { decisionService } from "../services/decisions.js";
+import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -478,6 +479,42 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const hireResponse = await call(member, "POST", `/approvals/${hire.id}/reject`, {});
     expect((await hireResponse.json() as { details?: { reason?: string } }).details?.reason, "hire request").not.toBe("deny_primary_agent_owner");
     expect(await status(owner, "POST", `/approvals/${pending.id}/approve`, {}), "control: the owner approves").toBe(200);
+  });
+
+  it("(3i) refuses scheduling a post into the owner's chat, and cancels one at delivery with a reason; the owner's is delivered", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    expect.soft(await status(member, "POST", `/companies/${companyId}/schedules`, { target: chatId, message: "Later, from someone else", in: "1h" }),
+      "schedule a post into the owner's chat").toBe(403);
+    // A post the member scheduled into their own chat with a shared agent, which then became the owner's primary agent.
+    const shared = await agent(admin);
+    const memberChat = await chatWith(member, shared);
+    const scheduled = await call(member, "POST", `/companies/${companyId}/schedules`, { target: memberChat, message: "A reminder", in: "1h" });
+    expect(scheduled.status, "scheduling into their own chat").toBe(201);
+    const scheduleId = ((await scheduled.json()) as { id: string }).id;
+    await server.db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: shared, primaryAgentInitialized: true })
+      .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: shared } });
+    const ownerChat = await chatWith(owner, shared);
+    const ownSchedule = await call(owner, "POST", `/companies/${companyId}/schedules`, { target: ownerChat, message: "The owner's reminder", in: "1h" });
+    expect(ownSchedule.status, "control: the owner schedules into their chat").toBe(201);
+    const ownScheduleId = ((await ownSchedule.json()) as { id: string }).id;
+    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) })
+      .where(inArray(scheduledBoardPosts.id, [scheduleId, ownScheduleId]));
+    const wakes: string[] = [];
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async (wake) => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    const row = (id: string) => server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, id)).then(rows => rows[0]!);
+    const commentsIn = (issueId: string, body: string) => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, body))).then(rows => rows.length);
+    expect.soft((await row(scheduleId)).status, "the member's schedule is cancelled, not delivered").toBe("cancelled");
+    expect.soft(await commentsIn(memberChat, "A reminder"), "nothing posted").toBe(0);
+    expect.soft(wakes, "nothing woken for it").not.toContain(scheduleId);
+    const listed = await call(member, "GET", `/companies/${companyId}/schedules?target=${memberChat}`);
+    const view = ((await listed.json()) as { items: Array<{ id: string; status: string; failureReason?: string | null }> }).items.find(item => item.id === scheduleId);
+    expect.soft(view?.status, "the member sees it cancelled").toBe("cancelled");
+    expect.soft(view?.failureReason ?? "", "with a reason they can read").toMatch(/^Not delivered: .*primary agent/);
+    // control: the owner's post is delivered
+    expect((await row(ownScheduleId)).status).toBe("completed");
+    expect(await commentsIn(ownerChat, "The owner's reminder")).toBe(1);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
