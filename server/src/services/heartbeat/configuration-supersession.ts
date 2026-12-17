@@ -9,6 +9,7 @@ import { currentControllerBootId } from "../controller-process-identity.js";
 import { legacyControllerProvenGone } from "../legacy-controller-lease.js";
 import { notifyQueuedRunDispatch, notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { logger } from "../../middleware/logger.js";
+import { appendHeartbeatRunEvent, RunEventOwnerLostError, type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -17,14 +18,22 @@ type Run = typeof heartbeatRuns.$inferSelect;
  * hold while normal executor teardown releases this preparation's resources. */
 export type ConfigurationSupersessionPark = "parked" | "refused" | "claim_lost";
 
+/** The run event a park keeps: the same wake is prepared again, and no provider work started. */
+export const CONFIGURATION_SUPERSEDED_EVENT = { eventType: "lifecycle", stream: "system", level: "info",
+  message: "Configuration changed before launch; preparing this wake again automatically.",
+  payload: { code: "configuration_superseded", providerWorkStarted: false } } as const;
+
 /** A launch refused after the handoff still holds its executor's coordinator claim. It is given back and the
  * wake parked in ONE transaction under the coordinator row lock, matching the exact owner, attempt, phase and
  * absent result and checking the affected row: no other controller can take the run over in between. A claim
  * that no longer matches was lost to another controller: that loser detaches and writes nothing. */
 export async function parkConfigurationSupersession(db: Db, original: Run,
-  options: { beforeRunnerLaunch?: boolean; claim?: { leaseOwner: string; attempt: number }; refuse?: boolean } = {}):
+  options: { beforeRunnerLaunch?: boolean; claim?: { leaseOwner: string; attempt: number }; refuse?: boolean;
+    /** Called once the park committed, with its event's row: live clients hear of it only then. */
+    published?: (receipt: AppendHeartbeatRunEventResult) => unknown } = {}):
   Promise<ConfigurationSupersessionPark> {
-  return db.transaction(async (transaction): Promise<ConfigurationSupersessionPark> => {
+  let event: AppendHeartbeatRunEventResult | undefined;
+  const parked = await db.transaction(async (transaction): Promise<ConfigurationSupersessionPark> => {
     const tx = transaction as unknown as Db;
     const issueId = typeof original.contextSnapshot?.issueId === "string" ? original.contextSnapshot.issueId : null;
     const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
@@ -60,6 +69,10 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
       originalProfile: original.runnerProfileJson,
       controllerBootId: original.controllerBootId, controllerProcess: original.controllerProcess,
       recordedAt: new Date().toISOString() };
+    // Keep the event with the park, while the coordinator still names this attempt. Across processes an
+    // attempt's run events require that coordinator; written after it is retired, the event would be lost.
+    event = await appendHeartbeatRunEvent(tx, { companyId: original.companyId, runId: original.id, agentId: original.agentId,
+      ...CONFIGURATION_SUPERSEDED_EVENT, payload: { ...CONFIGURATION_SUPERSEDED_EVENT.payload } });
     // No native result/lease exists: retire the *unlaunched* admission under
     // its coordinator lock. Do not manufacture a terminal native failure for
     // finalization workers to interpret as failed provider work.
@@ -78,9 +91,15 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
     }).where(eq(heartbeatRuns.id, original.id));
     return "parked" as const;
   }).catch((error: unknown) => {
-    if (error instanceof ConfigurationSupersessionClaimLost) return "claim_lost" as const;
+    // The coordinator no longer names this attempt: another controller owns the run, and the park rolled back.
+    if (error instanceof ConfigurationSupersessionClaimLost || error instanceof RunEventOwnerLostError) return "claim_lost" as const;
     throw error;
   });
+  if (parked === "parked" && event) {
+    try { await options.published?.(event); }
+    catch (error) { logger.warn({ err: error, runId: original.id }, "configuration supersession event was kept but not published live"); }
+  }
+  return parked;
 }
 
 /** Rolls the park back if the claim row did not match under its own lock. */
