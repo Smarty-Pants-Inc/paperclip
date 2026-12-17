@@ -3082,7 +3082,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       responsibleUserId,
     }, "responsible-user authorization intersection denied");
 
-    return input.action !== "agent_instructions:update" && !isConnectionManagementAction(input.action) && responsibleUserAuthzShadowMode() ? agentDecision : denied;
+    // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
+    const alwaysEnforced = input.action === "agent_instructions:update" || isConnectionManagementAction(input.action)
+      || userDecision.reason === "deny_primary_agent_owner";
+    return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }
 
   async function applyAuthorizingUserIntersection(

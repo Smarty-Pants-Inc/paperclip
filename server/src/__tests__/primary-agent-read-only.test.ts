@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -178,6 +179,27 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       expect(await status(member, "POST", `/issues/${taskId}/repeat-as-routine`, repeat(await agent(admin))), "control: for a shared agent").toBeLessThan(300);
     } finally {
       await instanceSettingsService(server.db).updateExperimental({ enableResponsibilities: false });
+    }
+  });
+
+  it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
+    const agentId = await mainAgent(owner);
+    const helper = await agent(admin);
+    // A real decision on the real database: a shared agent, acting for a member, assigns work to the owner's agent.
+    const decide = (onBehalfOfUserId: string) => authorizationService(server.db).decide({
+      actor: { type: "agent", agentId: helper, companyId, onBehalfOfUserId, source: "agent_jwt" },
+      action: "tasks:assign", resource: { type: "issue", companyId, assigneeAgentId: agentId },
+    });
+    const previous = process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW;
+    process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW = "1";
+    try {
+      const forMember = await decide(member);
+      expect.soft(forMember.allowed, "acting for another member, shadow mode on").toBe(false);
+      expect.soft(forMember.reason).toBe("deny_primary_agent_owner");
+      expect((await decide(owner)).allowed, "control: acting for the owner").toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW;
+      else process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW = previous;
     }
   });
 
