@@ -383,7 +383,7 @@ import {
 } from "./native-runner-file-handoff.js";
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
-  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged,
+  matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptOnlyChanged,
 } from "./native-session-resume.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -9169,6 +9169,16 @@ function matchesNativeSessionContinuation(
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     piRuntimePromptOnlyChanged(previous, current) && "runtimeContext" in current &&
     nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, targetKind) === currentDigest) return true;
+  // Fork (pi_rpc): the checkpoint selection's connection-notice rule (piConnectionNoticeMoved; structural here, as the
+  // selection's fingerprint authorization is not at hand): the saved block is this run's standing block plus an availability
+  // notice. Every other rule above then applies to the rest. The process is still not reused: its digest differs.
+  if ("runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
+    current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
+    previous.binding.issueId === current.binding.issueId) {
+    const moved = piConnectionNoticeMoved(saved.runtimeContext, current.runtimeContext);
+    if (moved && matchesNativeSessionContinuation({ ...saved, runtimeContext: moved } as NativeExecutionInput, current, targetKind,
+      toolRefreshOnResume)) return true;
+  }
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext }, targetKind) === currentDigest;

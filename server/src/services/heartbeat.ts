@@ -4119,6 +4119,7 @@ export function heartbeatService(
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
+            connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },
