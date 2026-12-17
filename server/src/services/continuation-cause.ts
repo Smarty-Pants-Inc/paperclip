@@ -70,6 +70,8 @@ export const RESTART_CLASS_FAILURE_CODES = [
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
   "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing",
+  // The provider crashed at start; the saved session is kept and the next run on it resumes it (native-session-resume.ts).
+  "native_provider_process_crashed",
 ] as const;
 
 /**

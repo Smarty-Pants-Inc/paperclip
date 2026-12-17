@@ -10553,17 +10553,25 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
+  // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
+  // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
+  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED;
   return {
     exhausted,
     issueStatus:
-      exhausted &&
+      exhausted && !systemContinues &&
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: exhausted
+    recoveryOwner: systemContinues
+      ? { kind: "agent" as const, agentId: input.agentId }
+      : exhausted
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
+    recoveryActionOwnerType: systemContinues
+      ? ("system" as const)
+      : exhausted
       ? ("board" as const)
       : ("agent" as const),
     recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
