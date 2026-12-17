@@ -19,8 +19,23 @@ export interface PinnedMessageBeacon {
   secondsPinned: number;
 }
 
-/** How long a message stays pinned, while a linked run has drawn work, before the page reports it once. */
+/** How long a message stays visibly pinned before the page reports it once, if a linked run has drawn work by then. */
 export const PINNED_MESSAGE_BEACON_AFTER_MS = 15_000;
+
+// Messages already reported by this document. Module scope, not a component's: leaving an issue and coming back
+// without a reload mounts the thread again, and must not report the same message twice.
+const reportedCommentIds = new Set<string>();
+
+/** True the first time this document reports a message, false after; the caller sends only on true. */
+export function claimPinnedMessageBeacon(commentId: string): boolean {
+  if (reportedCommentIds.has(commentId)) return false;
+  reportedCommentIds.add(commentId);
+  return true;
+}
+
+export function pinnedMessageBeaconClaimed(commentId: string): boolean {
+  return reportedCommentIds.has(commentId);
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
