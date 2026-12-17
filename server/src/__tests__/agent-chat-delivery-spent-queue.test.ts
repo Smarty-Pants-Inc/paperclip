@@ -7,6 +7,8 @@ import { issueRoutes } from "../routes/issues.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { steerCommittedQueuedComment } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
+import { prepareConversationTurn } from "../services/agent-conversations.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 
 // The live reply's provider session is not run here. Its two calls are the stand-in the upstream GitHub steering suite
 // uses: the session's steering state, and its steer call, which acknowledges the message (onAcknowledged) and names the
@@ -43,8 +45,11 @@ describeEmbeddedPostgres("a person's spent Queue choice never strands the messag
     return { companyId, userId, agentId: agent!.id, issueId, firstReply, app: routeApp(ctx.db, actor, issueRoutes) };
   }
   type Chat = Awaited<ReturnType<typeof seed>>;
+  /** The messages a run's opening carries: its queued input and the message that woke it. */
+  const openingCommentIds = (context: Record<string, unknown>) =>
+    [...queuedCommentIdsFromRunContext(context), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : [])];
 
-  async function send(f: Chat, body: string, chatDelivery: Record<string, unknown>) {
+  async function send(f: Chat, body: string, chatDelivery?: Record<string, unknown>) {
     const clientRequestId = randomUUID();
     const res = await request(f.app).post(`/api/issues/${f.issueId}/comments`).send({ body, clientRequestId, chatDelivery });
     const [saved] = await ctx.db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
@@ -56,7 +61,7 @@ describeEmbeddedPostgres("a person's spent Queue choice never strands the messag
    * R1 ends. The run owed the queued message takes its wake and fails before any provider work; the release hook parks
    * the message. Then the next reply R2 runs, its opening prepared without the parked message.
    */
-  async function failedStartThenNextReply(f: Chat, messageId: string) {
+  async function failedStartThenNextReply(f: Chat, messageId: string, options: { nextReply?: boolean } = {}) {
     const now = Date.now();
     await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(now - 60_000) })
       .where(eq(heartbeatRuns.id, f.firstReply));
@@ -75,6 +80,8 @@ describeEmbeddedPostgres("a person's spent Queue choice never strands the messag
     await requeueNativePreDispatchInput(ctx.db, { id: failedStart, companyId: f.companyId });
     const parked = await ctx.db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${failedStart}`)));
+    if (options.nextReply === false) return { nextReply: "", parkedWithIt: parked.some(row => JSON.stringify(row.payload).includes(messageId)),
+      parkedAsInputOnly: parked.some(row => (row.payload as Record<string, unknown>).preDispatchInputOnly === true) };
     const nextReply = randomUUID();
     await ctx.db.insert(heartbeatRuns).values({ id: nextReply, companyId: f.companyId, agentId: f.agentId, status: "running",
       runtimeMode: "native", invocationSource: "on_demand", responsibleUserId: f.userId, createdAt: new Date(now - 30_000),
@@ -134,6 +141,43 @@ describeEmbeddedPostgres("a person's spent Queue choice never strands the messag
     const observed = { ...parking, nextReply: undefined, ...await observe(f, sent.id!, parking.nextReply) };
     process.stdout.write(`SPENT_QUEUE_DEFAULT ${JSON.stringify(observed)}\n`);
     expect(observed).toMatchObject({ parkedWithIt: true, picked: true, acknowledged: "acknowledged" });
+  }, 60_000);
+
+  // A person's /new after the failed start: the parked message belongs to the session /new ended. The new session's
+  // reply never takes it (its opening already does not), and it never holds the person's next message.
+  it("after /new, input parked in the old session is neither steered nor acknowledged; the next message is", async () => {
+    const f = await seed();
+    const queued = await send(f, "after this, check the totals", { mode: "queue", runId: f.firstReply });
+    const parking = await failedStartThenNextReply(f, queued.id!, { nextReply: false });
+    // The person's /new: its run's turn preparation (prepareConversationTurn) starts the new session.
+    const reset = await send(f, "/new");
+    const [resetWake] = await ctx.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'commentId' = ${reset.id}`));
+    const now = Date.now(), resetRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: resetRun, companyId: f.companyId, agentId: f.agentId, status: "running",
+      runtimeMode: "native", invocationSource: "on_demand", responsibleUserId: f.userId, wakeupRequestId: resetWake?.id ?? null,
+      createdAt: new Date(now - 20_000), startedAt: new Date(now - 20_000),
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeCommentId: reset.id, wakeCommentIds: [reset.id] } });
+    if (resetWake) await ctx.db.update(agentWakeupRequests).set({ status: "claimed", runId: resetRun }).where(eq(agentWakeupRequests.id, resetWake.id));
+    await ctx.db.update(issues).set({ executionRunId: resetRun }).where(eq(issues.id, f.issueId));
+    const [resetRow] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, resetRun));
+    const turn = await prepareConversationTurn(ctx.db, resetRow!);
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId,
+      createdByRunId: resetRun, body: "Started a new conversation.", createdAt: new Date(now - 10_000) });
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: resetRun, agentId: f.agentId, seq: 1,
+      eventType: "turn.started", payload: { prpEvent: { turnId: "next-turn" } } });
+    const fresh = await send(f, "now, the release notes");
+    const delivered = await observe(f, fresh.id!, resetRun);
+    const [after] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, resetRun));
+    const receipts = ((after!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements as Record<string, unknown> | undefined;
+    const observed = { parkedWithIt: parking.parkedWithIt, reset: turn.reset,
+      opening: openingCommentIds(turn.context).includes(queued.id!),
+      oldSteered: steer.mock.calls.some(([input]) => (input as { correlationId?: string }).correlationId === queued.id),
+      oldAcknowledged: Boolean(receipts?.[queued.id!]), fresh: delivered };
+    process.stdout.write(`RESET_PARKED ${JSON.stringify(observed)}\n`);
+    expect(observed).toMatchObject({ parkedWithIt: true, reset: true, opening: false, oldSteered: false, oldAcknowledged: false,
+      fresh: { picked: true, acknowledged: "acknowledged" } });
+    expect(observed.fresh.steeredInto).toEqual([resetRun]);
   }, 60_000);
 
   // What must still work: a Queue choice for the reply that is still running holds the message out of it, at selection and
