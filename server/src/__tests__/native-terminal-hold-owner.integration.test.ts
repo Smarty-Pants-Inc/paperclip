@@ -4,6 +4,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   agentWakeupRequests,
   authUsers,
@@ -19,6 +20,10 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { executionControlSchedule } from "../services/execution-control-work.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/continuation-ledger.js";
+import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -60,8 +65,9 @@ suite("a native run's terminal hold while the system can still recover it", () =
     return { companyId, workerId, leadId };
   }
 
-  /** The person's task; the worker's native run on it is cut off by the system. */
-  async function cutOffRun(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert> = {}) {
+  /** The person's task; the worker's native run on it is cut off. */
+  async function cutOffRun(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert> = {},
+    errorCode = "cancelled") {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Write the quarterly summary", status: "in_progress",
       assigneeAgentId: workerId, createdByUserId: PERSON, originKind: "manual", ...task });
@@ -71,7 +77,7 @@ suite("a native run's terminal hold while the system can still recover it", () =
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
     await db.update(issues).set({ checkoutRunId: runId, executionRunId: runId, executionLockedAt: new Date() })
       .where(eq(issues.id, issueId));
-    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode: "cancelled",
+    await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode,
       suppressImmediateRecovery: true });
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     expect(holds, "Paperclip holds the task for reconciliation").toEqual([expect.objectContaining({
@@ -111,5 +117,100 @@ suite("a native run's terminal hold while the system can still recover it", () =
     const cut = await cutOffRun(companyId, workerId);
 
     expect(await inboxItemsAbout(companyId, cut.issueId)).toEqual([]);
+  }, 60_000);
+
+  /** The lead waits on the person's task as its parent. */
+  async function waitingParent(companyId: string, leadId: string) {
+    const [parent] = await db.insert(issues).values({ companyId, title: "Ship the quarter", status: "blocked",
+      assigneeAgentId: leadId, createdByUserId: PERSON, originKind: "manual" }).returning();
+    return parent!;
+  }
+
+  async function holdOf(issueId: string) {
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    return hold!;
+  }
+
+  /** The stall sweep as the recovery pass runs it, then the lead's wakes about its waiting parent. */
+  async function stallSweepWakesOf(companyId: string, leadId: string, parentId: string) {
+    await wakeWaitersOfStalledIssues(db, heartbeatService(db).wakeup as unknown as BlockerStallWakeup, { companyId });
+    return db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, leadId),
+      eq(agentWakeupRequests.reason, "issue_blocker_stalled")));
+  }
+
+  it("hands the hold to the board when the system refuses to continue; the person is told and the parent woken", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const cut = await cutOffRun(companyId, workerId, { parentId: parent.id });
+    expect(await stallSweepWakesOf(companyId, leadId, parent.id), "nobody is woken while the system holds it").toEqual([]);
+
+    // A person's stop is never continued automatically: the system's answer is final.
+    await settleUnrecoverableExecutions(db, new Date());
+
+    expect(await holdOf(cut.issueId)).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
+    expect(await inboxItemsAbout(companyId, cut.issueId)).toContainEqual(expect.objectContaining({
+      view: "mine", kind: "blocker_attention" }));
+    expect(await stallSweepWakesOf(companyId, leadId, parent.id)).toHaveLength(1);
+  }, 60_000);
+
+  it("hands the hold to the board once the recovery window ends while the system is still backing off", async () => {
+    const { companyId, workerId, leadId } = await company();
+    const parent = await waitingParent(companyId, leadId);
+    const cut = await cutOffRun(companyId, workerId, { parentId: parent.id }, "process_lost");
+    // The task was already continued as often as an hour allows, so the system's next try is not yet due.
+    await db.insert(activityLog).values(Array.from({ length: 6 }, () => ({ companyId, actorType: "system",
+      actorId: "execution-recovery", action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: cut.issueId,
+      details: { outcome: "queued" }, createdAt: new Date(Date.now() - 5 * 60_000) })));
+    await settleUnrecoverableExecutions(db, new Date());
+    const held = await holdOf(cut.issueId);
+    expect(held).toMatchObject({ status: "active", ownerType: "system",
+      evidence: expect.objectContaining({ freshContinuationCheck: expect.objectContaining({ kind: "backoff" }) }) });
+    const handOffAt = held.createdAt.getTime() + 30 * 60_000;
+    expect(await executionControlSchedule(db).disposition(), "the pass is due when the window ends").toBe(handOffAt);
+
+    await settleUnrecoverableExecutions(db, new Date(handOffAt - 1_000));
+    expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "system" });
+    expect(await inboxItemsAbout(companyId, cut.issueId)).toEqual([]);
+    expect(await stallSweepWakesOf(companyId, leadId, parent.id)).toEqual([]);
+
+    await settleUnrecoverableExecutions(db, new Date(handOffAt));
+    expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "board", updatedAt: new Date(handOffAt) });
+    expect(await db.select({ action: activityLog.action }).from(activityLog).where(and(
+      eq(activityLog.entityId, cut.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"))))
+      .toHaveLength(1);
+    const told = await inboxItemsAbout(companyId, cut.issueId);
+    expect(told).toContainEqual(expect.objectContaining({ view: "mine", kind: "blocker_attention" }));
+    expect(told).toContainEqual(expect.objectContaining({ view: "company", kind: "recovery_action" }));
+    expect(await stallSweepWakesOf(companyId, leadId, parent.id)).toHaveLength(1);
+  }, 60_000);
+
+  it.each([
+    // Refused, a native terminal hold still goes to the board; any other hold keeps its owner.
+    ["another system recovery", { cause: "native_restart_recovery_blocked" }, "system"],
+    ["an escalated hold", { status: "escalated" as const }, "board"],
+    ["another kind of hold", { kind: "run_recovery" }, "system"],
+  ])("keeps today's bare-block card for %s", async (_label, change, ownerAfterRefusal) => {
+    const { companyId, workerId } = await company();
+    const cut = await cutOffRun(companyId, workerId);
+    await db.update(issueRecoveryActions).set(change).where(eq(issueRecoveryActions.id, cut.hold.id));
+
+    expect(await inboxItemsAbout(companyId, cut.issueId))
+      .toContainEqual(expect.objectContaining({ view: "mine", kind: "blocker_attention" }));
+    await settleUnrecoverableExecutions(db, new Date());
+    expect((await holdOf(cut.issueId)).ownerType).toBe(ownerAfterRefusal);
+  }, 60_000);
+
+  it("leaves a hold that workspace recovery took over to that recovery", async () => {
+    const { companyId, workerId } = await company();
+    const cut = await cutOffRun(companyId, workerId);
+    await db.update(issueRecoveryActions).set({ evidence: { ...cut.hold.evidence, systemRecovery: { state: "running" } } })
+      .where(eq(issueRecoveryActions.id, cut.hold.id));
+
+    await settleUnrecoverableExecutions(db, new Date(cut.hold.createdAt.getTime() + 31 * 60_000));
+
+    expect(await holdOf(cut.issueId)).toMatchObject({ status: "active", ownerType: "system" });
+    expect(await inboxItemsAbout(companyId, cut.issueId), "its bare block shows as today")
+      .toContainEqual(expect.objectContaining({ view: "mine", kind: "blocker_attention" }));
   }, 60_000);
 });

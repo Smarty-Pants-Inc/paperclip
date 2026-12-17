@@ -1094,7 +1094,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
-      ownerType: "board",
+      // The system continues the task in a fresh run; it hands the hold to the board when it cannot.
+      ownerType: "system",
       returnOwnerAgentId: run.agentId,
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
