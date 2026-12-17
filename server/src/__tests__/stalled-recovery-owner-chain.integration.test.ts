@@ -11,6 +11,7 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  userCompanyPreferences,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -123,17 +124,32 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     expect((await wakesFor(ids.lead!)).length).toBe(wakeCount);
   }, 60_000);
 
-  it("the fallback goes past a person's own chat assistant in the chain", async () => {
-    const { companyId, ids } = await company(["assistant", "lead"]);
-    // The assistant is the agent of an open chat owned by a person.
-    await db.insert(issues).values({ companyId, title: "Chat with my assistant", status: "in_progress",
-      assigneeAgentId: ids.assistant!, conversationAgentId: ids.assistant!, conversationUserId: PERSON, conversationState: "active",
+  it("the fallback goes past a person's own assistant: their primary agent, or a personal dashboard conversation's agent", async () => {
+    const { companyId, ids } = await company(["primary", "dashboard", "lead"]);
+    // A person's primary agent, the product's own "my assistant".
+    await db.insert(userCompanyPreferences).values({ companyId, userId: PERSON, primaryAgentId: ids.primary!,
+      primaryAgentInitialized: true });
+    // The agent of a person's open dashboard conversation.
+    await db.insert(issues).values({ companyId, title: "My dashboard", status: "in_progress", assigneeAgentId: ids.dashboard!,
+      createdByUserId: PERSON, originKind: "responsibility_dashboard", originId: PERSON, originFingerprint: "edit" });
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+
+    for (const assistant of [ids.primary!, ids.dashboard!]) {
+      expect(await recoveryTasksFor(assistant, spent.issueId)).toEqual([]);
+      expect(await wakesFor(assistant), "a person's own assistant is not woken").toEqual([]);
+    }
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "the next agent in the chain gets it").toHaveLength(1);
+  }, 60_000);
+
+  it("a lead that merely has an ordinary chat with a person is still chosen", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    await db.insert(issues).values({ companyId, title: "Chat with the lead", status: "in_progress",
+      assigneeAgentId: ids.lead!, conversationAgentId: ids.lead!, conversationUserId: PERSON, conversationState: "active",
       createdByUserId: PERSON });
     const spent = await spentRecovery(companyId, ids.worker!);
     await sweep(companyId);
 
-    expect(await recoveryTasksFor(ids.assistant!, spent.issueId)).toEqual([]);
-    expect(await wakesFor(ids.assistant!), "the person's assistant is not woken").toEqual([]);
-    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "the next agent in the chain gets it").toHaveLength(1);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
   }, 60_000);
 });

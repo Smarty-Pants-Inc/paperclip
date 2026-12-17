@@ -2,7 +2,10 @@ import { sql } from "drizzle-orm";
 import { activityLog, issues } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 
-const conversationKinds = ["responsibility_dashboard", "responsibility_bar", "responsibility_status_update", "automation_conversation", "onboarding_chat"];
+/** Origin kinds of a person's own dashboard conversations with an agent. */
+export const PERSONAL_DASHBOARD_CONVERSATION_KINDS: readonly string[] = ["responsibility_dashboard", "responsibility_bar",
+  "responsibility_status_update", "automation_conversation", "onboarding_chat"];
+const conversationKinds = PERSONAL_DASHBOARD_CONVERSATION_KINDS;
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && conversationKinds.includes(kind);
 }
