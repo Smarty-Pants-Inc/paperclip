@@ -808,6 +808,13 @@ class CheckpointRecordCache {
     this.#entries.set(value, created);
     return created;
   }
+
+  /** Records `value`'s text when the caller has already serialized it (and only then), so it is not serialized a second time. */
+  seed(prefix: "command:" | "event:", sequence: number, value: object, json: string): void {
+    const fields: unknown[] = [];
+    for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    this.#entries.set(value, { key: `${prefix}${sequence}`, json, fields });
+  }
 }
 
 /**
@@ -2406,10 +2413,11 @@ function secureAad(
   );
 }
 
-function encryptSecureJson(
-  channel: SecureChannel,
-  value: unknown,
-): Record<string, unknown> {
+/**
+ * The secure frame as the text `JSON.stringify` writes for `{ schema, counter, ciphertext }`, without building the frame object
+ * and stringifying it: the hex ciphertext needs no escaping, so it is placed in the text directly.
+ */
+function encryptSecureText(channel: SecureChannel, value: unknown): string {
   const counter = channel.sendCounter;
   const cipher = createCipheriv(
     "aes-256-gcm",
@@ -2423,11 +2431,7 @@ function encryptSecureJson(
     cipher.getAuthTag(),
   ]);
   channel.sendCounter += 1n;
-  return {
-    schema: secureFrameSchema,
-    counter: Number(counter),
-    ciphertext: ciphertext.toString("hex"),
-  };
+  return `{"schema":${JSON.stringify(secureFrameSchema)},"counter":${Number(counter)},"ciphertext":"${ciphertext.toString("hex")}"}`;
 }
 
 function decryptSecureJson(
@@ -2931,6 +2935,8 @@ export interface TransportCloseReason {
 /** A transport-neutral JSON peer used by hosted PRP integrations. */
 export interface PrpWireConnection {
   sendJson(value: unknown): void;
+  /** Sends text that is already the JSON of the value; a wire without it is sent the parsed value. */
+  sendText?(text: string): void;
   close(code?: number): void;
   onJson(listener: (value: unknown) => void): void;
   onClose(listener: (reason: TransportCloseReason) => void): void;
@@ -3007,20 +3013,24 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     if (this.#closed) {
       return;
     }
-    const payload = Buffer.from(text);
+    const length = Buffer.byteLength(text);
     const header: number[] = [0x81];
-    if (payload.length <= 125) {
-      header.push(payload.length);
-    } else if (payload.length <= 0xffff) {
-      header.push(126, (payload.length >>> 8) & 0xff, payload.length & 0xff);
+    if (length <= 125) {
+      header.push(length);
+    } else if (length <= 0xffff) {
+      header.push(126, (length >>> 8) & 0xff, length & 0xff);
     } else {
-      const length = BigInt(payload.length);
+      const wide = BigInt(length);
       header.push(127);
       for (let shift = 56n; shift >= 0n; shift -= 8n) {
-        header.push(Number((length >> shift) & 0xffn));
+        header.push(Number((wide >> shift) & 0xffn));
       }
     }
-    this.socket.write(Buffer.concat([Buffer.from(header), payload]));
+    // One buffer: the header, then the text written into place (not copied to a payload buffer and again beside the header).
+    const frame = Buffer.allocUnsafe(header.length + length);
+    for (let index = 0; index < header.length; index += 1) frame[index] = header[index]!;
+    frame.write(text, header.length);
+    this.socket.write(frame);
   }
 
   close(_code?: number): void {
@@ -3135,11 +3145,10 @@ class AuthorityConnection {
 
   sendJson(value: unknown): void {
     if (this.#closed) return;
-    this.wire.sendJson(
-      this.secureChannel === null
-        ? value
-        : encryptSecureJson(this.secureChannel, value),
-    );
+    if (this.secureChannel === null) { this.wire.sendJson(value); return; }
+    const text = encryptSecureText(this.secureChannel, value);
+    if (this.wire.sendText !== undefined) this.wire.sendText(text);
+    else this.wire.sendJson(JSON.parse(text));
   }
 
   close(code?: number): void {
@@ -4528,8 +4537,11 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
+    const commandJson = JSON.stringify(command);
+    if (Buffer.byteLength(commandJson) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
+    // The checkpoint record of a command is its JSON: the text just built is that record while its fields stay as they are.
+    this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
