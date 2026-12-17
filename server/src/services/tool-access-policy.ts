@@ -1915,7 +1915,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    let matchingPolicies = policyMatch.matching;
+    const matchingPolicies = policyMatch.matching;
     if (ctx.movedToProjectId) {
       // A block of the project the task moved to refuses as well: the blocks of either project apply.
       const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
@@ -1927,10 +1927,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       const movedBlocks = movedMatch.matching.filter(({ policy }) => policy.policyType === "block"
         && !matchingPolicies.some((entry) => entry.policy.id === policy.id));
-      // In the order policies are always read (priority, then age), as if the task were in that project too.
-      matchingPolicies = [...matchingPolicies, ...movedBlocks].sort((left, right) =>
-        left.policy.priority - right.policy.priority
-        || new Date(left.policy.createdAt).getTime() - new Date(right.policy.createdAt).getTime());
+      // A move can only tighten. A matching block of the project the task moved to refuses before ANY grant is read:
+      // priority orders the rules of one project among themselves, so an admitted-project allow of an older age or
+      // a lower priority number must not be read first and win over it (the loop below returns the first match).
+      if (movedBlocks.length > 0) {
+        const [first] = movedBlocks;
+        return decision("deny", "deny_policy_block", first!.policy.description ?? "Tool access is blocked by a policy of the project the task moved to.",
+          effectiveProfileIds, movedBlocks.map(({ policy }) => policy.id), { redactionPlan: redaction.redactionPlan,
+            policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
+      }
       // An explicit exclusion in a profile bound to the moved-to project refuses too.
       const movedProfiles = await effectiveProfiles(movedCtx, cache);
       const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));

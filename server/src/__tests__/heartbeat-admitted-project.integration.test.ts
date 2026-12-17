@@ -16,7 +16,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolPolicies } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects, toolApplications, toolConnectionInstalls,
+  toolConnections, toolMcpGateways, toolPolicies, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -177,5 +179,53 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     during.delete(f.agentId);
     expect(second).toBeDefined();
     expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p1 });
+  }, 60_000);
+
+  /** Wakes the task, moves it to P2 when preparation applies its pending workspace move, and runs it to the end. */
+  async function runMovedAtPreparation(f: Awaited<ReturnType<typeof seed>>, onRun?: (input: AdapterExecutionContext) => Promise<void>) {
+    let moved = false;
+    beforePreparation.set(f.issueId, async runId => {
+      if (moved || !runId || !("admittedProjectId" in await snapshotOf(runId))) return;
+      moved = true; await f.moveTask();
+    });
+    let first = true;
+    during.set(f.agentId, async input => { if (!first) return; first = false; await onRun?.(input); });
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    beforePreparation.delete(f.issueId); during.delete(f.agentId);
+    expect(moved, "the task moved at preparation").toBe(true);
+    return run!;
+  }
+
+  it("keeps the admitted project's trust boundary when the task moves to a project with no restriction", async () => {
+    const f = await seed();
+    const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
+    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: boundary } } })
+      .where(eq(projects.id, f.p1));
+    const run = await runMovedAtPreparation(f);
+    // Retained for the run (authorization and operation-time GitHub credential resolution read it), not the moved-to project's none.
+    expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
+  }, 60_000);
+
+  it("selects, and mints, the managed MCP gateway of the admitted project after the task moved", async () => {
+    const f = await seed();
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `managed-${randomUUID().slice(0, 8)}`,
+      name: "Managed gateway app", type: "mcp_http", status: "active" }).returning();
+    const connections = await db.insert(toolConnections).values([f.p1, f.p2].map(() => ({ companyId: f.companyId, applicationId: application!.id,
+      name: `Connection ${randomUUID().slice(0, 6)}`, uid: `test/${randomUUID()}`, transport: "mcp_remote" as const, status: "active" as const, enabled: true }))).returning();
+    const profiles = await db.insert(toolProfiles).values(connections.map(connection => ({ companyId: f.companyId, profileKey: `gateway:${connection.id}`,
+      name: connection.name, defaultAction: "deny" as const }))).returning();
+    await db.insert(toolProfileEntries).values(profiles.map((profile, index) => ({ companyId: f.companyId, profileId: profile.id,
+      selectorType: "connection" as const, effect: "include" as const, connectionId: connections[index]!.id })));
+    const [admittedGateway, movedToGateway] = await db.insert(toolMcpGateways).values([f.p1, f.p2].map((projectId, index) => ({ companyId: f.companyId,
+      name: `Gateway ${index}`, slug: `gateway-${index}-${randomUUID().slice(0, 8)}`, profileId: profiles[index]!.id, status: "active" as const, projectId }))).returning();
+    await db.insert(toolConnectionInstalls).values(connections.map(connection => ({ companyId: f.companyId, connectionId: connection.id,
+      targetType: "agent" as const, targetId: f.agentId })));
+    let managed: { gateways?: Array<{ id: string }> } | undefined;
+    await runMovedAtPreparation(f, async input => { managed = (input.context as { paperclipManagedMcp?: typeof managed }).paperclipManagedMcp; });
+    expect(managed?.gateways?.map(gateway => gateway.id)).toEqual([admittedGateway!.id]);
+    expect(managed?.gateways?.some(gateway => gateway.id === movedToGateway!.id)).toBe(false);
   }, 60_000);
 });
