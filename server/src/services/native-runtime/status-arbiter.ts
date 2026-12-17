@@ -466,13 +466,20 @@ export function arbitrateNativeStatus(input: {
   // the task on the same session. A blocker the agent reports for its own run (an agent, system or unnamed owner,
   // not a person and not another agent) is that limit, not a board item; a blocker for a person still binds below.
   const toolCallLimitBlocker = input.assessment.blocker;
-  const toolCallLimitUnfinished = input.assessment.reportedDisposition === "blocked"
+  // An agent that obeys the cap's refusal ends its turn with a plain reply. The Runner then synthesizes a done
+  // result whose only evidence is that reply (provider:<provider>:agent-message, provider_backend.rs terminal_events);
+  // after the cap that is unfinished work, never a completion. A real paperclip_finish cites its own evidence.
+  const runnerFallbackDone = input.assessment.reportedDisposition === "done"
+    && input.assessment.criterionAssessments.length > 0
+    && input.assessment.criterionAssessments.every(criterion => criterion.evidenceRefs.length > 0
+      && criterion.evidenceRefs.every(evidence => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
+  const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
     ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId
       && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
       && ["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
     : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
       : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
-        && input.assessment.reportedDisposition !== "needs_review";
+        && input.assessment.reportedDisposition !== "needs_review");
   if (input.toolCallLimitStopped && toolCallLimitUnfinished && !input.nativeReviewOutcome && !input.governanceGate &&
       !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
       input.priorIssueStatus !== "blocked") {

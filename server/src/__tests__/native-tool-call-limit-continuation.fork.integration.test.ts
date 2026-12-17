@@ -41,14 +41,19 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     unblockAction: "Add the deploy credential to the company secrets." };
 
   /** One finished Pi run of a task, its result and (optionally) the Runner's cap notice, appended through the real port. */
-  async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number }) {
+  async function capRun(options: { blocker?: Blocker; notice?: "bound" | "other_turn" | "none"; priorContinuations?: number;
+    /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
+    plainReply?: boolean;
+    /** A low-risk contract whose agent claim completes the task (completionAuthority agent_claim_policy). */
+    claimPolicy?: boolean; }) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
     await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId });
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
-      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "tool-call-cap", risk: "standard", completionAuthority: "server_arbiter",
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "tool-call-cap",
+      risk: options.claimPolicy ? "low" : "standard", completionAuthority: options.claimPolicy ? "agent_claim_policy" : "server_arbiter",
       incompleteCriteriaPolicy: "preserve_non_terminal",
       contractJson: { revision, objective: "Ship the release notes", criteria: [{ id: "objective", requirement: "Complete the task" }] },
       canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test" });
@@ -81,7 +86,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
           remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] },
         evidence: [], verification: [], attentionRequests: [], blocker: options.blocker }
-      : { ...CONTROL_PLANE_CONFORMANCE_RESULT };
+      : options.plainReply
+        ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "done", summary: "I stopped at the tool-call limit; Paperclip continues this task.",
+          completionClaim: { contractRevision: revision, objectiveSatisfied: true,
+            criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
+          evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult
+        : { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: revision } };
     const terminal: PrpTerminalState = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: blocked ? "blocked" : "done" };
     await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
@@ -124,6 +134,24 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const done = await capRun({});
     expect(done.decision.reasonCode).not.toBe(CAP);
     expect(done.retries).toHaveLength(0);
+  }, 120_000);
+
+  it("continues a run that obeyed the cap with a plain reply (the Runner's synthesized done) once, never closing the task", async () => {
+    for (const claimPolicy of [true, false]) {
+      const { decision, retries, issue } = await capRun({ plainReply: true, claimPolicy });
+      expect(decision).toMatchObject({ reasonCode: CAP, toStatus: "in_progress" });
+      expect(issue.status).toBe("in_progress");
+      expect(retries).toHaveLength(1);
+      expect(retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: CAP });
+      expect(retries[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    }
+  }, 120_000);
+
+  it("keeps a real finish after the cap Done", async () => {
+    const { decision, retries, issue } = await capRun({ claimPolicy: true });
+    expect(decision.reasonCode).toBe("completion_claim_policy_accepted");
+    expect(issue.status).toBe("done");
+    expect(retries).toHaveLength(0);
   }, 120_000);
 
   it("gives the board a plain reason once the continuations are used up", async () => {
