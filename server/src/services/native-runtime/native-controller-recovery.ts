@@ -6,7 +6,7 @@ import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type Dura
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
@@ -155,10 +155,10 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     // Across processes a same-run resume claim takes a new generation before any provider attempt.
     // The exact current resume claimant (its history entry names this boot and generation, and it
     // holds the lease, checked below) may still wait for the retained owner.
-    const lastClaim = record(Array.isArray(owner?.recoveryHistory) ? owner.recoveryHistory.at(-1) : null);
+    // The claim is read past any later entry of another writer (restart recovery's own ownership wait).
+    const resumeClaim = owner ? currentSameRunResumeClaim(owner) : null;
     const currentResumeClaimant = crossProcessWorkEnabled() && Boolean(owner) && input.leaseOwner !== undefined
-      && lastClaim.disposition === SAME_RUN_RESUME_DISPOSITION && lastClaim.controllerBootId === owner!.controllerBootId
-      && lastClaim.controllerGeneration === owner!.controllerGeneration;
+      && resumeClaim?.controllerGeneration === owner!.controllerGeneration;
     const hasProcessIdentity = Boolean(run?.processPid || run?.processGroupId || run?.processStartedAt);
     const inheritedProcessIdentity = hasProcessIdentity
       && typeof record(run?.runnerProfileJson).inheritedProcessIdentityRunId === "string"
@@ -189,7 +189,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     }
     // When this run started waiting on this same owner: kept across re-checks (each resume claim carries the
     // previous wait as its evidence), so a hand-over that does not come is reported, not waited out silently.
-    const priorWait = record(record(lastClaim.evidence).waitingForOwner);
+    const priorWait = record(record(resumeClaim?.evidence).waitingForOwner);
     const waitingSince = input.waitingForOwner && priorWait.runId === input.waitingForOwner.runId
       && priorWait.controllerBootId === input.waitingForOwner.controllerBootId && typeof priorWait.since === "string"
       ? priorWait.since : new Date(clock.now).toISOString();
@@ -236,7 +236,11 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     }
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_RETAINED_OWNER_WAIT,
+      // A re-check is never due past the hand-over bound, so the wait ends at it and not one re-check later.
+      nextAttemptAt: input.waitingForOwner
+        ? new Date(Math.min(input.retryAt.getTime(), Date.parse(waitingSince) + WARM_OWNER_HANDOVER_TIMEOUT_MS))
+        : input.retryAt,
+      recoveryState: "resuming_session", failureCode: NATIVE_RETAINED_OWNER_WAIT,
       failureDetail: { originalFailureCode: NATIVE_RETAINED_OWNER_WAIT,
         message: "Waiting for the retained native controller owner to release its lease.",
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
