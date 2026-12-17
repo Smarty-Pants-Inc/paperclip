@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { agents, heartbeatRuns, toolConnections } from "@paperclipai/db";
+import { activityLog, agents, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { authorizationsForSelectedSource } from "../services/heartbeat/saved-context-authorization.fork.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import {
@@ -47,7 +48,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
       status: "succeeded", contextSnapshot: { issueId: run.issue.id, skillVersions: { "company/c/hiring": savedSkillVersion } } }).returning();
     const omissions = [{ id: connection.id, name: "GitHub beta", reason: OMISSION_REASON }];
     const sessionId = randomUUID();
-    const prepare = async (input: { taskSession: Record<string, unknown> | null; standing: string; skillVersion: string; omit: boolean }) => {
+    const prepare = async (input: { taskSession: Record<string, unknown> | null; standing: string; skillVersion: string; omit: boolean; omissions?: typeof omissions }) => {
       const taskSession = input.taskSession as never;
       const runId = randomUUID();
       const standing = block(input.standing);
@@ -60,7 +61,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
         config: { runtimeConfig: { ...agentConfig, paperclipConnectionInstructions: standing }, agentIdentity: undefined, issueAssigneeOverrides: null,
           originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined, secretManifest: [],
           runtimeSkillEntries: [skillEntry(input.skillVersion)], routineEnvContext: { env: null },
-          ...(input.omit ? { connectionInstructionOmissions: omissions } : {}) },
+          ...(input.omit ? { connectionInstructionOmissions: input.omissions ?? omissions } : {}) },
         workspace: { requestedExecutionWorkspaceMode: "agent_default", effectiveExecutionWorkspaceMode: "agent_default",
           projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
           requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null } as never,
@@ -69,12 +70,12 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
       } as never);
     };
     /** The row as the NEW controller publishes it: this run's own fingerprint and the saved session's id, last run the saved one. */
-    const republishedRow = async (standing: string, skillVersion: string) => {
-      const first = await prepare({ taskSession: null, standing, skillVersion, omit: true });
-      return { lastRunId: saved!.id, sessionDisplayId: "provider-thread", goalSourceId: null,
+    const republishedRow = async (standing: string, skillVersion: string, lastRunId = saved!.id, omissionsOverride?: typeof omissions) => {
+      const first = await prepare({ taskSession: null, standing, skillVersion, omit: true, omissions: omissionsOverride });
+      return { lastRunId, sessionDisplayId: "provider-thread", goalSourceId: null,
         sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, first.configuredModel, first.sessionConfigMetadata) };
     };
-    return { db, prepare, republishedRow, omissions, sessionId };
+    return { db, run, saved: saved!, connection, prepare, republishedRow, omissions, sessionId };
   }
 
   const companyId = "10000000-0000-4000-8000-000000000001";
@@ -190,6 +191,52 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     await f.db.update(toolConnections).set({ name: "GitHub renamed" }).where(eq(toolConnections.id, f.omissions[0]!.id));
     const renamed = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
     expect((await renamed.authorizeSavedContext({ saved: "sha256:saved", current: "sha256:current" })).connectionNoticeReplayed).toEqual([]);
+  });
+
+  // The session id names a conversation, not a run: a failed run B can follow the run A that the native layer selects as the session's
+  // source, and write the row with its own fingerprint and last run. The authorizations are verified against the SELECTED source (A),
+  // never the row's last run (B): a connection Y created after A that now carries a name its predecessor X held is not X.
+  it("verifies the authorization against the source run the native layer selected, not the row's last run (A, a failed B, then C)", async () => {
+    const f = await straddleFixture();
+    const { db } = f;
+    // X (the connection A's notice named) is renamed away, with the edit logged; Y, created after A, now holds the name alone.
+    await db.update(toolConnections).set({ name: "GitHub renamed" }).where(eq(toolConnections.id, f.connection.id));
+    await db.insert(activityLog).values({ companyId: f.run.company.id, actorType: "user", actorId: "instruction-owner",
+      action: "tool_connection.updated", entityType: "tool_connection", entityId: f.connection.id, details: {} });
+    await db.update(toolApplications).set({ name: "Remote MCP X" }).where(eq(toolApplications.companyId, f.run.company.id));
+    const { connection: y } = await createRemoteMcpToolFixture(db, f.run.company.id);
+    await db.update(toolConnections).set({ name: "GitHub beta" }).where(eq(toolConnections.id, y.id));
+    // B failed after Y existed and wrote the row (its fingerprint, its last run); A is the run whose checkpoint the next run selects.
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
+    const omissionsY = [{ id: y.id, name: "GitHub beta", reason: OMISSION_REASON }];
+    const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id, omissionsY);
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true, omissions: omissionsY });
+    const pair = nativePair({ connection: `${STANDING_TEXT}\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
+    const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+
+    const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+
+    // Y did not exist at A: the name is not verified for A's notice, the saved block is not accepted, and the session starts fresh.
+    expect(authorized.connectionNoticeReplayed).toEqual([]);
+    expect(resumes(pair, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBeNull();
+  });
+
+  it("control: the same connection, by id, verified against the selected source after a failed run still resumes", async () => {
+    const f = await straddleFixture();
+    const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.run.issue.id } }).returning();
+    const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id);
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
+    const pair = nativePair({ connection: `${STANDING_TEXT}\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
+    const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+
+    const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+
+    expect(authorized.connectionNoticeReplayed).toEqual(f.omissions);
+    expect(resumes(pair, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBe("provider-thread-123");
+    // No selected source (nothing to resume), or equal digests: nothing to authorize and no statement.
+    expect(await authorizationsForSelectedSource(prepared, null, pair.currentDigest)).toEqual({ connectionNoticeReplayed: prepared.connectionNoticeReplayed, skillVersionsReplayed: prepared.skillVersionsReplayed });
   });
 
   it("control: equal digests make no extra read; a difference reads the notice check (its connection and log statements) and the skill versions once", async () => {

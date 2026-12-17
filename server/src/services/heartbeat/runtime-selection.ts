@@ -100,6 +100,7 @@ import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } fro
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -1141,18 +1142,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // The native skill-version exception needs the fingerprint's own authorization:
       // replayed skills for exactly the saved task session. A legacy retry source or a
       // preassigned native id never receives it.
-      let replayed = input.session.skillVersionsReplayed ?? [];
-      let noticeReplayed = input.session.connectionNoticeReplayed;
       // A run live across an install can leave a row the fingerprint accepts and a checkpoint it does not account for: when the saved
-      // native context's digest differs from this run's, preparation reads and builds the authorizations it needs.
-      const savedContextDigest = previousNativeRun
-        ? (parseObject(parseObject(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput).runtimeContext).aggregateDigest as string | undefined)
-        : undefined;
-      if (previousNativeRun && input.session.authorizeSavedContext && savedContextDigest !== nativeRuntimeContext.aggregateDigest) {
-        const late = await input.session.authorizeSavedContext({ saved: savedContextDigest, current: nativeRuntimeContext.aggregateDigest });
-        replayed = late.skillVersionsReplayed;
-        noticeReplayed = late.connectionNoticeReplayed;
-      }
+      // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
+      const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
+      const replayed = authorized.skillVersionsReplayed;
+      const noticeReplayed = authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
