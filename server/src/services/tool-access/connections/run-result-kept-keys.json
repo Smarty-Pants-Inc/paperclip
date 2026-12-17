@@ -135,6 +135,7 @@
     "queuedSteeringAcknowledgements",
     "steeredWakeReleases",
     "steeredWakeReleaseFailure",
+    "steeredWakeReviewed",
     "continuousReplies",
     "replacedProviderLeaseIds",
     "nativeStartupCleanup",
