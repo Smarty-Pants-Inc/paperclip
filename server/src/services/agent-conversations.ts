@@ -38,6 +38,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
 import { isConversation, isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 export { isConversation, isWaitingConversation, isConversationExecutionWake, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 
@@ -461,6 +462,7 @@ export async function settleConversationTurn(
                   and later_reply.deleted_at is null and btrim(later_reply.body) <> ''
                   and later_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
                   and later_reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz
+                  and coalesce(later_reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
                 where acked_run.id = ${run.id} and acked_run.company_id = ${run.companyId}
                   and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged')`,
             ),
