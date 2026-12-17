@@ -7186,6 +7186,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       semanticInputMode: this.#retainsSourceInputs() || this.#retainsSemanticInputsOnly() ? "retain_only" : "dispatch",
       onSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : (call) => this.#dispatchSemanticToolInput(call),
       recoverSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : call => this.#recoverSemanticToolInput(call),
+      committedEventFrame: this.options.recoveryPurpose === "settle_only",
       onCommittedEvent: async (event, wire) => {
         // The lost-box owner's own events (its vanished turn's end, its reconciliation) are kept in this journal and
         // acknowledged, but never accounted: its run is final and was never a succeeded source. A throw commits
@@ -7794,6 +7795,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       semanticInputMode: this.#retainsSourceInputs() || this.#retainsSemanticInputsOnly() ? "retain_only" : "dispatch",
       onSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : (call) => this.#dispatchSemanticToolInput(call),
       recoverSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : call => this.#recoverSemanticToolInput(call),
+      committedEventFrame: this.options.recoveryPurpose === "settle_only",
       onCommittedEvent: async (event, wire) => {
         // The lost-box owner's own events (its vanished turn's end, its reconciliation) are kept in this journal and
         // acknowledged, but never accounted: its run is final and was never a succeeded source. A throw commits
