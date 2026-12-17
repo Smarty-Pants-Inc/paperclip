@@ -1,0 +1,137 @@
+/**
+ * #27640 fault (a): a task is moved to another project after its run was admitted. The run's saved context still
+ * names the project it was admitted with; the product otherwise lets that run finish on its admitted context and
+ * applies the move at the next admission (execution-workspaces.ts). The tool gateway compared the saved project
+ * with the task's CURRENT project and refused the run with 403 run_context_mismatch, which failed the setup read of
+ * a company's connection instructions (setup_failed) and every later gateway call of the run.
+ */
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { heartbeatRuns, issues, projects, toolInvocations, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
+import { toolAccessService } from "../services/tool-access.js";
+import { ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import {
+  createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness,
+  describeToolGatewayEmbeddedPostgres, runSessionInput,
+} from "./helpers/tool-gateway-service-harness.js";
+
+const paragraph = "Use the release handbook before changing a deployment. Cite the relevant release checklist.";
+
+function allowFixtureDispatcher(): PluginToolDispatcher {
+  return {
+    initialize: async () => {}, teardown: () => {},
+    listToolsForAgent: () => [{ name: "fixture:read_status", displayName: "Read status", description: "Returns status.",
+      parametersSchema: { type: "object" }, pluginId: "fixture-plugin" }],
+    getTool: () => null,
+    executeTool: async () => ({ pluginId: "fixture-plugin", toolName: "read_status", result: { data: { ok: true } } }),
+    registerPluginTools: () => {}, unregisterPluginTools: () => {}, toolCount: () => 1,
+    getRegistry: () => ({}) as never,
+  } as unknown as PluginToolDispatcher;
+}
+
+describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another project after its run was admitted", () => {
+  const h = createToolGatewayDbHarness();
+
+  /** A run admitted with project A, then its task moved to project B. */
+  async function movedTask() {
+    const fixture = await createRunFixture(h.db);
+    const [admitted, moved] = await h.db.insert(projects).values([
+      { companyId: fixture.company.id, name: "Admitted project" }, { companyId: fixture.company.id, name: "Moved-to project" },
+    ]).returning();
+    await h.db.update(issues).set({ projectId: admitted!.id }).where(eq(issues.id, fixture.issue.id));
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: fixture.issue.id, projectId: admitted!.id } })
+      .where(eq(heartbeatRuns.id, fixture.run.id));
+    await h.db.update(issues).set({ projectId: moved!.id }).where(eq(issues.id, fixture.issue.id));
+    return { ...fixture, admitted: admitted!, moved: moved! };
+  }
+
+  it("reads the company's connection instructions at setup instead of failing the run", async () => {
+    const f = await movedTask();
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(h.db, f.company.id);
+    const service = toolAccessService(h.db);
+    await service.updateConnection(connection.id, { agentInstructions: { enabled: true, text: paragraph } });
+    await service.finishGalleryAppConnection(f.company.id, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [f.agent.id] },
+    });
+    const gateway = createTestToolGatewayService(h.db);
+    const instructions = await gateway.resolveConnectionInstructionsForRun({ companyId: f.company.id, agentId: f.agent.id, runId: f.run.id });
+    expect(instructions?.text ?? "").toContain(paragraph);
+  });
+
+  async function allowedFixtureTool(f: Awaited<ReturnType<typeof movedTask>>) {
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow read fixture", policyType: "allow",
+      selectors: { toolName: "fixture:read_status" } });
+    return createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+  }
+  const callTool = (gateway: ReturnType<typeof createTestToolGatewayService>, f: Awaited<ReturnType<typeof movedTask>>, projectId?: string) =>
+    gateway.executePluginTool({ actor: { type: "agent", companyId: f.company.id, agentId: f.agent.id, runId: f.run.id },
+      tool: "fixture:read_status", parameters: {},
+      runContext: { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, ...(projectId ? { projectId } : {}) } });
+  const succeeded = async () => (await h.db.select().from(toolInvocations)).filter(row => row.status === "succeeded");
+  const blockIn = (f: Awaited<ReturnType<typeof movedTask>>, projectId: string) => h.db.insert(toolPolicies).values({
+    companyId: f.company.id, name: "Blocked in a project", policyType: "block", priority: 0,
+    selectors: { toolName: "fixture:read_status", projectIds: [projectId] } });
+
+  it("(1) lets the run open a gateway session and call a tool on the project it was admitted with", async () => {
+    const f = await movedTask();
+    const gateway = await allowedFixtureTool(f);
+    const session = await gateway.createSession(runSessionInput(f.company, f.agent, f.run));
+    expect(session.projectId).toBe(f.admitted.id);
+    for (const projectId of [undefined, f.admitted.id]) {
+      await expect(callTool(gateway, f, projectId)).resolves.toMatchObject({ pluginId: "fixture-plugin", toolName: "read_status" });
+    }
+    expect(await h.db.select().from(toolInvocations)).toHaveLength(2);
+  });
+
+  it("(2) refuses a tool the project the task moved INTO blocks", async () => {
+    const f = await movedTask();
+    const gateway = await allowedFixtureTool(f);
+    await blockIn(f, f.moved.id);
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(2b) refuses a tool a profile of the project the task moved INTO excludes", async () => {
+    const f = await movedTask();
+    const gateway = await allowedFixtureTool(f);
+    const [profile] = await h.db.insert(toolProfiles).values({ companyId: f.company.id, profileKey: `moved-${f.moved.id}`,
+      name: "Moved-to project", defaultAction: "allow" }).returning();
+    await h.db.insert(toolProfileBindings).values({ companyId: f.company.id, profileId: profile!.id, targetType: "project", targetId: f.moved.id });
+    await h.db.insert(toolProfileEntries).values({ companyId: f.company.id, profileId: profile!.id, selectorType: "tool_name",
+      effect: "exclude", toolName: "fixture:read_status" });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+  });
+
+  it("(3) still refuses a tool the project the task moved OUT OF blocks", async () => {
+    const f = await movedTask();
+    const gateway = await allowedFixtureTool(f);
+    await blockIn(f, f.admitted.id);
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    await expect(callTool(gateway, f, f.admitted.id)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(4) still refuses a caller that names a project other than the run's saved one", async () => {
+    const f = await movedTask();
+    const gateway = await allowedFixtureTool(f);
+    await expect(gateway.createSession({ ...runSessionInput(f.company, f.agent, f.run), projectId: f.moved.id }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" } satisfies Partial<ToolGatewayHttpError>);
+    await expect(callTool(gateway, f, f.moved.id))
+      .rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" } satisfies Partial<ToolGatewayHttpError>);
+    expect(await h.db.select().from(toolInvocations)).toEqual([]);
+  });
+
+  it("still refuses a caller-supplied project that is not the issue's when the run saved none (guard)", async () => {
+    const fixture = await createRunFixture(h.db);
+    const [issueProject, other] = await h.db.insert(projects).values([
+      { companyId: fixture.company.id, name: "Issue project" }, { companyId: fixture.company.id, name: "Other project" },
+    ]).returning();
+    await h.db.update(issues).set({ projectId: issueProject!.id }).where(eq(issues.id, fixture.issue.id));
+    const gateway = createTestToolGatewayService(h.db);
+    await expect(gateway.createSession({ ...runSessionInput(fixture.company, fixture.agent, fixture.run), projectId: other!.id }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" } satisfies Partial<ToolGatewayHttpError>);
+  });
+});
