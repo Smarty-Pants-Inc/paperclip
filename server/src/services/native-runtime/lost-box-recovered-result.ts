@@ -4,10 +4,12 @@ import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueCo
 import { validatePrpStructuredRunResult, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { issueService } from "../issues.js";
 import { redactNativeReplyText } from "../../redaction.js";
+import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { nativeInFlightTerminalIs } from "./native-accepted-outcome.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
+import { canonicalJson } from "./lost-box-held-result.js";
 import type { NativeRunStoreBinding } from "./native-run-coordinator-store.js";
 
 /**
@@ -120,11 +122,21 @@ export function postRecoveredReply(db: Db, input: { companyId: string; issueId: 
 
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
 
-/** The messages a run took in as its own input: its queued comments, its wake comments, its first-turn queued input, and what its sent prompt delivered. */
-function runInputCommentIds(run: { id: string; contextSnapshot: unknown; runnerProfileJson?: unknown }): Set<string> {
-  const context = record(run.contextSnapshot);
-  return new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot), ...strings(context.wakeCommentIds), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : []),
-    ...(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []), ...Object.keys(record(record(run.runnerProfileJson).nativeDeliveredContinuationMessages))]);
+/**
+ * What a run took in as its input, ORDERED and bound to each message's REVISION: every message id it carries (its queued comments, its wake comments, its envelope's origin comments and
+ * messages, its first-turn queued input, what its sent prompt delivered), in that order without repeats, each with the revision (the message's updatedAt, or the revision its delivered record
+ * kept) and whether it was deleted; and the person's answers to questions it was given. A queued edit keeps its comment id, so ids alone never say that the edit was answered.
+ */
+function runInputs(run: { id: string; contextSnapshot: unknown; runnerProfileJson?: unknown }) {
+  const context = record(run.contextSnapshot), envelope = record(record(context.paperclipWake).executionContinuation);
+  const messages = (Array.isArray(envelope.messages) ? envelope.messages : []).map(record);
+  const byId = new Map(messages.filter(message => typeof message.id === "string").map(message => [message.id as string, message]));
+  const delivered = record(record(run.runnerProfileJson).nativeDeliveredContinuationMessages);
+  const ids = [...new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot), ...strings(context.wakeCommentIds), ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : []),
+    ...strings(envelope.originCommentIds), ...messages.map(message => message.id).filter((id): id is string => typeof id === "string"),
+    ...(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []), ...Object.keys(delivered)])];
+  const ordered = ids.map(id => [id, byId.get(id)?.updatedAt ?? delivered[id] ?? null, byId.get(id)?.deleted === true]);
+  return { ordered: JSON.stringify(ordered), answers: canonicalJson(record(record(run.runnerProfileJson).nativeExecutionInput).interactionResponses ?? null) };
 }
 
 const contractShape = (contractJson: unknown) => JSON.stringify({ objective: record(contractJson).objective ?? null,
@@ -135,18 +147,27 @@ const contractShape = (contractJson: unknown) => JSON.stringify({ objective: rec
  * cut run never received would have it answered by an older reply (and one that carries fewer is not the same inputs), and a continuation whose contract has other requirements under the same criterion ids would accept a result written
  * for different ones (the ids are not what binds; the requirements are). Either way the held path is refused (null = it binds) and the ordinary recovery runs; the newer message stays queued.
  */
-export async function heldResultAnswersOwnerInputs(db: Db, input: { companyId: string; ownerRunId: string; runId: string }): Promise<"held_result_inputs_differ" | "held_result_contract_differs" | null> {
+export async function heldResultAnswersOwnerInputs(db: Pick<Db, "select">, input: { companyId: string; ownerRunId: string; runId: string }): Promise<"held_result_inputs_differ" | "held_result_contract_differs" | null> {
   const runs = await db.select({ run: heartbeatRuns, contract: completionContracts }).from(heartbeatRuns)
     .leftJoin(completionContracts, and(eq(completionContracts.id, heartbeatRuns.completionContractId), eq(completionContracts.companyId, heartbeatRuns.companyId)))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id} in (${input.ownerRunId}, ${input.runId})`));
   const owner = runs.find(row => row.run.id === input.ownerRunId), kept = runs.find(row => row.run.id === input.runId);
   if (!owner || !kept) return "held_result_inputs_differ";
-  // EQUAL sets, not a subset: the filed reply answers exactly the messages the cut run took in. A continuation with fewer would leave an input of the cut run answered but not accounted for here,
-  // one with more would have a message answered by a reply written before it existed; either way the ordinary recovery runs and every owed message is delivered by it.
-  const ownerInputs = runInputCommentIds(owner.run), keptInputs = runInputCommentIds(kept.run);
-  if (ownerInputs.size !== keptInputs.size || [...keptInputs].some(id => !ownerInputs.has(id))) return "held_result_inputs_differ";
+  // The SAME inputs, in the same order, at the same revisions, with the same human answers: the filed reply was written for exactly those. Any difference (a message the cut run never saw, one fewer, an
+  // edit, a reversal, another answer) refuses the held path; the ordinary recovery runs and delivers every owed message.
+  const ownerInputs = runInputs(owner.run), keptInputs = runInputs(kept.run);
+  if (ownerInputs.ordered !== keptInputs.ordered || ownerInputs.answers !== keptInputs.answers) return "held_result_inputs_differ";
   if (!owner.contract || !kept.contract || contractShape(owner.contract.contractJson) !== contractShape(kept.contract.contractJson)) return "held_result_contract_differs";
   return null;
+}
+
+/**
+ * The filed reply, masked BEFORE any shape rule with the values of BOTH runs: a value registered on the cut run (a tool value, an output secret) travels by that run's id only, and the
+ * continuation's own masks do not know it. Then the continuation's own redactor (its secrets, its identity key). A registry that cannot be read throws: the caller withholds the reply.
+ */
+export async function maskHeldReply(db: Db, input: { companyId: string; runIds: readonly string[]; text: string; redactRunText: (text: string) => string }): Promise<string> {
+  const values = [...(await registeredSecretValuesForRuns(db, input.companyId, input.runIds)).values()].flat();
+  return input.redactRunText(redactRegisteredSecretValues(input.text, values));
 }
 
 /** The refusals the store would raise, asked BEFORE anything is attached or suspended, so a result that cannot be completed under this continuation falls back to the ordinary recovery

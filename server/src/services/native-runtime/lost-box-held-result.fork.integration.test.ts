@@ -11,6 +11,7 @@ import {
   completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -40,7 +41,9 @@ vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 // The reply holds a plain secret no pattern would catch: only the run's own values (outputSecrets) know it.
 const SECRET = "plainsecret-9f3a-not-a-key-shape";
-const REPLY = `The output is ready: the long command finished. The password I used was ${SECRET}.`;
+// A value registered on the CUT run only (a tool value: it travels by that run's id and the continuation's masks do not know it).
+const SECRET_B = "tool-value-only-the-cut-run-knew-7c1e";
+const REPLY = `The output is ready: the long command finished. The password I used was ${SECRET} and the tool returned ${SECRET_B}.`;
 
 
 const runnerdBinary = LOCAL_BOX_RUNNERD;
@@ -173,6 +176,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
         fault === "stop_pending" ? { personStop: { requestedAt: new Date(now - 30_000).toISOString(), userId: "person-a" } } : null);
       await h.seed(snapshot);
 
+      await createRunOutputSecretStore(db).registerAll(companyId, ownerId, [SECRET_B]);
       // H's executor: ONE call on the restored box.
       box.restore();
       if (fault && fault !== "newer_message" && fault !== "stop_pending") box.setIngressFault(fault);
@@ -250,6 +254,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       const replies = comments.filter(comment => comment.clientRequestId === `lost-box-recovered:${ownerId}`);
       expect(replies.map(comment => comment.createdByRunId)).toEqual([keptId]);
       expect(replies[0]!.body, "the plain secret the run knows is masked in the posted reply").not.toContain(SECRET);
+      expect(replies[0]!.body, "the value only the cut run's registry knew is masked in the posted reply").not.toContain(SECRET_B);
       expect(replies[0]!.body).toContain("The output is ready: the long command finished.");
       const recovered = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, keptId), eq(heartbeatRunEvents.eventType, "lost_box.result_recovered")));
       expect(recovered).toHaveLength(1);

@@ -330,7 +330,7 @@ import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
 import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
-import { heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { maskHeldReply, heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -15185,7 +15185,7 @@ async function executePaperclipNativeSessionAttempt(
     nativeSessionExecuteStartedAtMs = Date.now();
     // The first-turn admission: Stop and dispatch share issue -> run ownership. This reservation commit is the boundary after which Stop interrupts the run; a Stop that already returned the prompt, held it
     // or began its startup cancellation refuses here. A held-result continuation runs no turn, but it asks the SAME question before it completes anything.
-    const reserveFirstTurnAdmission = async () => {
+    const reserveFirstTurnAdmission = async (verify?: (tx: Db) => Promise<string | null>, refusal?: { reason?: string }) => {
       const reserved = await input.db.transaction(async tx => {
         const binding = input.execution.binding;
         await tx.select({ id: issues.id }).from(issues).where(and(
@@ -15200,6 +15200,9 @@ async function executePaperclipNativeSessionAttempt(
           });
           return null;
         }
+        // A caller's own condition, asked under the task and run locks this transaction holds (the held path: its inputs are the cut run's, at the same revisions).
+        const reason = verify ? await verify(tx as unknown as Db) : null;
+        if (reason) { if (refusal) refusal.reason = reason; return null; }
         const [reserved] = await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
         }).where(and(
@@ -15232,13 +15235,19 @@ async function executePaperclipNativeSessionAttempt(
       if (!binding) return refuseHeld("continuation_binding_unavailable");
       const mismatch = checkRecoveredCompletion(binding, held.proof.proposal, terminal);
       if (mismatch) return refuseHeld(mismatch);
-      // The filed reply answers the cut run's inputs under the cut run's requirements: a continuation that carries a newer message, or other requirements, runs the ordinary recovery (the newer message stays queued for it).
-      const unbound = await heldResultAnswersOwnerInputs(input.db, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, runId: input.execution.binding.runId });
-      if (unbound) return refuseHeld(unbound);
+      // The reply is masked with the values of BOTH runs (a value registered on the cut run travels by its id only) before anything is attached; a registry that cannot be read withholds it.
+      let replyText: string;
+      try {
+        replyText = await maskHeldReply(input.db, { companyId: input.execution.binding.companyId, runIds: [held.ownerRunId, input.execution.binding.runId], text: held.proof.reply.text, redactRunText: redactOutputText });
+      } catch (error) { return refuseHeld(`reply_mask_unavailable: ${error instanceof Error ? error.message : "unknown"}`.slice(0, 160)); }
       if (!lostBoxCustody) return refuseHeld("custody_unavailable");
-      // A Stop that already returned this run's prompt, held it or began its startup cancellation refuses here exactly as it would before a turn: nothing is attached or completed, and the ordinary path
-      // below meets the same refusal.
-      if (!await reserveFirstTurnAdmission()) return refuseHeld("run_stop_in_progress");
+      // The first-turn admission, with the held result's own condition asked UNDER its locks (task, then run): the filed reply answers the cut run's inputs, in order, at their revisions, with the
+      // person's answers, and a Stop that already returned this run's prompt, held it or began its startup cancellation refuses too. Any refusal runs the ordinary recovery, which meets the same
+      // Stop and delivers every owed message.
+      const admission: { reason?: string } = {};
+      if (!await reserveFirstTurnAdmission(tx => heldResultAnswersOwnerInputs(tx, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, runId: input.execution.binding.runId }), admission)) {
+        return refuseHeld(admission.reason ?? "run_stop_in_progress");
+      }
       const signal = executionContext?.signal ?? new AbortController().signal;
       const attached = await runnerdBackend!.recoverSession!(persistedWarmSession!, { signal });
       if (!attached.recovered || !attached.session) throw new Error("runner_state_identity_mismatch: lost_box_held_result_attach_unproven");
@@ -15250,8 +15259,7 @@ async function executePaperclipNativeSessionAttempt(
       // Accepted through THIS run's own control plane (its owner fence and finalization row), with the provenance and the masked reply committed in the same transaction: all or nothing.
       const completed = await completeRecoveredHeldResult(input.db, { controlPlane: controlPlane as never, binding, ownerRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory),
         proposal: held.proof.proposal, proposalSha256: held.proof.proposalSha256, terminal, replySha256: held.proof.reply.sha256,
-        // The run's own value redactor first (its secrets, its identity key: what the ordinary path masks), then the shape rule the comment writer applies; the proven text stays raw in custody.
-        replyText: redactOutputText(held.proof.reply.text), signal });
+        replyText, signal });
       if (!completed.ok) throw new Error(`lost_box_held_result_not_completed: ${completed.reason}`);
       lostBoxRecoveredFrom = { recoveredFromRunId: held.ownerRunId, custodyDirectory: basename(lostBoxCustody.directory), proposalSha256: held.proof.proposalSha256, replySha256: held.proof.reply.sha256 };
       const [counts] = await input.db.select({ count: sql<number>`count(*)::int`, highest: sql<number>`coalesce(max(${heartbeatRunEvents.sourceSeq}), 0)::int` }).from(heartbeatRunEvents)
