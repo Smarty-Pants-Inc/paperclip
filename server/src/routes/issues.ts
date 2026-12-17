@@ -9788,23 +9788,36 @@ export function issueRoutes(
     const targetUserId = String(req.params.userId ?? "").trim();
     const reader = getActorInfo(req);
     // A refused read is on the record too: whose inbox, which agent, why. Never any contents.
+    const recordDenial = (reason: string) => logActivity(db, {
+      companyId,
+      actorType: "agent",
+      actorId: reader.actorId,
+      agentId: reader.agentId,
+      runId: reader.runId,
+      agentApiKeyId: reader.agentApiKeyId,
+      action: "inbox.read_by_agent_denied",
+      entityType: "user",
+      entityId: targetUserId.slice(0, 200) || "unknown",
+      details: { reason },
+    });
     const refuse = async (reason: string, message: string, details?: ReturnType<typeof authorizationDeniedDetails>): Promise<never> => {
-      await logActivity(db, {
-        companyId,
-        actorType: "agent",
-        actorId: reader.actorId,
-        agentId: reader.agentId,
-        runId: reader.runId,
-        agentApiKeyId: reader.agentApiKeyId,
-        action: "inbox.read_by_agent_denied",
-        entityType: "user",
-        entityId: targetUserId.slice(0, 200) || "unknown",
-        details: { reason },
-      });
+      await recordDenial(reason);
       throw forbidden(message, details);
     };
     if (isTaskBridgeKeyActor(req) || isSkillTestScopedActor(req)) {
       await refuse("key_scope", "This key cannot read inboxes");
+    }
+    // An agent acting for a person who is suspended or gone is refused by the company-access check, which the
+    // snapshot handler would otherwise run outside this route's refusals: run it here so that refusal is on the
+    // record too (one row, then the same 403 the check raises).
+    try {
+      assertCompanyAccess(req, companyId);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) {
+        const code = (error.details as { code?: unknown } | null | undefined)?.code;
+        await recordDenial(typeof code === "string" ? code.toLowerCase() : "company_access");
+      }
+      throw error;
     }
     const decision = await access.decide({
       actor: req.actor,

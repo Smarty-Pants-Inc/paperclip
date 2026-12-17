@@ -467,6 +467,30 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     expect((await readRows(f.companyId, "inbox.read_by_agent")).length).toBe(before);
   });
 
+  it("(b2) a granted reader whose responsible person is suspended is refused with one denial row, and nothing else changes", async () => {
+    const f = await seedCompany();
+    const responsible = await addUser(f.companyId, "Responsible");
+    const memberships: Array<[string, NonNullable<Express.Request["actor"]["onBehalfOfMemberships"]>]> = [
+      ["suspended", [{ companyId: f.companyId, membershipRole: "operator", status: "suspended" }]],
+      ["no membership", []],
+    ];
+    for (const [label, onBehalfOfMemberships] of memberships) {
+      const before = await snapshotDatabase();
+      const rowsBefore = (await ctx.db.select().from(activityLog)).map((row) => row.id);
+      const actor = { ...agentActor(f, f.reader.id), onBehalfOfUserId: responsible, onBehalfOfMemberships };
+
+      const res = await request(appFor(actor)).get(`/api/agents/me/inboxes/${f.userId}`);
+
+      expect(res.status, label).toBe(403);
+      expect(JSON.stringify(res.body), label).not.toContain("P first");
+      const added = (await ctx.db.select().from(activityLog)).filter((row) => !rowsBefore.includes(row.id));
+      expect(added.map((row) => row.action), label).toEqual(["inbox.read_by_agent_denied"]);
+      expect(added[0], label).toMatchObject({ actorType: "agent", actorId: f.reader.id, entityType: "user", entityId: f.userId });
+      expect(added[0]!.details, label).toMatchObject({ reason: "responsible_user_unavailable" }); // the code of the refusal, lower-cased
+      expect(await snapshotDatabase(), `${label}: no other table changed`).toEqual(before);
+    }
+  });
+
   it("(c) an agent whose company membership is not active is refused even with the grant", async () => {
     const f = await seedCompany();
     const reader = await addReader(f.companyId);
