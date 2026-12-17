@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { persistActivity } from "../activity-log.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -41,10 +41,13 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
-// A run that ENDED failed or timed out has no re-attach left, so its Runner has no owner to deliver to: whatever it
-// still holds (an outbox, a pending terminal), it only blocks the sandbox's Runner port. On a resumed stopped box this
-// Runner is the lost hop's, and every later run was refused (runner_port_holder_owner_not_settled).
+// Fork: a run that ended failed or timed out may still hold the sandbox's Runner port. Its status alone does not prove its
+// Runner is done: restart recovery may still claim a failed run, and its Runner may hold a turn not yet delivered. Its
+// Runner is stopped only when, read under a lock in the transaction that records the stop, its finalization is settled
+// (a phase restart recovery never claims, and no controller lease), AND its Runner holds nothing undelivered or the run
+// never started provider work. Any other such holder is refused as before (runner_port_holder_owner_not_settled).
 const ENDED_HOLDER_RUN_STATUSES = new Set(["failed", "timed_out"]);
+const SETTLED_FINALIZATION_PHASES = new Set(["committed", "terminal_failure", "applied"]);
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -281,27 +284,52 @@ export async function retireSandboxRunnerPortHolders(input: {
     const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (owner.agentId !== input.agentId
-      || !(ENDED_HOLDER_RUN_STATUSES.has(owner.status) || (RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) && holder.idle))) {
-      throw unproven("owner_not_settled");
-    }
-    let outcome: "stopped" | "killed" = "stopped";
-    let probe = await probeHolder(input.runner, holder, "TERM");
-    if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
-    if (probe === "alive") {
-      outcome = "killed";
-      probe = await probeHolder(input.runner, holder, "KILL");
+    const stop = async () => {
+      let outcome: "stopped" | "killed" = "stopped";
+      let probe = await probeHolder(input.runner, holder, "TERM");
       if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
-    }
-    if (probe !== "gone") throw unproven("stop_unconfirmed");
-    await persistActivity(input.db, {
+      if (probe === "alive") {
+        outcome = "killed";
+        probe = await probeHolder(input.runner, holder, "KILL");
+        if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
+      }
+      if (probe !== "gone") throw unproven("stop_unconfirmed");
+      return outcome;
+    };
+    const record = (db: Pick<Db, "select" | "insert" | "update" | "transaction">, outcome: "stopped" | "killed") => persistActivity(db, {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
       details: { holderRunId: holder.runId, holderRunnerInstanceId: holder.runnerInstanceId, holderStatus: owner.status, outcome,
         providerLeaseId: input.providerLeaseId },
     });
-    await input.onLog?.("stdout",
-      `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`)
+    let outcome: "stopped" | "killed";
+    if (owner.agentId === input.agentId && RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) && holder.idle) {
+      outcome = await stop();
+      await record(input.db, outcome);
+    } else if (owner.agentId === input.agentId && ENDED_HOLDER_RUN_STATUSES.has(owner.status)) {
+      const holderRunId = holder.runId;
+      outcome = await input.db.transaction(async tx => {
+        const [fence] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
+          status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
+          providerWorkNotStarted: sql<boolean>`coalesce(${heartbeatRuns.resultJson}#>>'{executionRecovery,providerWorkStarted}' = 'false', false)` })
+          .from(nativeRunFinalizations)
+          .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId), eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+          .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, holderRunId)))
+          .limit(1).for("update");
+        if (!fence || !SETTLED_FINALIZATION_PHASES.has(fence.phase) || fence.leaseOwner !== null || fence.agentId !== input.agentId
+          || !ENDED_HOLDER_RUN_STATUSES.has(fence.status) || !(holder.idle || fence.providerWorkNotStarted)) {
+          throw unproven("owner_not_settled");
+        }
+        const stopped = await stop();
+        await record(tx, stopped);
+        return stopped;
+      });
+    } else {
+      throw unproven("owner_not_settled");
+    }
+    await input.onLog?.("stdout", RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status)
+      ? `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`
+      : `[paperclip-runner] Stopped the Runner of run ${holder.runId} (${owner.status}, settled), which still held this sandbox's Runner port (${outcome}).\n`)
       .catch(() => undefined);
     retired.push(holder.runId);
   }
