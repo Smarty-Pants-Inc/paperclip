@@ -515,9 +515,16 @@ export async function buildExecutionContinuation(input: {
   const legacyReadAt = Date.parse(typeof savedReadState.lastRunAt === "string" ? savedReadState.lastRunAt : "");
   const legacyReadRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => legacyReadIds.has(message.id)
     && Number.isFinite(legacyReadAt) && Date.parse(message.createdAt) < legacyReadAt && Date.parse(message.updatedAt) < legacyReadAt;
+  // A run whose provider records no session event and no provider id in its coverage (Pi) still records the
+  // generation it resumed: its read state names the native and provider session it prepared for. That is the
+  // provider at its acceptance unless the provider session was replaced before it, which its checkpoint would show
+  // (a different provider id), so the checkpoint must agree when it names one.
+  const savedReadProviderId = string(savedReadState.nativeSessionId) === input.nativeSessionId
+    && (!string(checkpoint.providerSessionId) || checkpoint.providerSessionId === string(savedReadState.providerSessionId))
+    ? string(savedReadState.providerSessionId) : undefined;
   const sameGeneration = legacySameSession || (!!input.nativeSessionId && input.nativeSessionId === previousRun?.nativeSessionId
     && !!input.nativeProviderSessionId
-    && (savingEventProviderId ?? string(priorCoverage.providerSessionId)) === input.nativeProviderSessionId);
+    && (savingEventProviderId ?? string(priorCoverage.providerSessionId) ?? savedReadProviderId) === input.nativeProviderSessionId);
   const omitted = accepted && input.nativeSessionId && savingSessionId === input.nativeSessionId
     && priorCoverage.nativeSessionId === input.nativeSessionId
     && input.nativeProviderSessionId && (priorCoverage.providerSessionId === input.nativeProviderSessionId
