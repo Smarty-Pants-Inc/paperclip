@@ -30,13 +30,13 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   // and the run's result is the server's own governed wait (yielded, turn completed).
   const COMMENTARY = "I checked both projects. Billing owns this, so I am asking you to confirm the move.";
 
-  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean }) {
+  async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: boolean; settingValue?: string; parked?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Receiver", adapterType: "paperclip_runner", status: "active" });
     // The deployment setting: on for these cases (the upstream rule is the default and is covered by the control below).
-    if (input.setting === false) vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", ""); else vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", "1");
+    if (input.settingValue !== undefined) vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", input.settingValue); else if (input.setting === false) vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", ""); else vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", "1");
     await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId,
       conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 1 });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId, runtimeMode: "native", status: "running", responsibleUserId: userId,
@@ -231,6 +231,12 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   it("every commentary item of the parked turn after the person's last message is posted as one comment, in order", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, commentary: ["First I read the billing project.", "Then I read the other one."] });
     expect(settled.bodies).toEqual(["First I read the billing project.\n\nThen I read the other one."]);
+  }, 60_000);
+
+  // The deployment setting, read as the real finalizer reads it: only 1, true or on (any case, trimmed) turns it on.
+  it.each([["1", true], ["true", true], ["TRUE", true], [" on ", true], ["", false], ["0", false], ["off", false]] as const)("the setting %j is %s for a turn parked at its own card", async (settingValue, on) => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, settingValue });
+    expect(settled.bodies).toEqual(on ? [COMMENTARY] : []);
   }, 60_000);
 
   it("a parked turn whose model wrote no prose posts nothing", async () => {
