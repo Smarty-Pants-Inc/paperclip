@@ -19721,7 +19721,9 @@ export async function createRunnerdBackend(input: {
     /** The custody copy of a lost-box owner was taken (and published) before the relaunch that settles it. */
     onLostBoxCustody?: (capture: LostBoxCustodyCapture) => void };
   /** This backend only settles a product-stopped box's owner: a suspend-only relaunch under the owner's identity whose events never reach accounting (the transport diverts them). */
-  lostBoxSettle?: { ownerRunId: string; eventsFile: string };
+  lostBoxSettle?: { ownerRunId: string; eventsFile: string;
+    /** The provider turn the owner's cut left open, read from the box before the relaunch: the settle sets aside the owner's closure only for it. */
+    vanishedTurnId?: string };
   /** What the server held locally (journal, supervisor file) before the warm restore replaced it: kept with the original of a stopped box's owner. */
   lostBoxPreimages?: ReadonlyArray<{ name: string; bytes: Uint8Array; source: string }>;
   /** The answering backend after a lost-box settle: the owner's run and the provider turn its cut left open. Its transport fails closed on any
@@ -20467,7 +20469,8 @@ async function createRunnerdBackendWithinSessionClaim(
         ...accountingTransportOptions,
         ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler } : {}),
+        ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
+          lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
         ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
@@ -22811,7 +22814,9 @@ async function createRunnerdBackendWithinSessionClaim(
         // The debt check comes BEFORE the copy, the reap and the relaunch: a cut that still owes work is not settled around.
         const debt = lostBoxWorkDebt(record(JSON.parse(state.runnerBytes ?? "null")), provider);
         if (debt !== null) return await refuse(`lost_box_work_debt_${debt}`);
+        // One id for both sides: the sink judges the owner's closure against it and the settle transport sets the closure aside only for it.
         lostBoxVanishedTurnId = String(provider.activeProviderTurnId);
+        if (input.lostBoxSettle) input.lostBoxSettle.vanishedTurnId = lostBoxVanishedTurnId;
         // The cut owner's controller queued maintenance commands after the transport died: the box must never have received one (the settle withdraws them, so none is delivered to the relaunched Runner).
         const processedOnBox = record(record(JSON.parse(state.runnerBytes ?? "null")).processedCommands);
         if ((recovery.lostBoxTrailingCommandIds ?? []).some(id => Object.hasOwn(processedOnBox, id))) return await refuse("lost_box_trailing_command_delivered");
@@ -23081,7 +23086,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         ...(input.lostBoxSettle ? { recoveryPurpose: "settle_only" as const, lostBoxOwnerRunId: input.lostBoxSettle.ownerRunId, onLostBoxEvent: lostBoxEventHandler,
-          authorityRunId: input.execution.binding.runId } : {}),
+          authorityRunId: input.execution.binding.runId, lostBoxVanishedTurnId: input.lostBoxSettle.vanishedTurnId } : {}),
         ...(input.lostBoxPredecessor ? { lostBoxPredecessor: input.lostBoxPredecessor } : {}),
         measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,

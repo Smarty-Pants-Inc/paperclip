@@ -40,7 +40,7 @@ import { REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIP
  *       result, and its revalidate wants `phase === "committed"`);
  *   M3  executor: with M1 and M2 passed, the proof of the stopped box's state keeps the untouched original (custody copy, verified, named on the owner's lease row) before the reap, then builds the settling backend (the relaunch itself is the transport's).
  */
-type TransportOptions = { stateDirectory?: string; prepareExternalRunnerState?: () => Promise<void>; lostBoxPredecessor?: unknown };
+type TransportOptions = { stateDirectory?: string; prepareExternalRunnerState?: () => Promise<void>; lostBoxPredecessor?: unknown; recoveryPurpose?: string; lostBoxOwnerRunId?: string; lostBoxVanishedTurnId?: string };
 const captured = vi.hoisted(() => ({
   transports: [] as TransportOptions[],
   backends: [] as Array<{ codexTransportFactory?: () => unknown }>,
@@ -409,5 +409,15 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
     const sent = c.execute.mock.calls.map(call => (call[0] as { args: string[] }).args[2] ?? "");
     expect(sent).not.toContain("paperclip-lost-box-custody");
     expect(sent).not.toContain("paperclip-runner-predecessor-reap");
+  }, 120_000);
+
+  // The sink and the settle transport name the SAME vanished turn: the one the box's provider state shows open (the debt check requires it), read before the relaunch.
+  it("names the box's open provider turn to the settle transport", async () => {
+    const c = await cutTurnChain();
+    await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
+      runnerExecutionTarget: c.target as never, remoteWarmRecovery: { ...recoveryHandedTo(c) }, onLog: async () => undefined,
+      lostBoxSettle: { ownerRunId: c.ownerId, eventsFile: resolve(scopedRunnerdStateRoot(c.current as never), "lost-box-custody", `events-${c.ownerId}.jsonl`) } } as never);
+    captured.backends.at(-1)!.codexTransportFactory!();
+    expect(captured.transports.at(-1)).toMatchObject({ recoveryPurpose: "settle_only", lostBoxOwnerRunId: c.ownerId, lostBoxVanishedTurnId: "provider-turn-b" });
   }, 120_000);
 });
