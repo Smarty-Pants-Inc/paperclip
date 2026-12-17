@@ -2,7 +2,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { githubBotConnectionIdsForRun } from "./chat-github-tools.js";
-import { loadRunTrust, toolAllowedForTrust } from "./low-trust-mcp-connections.js";
+import { loadRunTrust, runnerActionAllowedForTrust, toolAllowedForTrust } from "./low-trust-mcp-connections.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1698,6 +1698,45 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       [], [], { redactionPlan: redaction.redactionPlan });
   }
 
+  /**
+   * Decides a first-party action of the Paperclip Runner (a card, a deliverable, a task's title or
+   * dependencies, feedback). These actions have no catalog entry and no profile, so only two things
+   * can refuse them: the run's trust, which allows the action only when the boundary names its class,
+   * and a block policy whose selectors (agent, project, routine, task, tool name) match the run.
+   * Anything else is allowed, as it was before this check.
+   */
+  async function decideRunnerAction(input: ToolAccessDecisionInput): Promise<ToolAccessDecision> {
+    const loaded = await loadContext(input);
+    if (!loaded.ok) return loaded.decision;
+    const { ctx, redaction } = loaded;
+    if (ctx.actorType === "agent" && ctx.heartbeatRunId && ctx.agentId) {
+      const trust = await loadRunTrust(db, {
+        companyId: ctx.companyId, agentId: input.runContext?.originatingAgentId ?? ctx.agentId, runId: ctx.heartbeatRunId,
+      });
+      if (!runnerActionAllowedForTrust(trust, ctx.toolName)) {
+        return decision("deny", "deny_low_trust_boundary",
+          "This run is under a low-trust review boundary that does not allow this action.",
+          [], [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
+    const enabledPolicies = indexEnabledToolPolicies(
+      await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true)))
+        .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
+    const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
+    if ("unsupportedConditions" in policyMatch) {
+      return decision("deny", "deny_policy_block",
+        "This action is denied because a matching policy uses unsupported runtime conditions.",
+        [], [policyMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+    }
+    const block = policyMatch.matching.find(({ policy }) => policy.policyType === "block");
+    if (block) {
+      return decision("deny", "deny_policy_block", block.policy.description ?? "This action is blocked by policy.",
+        [], [block.policy.id], { redactionPlan: redaction.redactionPlan });
+    }
+    return decision("allow", "allow_runner_action", "No block policy or low-trust boundary refuses this action.",
+      [], [], { redactionPlan: redaction.redactionPlan });
+  }
+
   async function decideInternal(
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
@@ -2554,6 +2593,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   return {
     decide,
+    decideRunnerAction,
     admitInvocation,
     writeAudit,
     recordInvocation,

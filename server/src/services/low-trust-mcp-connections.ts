@@ -167,3 +167,24 @@ export function connectorToolAllowedForTrust(trust: TrustPresetResolution, toolN
   const toolClass = CONNECTOR_TOOL_CLASSES[toolName];
   return toolClass !== undefined && allowedClasses(trust).includes(toolClass);
 }
+
+/**
+ * The class of each outward action of the Paperclip Runner (a card, a deliverable,
+ * a task's title or dependencies, feedback). A low-trust run may use one only when
+ * its boundary names the class. One table, cheap to rename.
+ */
+export const RUNNER_ACTION_TOOL_CLASSES: Readonly<Record<string, string>> = {
+  request_human_input: "runner.human_input",
+  register_deliverable: "runner.deliverable",
+  set_task_title: "runner.task_metadata",
+  set_dependencies: "runner.task_metadata",
+  submit_complaint: "runner.feedback",
+  submit_suggestion: "runner.feedback",
+};
+
+export function runnerActionAllowedForTrust(trust: TrustPresetResolution, operationId: string): boolean {
+  if (trust.kind === "standard") return true;
+  if (trust.kind !== "low_trust_review") return false;
+  const toolClass = RUNNER_ACTION_TOOL_CLASSES[operationId];
+  return toolClass !== undefined && allowedClasses(trust).includes(toolClass);
+}
