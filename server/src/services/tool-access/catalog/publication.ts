@@ -42,6 +42,8 @@ import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed,
 import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation } from "./failures.js";
+/** Fork: why a new write or destructive tool published into an existing catalog is quarantined: only a person's review releases it. */
+const NEW_WRITE_TOOL_REASON = "new_write_tool";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -256,13 +258,19 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       if (paperclipDefined && existing?.status === "quarantined") releasedNames.add(descriptor.name);
       const leavingPaperclipDefinition = Boolean(!paperclipDefined && existing?.schemaHash
         && shippedPaperclipSchemaHashes(connection, descriptor.name).includes(existing.schemaHash));
-      const shouldQuarantine =
+      // Fork: a NEW write or destructive tool published into a catalog that already exists is never admitted active by itself, whatever
+      // the template's quarantineNewEntries says: its risk is known at discovery, and a connection approved for reading must not gain a
+      // write tool without a person's review. Reads, existing entries (changed or not) and a connection's first discovery keep their rule.
+      const newRiskyTool = !existing && existingRows.length > 0 && (riskLevel === "write" || riskLevel === "destructive")
+        && !paperclipDefined && !leavingPaperclipDefinition;
+      const ordinaryQuarantine = Boolean(
         quarantineOnRefresh &&
         !paperclipDefined &&
         !leavingPaperclipDefinition &&
         (!existing || changed) &&
         existing?.status !== "disabled" &&
-        (!safeDefault || riskLevel !== "read" || nativeProvider);
+        (!safeDefault || riskLevel !== "read" || nativeProvider));
+      const shouldQuarantine = newRiskyTool || ordinaryQuarantine;
       const providerPermanentlyBlocked = Boolean(
         googleProfile &&
         !isGoogleWorkspaceToolAllowed(googleProfile, descriptor),
@@ -275,7 +283,11 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
             ? "disabled"
             : quarantineOnRefresh && existing?.status === "quarantined" && !paperclipDefined
               ? "quarantined"
-              : "active";
+              // Fork: a new write or destructive tool awaiting review stays quarantined at the next refresh, whatever the template's
+              // quarantineNewEntries says: a refresh or a reconnect never admits it, only a person's review does.
+              : existing?.status === "quarantined" && existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined
+                ? "quarantined"
+                : "active";
       if (shouldQuarantine && !providerPermanentlyBlocked) quarantinedCount += 1;
 
       catalogValues.push({
@@ -290,7 +302,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           : shouldQuarantine ? refreshedAt : null,
         quarantineReason: existing
           ? status === "quarantined" ? shouldQuarantine ? "pending_review" : existing.quarantineReason : null
-          : shouldQuarantine ? "pending_review" : null,
+          : shouldQuarantine ? (ordinaryQuarantine ? "pending_review" : NEW_WRITE_TOOL_REASON) : null,
         updatedAt: existing ? refreshedAt : new Date(),
       });
     }
