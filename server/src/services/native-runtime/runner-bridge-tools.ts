@@ -102,7 +102,13 @@ export async function readWorkspaceUploadFile(root: string, name: string): Promi
     return bytes.subarray(0, length);
   } finally { await handle.close(); }
 }
-async function readFilePage(file: string, offset: number) {
+// A skill file is returned whole up to this many UTF-16 characters (agents do not page); workspace_read keeps its smaller page.
+export const SKILL_FILE_PAGE_CHARS = 64_000;
+const WORKSPACE_PAGE_CHARS = 6000;
+/** What an agent reads when a file continues past this page. */
+export const fileContinuesInstruction = (nextOffset: number) =>
+  `The file continues: call again with offset ${nextOffset} (and this versionId) until nextOffset is null`;
+async function readFilePage(file: string, offset: number, pageChars = WORKSPACE_PAGE_CHARS) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
@@ -115,7 +121,7 @@ async function readFilePage(file: string, offset: number) {
       return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
     };
     if (splitsCharacter(offset)) throw new Error("runner_bridge_offset_splits_character");
-    let end = Math.min(offset + 6000, text.length);
+    let end = Math.min(offset + pageChars, text.length);
     if (splitsCharacter(end)) end--;
     const page = text.slice(offset, end);
     return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
@@ -132,9 +138,10 @@ export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, r
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset);
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, SKILL_FILE_PAGE_CHARS);
   if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
-  return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result };
+  return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result,
+    ...(result.nextOffset !== null ? { instruction: fileContinuesInstruction(result.nextOffset) } : {}) };
 }
 // Read failures have no ambiguous external effect. Return a bounded terminal
 // receipt so a missing file or rejected path cannot leave the turn pending.
