@@ -98,10 +98,19 @@ describeEmbeddedPostgres("a person's spent Queue choice never strands the messag
       return { turnId: "next-turn" };
     });
     await steerCommittedQueuedComment(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId }).catch(() => undefined);
-    const [after] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nextReply));
-    const receipts = ((after!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements as
-      Record<string, { status?: string; turnId?: string }> | undefined;
-    return { picked: head?.commentId === messageId, acknowledged: receipts?.[messageId]?.status ?? null,
+    // Any background run of the worker may be the one that steers; its acknowledgement is awaited (bounded) where the
+    // selection picked the message or a steer was sent.
+    const acknowledgement = async () => {
+      const [after] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nextReply));
+      const receipts = ((after!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements as
+        Record<string, { status?: string; turnId?: string }> | undefined;
+      return receipts?.[messageId]?.status ?? null;
+    };
+    if (head?.commentId === messageId || steer.mock.calls.some(([input]) => (input as { correlationId?: string }).correlationId === messageId)) {
+      await vi.waitFor(async () => { if (!await acknowledgement()) throw new Error("not acknowledged yet"); },
+        { timeout: 10_000, interval: 50 }).catch(() => undefined);
+    }
+    return { picked: head?.commentId === messageId, acknowledged: await acknowledgement(),
       steeredInto: steer.mock.calls.filter(([input]) => (input as { correlationId?: string }).correlationId === messageId)
         .map(([input]) => (input as { runId?: string }).runId) };
   }
