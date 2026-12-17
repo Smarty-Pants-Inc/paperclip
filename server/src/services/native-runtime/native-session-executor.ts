@@ -22837,7 +22837,7 @@ async function createRunnerdBackendWithinSessionClaim(
         const claimInput = { companyId: input.execution.binding.companyId, leaseId: leases[0]!.id, settlerRunId: input.execution.binding.runId };
         if (!await claimLostBoxCustody(input.db, claimInput)) {
           const existing = await readLostBoxClaim(input.db, claimInput);
-          if (existing.state === "dispatch_consumed") throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched and never saved");
+          if (existing.state === "dispatch_intent" || existing.state === "dispatch_consumed") throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched (or its launch begun) and never saved");
           if (!(existing.claimedBy === input.execution.binding.runId && existing.state === "claimed")) return await refuse("lost_box_custody_claimed_elsewhere");
         }
         // What the server held locally before the warm restore replaced it was written down FIRST (persistLostBoxPreimagesFirst); a continuation that reaches here without it refuses.
@@ -22879,9 +22879,13 @@ async function createRunnerdBackendWithinSessionClaim(
             await recovery.revalidate();
             return dispatchLostBoxSettle({ db: input.db, owner: dispatchOwner, ownerRunId: identity.runId, ownerLeaseId: leases[0]!.id, leaseId: remoteTarget!.leaseId!,
               environmentId: remoteTarget!.environmentId!, remoteCwd: recovery.remote.remoteCwd, providerLeaseId: recovery.remote.providerLeaseId, recheck: sameCut, signal: settleSignal,
-              consumeDispatch: async tx => {
-                if (!await advanceLostBoxClaim(tx, { ...claimInput, from: "copied", to: "dispatch_consumed" })) throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
+              // The durable intent first (committed with the fence's transaction, before the launch); the launch is recorded after it. Nothing between falls back to 'copied'.
+              recordIntent: async tx => {
+                if (!await advanceLostBoxClaim(tx, { ...claimInput, from: "copied", to: "dispatch_intent" })) throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
                 advanceLostBoxAttempt(scopedRunnerdStateRoot(input.execution), identity.runId, "dispatch_consumed");
+              },
+              recordLaunched: async () => {
+                if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "dispatch_intent", to: "dispatch_consumed" })) throw new Error("lost_box_settle_incomplete: the launch of the settle could not be recorded");
               } }, () => start(capture.cut));
           },
           verifySuspension: async () => {

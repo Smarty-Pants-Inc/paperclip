@@ -432,16 +432,18 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
   // The attempt is shared across servers: a claim of another settler refuses this one before anything is read from or written to the box, and a dispatched settle that never saved holds.
   it.each([
     ["claimed by another settler", "claimed", /lost_box_custody_claimed_elsewhere/, true],
+    ["launch begun (the intent is committed) and never saved", "dispatch_intent", /lost_box_settle_incomplete/, false],
     ["dispatched and never saved", "dispatch_consumed", /lost_box_settle_incomplete/, false],
-  ] as Array<[string, "claimed" | "dispatch_consumed", RegExp, boolean]>)("refuses a settle whose owner's attempt is %s, before anything is sent to the box", async (_name, state, reason, logged) => {
+  ] as Array<[string, "claimed" | "dispatch_intent" | "dispatch_consumed", RegExp, boolean]>)("refuses a settle whose owner's attempt is %s, before anything is sent to the box", async (_name, state, reason, logged) => {
     const c = await cutTurnChain();
     const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.heartbeatRunId, c.ownerId), eq(environmentLeases.providerLeaseId, BOX)));
     const other = randomUUID();
     const claim = { companyId: c.companyId, leaseId: lease!.id, settlerRunId: other };
     expect(await claimLostBoxCustody(db as never, claim)).toBe(true);
-    if (state === "dispatch_consumed") {
+    if (state !== "claimed") {
       expect(await advanceLostBoxClaim(db as never, { ...claim, from: "claimed", to: "copied" })).toBe(true);
-      expect(await advanceLostBoxClaim(db as never, { ...claim, from: "copied", to: "dispatch_consumed" })).toBe(true);
+      expect(await advanceLostBoxClaim(db as never, { ...claim, from: "copied", to: "dispatch_intent" })).toBe(true);
+      if (state === "dispatch_consumed") expect(await advanceLostBoxClaim(db as never, { ...claim, from: "dispatch_intent", to: "dispatch_consumed" })).toBe(true);
     }
     const logs: string[] = [];
     await expect(createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
