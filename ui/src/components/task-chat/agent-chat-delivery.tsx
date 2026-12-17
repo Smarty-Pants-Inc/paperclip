@@ -71,12 +71,10 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
   const queryClient = useQueryClient();
   // The control shows what is stored, so a saved Interrupt default reads as chosen (and not available).
   const saved = savedAgentChatDelivery(agent);
-  const [chosen, setChosen] = useState<{ agentId: string; value: AgentChatDelivery } | null>(null);
   const [refusal, setRefusal] = useState<{ agentId: string; text: string; readOnly: boolean } | null>(null);
-  const value = chosen?.agentId === agent.id ? chosen.value : saved;
   const problem = refusal?.agentId === agent.id ? refusal : null;
   const save = useMutation({
-    mutationFn: async (next: AgentChatDelivery) => {
+    mutationFn: async ({ value: next }: { agentId: string; value: AgentChatDelivery }) => {
       const current = await agentsApi.getConfiguration(agent.id, companyId);
       const runtimeConfig = record(current.runtimeConfig) ?? {};
       return agentsApi.update(agent.id, {
@@ -84,21 +82,32 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
         expectedConfigurationRevision: current.configurationRevision,
       }, companyId);
     },
-    onMutate: (next) => {
-      setRefusal(null);
-      setChosen({ agentId: agent.id, value: next });
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+    onMutate: () => setRefusal(null),
+    onSuccess: (_updated, { agentId, value: next }) => {
+      // The agents list feeds this control. Write the saved value into it before the save stops pending, so the row
+      // goes straight from the pick to the stored value; the refetch below then brings any later change from elsewhere.
+      queryClient.setQueryData<Agent[]>(queryKeys.agents.list(companyId), list => list?.map(item => item.id !== agentId ? item : {
+        ...item,
+        runtimeConfig: { ...(record(item.runtimeConfig) ?? {}), heartbeat: { ...(record(record(item.runtimeConfig)?.heartbeat) ?? {}), chatDelivery: next } },
+      }));
     },
     onError: (error) => {
-      setChosen(null);
       const forbidden = error instanceof ApiError && error.status === 403;
       setRefusal({ agentId: agent.id, readOnly: forbidden,
         text: forbidden ? `Only someone who can edit ${agent.name} can change this.` : describeError(error).body });
     },
+    onSettled: (_updated, error) => {
+      const refetch = Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) }),
+      ]);
+      // A refused save (a 409 after someone else's edit, say) stays busy until the list shows what is stored now.
+      return error ? refetch : undefined;
+    },
   });
+  // A pick shows only while its save runs; otherwise the row and the menu show the stored value, which follows the
+  // agents list, so an edit from another tab or person replaces an earlier pick here.
+  const value = save.isPending && save.variables?.agentId === agent.id ? save.variables.value : saved;
   const readOnly = problem?.readOnly === true;
   // Saving or refused: the row stays focusable (aria-disabled, never disabled) so the closing menu can return focus to it.
   const locked = readOnly || save.isPending;
@@ -129,7 +138,7 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
         aria-describedby={`${ids}-footer`}>
         <DropdownMenuLabel id={`${ids}-label`} className="text-xs font-normal text-muted-foreground">{agent.name}'s default for this chat</DropdownMenuLabel>
         <DropdownMenuRadioGroup aria-labelledby={`${ids}-label`} value={value}
-          onValueChange={next => { const choice = next as AgentChatDelivery; if (choice !== value && !locked && !unavailable(choice)) save.mutate(choice); }}>
+          onValueChange={next => { const choice = next as AgentChatDelivery; if (choice !== value && !locked && !unavailable(choice)) save.mutate({ agentId: agent.id, value: choice }); }}>
           {DELIVERIES.map(choice => {
             const off = unavailable(choice);
             // An unavailable choice stays on the arrow-key path (Radix skips a disabled item), so a screen reader reaches
