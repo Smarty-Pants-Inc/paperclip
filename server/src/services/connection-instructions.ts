@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { and, eq, gt, inArray } from "drizzle-orm";
+import { activityLog, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import {
   connectionAgentInstructionsSchema,
   connectionInstructionContext,
@@ -49,6 +51,41 @@ export function connectionInstructionsWithUnavailableNotice(
 ): ConnectionInstructionsSnapshot | null {
   const notice = unavailableConnectionInstructionsNotice(omissions);
   return notice ? instructionSnapshot([standing?.text, notice].filter(Boolean).join("\n\n")) : standing;
+}
+
+/**
+ * The omissions a session saved under the previous composition can be trusted to name. Its notice names each connection by
+ * name only ('- "name": reason'), and Paperclip keeps no per-run record of the omitted connection ids. A name means the same
+ * connection only when it is the company's only connection with that name in any status (an archived connection keeps its
+ * name, so a replacement shows as a second row), that connection existed before the saved run, and no logged write that can
+ * rename it touched it since. Returns this run's omissions when every one is verified, else none: the session then starts
+ * over, as before this change.
+ */
+export async function verifiedLegacyNoticeOmissions(db: Db, input: {
+  companyId: string;
+  omissions: ReadonlyArray<ConnectionInstructionOmission>;
+  savedRunId: string | null | undefined;
+}): Promise<ConnectionInstructionOmission[]> {
+  if (!input.omissions.length || !input.savedRunId) return [];
+  const [saved] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.savedRunId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  if (!saved) return [];
+  const named = await db.select({ id: toolConnections.id, name: toolConnections.name, createdAt: toolConnections.createdAt })
+    .from(toolConnections).where(and(eq(toolConnections.companyId, input.companyId),
+      inArray(toolConnections.name, [...new Set(input.omissions.map(({ name }) => name))])));
+  const verified = input.omissions.every(({ id, name }) => {
+    const holders = named.filter(row => row.name === name);
+    return holders.length === 1 && holders[0]!.id === id && holders[0]!.createdAt <= saved.createdAt;
+  });
+  if (!verified) return [];
+  // No name history exists. A rename happens only through a logged write of the matched row itself: an edit
+  // (routes/tool-access.ts PATCH logs tool_connection.updated) or a reconnect or connect that rewrites the row
+  // (tool_app.reconnected, tool_app.connected). Health and catalog writes touch only health fields and updatedAt
+  // (writeToolConnectionHealthChange), so neither updatedAt nor an unrelated connection's edit counts.
+  const [updated] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, input.companyId),
+    inArray(activityLog.action, ["tool_connection.updated", "tool_app.reconnected", "tool_app.connected"]),
+    inArray(activityLog.entityId, input.omissions.map(({ id }) => id)), gt(activityLog.createdAt, saved.createdAt))).limit(1);
+  return updated ? [] : [...input.omissions];
 }
 
 /** This turn's notice naming the connections whose guidance the run's identity cannot use. */

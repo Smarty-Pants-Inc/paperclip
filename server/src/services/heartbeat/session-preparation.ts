@@ -2,7 +2,7 @@ import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
-import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../connection-instructions.js";
+import { connectionInstructionsWithUnavailableNotice, verifiedLegacyNoticeOmissions, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
@@ -228,8 +228,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   // Sessions saved while the run's availability notice was part of the standing connection
   // instructions match the same instructions composed that way; their next publication saves the new composition.
-  const omissions = input.config.connectionInstructionOmissions ?? [];
-  if (storedFingerprintDiffers && omissions.length) {
+  // Only omissions verified to mean the same connections the saved notice named (by connection id; the notice holds names).
+  const omissions = storedFingerprintDiffers && input.config.connectionInstructionOmissions?.length
+    ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
+      savedRunId: taskSession?.lastRunId }) : [];
+  if (omissions.length) {
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .flatMap(candidate => { const prior = priorConnectionInstructionComposition(candidate, omissions); return prior ? [prior] : []; }));
   }
