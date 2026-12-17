@@ -13,6 +13,7 @@ import {
   agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues, projects, routines, toolPolicies,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -159,6 +160,78 @@ const support = await getEmbeddedPostgresTestSupport();
       runContext: { heartbeatRunId: runId, issueId, projectId: otherProjectId },
       request: { toolName: "request_human_input", providerType: "paperclip_runner_action" },
     })).toMatchObject({ allowed: false, reasonCode: "deny_low_trust_boundary" });
+  });
+
+
+  // The cases of the upstream test "allows low_trust_review request_human_input for human-facing cards, rejects
+  // server-owned metadata, and lets a human accept a routine-originated suggest_tasks card on the agent conversation",
+  // carried here with a boundary that names the card class. That upstream case is listed as frozen.
+  async function lowTrustCardFixture() {
+    const cid = randomUUID(), aid = randomUUID(), pid = randomUUID(), taskId = randomUUID(), runId = randomUUID();
+    const conversationId = randomUUID(), userId = `user-${randomUUID()}`;
+    await db.insert(companies).values({ id: cid, name: "LowTrustInput", issuePrefix: `L${cid.slice(0, 5).toUpperCase()}` });
+    await db.insert(projects).values({ id: pid, companyId: cid, name: "Scoped Project" });
+    await db.insert(agents).values({
+      id: aid, companyId: cid, name: "Low-trust reviewer", role: "engineer", status: "active", adapterType: "paperclip_runner",
+      permissions: { trustPreset: "low_trust_review", authorizationPolicy: { trustBoundary: {
+        mode: "low_trust_review", companyId: cid, projectIds: [pid], allowedToolClasses: ["runner.human_input"],
+      } } },
+    });
+    await db.insert(issues).values([
+      { id: taskId, companyId: cid, projectId: pid, title: "Routine check", status: "in_progress", assigneeAgentId: aid },
+      { id: conversationId, companyId: cid, title: "Chat with Low-trust reviewer", status: "in_review", assigneeAgentId: aid,
+        conversationAgentId: aid, conversationUserId: userId, conversationState: "waiting", responsibleUserId: userId },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId: cid, agentId: aid, status: "running", runtimeMode: "native", nativeIssueId: taskId, contextSnapshot: { issueId: taskId },
+    });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, taskId));
+    return { cid, aid, pid, taskId, runId, conversationId, userId,
+      authority: new PaperclipRunnerToolAuthority(db, { companyId: cid, agentId: aid, issueId: taskId, runId, apiUrl: "http://127.0.0.1:3100" }) };
+  }
+
+  it("a low-trust run whose boundary names the card class raises a human-facing suggest_tasks card", async () => {
+    const f = await lowTrustCardFixture();
+    expect(await f.authority.execute({
+      tool: "request_human_input", callId: "low-trust-suggest",
+      arguments: {
+        idempotencyKey: "low-trust-suggest", interactionKind: "suggest_tasks", title: "Follow-up task", prompt: "Create this task?",
+        continuationPolicy: "wake_assignee", payload: { tasks: [{ clientKey: "t1", title: "Investigate alert", projectId: f.pid }] },
+      },
+    })).toMatchObject({ disposition: "applied", interaction: { kind: "suggest_tasks", status: "pending" } });
+  });
+
+  it("a low-trust run cannot supply server-owned card metadata, even with the card class", async () => {
+    const f = await lowTrustCardFixture();
+    const spoof = (key: string, payload: Record<string, unknown>) => f.authority.execute({
+      tool: "request_human_input", callId: key,
+      arguments: { idempotencyKey: key, interactionKind: "confirmation", title: "Spoofed", prompt: "Approve?", continuationPolicy: "wake_assignee", payload },
+    });
+    await expect(spoof("low-trust-spoof-tool", { toolAction: {
+      version: 1, actionRequestId: randomUUID(), invocationId: randomUUID(), toolName: "github.create_pr", toolDisplayName: "Create PR",
+      connectionId: null, applicationId: null, appDisplayName: null, risk: "write", previewMarkdown: "Open PR", argumentsSummaryJson: "{}",
+      argumentsHash: "forged-hash", expiresAt: "2099-01-01T00:00:00.000Z",
+    } })).rejects.toMatchObject({ status: 422 });
+    await expect(spoof("low-trust-spoof-secret", { secretProposal: {
+      version: 1, proposalId: randomUUID(), sourceSecretLabel: "forged/source", configPath: "access.FORGED_ALIAS", targetAgentId: f.aid,
+      targetAgentName: "Low-trust reviewer", justification: "Trust me", expiresAt: "2099-01-01T00:00:00.000Z",
+    } })).rejects.toMatchObject({ status: 422 });
+    expect(await cardsOn(f.taskId)).toEqual([]);
+  });
+
+  it("a human accepts a routine-originated suggest_tasks card on the agent's conversation", async () => {
+    const f = await lowTrustCardFixture();
+    // A routine run posting to the agent's own conversation has no conversationSessionGeneration in its context.
+    const [conversationIssue] = await db.select().from(issues).where(eq(issues.id, f.conversationId));
+    const card = await issueThreadInteractionService(db).create(conversationIssue!, {
+      kind: "suggest_tasks", idempotencyKey: "routine-to-chat-suggest", sourceRunId: f.runId, title: "Routine suggestion",
+      summary: "Create follow-up task from routine", continuationPolicy: "wake_assignee",
+      payload: { version: 1, tasks: [{ clientKey: "t-chat", title: "Handle routine finding", projectId: f.pid }] },
+    }, { agentId: f.aid, runId: f.runId, userId: null });
+    const accepted = await issueThreadInteractionService(db).acceptSuggestedTasks(conversationIssue!, card.id, {},
+      { userId: f.userId, agentId: null, runId: null });
+    expect(accepted.interaction.status).toBe("accepted");
+    expect(accepted.createdIssues).toHaveLength(1);
   });
 
   // The other outward actions take the same check. Each is refused for a low-trust run before it reads its
