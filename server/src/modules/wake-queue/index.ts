@@ -13,7 +13,7 @@ import {
 } from "./adapters/postgres.js";
 import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./adapters/queued-comment-postgres.js";
 import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
-import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments } from "./adapters/queued-comment-board-postgres.js";
+import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
@@ -177,6 +177,7 @@ export function createQueuedCommentQueue(db: Db, deps: QueuedCommentQueuePostgre
   const reorder = createReorderQueuedComments({ issueLock });
   return {
     readBoardQueue: readBoardQueuedComments,
+    sendWouldSteer,
     lockBoardQueue: lockBoardQueuedComments,
     steerQueuedComment: createBoardQueuedCommentSteering(db, { requireQueueHead: true }),
     editQueuedComment: createEditQueuedComment({ issueLock }),
