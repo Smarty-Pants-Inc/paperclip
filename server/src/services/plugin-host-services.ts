@@ -3491,6 +3491,10 @@ export function buildHostServices(
           const membership = await access.getMembership(companyId, params.principalType as PrincipalType, params.principalId);
           if (!membership) throw new Error("Principal is not a member of this company");
         }
+        // Reading other people's inboxes is a person's grant decision; a plugin never makes it.
+        if (params.grants.some((grant) => grant.permissionKey === "inbox:read")) {
+          throw new Error("A plugin cannot set the inbox:read permission; a board user grants it");
+        }
         await access.setPrincipalGrants(
           companyId,
           params.principalType as PrincipalType,

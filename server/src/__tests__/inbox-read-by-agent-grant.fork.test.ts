@@ -343,6 +343,8 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
 
     await access.setPrincipalPermission(f.companyId, "agent", target.id, "inbox:read", true, f.userId, { userId: f.userId });
     expect(await stored()).toEqual([expect.objectContaining({ scope: { userId: f.userId } })]);
+    // Widening a {userId} grant is a 409 (see the writers suite); revoke it first.
+    await access.setPrincipalGrants(f.companyId, "agent", target.id, [], f.userId);
     await access.setPrincipalGrants(f.companyId, "agent", target.id, [{ permissionKey: "inbox:read", scope: null }], f.userId);
     expect(await stored()).toEqual([expect.objectContaining({ scope: null })]);
   });

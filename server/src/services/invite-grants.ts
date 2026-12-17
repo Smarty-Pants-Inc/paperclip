@@ -27,7 +27,8 @@ export function grantsFromDefaults(
     if (typeof record.permissionKey !== "string") continue;
     if (!validPermissionKeys.has(record.permissionKey)) continue;
     // A scope this loop cannot read would be stored as no scope, i.e. every member: drop the grant instead.
-    if (record.permissionKey === INBOX_READ_PERMISSION && record.scope !== undefined &&
+    // Absent counts as malformed here: unscoped has to be written as an explicit null.
+    if (record.permissionKey === INBOX_READ_PERMISSION &&
         parseInboxReadScope(record.scope).kind === "malformed") continue;
     result.push({
       permissionKey: record.permissionKey as (typeof PERMISSION_KEYS)[number],
@@ -67,7 +68,8 @@ export function humanJoinGrantsFromDefaults(
   permissionKey: (typeof PERMISSION_KEYS)[number];
   scope: Record<string, unknown> | null;
 }> {
-  const grants = grantsFromDefaults(defaultsPayload, "human");
+  // inbox:read is an agent permission; an invited person never receives it from defaults.
+  const grants = grantsFromDefaults(defaultsPayload, "human").filter((grant) => grant.permissionKey !== INBOX_READ_PERMISSION);
   if (grants.length === 0) return grantsForHumanRole(membershipRole);
   if (!grants.some((grant) => grant.permissionKey === "commentary:view")) {
     grants.push({ permissionKey: "commentary:view", scope: null });
