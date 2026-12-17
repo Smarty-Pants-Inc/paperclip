@@ -10,6 +10,7 @@ import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
@@ -100,6 +101,22 @@ const PREVIOUS_EXECUTION_UNVERIFIED = "Paperclip can't confirm that the previous
 
 export function isUserCommentContinuationReason(reason: string | null | undefined): boolean {
   return reason === "issue_commented" || reason === "issue_reopened_via_comment" || reason === "issue_assigned";
+}
+
+/** A native run that ended cancelled although nobody asked it to stop: its own cancellation record says no Stop was
+ * requested (the runner lost the provider session, or the provider or transport ended the turn), and it carries no
+ * person's, agent's or control plane's Stop mark. The Stop marks are those of the "stopped on request" reading (the
+ * fresh-continuation fallback's): a person's or agent's initiator, an operator interrupt, a recorded person's Stop
+ * request, or an acknowledged native Stop. */
+function isUnrequestedNativeCancellation(run: Run): boolean {
+  const cancellation = readRunCancellation(run.resultJson);
+  const result = run.resultJson;
+  return run.runtimeMode === "native" && run.status === "cancelled" && cancellation?.expected === false
+    && ["unknown", "provider", "transport"].includes(cancellation.source)
+    && ["system", "provider"].includes(cancellation.initiator.type)
+    && result?.operatorInterrupted !== true && !hasRecordedUserStopRequest(run) && !isAcknowledgedNativeStop(run)
+    && personStopOutcome(result) === null && result?.personStop == null
+    && result?.cancelledByActorType == null && result?.nativeCancellation == null && result?.startupCancellation == null;
 }
 
 function processStopped(pid: number): boolean {
@@ -588,6 +605,13 @@ export async function admitExplicitNativeContinuation(input: {
       && task.conversationAgentId === agentId && task.conversationUserId === actorId
       && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+    // A run cut without anyone's Stop (the runner lost its provider session) can still commit the accepted result
+    // that records the cancellation. Its board hold never settles by itself, so a person's Retry of this run, or their
+    // own message written after it ended, starts a new turn under the stop proofs below, as after a failed run.
+    // A Stop someone asked for keeps its own rules above.
+    const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run)
+      && (taskRetry?.sourceRunId === run.id
+        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
@@ -612,11 +636,11 @@ export async function admitExplicitNativeContinuation(input: {
     if (cancelledStartup) cancelledStartupIds.add(run.id);
     if (run.runtimeMode !== "native" && !unusedAdmission && !legacyUserTurn && !cancelledStartup) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
     // A provider failure can finish the normal result/assessment commit path.
-    // Its accepted failed or owner-continued cancelled result is immutable history, not a live controller.
+    // Its accepted failed, owner-continued or unrequested cancelled result is immutable history, not a live controller.
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
