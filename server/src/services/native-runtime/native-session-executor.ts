@@ -330,7 +330,7 @@ import { lostBoxCustodyCryptoFromConfig } from "./lost-box-custody-crypto.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
 import { proveHeldResult, type HeldResultProof } from "./lost-box-held-result.js";
-import { maskHeldReply, heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { heldProposalHoldsOwnerValue, maskHeldReply, heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -15240,6 +15240,10 @@ async function executePaperclipNativeSessionAttempt(
       try {
         replyText = await maskHeldReply(input.db, { companyId: input.execution.binding.companyId, runIds: [held.ownerRunId, input.execution.binding.runId], text: held.proof.reply.text, redactRunText: redactOutputText });
       } catch (error) { return refuseHeld(`reply_mask_unavailable: ${error instanceof Error ? error.message : "unknown"}`.slice(0, 160)); }
+      // The filed result itself (summary, evidence) is masked by the continuation's own values only when it is accepted: a value only the cut run registered would be stored in clear, so it refuses.
+      try {
+        if (await heldProposalHoldsOwnerValue(input.db, { companyId: input.execution.binding.companyId, ownerRunId: held.ownerRunId, proposal: held.proof.proposal })) return refuseHeld("result_holds_a_registered_value");
+      } catch (error) { return refuseHeld(`result_mask_unavailable: ${error instanceof Error ? error.message : "unknown"}`.slice(0, 160)); }
       if (!lostBoxCustody) return refuseHeld("custody_unavailable");
       // The first-turn admission, with the held result's own condition asked UNDER its locks (task, then run): the filed reply answers the cut run's inputs, in order, at their revisions, with the
       // person's answers, and a Stop that already returned this run's prompt, held it or began its startup cancellation refuses too. Any refusal runs the ordinary recovery, which meets the same

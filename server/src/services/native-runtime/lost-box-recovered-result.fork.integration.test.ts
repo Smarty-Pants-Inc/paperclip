@@ -12,7 +12,7 @@ import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { maskHeldReply, heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult as completeUnder, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { heldProposalHoldsOwnerValue, maskHeldReply, heldResultAnswersOwnerInputs, checkRecoveredCompletion, completeRecoveredHeldResult as completeUnder, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -38,7 +38,7 @@ const completeRecoveredHeldResult = (_db: unknown, input: Omit<Parameters<typeof
 const TERMINAL = { schema: "paperclip.prp.terminal.v1", provider: "pi_rpc", reportedWorkDisposition: "done", runTerminalState: "succeeded", turnTerminalState: "completed" } as const;
 
 /** A task with the cut owner (failed, no result) and the continuation (running, prepared with its own completion contract on the same task). */
-async function world(options: { contractAfterOwner?: boolean; ownerContract?: "same" | "other_requirement" | "none"; keptWakeCommentIds?: string[]; ownerWakeCommentIds?: string[]; ownerMessages?: Array<Record<string, unknown>>; keptMessages?: Array<Record<string, unknown>>; ownerAnswers?: unknown; keptAnswers?: unknown } = {}) {
+async function world(options: { contractAfterOwner?: boolean; ownerContract?: "same" | "other_requirement" | "none"; keptWakeCommentIds?: string[]; ownerWakeCommentIds?: string[]; ownerMessages?: Array<Record<string, unknown>>; keptMessages?: Array<Record<string, unknown>>; ownerAnswers?: unknown; keptAnswers?: unknown; commentUpdatedAt?: Record<string, Date>; noCommentRows?: boolean; noOwnerExecutionInput?: boolean } = {}) {
   const issueId = randomUUID(), ownerId = randomUUID(), keptId = randomUUID();
   await db.insert(issues).values({ id: issueId, companyId, title: "Recovered", status: "in_progress", workMode: "standard", assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId });
   await db.insert(heartbeatRuns).values({ id: ownerId, companyId, agentId, responsibleUserId: userId, status: "failed", runtimeMode: "native", nativeIssueId: issueId, errorCode: "native_provider_terminal_failed",
@@ -71,6 +71,16 @@ async function world(options: { contractAfterOwner?: boolean; ownerContract?: "s
   if (options.keptAnswers !== undefined) await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { interactionResponses: options.keptAnswers } } }).where(eq(heartbeatRuns.id, keptId));
   if (options.ownerWakeCommentIds && !options.ownerMessages) await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, wakeCommentIds: options.ownerWakeCommentIds } }).where(eq(heartbeatRuns.id, ownerId));
   if (options.keptWakeCommentIds && !options.keptMessages) await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, retryOfRunId: ownerId, keptSessionContinuation: true, wakeCommentIds: options.keptWakeCommentIds } }).where(eq(heartbeatRuns.id, keptId));
+  // The recorded executed input of each run (what its turn was given), and the comments both carry (a task's messages, last edited before the cut run took its input in unless a case says otherwise).
+  for (const [runId, none, answers] of [[ownerId, options.noOwnerExecutionInput, options.ownerAnswers], [keptId, false, options.keptAnswers]] as const) {
+    if (answers !== undefined || none) continue;
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { interactionResponses: [] } } }).where(eq(heartbeatRuns.id, runId));
+  }
+  const carried = [...new Set([...(options.ownerWakeCommentIds ?? []), ...(options.keptWakeCommentIds ?? []), ...(options.ownerMessages ?? []).map(message => String(message.id)), ...(options.keptMessages ?? []).map(message => String(message.id))])];
+  if (!options.noCommentRows) for (const id of carried) {
+    await db.insert(issueComments).values({ id, companyId, issueId, authorType: "user", authorUserId: userId, body: "A message", createdAt: new Date(Date.now() - 7_200_000),
+      updatedAt: options.commentUpdatedAt?.[id] ?? new Date(Date.now() - 3_600_000) });
+  }
   const binding = (await continuationStoreBinding(db as never, { companyId, issueId, runId: keptId, agentId, normalizedSessionId: native.normalizedSessionId, runnerSourceInstanceId: native.runnerInstanceId }))!;
   return { issueId, ownerId, keptId, proposal, binding, native };
 }
@@ -199,6 +209,24 @@ describe("a held result completed under the continuation", () => {
     expect(await completing).toMatchObject({ ok: true, disposition: "committed" });
   }, 90_000);
 
+  describe("the filed result (summary, evidence), not only the reply, holds none of the cut run's registered values", () => {
+    it("is refused when its summary or its evidence holds a value only the cut run's registry knew", async () => {
+      const w = await world();
+      const onlyB = "tool-value-only-the-cut-run-knew-in-the-result";
+      await createRunOutputSecretStore(db as never).registerAll(companyId, w.ownerId, [onlyB]);
+      const inSummary = { ...w.proposal, summary: `Published with ${onlyB}.` };
+      const inEvidence = { ...w.proposal, evidence: [{ kind: "note", detail: { nested: [`the value ${onlyB}`] } }] };
+      expect(await heldProposalHoldsOwnerValue(db as never, { companyId, ownerRunId: w.ownerId, proposal: inSummary })).toBe(true);
+      expect(await heldProposalHoldsOwnerValue(db as never, { companyId, ownerRunId: w.ownerId, proposal: inEvidence })).toBe(true);
+      expect(await heldProposalHoldsOwnerValue(db as never, { companyId, ownerRunId: w.ownerId, proposal: w.proposal })).toBe(false);
+    }, 90_000);
+    it("withholds when the cut run's registry cannot be read", async () => {
+      const w = await world();
+      await db.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot}, '{paperclipOutputSecretRedactions}', '"not-an-array"'::jsonb)` }).where(eq(heartbeatRuns.id, w.ownerId));
+      await expect(heldProposalHoldsOwnerValue(db as never, { companyId, ownerRunId: w.ownerId, proposal: w.proposal })).rejects.toThrow("run_secret_registry_unreadable");
+    }, 90_000);
+  });
+
   describe("the filed reply is masked with the values of BOTH runs", () => {
     it("masks a value only the cut run's registry knew (a tool value registered on it), a value only the continuation's knew, and the shape of a key", async () => {
       const w = await world();
@@ -252,7 +280,7 @@ describe("a held result completed under the continuation", () => {
     it("binds the same message at the same revision", async () => {
       const a = randomUUID();
       const message = { id: a, updatedAt: "2026-12-17T01:00:00.000Z", deleted: false, body: "Use March" };
-      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a], ownerMessages: [message], keptMessages: [message] });
+      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a], ownerMessages: [message], keptMessages: [message], commentUpdatedAt: { [a]: new Date(message.updatedAt) } });
       expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBeNull();
     }, 90_000);
     it("refuses when a person's answer to a question differs between the two (human answers are inputs)", async () => {
@@ -263,6 +291,29 @@ describe("a held result completed under the continuation", () => {
       const answers = [{ interactionId: "q1", answer: "yes" }];
       const w = await world({ ownerAnswers: answers, keptAnswers: answers });
       expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBeNull();
+    }, 90_000);
+    it("a chat task has NO envelope: a message EDITED after the cut run took its input in is refused (the edit was never answered)", async () => {
+      const a = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a], commentUpdatedAt: { [a]: new Date() } });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_inputs_differ");
+    }, 90_000);
+    it("a chat task with NO envelope binds a message that was not edited since the cut run took its input in", async () => {
+      const a = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a] });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBeNull();
+    }, 90_000);
+    it("refuses a message that was DELETED after the cut run took it in", async () => {
+      const a = randomUUID();
+      const w = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a] });
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, a));
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: w.ownerId, runId: w.keptId })).toBe("held_result_inputs_differ");
+    }, 90_000);
+    it("refuses when the evidence is missing: a message that no longer exists, or a run whose executed input was never recorded", async () => {
+      const a = randomUUID();
+      const gone = await world({ ownerWakeCommentIds: [a], keptWakeCommentIds: [a], noCommentRows: true });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: gone.ownerId, runId: gone.keptId })).toBe("held_result_inputs_unproven");
+      const none = await world({ noOwnerExecutionInput: true });
+      expect(await heldResultAnswersOwnerInputs(db as never, { companyId, ownerRunId: none.ownerId, runId: none.keptId })).toBe("held_result_inputs_unproven");
     }, 90_000);
     it("refuses when the continuation carries a message the cut run never received (a newer one is answered by the older reply): it stays queued for the ordinary run", async () => {
       const a = randomUUID(), newer = randomUUID();
