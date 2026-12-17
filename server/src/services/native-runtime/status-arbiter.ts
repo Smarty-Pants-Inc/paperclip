@@ -139,6 +139,20 @@ function humanBlockerOwner(blocker: NativeEvidenceAssessment["blocker"]): IssueU
  * away (to another agent or to a user) keeps its accepted result as history,
  * but its done report cannot close the new owner's task.
  */
+/**
+ * A done claim whose every criterion cites only the provider's agent message (provider:<provider>:agent-message).
+ * That is the result the Runner synthesizes for a task turn that ended with neither a finish nor a block
+ * (provider_backend.rs terminal events); its own marker does not reach the server, the transport strips it. A real
+ * paperclip_finish cites its own evidence. Such a claim is nobody's: a completion policy that accepts the agent's
+ * claim never accepts it, so the turn takes the incomplete path (one continuation, then a named recovery owner).
+ * The same rule as the tool-call-cap continuation's runnerFallbackDone.
+ */
+export function claimCitesOnlyProviderMessage(assessment: Pick<NativeEvidenceAssessment, "criterionAssessments">): boolean {
+  return assessment.criterionAssessments.length > 0
+    && assessment.criterionAssessments.every((criterion) => criterion.evidenceRefs.length > 0
+      && criterion.evidenceRefs.every((evidence) => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
+}
+
 export function ownsNativeTaskCompletion(
   issue: { assigneeAgentId: string | null; assigneeUserId: string | null },
   agentId: string,
@@ -609,6 +623,7 @@ export function arbitrateNativeStatus(input: {
     !input.assessment.hasBlockingRemainingWork;
   const policyClaimComplete =
     input.completionClaimPolicyAccepted === true &&
+    !claimCitesOnlyProviderMessage(input.assessment) &&
     input.assessment.reportedDisposition === "done" &&
     input.assessment.contractRevisionMatches &&
     input.assessment.objectiveClaimSatisfied &&
