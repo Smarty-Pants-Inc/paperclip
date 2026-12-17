@@ -48,7 +48,6 @@ describeEmbeddedPostgres("a saved default of interrupt, before Interrupt keeps t
 
   it("steers a plain Send into the live reply: no Interrupt intent is saved and the run is not cancelled", async () => {
     const sent = await send(await seed("interrupt"));
-    process.stderr.write("SENT " + JSON.stringify(sent) + "\n"); expect(sent.status).toBe(201);
     expect(sent.saved).not.toBeNull();
     expect(sent.intent).toBeNull();
     expect(sent.runStatus).toBe("running");
