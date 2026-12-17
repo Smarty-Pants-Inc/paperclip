@@ -100,7 +100,7 @@ import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } fro
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
-import { sendableInteractionResponses } from "../withheld-answers.js";
+import { failRefusedCarriedAnswers, sendableInteractionResponses } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -342,7 +342,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     return await selectHeartbeatRuntimeOnce(db, input);
   } catch (error) {
     const code = error instanceof Error ? error.message : "";
-    if (code === PROVIDER_INPUT_ID_HOLDS_VALUE || PROVIDER_INPUT_NOT_SENT_CODES.includes(code)) {
+    // An id that holds a value fails only the carried answers whose own card holds it (withheld-answers.ts); values that
+    // cannot be checked at all leave every carried answer unsent.
+    if (code === PROVIDER_INPUT_ID_HOLDS_VALUE) {
+      await failRefusedCarriedAnswers(db, { companyId: input.agent.companyId, runId: input.run.id });
+    } else if (PROVIDER_INPUT_NOT_SENT_CODES.includes(code)) {
       await failRefusedWakeAnswers(db, { companyId: input.agent.companyId, runId: input.run.id, errorCode: code });
     }
     throw error;
