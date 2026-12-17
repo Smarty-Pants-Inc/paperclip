@@ -31,7 +31,7 @@ import {
   pluginRunnerAiConnectionRequiredMessage,
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
-import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
+import { prepareConnectionInstructionDelivery, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { hasAssignedMcpGateway, resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
@@ -489,12 +489,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       // Tell the run about a permitted connection the left-out rule drops for its health (optional: a failed read leaves the
       // notice out). The two reads are independent, so they run together, each in its own span; both settle before an error.
       const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id }, gateway = hasAssignedMcpGateway(db);
+      // Connections whose guidance this run's identity cannot use: a notice for this turn, never the standing snapshot.
+      const unavailable: ConnectionInstructionOmission[] = [];
       const [leftOutForHealth, snapshot] = await Promise.allSettled([preconfiguredHome || !gateway ? [] : time("configuration_connection_health",
         () => connectionsLeftOutForHealth({ db, agent, runId: run.id })).catch((error) => {
           logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
-          return []; }), gateway ? time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding)) : resolveAssignedConnectionInstructionsForRun(db, binding)]);
+          return []; }), gateway ? time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding, unavailable)) : resolveAssignedConnectionInstructionsForRun(db, binding, unavailable)]);
       if (snapshot.status === "rejected") throw snapshot.reason;
-      return { snapshot: snapshot.value, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
+      return { snapshot: snapshot.value, unavailable, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
     })),
   ]);
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
@@ -535,6 +537,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
+    unavailable: preparedInstructions.value.unavailable,
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
@@ -566,5 +569,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     mergedConfig, configSnapshot, runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
     resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, assertConfigurationCurrent,
     runtimeSkillEntries, nativeRunnerPreparationSpans, runtimeConfig, agentIdentity, observability,
+    connectionInstructionOmissions: preparedInstructions.value.unavailable,
   };
 }
