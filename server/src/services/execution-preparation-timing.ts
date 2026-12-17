@@ -42,7 +42,9 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
   | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection"
-  | "warm_predecessor_checkpoint_wait" | "warm_owner_settle_wait" | "plugin_task_describe" | "pre_backend";
+  | "warm_predecessor_checkpoint_wait" | "warm_owner_settle_wait" | "plugin_task_describe" | "pre_backend"
+  | "state_migration_restore_harness" | "state_migration_controller_projection" | "state_migration_box_read"
+  | "state_migration_checks" | "state_migration_prior_verify" | "state_migration_backup_rehash" | "warm_close_wait";
 
 export type ExecutionPhase =
   | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
