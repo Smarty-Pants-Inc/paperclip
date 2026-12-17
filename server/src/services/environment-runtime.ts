@@ -16,6 +16,7 @@ import {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
   REUSABLE_SANDBOX_RESUME_BUDGET_MS,
   keepReplacedReusableSandboxLease,
+  recordReplacedSandboxStartOver,
   retireReplacedReusableSandboxLease,
   reusableSandboxKeptAfterReplacement,
   reusableSandboxLeaseIsIdle,
@@ -2442,6 +2443,11 @@ function createSandboxEnvironmentDriver(
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
               replacementLeaseId: recordedLease.id,
             });
+            // A kept sandbox had no verified harness backup: the fresh one cannot resume the session, so name the start-over.
+            if (input.issueId && input.agentId) {
+              await recordReplacedSandboxStartOver(db, { companyId: input.companyId, agentId: input.agentId,
+                issueId: input.issueId, runId: input.heartbeatRunId });
+            }
           } else {
             await retireReplacedReusableSandboxLease({
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,

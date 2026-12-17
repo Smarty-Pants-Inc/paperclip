@@ -121,25 +121,29 @@ suite("a reused sandbox whose failed predecessor's Runner cannot be retired", ()
       .where(eq(executionWorkspaces.id, task.workspaceId));
 
     /** A run resumes the box, is refused by the predecessor's Runner before any provider work, and asks for a fresh box. */
-    const refused = async () => {
+    const refused = async (owner = predecessor) => {
       const id = await run(task);
       const lease = await acquire(id);
       await preparePredecessorRetirementFallback(db, { id, companyId: task.companyId },
-        new NativePredecessorRetirementUnprovenError(predecessor, lease.lease.providerLeaseId,
+        new NativePredecessorRetirementUnprovenError(owner, lease.lease.providerLeaseId,
           new Error("runner_port_holder_owner_not_settled")));
       await runtime.releaseRunLeases(id, "released", undefined, "stop_and_retain");
       await db.update(heartbeatRuns).set({ status: "failed", errorCode: "adapter_failed", finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, id));
       return lease.lease.providerLeaseId;
     };
+    // Another failed run's Runner refused once here before: that is not this Runner refusing again.
+    const other = await run(task, { status: "failed", errorCode: "setup_failed", finishedAt: new Date() });
+    expect(await refused(other), "another Runner's refusal resumes box-1").toBe("box-1");
     expect(await refused(), "the first attempt resumes box-1").toBe("box-1");
     expect(await refused(), "one refusal keeps today's resume").toBe("box-1");
 
     // The same Runner refused twice: the next run starts on a fresh box restored from the committed save.
-    const next = await run(task);
+    // Admission has already bound the new run's own session id.
+    const next = await run(task, { nativeSessionId: randomUUID() });
     const lease = await acquire(next);
     expect(lease.lease.providerLeaseId, "a fresh box").toBe("box-2");
-    expect(resumed).toEqual(["box-1", "box-1"]);
+    expect(resumed).toEqual(["box-1", "box-1", "box-1"]);
     const oldLeases = await db.select({ status: environmentLeases.status }).from(environmentLeases)
       .where(eq(environmentLeases.providerLeaseId, "box-1"));
     expect(oldLeases.map((row) => row.status), "box-1 is kept, never destroyed").not.toContain("pending_cleanup");

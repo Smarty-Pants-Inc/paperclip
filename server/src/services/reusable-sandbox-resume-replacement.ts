@@ -205,10 +205,46 @@ export async function reusableSandboxReplacementPlan(input: {
     // result is committed, its last turn is saved; the sandbox is KEPT (never destroyed, so its Runner state stays for
     // collection) and the run starts on a fresh one restored from the committed workspace snapshot.
     if (input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) return "keep";
+    // The same unretired Runner already refused once after a resume of this sandbox: resuming it again repeats the
+    // refusal. Keep the sandbox and start on a fresh one restored from the committed save; the run names the start-over.
+    if (input.unretiredOwnerRunId && await unretiredOwnerRefusedAgain(db, lease, input.unretiredOwnerRunId)) return "keep";
     return null;
   }
 
   return "retire";
+}
+
+/** Whether an earlier lease of this sandbox already asked to replace it for the same unretired Runner. */
+async function unretiredOwnerRefusedAgain(db: Db, lease: EnvironmentLease, predecessorRunId: string): Promise<boolean> {
+  const [earlier] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+    sql`${environmentLeases.id} <> ${lease.id}`,
+    sql`${environmentLeases.metadata}->'replaceBeforeReuse'->>'predecessorRunId' = ${predecessorRunId}`)).limit(1);
+  return Boolean(earlier);
+}
+
+/** The reason a run's session starts over when its sandbox is replaced without the session's harness backup. */
+export const REPLACED_SANDBOX_START_OVER_REASON = "the previous box could not be resumed";
+
+/**
+ * A run that starts on a fresh sandbox without the previous session's harness backup cannot resume that session.
+ * Name the start-over on the run (sessionContinuity), with the agent's previous session on this task, so its first
+ * turn is told where the conversation it cannot continue ended. This names it more precisely than a generic naming.
+ */
+export async function recordReplacedSandboxStartOver(db: Db, input: { companyId: string; agentId: string; issueId: string;
+  runId: string }) {
+  const [previous] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId,
+    providerSessionId: sql<string | null>`coalesce(nullif(${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}', ''),
+      nullif(${heartbeatRuns.sessionIdAfter}, ''))` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), sql`${heartbeatRuns.id} <> ${input.runId}`,
+    sql`${heartbeatRuns.nativeSessionId} is not null`)).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
+  if (!previous) return;
+  const continuity = { freshWithPriorConversation: true, reason: REPLACED_SANDBOX_START_OVER_REASON,
+    previousProviderSessionId: previous.providerSessionId, previousNativeSessionId: previous.nativeSessionId };
+  await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb),
+    '{sessionContinuity}', ${JSON.stringify(continuity)}::jsonb)` }).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.runId)));
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
