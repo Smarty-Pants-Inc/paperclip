@@ -108,19 +108,21 @@ a company admin changed it, for every company, current and new.
 Under `automatic`, the policy may apply a binding request by itself when all of
 these hold:
 
-- it names, by `sourceConfigPath`, the proposing agent's own binding of an
-  active company-scope secret, so the target gains nothing the proposer does
-  not already use (a bare `secretId`, a `secretProposalId` and a person's own
-  user secret still wait for a person);
+- it names an active company-scope secret, by `secretId` or by the proposing
+  agent's own binding (`sourceConfigPath`); the proposing agent need not hold
+  the secret itself (a `secretProposalId` and a person's own user secret still
+  wait for a person);
 - the target is the proposing agent or one of its reports, and not a person's
   own main agent (their primary agent), whose bindings always go to a person;
 - no company admin marked the secret as needing a person.
 
-The target gets exactly the version the proposer's own binding selects: a
-proposer pinned to version 3 passes on version 3, and one on `latest` passes on
-`latest`. When a waiting binding is applied later, every binding the proposer
-then holds of that secret must select the same version, which the target gets;
-if they differ, or the proposer no longer holds the secret, a person decides.
+The target gets the version the proposer itself uses: that of the binding the
+request named by `sourceConfigPath`, or else the one version all of the
+proposer's own bindings of the secret select. A proposer pinned to version 3
+passes on version 3, and one on `latest` passes on `latest`. When the proposer
+holds no binding of the secret, or its bindings select different versions, the
+target gets the latest version, as a person's approval gives. A waiting binding
+applied later reads the proposer's bindings again.
 
 If the target holds no kept conversation, the binding is applied in the same
 request. If it holds some (a task session, saved or still being started, on a
@@ -150,8 +152,8 @@ value, `409`), the whole request is undone and nothing is left pending. An
 environment from its next run.
 
 Under `approval`, and for the requests above that do not qualify (for example
-a secret the proposing agent does not hold, or one named by `secretId`), the
-proposal stays `pending` until a person decides. A proposal of a new secret value (kind
+a marked secret, or a person's own main agent as the target), the proposal
+stays `pending` until a person decides. A proposal of a new secret value (kind
 `secret`) always waits for a person.
 
 Only a company admin (owner or admin member, or an instance admin) reads or

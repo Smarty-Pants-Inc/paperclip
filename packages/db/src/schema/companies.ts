@@ -52,14 +52,18 @@ export const companies = pgTable(
     feedbackDataSharingConsentByUserId: text("feedback_data_sharing_consent_by_user_id"),
     feedbackDataSharingTermsVersion: text("feedback_data_sharing_terms_version"),
     agentIdentityPolicy: text("agent_identity_policy").$type<AgentIdentityPolicy>(),
-    // Whether an agent's binding of a company secret it already holds, onto
-    // itself or a report, applies at once (`automatic`) or waits for a person
-    // (`approval`).
+    // Whether an agent's binding of a company secret onto itself or a report
+    // applies at once (`automatic`) or waits for a person (`approval`).
     // Only company admins read or change it (routes/secrets.ts).
+    // Every company that existed when migration 0567 ran, and every company
+    // Paperclip creates (companies.ts, headless-identity.ts, auth.ts), is
+    // `automatic`. The column default is `approval`, so a writer that does not
+    // know the policy (an older release, a copied or raw row) leaves the
+    // decision with a person.
     agentSecretBindingPolicy: text("agent_secret_binding_policy")
       .$type<AgentSecretBindingPolicyMode>()
       .notNull()
-      .default("automatic"),
+      .default("approval"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

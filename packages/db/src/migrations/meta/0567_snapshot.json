@@ -19359,7 +19359,7 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "default": "'automatic'"
+          "default": "'approval'"
         },
         "created_at": {
           "name": "created_at",

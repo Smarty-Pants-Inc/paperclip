@@ -83,8 +83,7 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
     <section aria-label="Agent access to secrets" className="flex flex-col gap-3">
       <h2 className="text-xs font-medium text-muted-foreground">Agent access to existing secrets</h2>
       <label htmlFor={`${fieldId}-mode`} className="flex max-w-xl flex-col gap-1.5 text-sm font-medium">
-        When an agent passes on a secret it already uses, to itself under another name or to one of
-        its reports
+        When an agent gives one of the company’s secrets to itself or to one of its reports
         <NativeSelect
           id={`${fieldId}-mode`}
           value={currentMode}

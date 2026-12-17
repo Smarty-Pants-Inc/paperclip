@@ -1620,7 +1620,7 @@ POST /api/responsibilities/{responsibilityId}/status-report
 | GET    | `/api/companies/:companyId/secrets` | List secrets (metadata only)        |
 | POST   | `/api/companies/:companyId/secrets` | Create secret                       |
 | PATCH  | `/api/secrets/:secretId`            | Update secret value (creates new version) |
-| POST   | `/api/agents/me/secret-proposals`   | Propose a secret, or bind an existing secret to yourself or a report (no person needed under the company's automatic policy when you name your own binding by sourceConfigPath) |
+| POST   | `/api/agents/me/secret-proposals`   | Propose a secret, or bind an existing company secret to yourself or a report (no person needed under the company's automatic policy) |
 | GET    | `/api/agents/me/secret-proposals`   | List proposals created by the agent and incoming bindings targeting it |
 | DELETE | `/api/agents/me/secret-proposals/:id` | Withdraw one pending proposal created by the agent |
 | GET    | `/api/agents/me/secrets`             | List secrets accessible to the current run (metadata only) |
@@ -1681,11 +1681,11 @@ A binding must specify exactly one of `secretProposalId`, `secretId`, or `source
 
 ##### Bindings applied at once (company policy)
 
-Each company has an agent secret binding policy, `automatic` unless a company admin set it to `approval`. Under `automatic`, a binding of a company secret you already hold, named by your own binding's `sourceConfigPath` (not by `secretId`), onto yourself under another path or onto one of your reports, needs no person. The target gets exactly the version your own binding selects (a pinned version stays pinned). Read the response's `status`:
+Each company has an agent secret binding policy, `automatic` unless a company admin set it to `approval`. Under `automatic`, a binding of an active company secret, named by `secretId` or by your own binding's `sourceConfigPath`, onto yourself or onto one of your reports, needs no person; you do not need to hold the secret yourself. The target gets the version you use yourself: the one your binding named by `sourceConfigPath` selects, or else the one all your bindings of that secret select (a pinned version stays pinned). If you hold none, or yours select different versions, it gets the latest version. Read the response's `status`:
 
 - `pending` with `waitsFor: "target_conversations"`: the target holds open conversations or has a run that has not finished (your own current run counts when you bind onto yourself), and applying now would start them over. The binding applies by itself once they end; do not raise it again. `waitingNote` says so in plain words. Until then, a run that needs the value can fetch it at run time from where it is kept (for example 1Password), inside the script that uses it. If they have not ended by `expiresAt` (14 days after you raised it), it expires like any pending request instead of applying; raise it again then.
 - `approved` with `resolvedByPolicy: "automatic"`: the binding is in place. An `access.*` alias can be fetched now; an `env.*` variable reaches the target's environment from its next run. Confirm with `GET /api/agents/me/secrets` (for a report, that agent confirms on its own run).
-- `pending` with no `waitsFor`: a person decides. This happens under `approval`, for a secret you do not hold yourself or name by `secretId`, for a target that is a person's own main agent, for a secret a company admin marked as holding a client's or another party's data, for a binding that waits on a `secretProposalId`, and for a person's own user secret. Do not raise the same binding again; wait for the decision.
+- `pending` with no `waitsFor`: a person decides. This happens under `approval`, for a target that is a person's own main agent, for a secret a company admin marked as holding a client's or another party's data, for a binding that waits on a `secretProposalId`, and for a person's own user secret. Do not raise the same binding again; wait for the decision.
 - An error (`409` when the path already holds another value, `403` outside your reporting line, `404` for an unknown secret): nothing was saved and nothing waits. Fix the cause before trying again.
 
 A proposal of a new secret value (`kind: "secret"`) always waits for a person. You cannot read or change the policy: only a company admin can.

@@ -319,8 +319,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   });
 
   // The company's agent secret binding policy: whether an agent's binding of a
-  // company secret it already holds, onto itself or a report, applies at once
-  // (`automatic`, the default) or waits for a person (`approval`), and the
+  // company secret onto itself or a report applies at once (`automatic`, the
+  // default) or waits for a person (`approval`), and the
   // secrets a company admin marked as holding a client's or another party's
   // data, whose bindings always wait for a person. Company admins only, for
   // reading and changing alike; no agent reaches either route.

@@ -270,7 +270,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       try {
         const rows = await db
           .insert(companies)
-          .values({ ...data, issuePrefix: candidate })
+          // A new company's agent secret binding policy is `automatic` (schema/companies.ts).
+          .values({ ...data, agentSecretBindingPolicy: data.agentSecretBindingPolicy ?? "automatic", issuePrefix: candidate })
           .returning();
         return rows[0];
       } catch (error) {

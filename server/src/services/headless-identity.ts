@@ -202,6 +202,7 @@ export function headlessIdentityService(
               issuePrefix: prefix,
               status: "active",
               defaultResponsibleUserId: "local-board",
+              agentSecretBindingPolicy: "automatic",
             })
             .returning({
               id: companies.id,

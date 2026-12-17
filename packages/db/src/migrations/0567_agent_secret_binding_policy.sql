@@ -1,4 +1,4 @@
--- paperclip:migration-compat online_compatible: a new table, one constant-default column and two nullable columns on existing tables, and CHECK constraints added NOT VALID, so no existing table is rewritten or scanned. The previous release never writes the new columns, so its rows take the default or NULL, which the new checks accept, and it reads both tables as before. The classifier recognizes each of those statements; it does not recognize SET LOCAL, which only bounds the brief ALTER TABLE locks to 5s, so a wait behind a long transaction fails instead of queueing reads of companies.
+-- paperclip:migration-compat online_compatible: a new table, one constant-default column and two nullable columns on existing tables, a changed column default, and CHECK constraints added NOT VALID, so no existing table is rewritten or scanned. The policy column is added with the default 'automatic', which every existing company takes, and its default then becomes 'approval' for rows written later without it; Paperclip's company creation writes 'automatic'. The previous release never writes the new columns, so its rows take the default or NULL, which the new checks accept, and it reads both tables as before. The classifier recognizes each of those statements; it does not recognize SET LOCAL, which only bounds the brief ALTER TABLE locks to 5s, so a wait behind a long transaction fails instead of queueing reads of companies.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE "company_secret_binding_approval_requirements" (
 	"secret_id" uuid PRIMARY KEY NOT NULL,
@@ -8,6 +8,7 @@ CREATE TABLE "company_secret_binding_approval_requirements" (
 );
 --> statement-breakpoint
 ALTER TABLE "companies" ADD COLUMN "agent_secret_binding_policy" text DEFAULT 'automatic' NOT NULL;--> statement-breakpoint
+ALTER TABLE "companies" ALTER COLUMN "agent_secret_binding_policy" SET DEFAULT 'approval';--> statement-breakpoint
 ALTER TABLE "company_secret_proposals" ADD COLUMN "resolved_by_policy" text;--> statement-breakpoint
 ALTER TABLE "company_secret_proposals" ADD COLUMN "waits_for" text;--> statement-breakpoint
 ALTER TABLE "company_secret_binding_approval_requirements" ADD CONSTRAINT "company_secret_binding_approval_requirements_secret_id_company_secrets_id_fk" FOREIGN KEY ("secret_id") REFERENCES "public"."company_secrets"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
