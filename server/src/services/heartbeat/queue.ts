@@ -226,7 +226,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, ownerChatRunSql, readOwnerChatRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -2906,23 +2906,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const serverFull = await serverRunAtCapacity(db);
     const cutoff = await getWorktreeExecutionCutoff();
+    // Reserved runs first (a member's own agent's, a person's own chat's: reservedRunSql), then the oldest.
     const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
+      .select({ agentId: heartbeatRuns.agentId, reserved: reservedRunSql() })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
         and(
           eq(heartbeatRuns.status, "queued"),
-          serverFull ? ownerChatRunSql() : undefined,
+          serverFull ? reservedRunSql() : undefined,
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
           localDispatch && scope?.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined,
           localDispatch && scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
           eq(companies.status, "active"),
           cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
         ),
-      );
+      )
+      .orderBy(heartbeatRuns.createdAt, heartbeatRuns.id);
 
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
+    const agentIds = [...new Set([...queuedRuns.filter(run => run.reserved), ...queuedRuns].map((r) => r.agentId))];
     for (const agentId of agentIds) {
       await startNextQueuedRunForAgent(agentId, true, true);
     }
@@ -3167,11 +3169,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
-      const readPassOwnerChatRunIds = () => readOwnerChatRunIds(db, queuedRuns.map(run => run.id));
-      let ownerChatRunIds: Set<string> | null = null;
+      const readPassReservedRunIds = () => readReservedRunIds(db, queuedRuns.map(run => run.id));
+      let reservedRunIds: Set<string> | null = null;
       if (await serverRunAtCapacity(db)) {
-        const ownerChatIds = ownerChatRunIds = await readPassOwnerChatRunIds();
-        queuedRuns = queuedRuns.filter(run => ownerChatIds.has(run.id));
+        const reservedIds = reservedRunIds = await readPassReservedRunIds();
+        queuedRuns = queuedRuns.filter(run => reservedIds.has(run.id));
         if (queuedRuns.length === 0) return [];
       }
 
@@ -3195,7 +3197,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
         if (claimedRuns.length >= availableSlots || isRunAdmissionClosed(agentId) || signal.aborted) break;
-        if (ownerChatRunIds && !ownerChatRunIds.has(candidate.id)) continue;
+        if (reservedRunIds && !reservedRunIds.has(candidate.id)) continue;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
@@ -3253,10 +3255,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await start.release();
           if (slots.refused === "agent") break;
           if (slots.refused === "server") {
-            // A capacity miss is not a declined claim; keep looking for owner Chat.
+            // A capacity miss is not a declined claim; keep looking for a reserved run.
             slots.refused = null;
-            ownerChatRunIds ??= await readPassOwnerChatRunIds();
-            if (ownerChatRunIds.size === 0) break;
+            reservedRunIds ??= await readPassReservedRunIds();
+            if (reservedRunIds.size === 0) break;
             continue;
           }
           noteDeclinedAgedClaim(candidate, "claim_declined");

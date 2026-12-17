@@ -18,7 +18,7 @@ import { persistActivity } from "../activity-log.js";
 import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
-import { readOwnerChatRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
+import { readReservedRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -677,9 +677,9 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
   const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
   const waiting = slots !== null && (slots.atCapacity || slots.contended);
-  const ownerChatRunIds = waiting ? await readOwnerChatRunIds(db, aged.map(run => run.runId)) : null;
+  const reservedRunIds = waiting ? await readReservedRunIds(db, aged.map(run => run.runId)) : null;
   // With room now, read again once dispatch has had the interval to use it.
-  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !ownerChatRunIds?.has(run.runId))
+  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId))
     ? new Date(now.getTime() + settleMs) : null;
   if (state.queuedRunSettleDueAt && (!settleDueAt || state.queuedRunSettleDueAt < settleDueAt)) settleDueAt = state.queuedRunSettleDueAt;
   state.queuedRunSettleDueAt = next ? settleDueAt : null;
@@ -689,7 +689,7 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
-      if (waiting && !ownerChatRunIds?.has(run.runId)) continue;
+      if (waiting && !reservedRunIds?.has(run.runId)) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {

@@ -1,0 +1,218 @@
+import type { Db } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns, issues, userCompanyPreferences } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { registerRunStartHandover } from "../run-start-handover.js";
+import { processRunDispatch } from "./process-run-dispatch.js";
+import { createHeartbeatQueue } from "./queue.js";
+
+// A member's own agent (the agent the member picked as primary, shown as theirs in the sidebar) is how that person
+// works in the company. Its runs must never wait for capacity other agents use: with the server full of other
+// agents' runs (PAPERCLIP_SERVER_MAX_RUNNING_RUNS, and PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS for this process
+// under cross-process work), every run of a member's own agent, in a chat or on a task, starts at once; such a run
+// is claimed before other agents' queued runs; and it does not count toward the limit the other agents share.
+// Other agents' runs still wait. Real PostgreSQL, the real wake path, queue and claim (and this process's dispatch
+// under cross-process work); only run execution is a stub, so a claimed run stays running.
+const support = await getEmbeddedPostgresTestSupport();
+if (!support.supported) console.warn(`Skipping member's own agent capacity database test: ${support.reason}`);
+
+type Arm = "ON" | "OFF";
+const ARMS: Arm[] = ["ON", "OFF"];
+
+describe.skipIf(!support.supported)("a full server and the runs of a member's own agent", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let db: Db;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-fork-member-agent-reserve");
+    db = createDb(database.connectionString, { maxConnections: 8 });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => {
+    registerRunStartHandover(null);
+    await db?.$client.end();
+    await database?.cleanup();
+  });
+  beforeEach(async () => {
+    await db.execute(sql`truncate table companies restart identity cascade`);
+  });
+  afterEach(() => {
+    registerRunStartHandover(null);
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  async function server(arm: Arm, options: { fill?: number } = {}) {
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "2");
+    const bootId = currentControllerBootId();
+    if (arm === "ON") {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "2");
+      registerRunStartHandover({ admitsDispatch: () => true, subscribe: () => () => {}, subscribeReadiness: () => () => {},
+        readReadiness: () => ({ ready: true }), isYielding: () => false, refreshIfStale: () => null,
+        isLeavingRunStarts: () => false, isActive: () => false } as never);
+      const lease = new Date(Date.now() + 3_600_000);
+      await db.insert(controllerInstances).values({ bootId, processSpace: "test", pid: process.pid, leaseExpiresAt: lease,
+        dispatchingAt: new Date(), dispatchLeaseExpiresAt: lease })
+        .onConflictDoUpdate({ target: controllerInstances.bootId, set: { leaseExpiresAt: lease, dispatchLeaseExpiresAt: lease,
+          dispatchingAt: new Date(), stoppedAt: null, fencedAt: null, fencedByEpoch: null } });
+    }
+    const [company] = await db.insert(companies).values({ name: "Team", issuePrefix: "TM" }).returning();
+    const member = async (id: string, status = "active") => {
+      await db.insert(authUsers).values({ id, name: id, email: `${id}@paperclip.test`, createdAt: new Date(), updatedAt: new Date() })
+        .onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: id, status,
+        membershipRole: "operator" });
+    };
+    await member("member-one");
+    await member("member-two");
+    await member("member-gone", "suspended");
+    await db.update(companies).set({ defaultResponsibleUserId: "member-one" }).where(eq(companies.id, company!.id));
+    const agent = async (name: string) => (await db.insert(agents).values({ companyId: company!.id, name, role: "engineer",
+      status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning())[0]!;
+    const own = await agent("Member one's agent"), ownTwo = await agent("Member two's agent");
+    const gone = await agent("Former member's agent");
+    const others = [await agent("Other A"), await agent("Other B"), await agent("Other C")];
+    for (const [userId, primary] of [["member-one", own], ["member-two", ownTwo], ["member-gone", gone]] as const) {
+      await db.insert(userCompanyPreferences).values({ companyId: company!.id, userId, primaryAgentId: primary.id,
+        primaryAgentInitialized: true });
+    }
+    const [chat] = await db.insert(issues).values({ companyId: company!.id, title: "Chat", status: "in_progress",
+      assigneeAgentId: own.id, conversationAgentId: own.id, conversationUserId: "member-one", conversationState: "active" }).returning();
+    const task = async (assignee: { id: string }, title = "Task") => (await db.insert(issues).values({ companyId: company!.id, title,
+      status: "todo", assigneeAgentId: assignee.id }).returning())[0]!;
+    const running = async (agentId: string) => (await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId,
+      status: "running", invocationSource: "automation", triggerDetail: "system", startedAt: new Date(), runtimeMode: "legacy",
+      controllerBootId: bootId, issueId: (await task({ id: agentId }, "Busy")).id }).returning())[0]!;
+    // Other agents fill the server (and this process's own share under cross-process work).
+    for (const other of others.slice(0, options.fill ?? 2)) await running(other.id);
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockImplementation(async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    deps.canStartNewExternalBotWork.mockResolvedValue(true);
+    const localDispatch = arm === "ON" ? processRunDispatch(db) : undefined;
+    if (arm === "ON") expect(localDispatch).toBeDefined();
+    const queue = createHeartbeatQueue(db, { ...deps, localDispatch });
+    const settle = async () => {
+      while (deps.activeRunExecutionPromises.size > 0) await Promise.allSettled([...deps.activeRunExecutionPromises]);
+    };
+    const queued = async (agentId: string, values: Partial<typeof heartbeatRuns.$inferInsert>) => (await db.insert(heartbeatRuns)
+      .values({ companyId: company!.id, agentId, status: "queued", invocationSource: "automation", triggerDetail: "system",
+        ...values }).returning())[0]!;
+    const status = async (runId: string) =>
+      (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.status;
+    const runOf = async (agentId: string, issueId: string) => {
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+      expect(run).toBeDefined();
+      return run!;
+    };
+    const assign = async (agentId: string, issueId: string) => queue.enqueueWakeup(agentId, { source: "automation",
+      triggerDetail: "system", reason: "issue_assigned", payload: { issueId }, requestedByActorType: "system", requestedByActorId: null,
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" } });
+    return { company: company!, own, ownTwo, gone, others, chat: chat!, task, running, deps, queue, settle, queued, status, runOf, assign };
+  }
+  type Server = Awaited<ReturnType<typeof server>>;
+
+  const chatContext = (f: Server, extra: Record<string, unknown> = {}) =>
+    ({ issueId: f.chat.id, taskId: f.chat.id, conversationSessionGeneration: 0, ...extra });
+  // Each kind of run of member one's own agent (and one of member two's), started while the server is full.
+  const kinds: Array<[string, (f: Server) => Promise<string>]> = [
+    ["a fresh message in the member's chat", async f => (await f.queued(f.own.id, { invocationSource: "on_demand",
+      triggerDetail: "manual", contextSnapshot: chatContext(f, { wakeReason: "issue_commented", wakeCommentId: randomUUID() }) })).id],
+    ["a card answer in the member's chat", async f => (await f.queued(f.own.id, { invocationSource: "on_demand",
+      triggerDetail: "manual", contextSnapshot: chatContext(f, { wakeReason: "interaction_pending", interactionId: randomUUID(),
+        interactionStatus: "answered" }) })).id],
+    ["the chat_task_completed report in the member's chat", async f => {
+      const deliveryId = randomUUID();
+      await f.queue.enqueueWakeup(f.own.id, { source: "automation", triggerDetail: "system", reason: "chat_task_completed",
+        idempotencyKey: `chat-completion:${deliveryId}:1`, allowRunCoalescing: false, requestedByActorType: "system",
+        requestedByActorId: "chat_completion_delivery", payload: { issueId: f.chat.id, chatCompletionDeliveryIds: [deliveryId] },
+        contextSnapshot: chatContext(f, { wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [deliveryId] }) });
+      return (await f.runOf(f.own.id, f.chat.id)).id;
+    }],
+    ["a retry in the member's chat", async f => {
+      const [failed] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.own.id, status: "failed",
+        invocationSource: "automation", triggerDetail: "system", startedAt: new Date(), finishedAt: new Date(),
+        contextSnapshot: chatContext(f, { wakeReason: "issue_commented" }) }).returning();
+      return (await f.queued(f.own.id, { retryOfRunId: failed!.id, contextSnapshot: chatContext(f, { wakeReason: "issue_commented" }) })).id;
+    }],
+    ["a continuation of the member's agent's task", async f => {
+      const task = await f.task(f.own);
+      return (await f.queued(f.own.id, { continuationAttempt: 1,
+        contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "issue_assigned" } })).id;
+    }],
+    ["a task run of the member's agent", async f => {
+      const task = await f.task(f.own);
+      await f.assign(f.own.id, task.id);
+      return (await f.runOf(f.own.id, task.id)).id;
+    }],
+    ["a task run of another member's own agent", async f => {
+      const task = await f.task(f.ownTwo);
+      await f.assign(f.ownTwo.id, task.id);
+      return (await f.runOf(f.ownTwo.id, task.id)).id;
+    }],
+  ];
+
+  for (const arm of ARMS) {
+    describe(`cross-process work ${arm}`, () => {
+      it.each(kinds)("starts %s at once", async (_name, make) => {
+        const f = await server(arm);
+        const runId = await make(f);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(await f.status(runId)).toBe("running");
+        expect(f.deps.executeRun.mock.calls.map(([id]) => id)).toContain(runId);
+      }, 120_000);
+
+      it("still holds other agents' runs, and the agent of a member who left, while the server is full", async () => {
+        const f = await server(arm);
+        const otherTask = await f.task(f.others[2]!);
+        await f.assign(f.others[2]!.id, otherTask.id);
+        const goneTask = await f.task(f.gone);
+        await f.assign(f.gone.id, goneTask.id);
+        // Another agent's run that names the member's chat is not the member's agent's run.
+        const foreign = await f.queued(f.others[2]!.id, { contextSnapshot: chatContext(f, { wakeReason: "issue_commented" }) });
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect((await f.runOf(f.others[2]!.id, otherTask.id)).status).toBe("queued");
+        expect((await f.runOf(f.gone.id, goneTask.id)).status).toBe("queued");
+        expect(await f.status(foreign.id)).toBe("queued");
+        expect(f.deps.executeRun).not.toHaveBeenCalled();
+      }, 120_000);
+
+      it("does not count the member's agent's running runs toward the limit the other agents share", async () => {
+        // One slot of two is used by another agent; the member's agent runs two runs of its own.
+        const f = await server(arm, { fill: 1 });
+        await f.running(f.own.id);
+        await f.running(f.ownTwo.id);
+        const otherTask = await f.task(f.others[2]!);
+        await f.assign(f.others[2]!.id, otherTask.id);
+        await f.settle();
+        const started = await f.runOf(f.others[2]!.id, otherTask.id);
+        expect(started.status).toBe("running");
+        // That was the last slot for other agents: the next one waits.
+        const nextTask = await f.task(f.others[1]!);
+        await f.assign(f.others[1]!.id, nextTask.id);
+        await f.settle();
+        expect((await f.runOf(f.others[1]!.id, nextTask.id)).status).toBe("queued");
+      }, 120_000);
+
+      it("claims the member's agent's queued run before other agents' earlier queued runs", async () => {
+        const f = await server(arm, { fill: 0 });
+        const otherTask = await f.task(f.others[0]!);
+        const earlier = await f.queued(f.others[0]!.id, { createdAt: new Date(Date.now() - 60_000),
+          contextSnapshot: { issueId: otherTask.id, taskId: otherTask.id, wakeReason: "issue_assigned" } });
+        const ownTask = await f.task(f.own);
+        const own = await f.queued(f.own.id, { contextSnapshot: { issueId: ownTask.id, taskId: ownTask.id, wakeReason: "issue_assigned" } });
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(f.deps.executeRun.mock.calls.map(([id]) => id)).toEqual([own.id, earlier.id]);
+      }, 120_000);
+    });
+  }
+});
