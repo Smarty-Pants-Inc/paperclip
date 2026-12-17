@@ -40,7 +40,7 @@ import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, STEERED_MESSAGE_OBLIGATION_KEYS, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { buildRunLogExcerptSettlement, runLogContentNotDeletedSql, runLogExcerptsInS3Enabled } from "./run-output.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
@@ -483,6 +483,17 @@ function controllerLeaseLossResultJson(signal: AbortSignal) {
 type RunPresentationWrite = { companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision };
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
+/** A late write over a run another path already ended keeps what that path committed about the run's steered messages: their receipts,
+ * release markers, the run's decision about them and its presentation decision (which the reply coverage reads). Completion's own copy of
+ * the result was read before that path committed, so its values for these keys are older than the row's. */
+function keepCommittedSteeringReceiptsSql(incoming: SQL) {
+  const keys = [...STEERED_MESSAGE_OBLIGATION_KEYS, "steeredWakeReviewed", "presentationDecision"];
+  return sql`coalesce(nullif(${incoming}, 'null'::jsonb), '{}'::jsonb) || (
+    select coalesce(jsonb_object_agg(committed.key, committed.value), '{}'::jsonb)
+    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else '{}'::jsonb end) as committed(key, value)
+    where committed.key in (${sql.join(keys.map(key => sql`${key}`), sql`, `)}))`;
+}
+
 async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresentationWrite) {
   await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
   await tx.update(heartbeatRuns).set({
@@ -922,9 +933,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
+            resultJson: keepCommittedSteeringReceiptsSql(preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            ),
+            )),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
