@@ -23,9 +23,11 @@ jobs:
     # Drafts create no job here; ci-base/ and ci-tip/ baseline drafts keep it.
     # On a ready PR every label event re-runs it, as before: a skipped run would
     # replace the passing check that Mergify requires for migration PRs.
+    # A new head on a ready PR (synchronize) runs it too: Mergify's in-place branch update keeps the PR ready
+    # (pr.yml's back-to-draft exempts it), and every fix-line/future-line PR needs this check on its head.
     if: >-
       (!github.event.pull_request.draft &&
-       (github.event.action == 'ready_for_review' ||
+       (github.event.action == 'ready_for_review' || github.event.action == 'synchronize' ||
         github.event.action == 'labeled' || github.event.action == 'unlabeled')) ||
       startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
       startsWith(github.event.pull_request.head.ref, 'ci-tip/')
