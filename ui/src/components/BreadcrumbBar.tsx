@@ -18,6 +18,7 @@ import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
 import { cn } from "../lib/utils";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
+import { useCachedUnreadChatCount } from "@/hooks/useCachedUnreadChatCount";
 
 type GlobalToolbarContext = { companyId: string | null; companyPrefix: string | null };
 
@@ -76,6 +77,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const { toggleSidebar, isMobile } = useSidebar();
   const { panelVisible, togglePanelVisible } = usePanel();
   const { selectedCompanyId, selectedCompany } = useCompany();
+  // The coordinator sidebar has no Chat entry: on a phone, the unread count rides on the button that opens it.
+  const unreadChats = useCachedUnreadChatCount(selectedCompanyId);
   const taskPanelOpen = breadcrumbPanelControl?.open ?? panelVisible;
   const toggleTaskPanel = breadcrumbPanelControl?.onToggle ?? togglePanelVisible;
   const canToggleProperties = showPropertiesToggle || (isMobile && Boolean(breadcrumbPanelControl));
@@ -127,11 +130,15 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     <Button
       variant="ghost"
       size="icon-sm"
-      className="mr-2 shrink-0"
+      className="relative mr-2 shrink-0"
       onClick={toggleSidebar}
-      aria-label="Open sidebar"
+      aria-label={coordinatorEnabled && unreadChats > 0 ? `Open sidebar, ${unreadChats} unread chats` : "Open sidebar"}
     >
       <Menu className="h-5 w-5" />
+      {coordinatorEnabled && unreadChats > 0 ? (
+        <span data-slot="sidebar-unread-badge" aria-hidden="true"
+          className="absolute -right-1 -top-1 flex min-w-4 items-center justify-center rounded-full bg-primary px-1 text-(length:--text-nano) leading-4 text-primary-foreground">{unreadChats > 99 ? "99+" : unreadChats}</span>
+      ) : null}
     </Button>
   );
 
