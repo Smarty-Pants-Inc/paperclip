@@ -248,7 +248,10 @@ export type PreparedInteraction = {
   usedDeprecatedResolverPolicyAlias: boolean;
   defaultAddresseeUserId: string | null;
   /** The quality-review items bound to this card, as bound to the task's execution policy. */
-  qualityItems: Array<{ qualityReview?: { key: string } | undefined }>;
+  qualityItems: Array<
+    Extract<CreateIssueThreadInteraction, { kind: "request_confirmation" }>["payload"]
+    | Extract<CreateIssueThreadInteraction, { kind: "request_item_verdicts" }>["payload"]["items"][number]
+  >;
 };
 
 type CreateInteractionOptions = {
