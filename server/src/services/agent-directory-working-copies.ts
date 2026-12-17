@@ -1,12 +1,13 @@
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
-import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, type DirectoryMergeLockOperation } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { withDirectoryMergeLock, directorySnapshotSha256, parseDirectorySnapshot, serializeDirectorySnapshot, type DirectoryMergeLockOperation, type DirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorageWarning, inspectAgentDirectory } from "./agent-file-store.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
@@ -17,6 +18,7 @@ import type { AuthorizationActor } from "./authorization.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { agentDirectoryBaselineDigest, agentDirectoryProbeProgram, observeLocalAgentDirectory } from "./agent-directory-probe.js";
+import { agentDirectoryRefreshDecisionScript, agentDirectoryRefreshProgram, refreshOperations, warmRefreshApply } from "./agent-directory-refresh.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { cachedAgentFileManifest, captureAgentFileCheckpoint, checkpointBaseline, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
@@ -92,8 +94,161 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!row || row.agentId !== agentId || row.state !== "warm_saved" || row.errorCode || !await owns(row)) return false;
     const entry = baseline(row).entries.get(row.entryFile);
     if (entry?.kind !== "file" || entry.hash !== row.receipt?.sessionEntryHash) return false;
-    return store.locked(companyId, agentId, actor(row), false, async (_tx, _agent, root) =>
+    return store.locked(companyId, agentId, actor(row), false, async (_tx, agent, root) => {
+      const canonical = checkpointSnapshot(await cachedAgentFileManifest(root));
+      // Another conversation's save that left the entry file alone is delivered into this live copy at handoff
+      // (refreshWarmCopy), so it does not cost this conversation its Runner.
+      return directorySnapshotSha256(canonical) === row.baseHash || (piWarmCopy(agent) && refreshableWarmCopy(row, canonical));
+    });
+  }
+  async function sameAsSaved(row: Copy) {
+    return store.locked(row.companyId, row.agentId, actor(row), false, async (_tx, _agent, root) =>
       directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash);
+  }
+  /** Only a Pi session is known to hold the entry file's text alone: its system instructions are the entry file. */
+  function piWarmCopy(agent: { adapterType: string; adapterConfig: unknown }): boolean {
+    return agent.adapterType === "paperclip_runner" && (agent.adapterConfig as { provider?: unknown } | null)?.provider === "pi_rpc";
+  }
+  /** The provider holds only the entry file's text; every other agent file is read from disk when used. */
+  function refreshableWarmCopy(row: Copy, canonical: DirectorySnapshot): boolean {
+    const entry = canonical.entries.get(row.entryFile);
+    return row.location !== "local" && entry?.kind === "file" && entry.hash === row.receipt?.sessionEntryHash;
+  }
+  /**
+   * Bring a clean warm sandbox copy up to the saved agent files after another conversation of the agent saved files
+   * other than the entry file, keeping its Runner and provider session. Only a Pi session qualifies:
+   * it holds only the entry file's text, and reads every other agent file from disk when it uses the file. Only the
+   * changed files move. The caller holds this copy's merge lock. The canonical lock is held only while the saved files
+   * are read, never across sandbox transfers. The handoff checks under that lock that the saved files did not move again.
+   * Returns null when the copy may not be refreshed (it holds an unsaved edit, cannot be read, is not a Pi sandbox copy)
+   * or when the refresh failed; the caller then retires the Runner as before.
+   * In the sandbox, each path is checked against the copy's base before it is touched, and each file lands by an atomic
+   * rename, so every path holds either its base or its saved version. If the refresh fails after it started, the row's
+   * base is set per path from what the copy now holds, so the retirement's collection saves no delivered file over a
+   * newer save, and still saves any edit the sandbox made meanwhile. If the copy cannot be read then, it is kept for
+   * recovery and nothing is saved from it.
+   */
+  async function refreshWarmCopy(row: Copy, target: AdapterExecutionTarget | null | undefined): Promise<Copy | null> {
+    if (row.location === "local" || target?.kind !== "remote" || target.transport !== "sandbox") return null;
+    const previous = baseline(row);
+    const capture = (base: AgentFileManifest) => captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot,
+      executionRoot: row.executionRoot, previous: base, target });
+    // The live copy must hold exactly its saved base, as a warm checkpoint proves it: an unsaved edit of this
+    // conversation is never overwritten, and a copy that cannot be read is not refreshed.
+    const current = await capture(row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(previous)).catch(() => null);
+    if (!current) return null;
+    try {
+      if (directorySnapshotSha256(checkpointSnapshot(current.manifest)) !== row.baseHash) return null;
+    } finally { await current.cleanup().catch(() => undefined); }
+    const scratch = path.join(path.dirname(row.localRoot), `refresh-${randomUUID()}`);
+    const delta = path.join(scratch, "delta"), projection = path.join(scratch, "projection");
+    const remoteScratch = path.posix.join(row.executionRoot, ".paperclip-runtime", path.basename(scratch));
+    const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+    let upload: PreparedAdapterExecutionTargetRuntime | undefined;
+    let saved: DirectorySnapshot | undefined;
+    let applyStarted = false;
+    // Unknown: the apply may still change the copy, and its decision marker must stay so it never can.
+    let applyOutcome: "unchanged" | "applied" | "unknown" = "unchanged";
+    const nonce = randomUUID();
+    const markers = path.posix.join(row.executionRoot, ".paperclip-runtime");
+    try {
+      // Read the saved files once, under the canonical lock: the changed files and a copy for the host projection.
+      const read = await store.locked(row.companyId, row.agentId, actor(row), false, async (_tx, agent, canonicalRoot) => {
+        if (!piWarmCopy(agent)) return null;
+        const canonical = checkpointSnapshot(await cachedAgentFileManifest(canonicalRoot));
+        if (!refreshableWarmCopy(row, canonical)) return null;
+        const ops = refreshOperations(previous, canonical, nonce);
+        await fs.mkdir(path.join(delta, "files"), { recursive: true, mode: 0o700 });
+        for (const { path: name } of ops.write) {
+          await fs.mkdir(path.dirname(path.join(delta, "files", name)), { recursive: true, mode: 0o700 });
+          await fs.copyFile(path.join(canonicalRoot, name), path.join(delta, "files", name));
+        }
+        await fs.writeFile(path.join(delta, "ops.json"), JSON.stringify(ops));
+        await fs.cp(canonicalRoot, projection, { recursive: true, preserveTimestamps: true });
+        return { canonical, ops };
+      });
+      if (!read) return null;
+      saved = read.canonical;
+      upload = await prepareAdapterExecutionTargetRuntime({ target, runId: row.runId,
+        adapterKey: `agent-refresh-${path.basename(scratch)}`, workspaceLocalDir: scratch, workspaceRemoteDir: remoteScratch,
+        syncWorkspace: false, assets: [{ key: "delta", localDir: delta, followSymlinks: false }] });
+      applyStarted = true;
+      applyOutcome = "unknown";
+      const applied = await runAdapterExecutionTargetShellCommand(row.runId, target,
+        `node -e ${quote(agentDirectoryRefreshProgram)} ${quote(upload.assetDirs.delta!)} ${quote(row.executionRoot)} ${warmRefreshApply.budgetMs}`,
+        { cwd: target.remoteCwd, env: {}, timeoutSec: warmRefreshApply.timeoutSec });
+      // 3, 4 and 5: the program refused before its decision and changed nothing.
+      if (!applied.timedOut && applied.exitCode !== null && [3, 4, 5].includes(applied.exitCode)) applyOutcome = "unchanged";
+      if (applied.exitCode !== 0 || applied.timedOut) throw new Error(`Agent directory refresh was not applied (exit ${applied.exitCode})`);
+      applyOutcome = "applied";
+      const baseHash = directorySnapshotSha256(read.canonical);
+      const verified = await capture(checkpointBaseline(read.canonical));
+      try {
+        if (directorySnapshotSha256(checkpointSnapshot(verified.manifest)) !== baseHash) throw new Error("Refreshed agent directory does not match the saved files");
+        // The host projection holds only the files staged at preparation, so it is simply refreshed.
+        await fs.mkdir(row.localRoot, { recursive: true, mode: 0o700 });
+        for (const entry of await fs.readdir(row.localRoot)) await fs.rm(path.join(row.localRoot, entry), { recursive: true, force: true });
+        await fs.cp(projection, row.localRoot, { recursive: true, preserveTimestamps: true });
+        logger.info({ runId: row.runId, written: read.ops.write.length, removed: read.ops.remove.length },
+          "Another conversation's saved agent files were delivered into the warm copy; its Runner is kept");
+        return await patch(row, { baseHash, candidateHash: baseHash, receipt: { ...row.receipt, baseline: serializeDirectorySnapshot(read.canonical),
+          checkpointManifest: verified.manifest, checkpointStats: verified.stats } });
+      } finally { await verified.cleanup().catch(() => undefined); }
+    } catch (error) {
+      logger.warn({ err: error, runId: row.runId, applyStarted, applyOutcome }, "Warm agent files could not be refreshed; the warm owner is retired");
+      if (applyStarted && saved) {
+        // When the apply's outcome is unknown, settle it first: take its decision marker, or wait until it is done.
+        const settled = applyOutcome !== "unknown" ? "known" : await runAdapterExecutionTargetShellCommand(row.runId, target,
+          agentDirectoryRefreshDecisionScript(row.executionRoot, nonce, quote),
+          { cwd: target.remoteCwd, env: {}, timeoutSec: warmRefreshApply.doneWaitSec + 15 })
+          .then(result => result.exitCode === 0 && !result.timedOut ? result.stdout.trim() : "unreachable", () => "unreachable");
+        if (settled === "known" || settled === "cancelled" || settled === "done") await rebaseAfterFailedRefresh(row, previous, saved, capture);
+        else await keepForRecovery(row, `A refresh of this warm copy did not settle (${settled}); it is kept for recovery and nothing is saved from it.`);
+      }
+      return null;
+    } finally {
+      await upload?.cleanupWorkspaceSnapshot?.().catch(() => undefined);
+      const paths = [...new Set([remoteScratch, upload?.runtimeRootDir,
+        ...(applyOutcome === "unknown" ? [] : [`${markers}/refresh-decision-${nonce}`, `${markers}/refresh-done-${nonce}`])]
+        .filter((value): value is string => Boolean(value)))];
+      await runAdapterExecutionTargetShellCommand(row.runId, target, `rm -rf -- ${paths.map(quote).join(" ")}`,
+        { cwd: target.remoteCwd, env: {}, timeoutSec: 15 }).catch(() => undefined);
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
+  }
+  /**
+   * After a refresh failed part-way, each path holds its base, its saved version, or an edit the sandbox made. Take as
+   * the path's base whichever of the first two it holds, so the collection saves only a sandbox edit, and never a
+   * delivered file over a newer save. Without a reading of the copy, keep it for recovery and save nothing from it.
+   */
+  async function keepForRecovery(row: Copy, errorMessage: string) {
+    await patch(row, { state: "unavailable", processStoppedAt: row.processStoppedAt ?? null, errorCode: "AGENT_FILES_SAVE_FAILED",
+      errorMessage, nextAttemptAt: null });
+  }
+  async function rebaseAfterFailedRefresh(row: Copy, previous: DirectorySnapshot, saved: DirectorySnapshot,
+    capture: (base: AgentFileManifest) => Promise<Awaited<ReturnType<typeof captureAgentFileCheckpoint>>>) {
+    const now = await capture(row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(previous)).catch(() => null);
+    if (!now) {
+      await keepForRecovery(row, "A refresh of this warm copy stopped part-way and the copy could not be read; it is kept for recovery and nothing is saved from it.");
+      return;
+    }
+    try {
+      const held = checkpointSnapshot(now.manifest);
+      const entries = new Map(previous.entries);
+      const names = (snapshot: DirectorySnapshot) => [...snapshot.entries].map(([name]) => name);
+      for (const name of new Set([...names(previous), ...names(saved), ...names(held)])) {
+        const holds = JSON.stringify(held.entries.get(name));
+        if (holds === JSON.stringify(saved.entries.get(name)) && holds !== JSON.stringify(previous.entries.get(name))) {
+          const entry = saved.entries.get(name);
+          if (entry) entries.set(name, entry); else entries.delete(name);
+        }
+      }
+      const base = { ...previous, entries };
+      const baseHash = directorySnapshotSha256(base);
+      // No stamps: the collection rehashes every file and ships each one that differs from this base.
+      await patch(row, { baseHash, candidateHash: baseHash, receipt: { ...row.receipt, baseline: serializeDirectorySnapshot(base),
+        checkpointManifest: checkpointBaseline(base) } });
+    } finally { await now.cleanup().catch(() => undefined); }
   }
   async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean, tryPreparedBase = false) {
     if (target.kind !== "remote" || row.location !== `remote:${target.environmentId ?? ""}`) throw new Error("Agent directory environment changed");
@@ -149,6 +304,13 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       if (!prior || prior.agentId !== input.agentId) throw conflict("Managed warm directory owner changed");
       return serial(prior, async current => {
         if (current.state !== "warm_saved" || current.errorCode || !await owns(current) || current.location !== (input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local")) throw conflict("Managed warm directory is not reusable");
+        // Another conversation's save is delivered into this copy before the handoff; anything else retires as before.
+        if (!await sameAsSaved(current)) {
+          current = await refreshWarmCopy(current, input.target).catch(error => {
+            logger.warn({ err: error, runId: current.runId }, "Warm agent files could not be refreshed; the warm owner is retired");
+            return null;
+          }) ?? current;
+        }
         const { refusedSave: _predecessorRefusal, ...inherited } = current.receipt ?? {};
         const receipt = { ...inherited, cleanup: input.target?.kind === "remote" ? { leaseId: input.target.leaseId ?? null, remoteCwd: input.target.remoteCwd } : undefined };
         // Insert before taking the agent-row lock: this foreign key needs an
