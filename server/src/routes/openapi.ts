@@ -23,6 +23,7 @@ import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestat
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
 import { pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
+import { chatPinnedMessageBeaconSchema } from "./chat-pinned-message-beacon-schema.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@paperclipai/shared";
 import { agentCaseHandoffSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@paperclipai/shared";
 import {
@@ -4836,6 +4837,19 @@ registry.registerPath({
     401: r.unauthorized,
     422: r.unprocessable,
   },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/issues/{issueId}/pinned-message-beacon",
+  tags: ["issues"],
+  summary: "Record a content-free diagnostic for a chat message that stays pinned",
+  description: "Board only, with access to companyId. Ids and flags only; the server writes one log line and stores nothing. At most 20 per person per minute.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), issueId: z.string().uuid() }),
+    body: jsonBody(chatPinnedMessageBeaconSchema),
+  },
+  responses: { 204: { description: "Recorded" }, 400: r.badRequest, 403: r.forbidden, 404: r.notFound, 429: r.tooManyRequests },
 });
 
 registry.registerPath({
