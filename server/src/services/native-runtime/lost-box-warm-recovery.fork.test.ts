@@ -12,7 +12,7 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
 import { canonicalJson, heldProposalFromJournal, provenHeldProposal, proveHeldResult } from "./lost-box-held-result.js";
-import { abandonLostBoxSettle, advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
+import { abandonLostBoxSettle, advanceLostBoxClaim, claimLostBoxCustody, recordLostBoxSettleFailure, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -267,6 +267,75 @@ describe("the admission names the gate that refused", () => {
     const w = await world();
     expect(await lostBoxOwnerAdmission(db as never, { companyId: w.companyId, issueId: w.issueId, priorRunId: randomUUID(), keptRunId: w.keptId }))
       .toEqual({ admitted: false, refusedBy: "owner_not_a_resultless_provider_terminal_failure" });
+  }, 60_000);
+});
+
+describe("a settle that failed with nothing left running does not wedge the conversation", () => {
+  // The claim as a dispatched settle leaves it, and the settler's own lease on the SAME box as the product leaves it after the failed run.
+  async function dispatched(state: "dispatch_intent" | "dispatch_consumed" = "dispatch_consumed") {
+    const w = await world();
+    const claim = { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId };
+    expect(await claimLostBoxCustody(db as never, claim)).toBe(true);
+    for (const [from, to] of [["claimed", "copied"], ["copied", "dispatch_intent"], ...(state === "dispatch_consumed" ? [["dispatch_intent", "dispatch_consumed"]] : [])] as Array<[never, never]>) {
+      expect(await advanceLostBoxClaim(db as never, { ...claim, from, to })).toBe(true);
+    }
+    return w;
+  }
+  const restop = async (w: Awaited<ReturnType<typeof world>>, confirmedAt: Date) => {
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.keptLeaseId));
+    const receipt = { ...remoteTerminationReceipt(lease as never, { providerLeaseId: BOX, state: "stopped" })!, confirmedAt: confirmedAt.toISOString() };
+    await db.update(environmentLeases).set({ status: "released", releasedAt: confirmedAt, cleanupStatus: "success", metadata: { ...(lease!.metadata ?? {}), remoteExecutionTermination: receipt } })
+      .where(eq(environmentLeases.id, w.keptLeaseId));
+  };
+  const holds = (w: Awaited<ReturnType<typeof world>>) => lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId });
+  it.each(["dispatch_intent", "dispatch_consumed"] as const)("records the failure on the claimant's own claim at %s, and nowhere else", async state => {
+    const w = await dispatched(state);
+    expect(await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: randomUUID(), code: "x" })).toBe(0);
+    expect(await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: w.keptId, code: "runner_state_identity_mismatch: remote_warm_session_unproven" })).toBe(1);
+    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.ownerLeaseId));
+    expect((row!.metadata as { lostBoxCustody: { settleFailure: unknown } }).lostBoxCustody.settleFailure).toMatchObject({ code: "runner_state_identity_mismatch: remote_warm_session_unproven", at: expect.any(String) });
+  }, 60_000);
+  it("records nothing for a saved settle, an unstamped run or a run with no claim", async () => {
+    const w = await dispatched();
+    const claim = { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId };
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "dispatch_consumed", to: "saved" })).toBe(true);
+    expect(await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: w.keptId, code: "x" })).toBe(0);
+    const plain = await world({ stamp: false });
+    expect(await recordLostBoxSettleFailure(db as never, { companyId: plain.companyId, runId: plain.keptId, code: "x" })).toBe(0);
+  }, 60_000);
+  it.each(["dispatch_intent", "dispatch_consumed"] as const)("RELEASES a recorded failure once the product re-stopped the settler's box after it, saying so, from %s", async state => {
+    const w = await dispatched(state);
+    await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: w.keptId, code: "runner_state_identity_mismatch: remote_warm_session_unproven" });
+    expect(await holds(w), "holds until the box is re-stopped").toBe(true);
+    await restop(w, new Date(Date.now() + 5_000));
+    expect(await holds(w)).toBe(false);
+    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.ownerLeaseId));
+    expect(row!.metadata).toMatchObject({ lostBoxCustody: { state: "abandoned", releasedBy: "settle_failed_box_restopped", claimedBy: w.keptId, settleFailure: { code: expect.any(String) } } });
+    // one try: the claim is spent, nothing offers a second settle
+    expect(await claimLostBoxCustody(db as never, { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: randomUUID() })).toBe(false);
+    expect(await holds(w)).toBe(false);
+  }, 60_000);
+  it("keeps holding when the box was stopped BEFORE the failure (that stop proves nothing about what ran after it)", async () => {
+    const w = await dispatched();
+    await restop(w, new Date(Date.now() - 60_000));
+    await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: w.keptId, code: "x" });
+    expect(await holds(w)).toBe(true);
+  }, 60_000);
+  it("keeps holding a failure with no stop receipt, and a stop receipt with no recorded failure", async () => {
+    const failedOnly = await dispatched();
+    await recordLostBoxSettleFailure(db as never, { companyId: failedOnly.companyId, runId: failedOnly.keptId, code: "x" });
+    expect(await holds(failedOnly)).toBe(true);
+    const stoppedOnly = await dispatched();
+    await restop(stoppedOnly, new Date(Date.now() + 5_000));
+    expect(await holds(stoppedOnly), "a settle whose outcome nobody recorded may have run").toBe(true);
+  }, 60_000);
+  it("keeps holding when the stop receipt is another run's or not bound to the settler's lease", async () => {
+    const w = await dispatched();
+    await recordLostBoxSettleFailure(db as never, { companyId: w.companyId, runId: w.keptId, code: "x" });
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.keptLeaseId));
+    const foreign = { ...remoteTerminationReceipt({ ...lease, id: randomUUID() } as never, { providerLeaseId: BOX, state: "stopped" })!, confirmedAt: new Date(Date.now() + 5_000).toISOString() };
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: { ...(lease!.metadata ?? {}), remoteExecutionTermination: foreign } }).where(eq(environmentLeases.id, w.keptLeaseId));
+    expect(await holds(w)).toBe(true);
   }, 60_000);
 });
 
