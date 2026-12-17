@@ -10,6 +10,7 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { maskProviderContext } from "../provider-input-redaction.js";
@@ -160,7 +161,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     delete context.paperclipSkillTest;
   }
   delete context.nativeContinuationReadState;
-  const executionContinuation =
+  const builtExecutionContinuation =
     issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
       ? await buildExecutionContinuation({
           db,
@@ -177,6 +178,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
         })
       : null;
+  // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so the task
+  // keeps running (withheld-answers.ts).
+  const executionContinuation = issueRef
+    ? await withholdUnsendableAnswers(db, builtExecutionContinuation, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id })
+    : builtExecutionContinuation;
   context.executionContinuation = executionContinuation;
   let parkedWithheld: string[] = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
