@@ -25,7 +25,7 @@ import { repairLostNativeReviews } from "./recovery/pending-native-review-recove
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
-import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
+import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
@@ -4264,13 +4264,22 @@ export function heartbeatService(
       } catch (err) {
         if (err instanceof ConfigurationSupersededFailure) throw err;
         await persistUsageCaptureFailure?.();
-        const agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
-          run, error: err, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
-          schedule: (runId, retryAt, mode) => scheduleNativeSessionResumeDispatch(runId, retryAt, mode),
-          record: retryAt => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
-            message: "Another run of this agent is still using its files; this run continues when it finishes",
-            payload: { retryReasonCode: "agent_directory_operation_busy", nextAttemptAt: retryAt.toISOString() } }),
-        });
+        let agentDirectoryDeferral: Awaited<ReturnType<typeof deferRunForBusyAgentDirectory>>;
+        try {
+          agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
+            run, error: err, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
+            schedule: (runId, retryAt, mode) => scheduleNativeSessionResumeDispatch(runId, retryAt, mode),
+            record: retryAt => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+              message: "Another run of this agent is still using its files; this run continues when it finishes",
+              payload: { retryReasonCode: "agent_directory_operation_busy", nextAttemptAt: retryAt.toISOString() } }),
+          });
+        } catch (boundEnd) {
+          // The owner wait this attempt carried passed its bound while its files were busy: the run ends there, as
+          // the owner wait itself ends it (session kept), instead of being deferred again.
+          if (!(boundEnd instanceof NativeWarmOwnerHandoverTimeoutError)) throw boundEnd;
+          err = boundEnd;
+          agentDirectoryDeferral = "refused";
+        }
         if (agentDirectoryDeferral === "deferred") {
           nativeSessionResumeScheduled = true;
           return;
