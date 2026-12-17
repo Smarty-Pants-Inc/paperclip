@@ -151,6 +151,32 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     expect(await succeeded()).toHaveLength(0);
   });
 
+  /** A run admitted under NO project (saved as an explicit null), whose task is now in a project. */
+  async function admittedWithNoProject() {
+    const f = await movedTask();
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issue.id, admittedProjectId: null } }).where(eq(heartbeatRuns.id, f.run.id));
+    return f;
+  }
+
+  it("(8) a run admitted under no project gets no grant from the project its task is in now, and that project's blocks apply", async () => {
+    const f = await admittedWithNoProject();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow only in the project the task is in now", policyType: "allow",
+      selectors: { toolName: "fixture:read_status", projectIds: [f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403 });
+    await blockIn(f, f.moved.id);
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(8b) a run admitted under no project still runs where no policy refuses, and refuses a caller that names the project its task is in", async () => {
+    const f = await admittedWithNoProject();
+    const gateway = await allowedFixtureTool(f);
+    await expect(callTool(gateway, f)).resolves.toMatchObject({ toolName: "read_status" });
+    await expect(callTool(gateway, f, f.moved.id)).rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" });
+  });
+
   it("(2d) without the move, the same admitted-project allow still lets the call through (guard)", async () => {
     const f = await movedTask();
     await h.db.update(issues).set({ projectId: f.admitted.id }).where(eq(issues.id, f.issue.id));
