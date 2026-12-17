@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
+import { accessApi } from "@/api/access";
 import { primaryAgentApi } from "@/api/primaryAgent";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { useSidebar } from "@/context/SidebarContext";
@@ -27,7 +28,7 @@ const STATUS_PRESENTATION: Record<string, { label: string; dot: string }> = {
 };
 
 /** The owner's name when there is a real one; the server sends null for an email or address-like name. */
-const ownerLabel = (owner: string | null) => `${owner ?? "A teammate"}'s Smarty`;
+export const ownerLabel = (owner: string | null) => `${owner ?? "A teammate"}'s Smarty`;
 
 /**
  * A read-only card about someone else's main agent. It is information only: no
@@ -53,24 +54,54 @@ function PrimaryAgentCard({ agent, owner }: { agent: Agent; owner: string | null
   </div>;
 }
 
-function ReadOnlyAgentRow({ agent, owner }: { agent: Agent; owner: string | null }) {
+function OwnerChip({ owner }: { owner: string | null }) {
+  return <span className="ml-auto flex shrink-0 items-center gap-1 text-(length:--text-nano) text-muted-foreground">
+    <Eye className="size-3" aria-hidden />{owner ? <span className="max-w-16 truncate">{owner}</span> : <span className="sr-only">Read only</span>}
+  </span>;
+}
+
+function ReadOnlyAgentRow({ agent, owner, conversationIssueId }: { agent: Agent; owner: string | null; conversationIssueId: string | null }) {
   const { isMobile } = useSidebar();
   const [open, setOpen] = useState(false);
+  // The owner's conversation with their Smarty, to read (the server refuses every write there).
+  if (conversationIssueId) {
+    return <SidebarNavItem className="design-sidebar-item" to={`/issues/${encodeURIComponent(conversationIssueId)}`}
+      label={agent.name} iconNode={<AgentAvatar agent={agent} size={16} />} trailing={<OwnerChip owner={owner} />} />;
+  }
   return <Flyout open={open} onOpenChange={setOpen}>
     <FlyoutTrigger asChild>
       <button type="button" aria-haspopup="dialog" aria-label={`${agent.name}, ${ownerLabel(owner)}, read only. Show details`}
         className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left font-medium transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring">
         <span data-slot="sidebar-nav-icon" className="relative flex size-4 shrink-0 items-center justify-center"><AgentAvatar agent={agent} size={16} /></span>
         <TruncatedText className="min-w-0 flex-1 truncate">{agent.name}</TruncatedText>
-        <span className="ml-auto flex shrink-0 items-center gap-1 text-(length:--text-nano) text-muted-foreground">
-          <Eye className="size-3" aria-hidden />{owner ? <span className="max-w-16 truncate">{owner}</span> : <span className="sr-only">Read only</span>}
-        </span>
+        <OwnerChip owner={owner} />
       </button>
     </FlyoutTrigger>
     <FlyoutContent side={isMobile ? "bottom" : "right"} align="start" className="w-auto p-0" aria-label={`${agent.name}, read only`}>
       <PrimaryAgentCard agent={agent} owner={owner} />
     </FlyoutContent>
   </Flyout>;
+}
+
+/**
+ * The one answer for every control on another person's Smarty conversation: read only unless the viewer is its
+ * owner or an instance admin (as the server decides). `entry` names whose it is. Server-backed: the conversation
+ * comes from the primary agents list, the admin capability from the viewer's board access.
+ */
+export function useReadOnlyPrimaryConversation(
+  issue: { id: string; companyId: string; conversationAgentId?: string | null; conversationUserId?: string | null } | null | undefined,
+  viewerUserId: string | null,
+) {
+  const isConversation = Boolean(issue?.conversationAgentId) && issue?.conversationUserId !== viewerUserId;
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: isConversation,
+  });
+  const others = useOtherPrimaryAgents(isConversation ? issue!.companyId : null, viewerUserId);
+  const entry = isConversation ? others.data?.find((row) => row.conversationIssueId === issue!.id) : undefined;
+  const mayWrite = access.data?.isInstanceAdmin === true || access.data?.source === "local_implicit";
+  return { readOnly: Boolean(entry) && !mayWrite, entry: entry && !mayWrite ? entry : undefined };
 }
 
 /** Other people's main agents in this company; shared by the section and by Recents. */
@@ -86,8 +117,10 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
 
 /**
  * The person's own main agent, always first and bold, then other people's main
- * agents as read-only rows that open an information card. A person with no main
- * agent gets no bold row: none is invented.
+ * agents as read-only rows. A row opens the owner's conversation with it, to read
+ * (the server refuses every write there), or an information card when there is no
+ * conversation the viewer may read. A person with no main agent gets no bold row:
+ * none is invented.
  */
 export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const [openState, setOpenState] = useState(true);
@@ -100,7 +133,8 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
     const byId = new Map(agents.map(agent => [agent.id, agent]));
     return (others.data ?? []).flatMap(entry => {
       const agent = byId.get(entry.agentId);
-      return agent && agent.status !== "terminated" ? [{ userId: entry.userId, agent, owner: entry.userName }] : [];
+      return agent && agent.status !== "terminated"
+        ? [{ userId: entry.userId, agent, owner: entry.userName, conversationIssueId: entry.conversationIssueId ?? null }] : [];
     });
   }, [agents, others.data]);
   const own = primary?.primaryAgent ?? null;
@@ -118,7 +152,8 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
       <span className="min-w-0 flex-1">Couldn't load other Smarties.</span>
       <button type="button" onClick={() => { void others.refetch(); }} disabled={others.isFetching} className="rounded px-1.5 py-1 pointer-coarse:min-h-11 text-foreground underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring">Retry</button>
     </div> : null}
-    {shown.map(({ userId: ownerId, agent, owner }) => <ReadOnlyAgentRow key={ownerId} agent={agent} owner={owner} />)}
+    {shown.map(({ userId: ownerId, agent, owner, conversationIssueId }) =>
+      <ReadOnlyAgentRow key={ownerId} agent={agent} owner={owner} conversationIssueId={conversationIssueId} />)}
     {rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
       className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
       {expanded ? <ChevronDown className="size-4 shrink-0" aria-hidden /> : <ChevronRight className="size-4 shrink-0" aria-hidden />}
