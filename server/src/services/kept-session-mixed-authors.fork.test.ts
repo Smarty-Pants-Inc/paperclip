@@ -8,10 +8,11 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { and } from "drizzle-orm";
+import { agentWakeupRequests } from "@paperclipai/db";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
-import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -119,5 +120,62 @@ suite("a kept Pi session never receives another person's text", () => {
     const observed = kept(await continuationOf(f));
     console.log("OBS recovery-agent-missing", JSON.stringify(observed));
     expect(observed).toMatchObject({ kept: true, fresh: false });
+  }, 60_000);
+
+  /** `author`'s message saved on the task while the agent was busy: an ordinary deferred comment wake, which admission adopts into the next run. */
+  async function savedMessage(issueId: string, author: string, body: string) {
+    const id = await comment(issueId, author, body);
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: author, idempotencyKey: `saved-${id}`,
+      payload: withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: { issueId, wakeReason: "issue_commented", source: "issue.comment" } }, [id]) });
+    return id;
+  }
+
+  /**
+   * alice's Pi run on the task failed and its stop left a hold; `saved` messages wait on the task. alice's next message releases the hold through the real wake
+   * admission (the run stays queued: the agent's only slot is taken).
+   */
+  async function releasedByMessage(saved: (issueId: string) => Promise<string[]>) {
+    const issueId = randomUUID(), sourceId = randomUUID(), sessionId = randomUUID();
+    const started = new Date(Date.now() - 3 * 60 * 60_000), finished = new Date(Date.now() - 2 * 60 * 60_000);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", assigneeAgentId: agentId, responsibleUserId: alice, status: "in_progress" });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, id: sourceId, issueId, nativeIssueId: issueId, runtimeMode: "native", driverKind: "pi_rpc", status: "failed",
+      processPid: 999999999, responsibleUserId: alice, errorCode: "adapter_failed", nativeSessionId: sessionId, sessionIdAfter: "provider-session",
+      createdAt: started, startedAt: started, finishedAt: finished, contextSnapshot: { issueId },
+      runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: "40",
+        identity: { companyId, agentId, issueId, runId: sourceId, sessionId } } } });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: sourceId, eventType: "turn.started", seq: 1 });
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: sourceId });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: sourceId, phase: "terminal_failure", attempt: 1,
+      failureDetail: { replacementDenied: "uncertain_external_action" } });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
+      fingerprint: sourceId, status: "resolved", outcome: "blocked", nextAction: "Automatic recovery stopped.",
+      evidence: { runId: sourceId, originalFailureCode: "adapter_failed", automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } });
+    const waiting = await saved(issueId);
+    const next = await comment(issueId, alice, "Please continue");
+    const [busy] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: busy!.id, status: "running", contextSnapshot: { issueId: busy!.id } });
+    await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+      requestedByActorId: alice, payload: { issueId, commentId: next }, contextSnapshot: { issueId, wakeCommentId: next } });
+    const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")));
+    expect(queued).toHaveLength(1);
+    return { waiting, next, context: queued[0]!.contextSnapshot as Record<string, unknown> };
+  }
+
+  it("RED (admission adopts a saved message into a released hold's kept run): bob's message starts a new session, still delivered", async () => {
+    const f = await releasedByMessage(async issueId => [await savedMessage(issueId, bob, "Also add my private note.")]);
+    const observed = { previousRunIdSet: typeof f.context.previousRunId === "string", ...kept(f.context) };
+    console.log("OBS release-adopt-mixed", JSON.stringify(observed));
+    expect(observed).toMatchObject({ previousRunIdSet: true, kept: false, fresh: true });
+    expect(observed.delivered).toEqual(expect.arrayContaining(f.waiting));
+  }, 60_000);
+
+  // What must still work: alice's own saved message adopted into her released hold keeps the session.
+  it("alice's own saved message adopted into her released hold still keeps the session", async () => {
+    const f = await releasedByMessage(async issueId => [await savedMessage(issueId, alice, "And the April ones.")]);
+    const observed = kept(f.context);
+    console.log("OBS release-adopt-own", JSON.stringify(observed));
+    expect(observed).toMatchObject({ kept: true, fresh: false });
+    expect(observed.delivered).toEqual(expect.arrayContaining(f.waiting));
   }, 60_000);
 });

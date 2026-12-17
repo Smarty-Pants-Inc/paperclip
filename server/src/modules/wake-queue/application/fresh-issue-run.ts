@@ -59,6 +59,11 @@ export type FreshIssueRunStore<Run> = {
   }): Promise<void>;
   bindCarriedReceipt?(wakeId: string, runId: string): Promise<void>;
   orderCommentIds?(issueId: string, commentIds: string[]): Promise<string[]>;
+  /**
+   * Ours. Whether a run context stamped to keep the task's Pi session still holds with everything it now delivers: no
+   * message written by a person other than the kept person (kept-session-authors.ts).
+   */
+  keptSessionHolds?(issueId: string, context: Record<string, unknown>): Promise<boolean>;
 };
 
 type FreshIssueRunInput = {
@@ -178,6 +183,17 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
     }
 
+    // Ours: a continuation stamped to keep the task's Pi session keeps it only if nothing it now delivers, the comments adopted from
+    // ordinary saved wakes included, was written by another person. Otherwise it starts a new session; every message is still delivered.
+    const runContext = adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot;
+    if (runContext.keptSessionContinuation === true && store.keptSessionHolds && !await store.keptSessionHolds(issue.id, runContext)) {
+      for (const target of new Set([runContext, contextSnapshot])) {
+        delete target.keptSessionContinuation;
+        delete target.keptSessionPerson;
+        target.forceFreshSession = true;
+      }
+    }
+
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
@@ -191,7 +207,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       responsibleUserId,
       wakeupRequestId: primary.id,
       retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
-      contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
+      contextSnapshot: runContext,
       sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
       continuationAttempt: input.continuationAttempt,
       ...(input.reconciledRestoreRetryCount !== null ? {
