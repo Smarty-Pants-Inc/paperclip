@@ -55,7 +55,7 @@ export const companies = pgTable(
     // Whether an agent's binding of a company secret onto itself or a report
     // applies at once (`automatic`) or waits for a person (`approval`).
     // Only company admins read or change it (routes/secrets.ts).
-    // Every company that existed when migration 0567 ran, and every company
+    // Every company that existed when migration 0571 ran, and every company
     // Paperclip creates (companies.ts, headless-identity.ts, auth.ts), is
     // `automatic`. The column default is `approval`, so a writer that does not
     // know the policy (an older release, a copied or raw row) leaves the

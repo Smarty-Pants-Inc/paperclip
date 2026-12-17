@@ -866,6 +866,14 @@ export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy
 export const AGENT_SECRET_BINDING_POLICY_MODES = ["automatic", "approval"] as const;
 export type AgentSecretBindingPolicyMode = (typeof AGENT_SECRET_BINDING_POLICY_MODES)[number];
 export const DEFAULT_AGENT_SECRET_BINDING_POLICY_MODE: AgentSecretBindingPolicyMode = "automatic";
+/**
+ * How a company admin sorts a company secret that existed when the policy was
+ * installed: `fine_for_agents` lets the policy apply its bindings as for any
+ * other secret; `client_data` marks it as holding a client's or another
+ * party's data, so its bindings always wait for a person.
+ */
+export const AGENT_SECRET_SORT_CHOICES = ["fine_for_agents", "client_data"] as const;
+export type AgentSecretSortChoice = (typeof AGENT_SECRET_SORT_CHOICES)[number];
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo

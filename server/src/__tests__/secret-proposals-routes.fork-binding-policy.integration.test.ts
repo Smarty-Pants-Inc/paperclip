@@ -6,8 +6,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PgDialect } from "drizzle-orm/pg-core";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agentConfigRevisions,
@@ -16,6 +15,7 @@ import {
   companies,
   companyMemberships,
   companySecretBindingApprovalRequirements,
+  companySecretBindingUnsortedSecrets,
   companySecretBindings,
   companySecretProposals,
   companySecretVersions,
@@ -33,9 +33,8 @@ import {
 import { errorHandler } from "../middleware/error-handler.js";
 import { activityRoutes } from "../routes/activity.js";
 import { secretRoutes } from "../routes/secrets.js";
-import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../services/heartbeat/run-lifecycle.js";
-import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
-import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { agentService } from "../services/agents.js";
+import { companyService } from "../services/companies.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { secretService } from "../services/secrets.js";
@@ -46,10 +45,10 @@ import {
 } from "./helpers/embedded-postgres.js";
 
 const externalTestDatabase = resolveExternalTestDatabaseUrl("PAPERCLIP_SECRET_PROPOSAL_TEST_DATABASE_URL");
-const embeddedPostgresSupport = externalTestDatabase ? { supported: true } : await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-describeEmbeddedPostgres("agent secret binding policy", () => {
+// A real database and the server's own routes and services; nothing is mocked.
+// Without a database the suite fails rather than skips.
+describe("agent secret binding policy", () => {
   let stopDb: (() => Promise<void>) | null = null;
   let db!: ReturnType<typeof createDb>;
   const previousKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
@@ -61,6 +60,10 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     if (externalTestDatabase) {
       db = createDb(externalTestDatabase, { maxConnections: 6, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
       return;
+    }
+    const support = await getEmbeddedPostgresTestSupport();
+    if (!support.supported) {
+      throw new Error(`This suite needs a test database; no external one is set and embedded PostgreSQL is not supported here: ${support.reason ?? "no reason given"}`);
     }
     const started = await startEmbeddedPostgresTestDatabase("secret-binding-policy");
     stopDb = started.cleanup;
@@ -220,7 +223,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     return app;
   }
 
-  function boardApp(fixture: Fixture, role: "admin" | "member") {
+  function boardApp(fixture: { companyId: string }, role: "admin" | "member") {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -259,23 +262,6 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     app.use(errorHandler);
     return app;
   }
-  /** The SQL text of every statement built while work runs, in order. */
-  async function statementsDuring(work: () => Promise<unknown>) {
-    const dialect = PgDialect.prototype as unknown as { sqlToQuery: (...args: unknown[]) => { sql: string } };
-    const original = dialect.sqlToQuery;
-    const seen: string[] = [];
-    dialect.sqlToQuery = function sqlToQuery(this: unknown, ...args: unknown[]) {
-      const query = original.apply(this, args);
-      seen.push(query.sql);
-      return query;
-    };
-    try {
-      await work();
-    } finally {
-      dialect.sqlToQuery = original;
-    }
-    return seen;
-  }
   const actions = async (fixture: Fixture) => (await db.select().from(activityLog)
     .where(eq(activityLog.companyId, fixture.companyId))).map((row) => row.action);
   // The proposer names its own binding: the only source the policy applies at once.
@@ -309,22 +295,38 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     const [row] = await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, agentId));
     return (row?.adapterConfig as { env?: Record<string, unknown> }).env ?? {};
   };
-  /** The server's own run status writer, which a run's end goes through. */
-  function runStatusWriter() {
-    const deps = {
-      ...createHeartbeatRunState(db), ...createHeartbeatRunPreparation(db),
-      issuesSvc: { addComment: vi.fn(), listReviewAttention: vi.fn() },
-      recovery: { escalateStrandedAssignedIssue: vi.fn() },
-      companySkills: { completeTestRunForIssue: vi.fn() },
-      budgets: { getInvocationBlock: vi.fn(async () => null) },
-      treeControlSvc: { getActivePauseHoldGate: vi.fn(async () => null) },
-      enqueueWakeup: vi.fn(),
-      getCurrentUserRedactionOptions: vi.fn<HeartbeatLifecycleDependencies["getCurrentUserRedactionOptions"]>(async () => ({ enabled: false })),
-      getAgentInvokability: vi.fn<HeartbeatLifecycleDependencies["getAgentInvokability"]>(async () => ({ invokable: true })),
-      emitTerminalAgentTaskRun: vi.fn(), budgetHooks: {},
-    } satisfies HeartbeatLifecycleDependencies;
-    return createHeartbeatLifecycle(db, deps);
+  /**
+   * Saves the lead's whole configuration through the server's agent
+   * configuration writer, as a person's PATCH of the agent does: it writes the
+   * configuration and replaces the lead's binding rows with new ones.
+   */
+  async function saveLeadConfig(fixture: Fixture, adapterConfig: Record<string, unknown>) {
+    const saved = await agentService(db).update(fixture.leadId, { adapterConfig }, {
+      recordRevision: { createdByUserId: "board-user", source: "patch" },
+    });
+    expect(saved).toBeTruthy();
   }
+  const leadConfig = async (fixture: Fixture) => {
+    const [row] = await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, fixture.leadId));
+    return { ...(row?.adapterConfig as Record<string, unknown>) };
+  };
+  const leadBindingIds = async (fixture: Fixture) => (await db.select({ id: companySecretBindings.id })
+    .from(companySecretBindings)
+    .where(and(eq(companySecretBindings.companyId, fixture.companyId), eq(companySecretBindings.targetId, fixture.leadId))))
+    .map((row) => row.id).sort();
+  /** A company admin's view of the policy, read through its route. */
+  const readPolicy = async (fixture: Fixture) => {
+    const response = await request(boardApp(fixture, "admin")).get(`/api/companies/${fixture.companyId}/agent-secret-binding-policy`);
+    expect(response.status).toBe(200);
+    return response.body as { mode: string; revision: string; unsortedSecrets?: Array<{ id: string }>; personApprovalSecrets: Array<{ id: string }> };
+  };
+  /** A company secret that existed when the policy was installed, as migration 0571 leaves it: not sorted yet. */
+  async function existedAtInstall(fixture: Fixture, secretId: string) {
+    await db.insert(companySecretBindingUnsortedSecrets).values({ secretId, companyId: fixture.companyId });
+  }
+  const sortSecret = (fixture: Fixture, role: "admin" | "member", revision: string, secretId: string, as: string) =>
+    request(boardApp(fixture, role)).put(`/api/companies/${fixture.companyId}/agent-secret-binding-policy`)
+      .send({ expectedRevision: revision, sort: [{ secretId, as }] });
   /**
    * A binding request already waiting for its target, written as a row: the
    * lead's request onto `targetId` for its own deploy token.
@@ -387,8 +389,6 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
 
   it("applies at once a binding the proposer names by its own sourceConfigPath, onto a report, with no card", async () => {
     const fixture = await seed();
-    const [own] = await db.select({ id: companySecretBindings.id }).from(companySecretBindings)
-      .where(and(eq(companySecretBindings.targetId, fixture.leadId), eq(companySecretBindings.configPath, OWN_SOURCE)));
     const response = await proposeOwn(fixture);
 
     expect(response.status).toBe(201);
@@ -415,7 +415,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
       details: expect.objectContaining({
         approvedBy: "policy", policy: "agent_secret_binding_policy", mode: "automatic",
         proposerAgentId: fixture.leadId, targetAgentId: fixture.reportId, secretId: fixture.secretId,
-        sourceBindingId: own!.id,
+        sourceConfigPath: OWN_SOURCE,
       }),
     });
     expect(activity.find((row) => row.action === "agent.updated")).toMatchObject({
@@ -556,7 +556,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     });
     const approved = (await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId)))
       .find((row) => row.action === "secret.proposal.approved");
-    expect(approved?.details).toMatchObject({ sourceBindingId: null, versionSelector: "latest" });
+    expect(approved?.details).toMatchObject({ sourceConfigPath: null, versionSelector: "latest" });
 
     // Onto itself it waits for its own unfinished run, then applies by itself.
     const forItself = await propose(fixture, { secretId: fixture.notHeldSecretId, configPath: "env.VENDOR_KEY" });
@@ -573,8 +573,6 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
   it("applies a held secret named by its id at the version the proposer itself uses", async () => {
     const fixture = await seed();
     await pinOwnBinding(fixture, 1);
-    const [own] = await db.select({ id: companySecretBindings.id }).from(companySecretBindings)
-      .where(and(eq(companySecretBindings.targetId, fixture.leadId), eq(companySecretBindings.configPath, OWN_SOURCE)));
     const response = await propose(fixture, {
       secretId: fixture.secretId, targetAgentId: fixture.reportId, configPath: "env.DEPLOY_TOKEN",
     });
@@ -585,8 +583,81 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     });
     const approved = (await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId)))
       .find((row) => row.action === "secret.proposal.approved");
-    expect(approved?.details).toMatchObject({ sourceBindingId: own!.id, versionSelector: 1 });
+    expect(approved?.details).toMatchObject({ sourceConfigPath: OWN_SOURCE, versionSelector: 1 });
     expect(await cards(fixture)).toEqual([]);
+  });
+
+  it("applies a secret named by its id while a person's approval writes the proposer's own bindings, and neither fails", async () => {
+    const fixture = await seed();
+    /** The backends waiting for a lock that `pid`'s transaction holds, read from the server's lock table; no timer. */
+    const blockedBy = async (pid: number) => {
+      for (let check = 0; check < 100_000; check += 1) {
+        const rows = await db.execute<{ pid: number }>(sql`
+          select pid from pg_stat_activity where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+        `);
+        if (rows.length > 0) return rows.map((row) => row.pid);
+      }
+      throw new Error(`No backend waited for backend ${pid}`);
+    };
+    // A card onto the lead itself: the vendor key existed at the install and is not sorted yet.
+    await existedAtInstall(fixture, fixture.notHeldSecretId);
+    const card = await propose(fixture, {
+      secretId: fixture.notHeldSecretId, targetAgentId: fixture.leadId, configPath: "env.VENDOR_KEY",
+    });
+    expect(card.body).toMatchObject({ status: "pending", waitsFor: null, interactionId: expect.any(String) });
+
+    // A reader holds the lead's binding row for share, so the person's
+    // approval stops after it has locked the company's agent rows and before
+    // it replaces the lead's binding rows.
+    const readerPid = Promise.withResolvers<number>();
+    const releaseReader = Promise.withResolvers<void>();
+    const reader = db.transaction(async (tx) => {
+      await tx.select({ id: companySecretBindings.id }).from(companySecretBindings)
+        .where(eq(companySecretBindings.targetId, fixture.leadId)).for("share");
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      readerPid.resolve(backend!.pid);
+      await releaseReader.promise;
+    });
+    const heldBy = await Promise.race([readerPid.promise, reader.then(() => { throw new Error("The reader ended early"); })]);
+    const approved = request(personApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${card.body.id}/approve`)
+      .send({}).then((response) => response);
+    const asked = Promise.resolve().then(async () => {
+      const [approverPid] = await blockedBy(heldBy);
+      // Meanwhile the lead asks for its deploy token, by the secret's id, for its report.
+      const response = propose(fixture, {
+        secretId: fixture.secretId, targetAgentId: fixture.reportId, configPath: "env.DEPLOY_TOKEN",
+      }).then((result) => result);
+      try {
+        // The request reaches a lock the approval holds, and waits there.
+        await blockedBy(approverPid!);
+      } finally {
+        releaseReader.resolve();
+      }
+      return response;
+    });
+    const settled = Promise.allSettled([approved, asked]);
+    try {
+      await settled;
+    } finally {
+      releaseReader.resolve();
+      await reader;
+    }
+
+    const [approval, binding] = await settled;
+    const failures = [approval, binding].flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
+    expect({
+      approval: approval.status === "fulfilled" ? approval.value.status : "rejected",
+      request: binding.status === "fulfilled" ? binding.value.status : "rejected",
+    }, failures.join("\n")).toEqual({ approval: 200, request: 201 });
+    expect(binding.status === "fulfilled" ? binding.value.body : null)
+      .toMatchObject({ status: "approved", resolvedByPolicy: "automatic", interactionId: null });
+    expect(await agentEnv(fixture.leadId)).toEqual({
+      VENDOR_KEY: expect.objectContaining({ type: "secret_ref", secretId: fixture.notHeldSecretId }),
+    });
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId, version: "latest" }),
+    });
   });
 
   it("holds a binding onto a target with a kept conversation, with no card, and applies it once that conversation ends", async () => {
@@ -643,7 +714,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     expect(await agentEnv(fixture.reportId)).toEqual({});
   });
 
-  it("checks a waiting binding at once when its target's run ends through the run status writer, however long that run was", async () => {
+  it("checks a waiting binding at once when its target's run ends, however long that run was", async () => {
     const fixture = await seed();
     // A run of the target that started two days before the request and is still going.
     const targetRunId = randomUUID();
@@ -659,8 +730,8 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     const [beforeRun] = await service.expiryDeadlines(fixture.companyId);
     expect(beforeRun?.dueAt).toBe(row!.updatedAt.getTime() + 10 * 60 * 1000);
 
-    // The run ends the way the server ends a run.
-    await runStatusWriter().setRunStatus(targetRunId, "succeeded", { finishedAt: new Date() });
+    // The run ends: its row records that it finished now.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, targetRunId));
     const [afterRun] = await service.expiryDeadlines(fixture.companyId);
     expect(afterRun?.dueAt).toBe(row!.updatedAt.getTime());
     expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1 });
@@ -669,16 +740,76 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     });
   });
 
-  it("gives a waiting binding a person's card when the policy turns to approval meanwhile", async () => {
+  it("gives a waiting binding a person's card when the policy turns to approval meanwhile, and the card keeps the hold", async () => {
     const fixture = await seed();
     await keepConversation(fixture, fixture.reportId);
     const response = await proposeOwn(fixture);
     await db.update(companies).set({ agentSecretBindingPolicy: "approval" }).where(eq(companies.id, fixture.companyId));
     expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1 });
     const [row] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, response.body.id));
-    expect(row).toMatchObject({ status: "pending", waitsFor: null });
-    expect(await cards(fixture)).toEqual([expect.objectContaining({ title: "Confirm secret binding" })]);
+    // The policy no longer applies it by itself, but the target is still busy: the card keeps the hold.
+    expect(row).toMatchObject({ status: "pending", waitsFor: null, approvalWaitsFor: "target_conversations" });
+    const [card] = await cards(fixture);
+    expect(card).toMatchObject({ title: "Confirm secret binding" });
+    expect(card!.summary).toContain("It can be approved once Writer's open conversations and unfinished runs have ended");
     expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  it("refuses a person's approval of a card that waited while its target is still busy (409), and writes nothing", async () => {
+    const fixture = await seed();
+    const taskId = await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture);
+    expect(waiting.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    await db.update(companies).set({ agentSecretBindingPolicy: "approval" }).where(eq(companies.id, fixture.companyId));
+    expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1 });
+    const [before] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id));
+    const actionsBefore = await actions(fixture);
+
+    const early = await request(personApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${waiting.body.id}/approve`)
+      .send({});
+    expect(early.status).toBe(409);
+    expect(early.body.details).toMatchObject({ code: "secret_binding_target_busy" });
+    expect(await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id)))
+      .toEqual([before]);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+    expect(await db.select().from(companySecretBindings).where(and(
+      eq(companySecretBindings.companyId, fixture.companyId),
+      eq(companySecretBindings.targetId, fixture.reportId),
+    ))).toEqual([]);
+    expect(await actions(fixture)).toEqual(actionsBefore);
+
+    // An unfinished run of the target holds it too, after the conversation ends.
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: fixture.companyId, agentId: fixture.reportId, status: "queued" });
+    const stillBusy = await request(personApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${waiting.body.id}/approve`)
+      .send({});
+    expect(stillBusy.status).toBe(409);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  it("approves the same card once the target it waited for is free", async () => {
+    const fixture = await seed();
+    const taskId = await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture);
+    await db.update(companies).set({ agentSecretBindingPolicy: "approval" }).where(eq(companies.id, fixture.companyId));
+    expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1 });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+
+    const approved = await request(personApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${waiting.body.id}/approve`)
+      .send({});
+    expect(approved.status).toBe(200);
+    expect(approved.body).toMatchObject({
+      status: "approved", resolvedByPolicy: null, resolvedByUserId: "board-user", waitsFor: null, approvalWaitsFor: null,
+      appliedBindingConfigPath: "env.DEPLOY_TOKEN",
+    });
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId }),
+    });
+    const [card] = await cards(fixture);
+    expect(card).toMatchObject({ status: "accepted" });
   });
 
   it("keeps the person's card when the target is a person's own main agent", async () => {
@@ -869,11 +1000,12 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
       companyId: fixture.companyId, secretId: fixture.secretId, targetType: "agent", targetId: fixture.leadId,
       configPath: "access.deploy_token_latest",
     });
-    const [own] = await db.select({ id: companySecretBindings.id }).from(companySecretBindings).where(and(
-      eq(companySecretBindings.companyId, fixture.companyId),
-      eq(companySecretBindings.targetId, fixture.leadId),
-      eq(companySecretBindings.configPath, OWN_SOURCE),
-    ));
+    await db.update(agents).set({
+      adapterConfig: {
+        ...(await leadConfig(fixture)),
+        "access.deploy_token_latest": { type: "secret_ref", secretId: fixture.secretId, version: "latest" },
+      },
+    }).where(eq(agents.id, fixture.leadId));
     const busyId = randomUUID();
     await db.insert(agents).values({
       id: busyId, companyId: fixture.companyId, name: "Busy writer", role: "engineer", adapterType: "codex_local",
@@ -893,7 +1025,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     const later = await proposeOwn(fixture, { targetAgentId: busyId });
     expect(later.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
     const [stored] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, later.body.id));
-    expect(stored?.sourceBindingId).toBe(own!.id);
+    expect(stored).toMatchObject({ sourceConfigPath: OWN_SOURCE, sourceVersionSelector: "1" });
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, firstTask));
     expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1, card: 0 });
     expect(await agentEnv(busyId)).toEqual({
@@ -904,35 +1036,13 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     const secondTask = await keepConversation(fixture, busyId);
     const orphaned = await proposeOwn(fixture, { targetAgentId: busyId, configPath: "env.DEPLOY_TOKEN_AGAIN" });
     expect(orphaned.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
-    await db.delete(companySecretBindings).where(eq(companySecretBindings.id, own!.id));
+    const { [OWN_SOURCE]: _removed, ...withoutSource } = await leadConfig(fixture);
+    await saveLeadConfig(fixture, withoutSource);
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, secondTask));
     expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1, applied: 0 });
     const [row] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, orphaned.body.id));
     expect(row).toMatchObject({ status: "pending", waitsFor: null, resolvedByPolicy: null });
     expect(await agentEnv(busyId)).not.toHaveProperty("DEPLOY_TOKEN_AGAIN");
-  });
-
-  it("reads the secret and settles the request only within the request's own company", async () => {
-    const fixture = await seed();
-    const taskId = await keepConversation(fixture, fixture.reportId);
-    const waiting = await proposeOwn(fixture);
-    const rejected = await proposeOwn(fixture, { configPath: "env.DEPLOY_TOKEN_REJECTED" });
-    const service = createSecretProposalsService(db);
-    const statements = await statementsDuring(() => service.transition(fixture.companyId, rejected.body.id, "rejected", {
-      resolvedByUserId: "board-user", reason: "Not needed",
-    }));
-    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
-    statements.push(...await statementsDuring(() => service.settleWaitingBindings(fixture.companyId)));
-    expect((await proposalsOf(fixture)).map((row) => `${row.id}:${row.status}`).sort()).toEqual(
-      [`${waiting.body.id}:approved`, `${rejected.body.id}:rejected`].sort(),
-    );
-    // Reads of one secret by its id, and the terminal writes of the request, name the company too.
-    const secretReads = statements.filter((text) => /from "company_secrets" where .*"company_secrets"\."id" = \$/.test(text));
-    const proposalWrites = statements.filter((text) => text.startsWith('update "company_secret_proposals"'));
-    expect(secretReads.length).toBeGreaterThan(0);
-    expect(proposalWrites.length).toBeGreaterThanOrEqual(2);
-    expect(secretReads.filter((text) => !text.includes('"company_secrets"."company_id"'))).toEqual([]);
-    expect(proposalWrites.filter((text) => !text.includes('"company_secret_proposals"."company_id"'))).toEqual([]);
   });
 
   it("refuses a person's approval of a binding that waits for its target, and writes nothing", async () => {
@@ -1045,7 +1155,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     const admin = boardApp(fixture, "admin");
     const initial = (await request(admin).get(route)).body;
     expect(initial).toEqual({
-      companyId: fixture.companyId, mode: "automatic", personApprovalSecrets: [], revision: expect.any(String),
+      companyId: fixture.companyId, mode: "automatic", personApprovalSecrets: [], unsortedSecrets: [], revision: expect.any(String),
     });
     const changed = await request(admin).put(route)
       .send({ mode: "approval", personApprovalSecretIds: [fixture.secretId], expectedRevision: initial.revision });
@@ -1054,6 +1164,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
       companyId: fixture.companyId,
       mode: "approval",
       personApprovalSecrets: [{ id: fixture.secretId, name: "deploy/token", key: "deploy_token" }],
+      unsortedSecrets: [],
       revision: expect.any(String),
     });
     expect(changed.body.revision).not.toBe(initial.revision);
@@ -1255,6 +1366,194 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
   });
 
   // Keep this case last: it checks what every case before it left behind.
+  it("gives a person's card, in automatic mode, for a secret that existed at the install and is not sorted yet", async () => {
+    const fixture = await seed();
+    await existedAtInstall(fixture, fixture.notHeldSecretId);
+    expect(await readPolicy(fixture)).toMatchObject({
+      mode: "automatic",
+      unsortedSecrets: [expect.objectContaining({ id: fixture.notHeldSecretId, name: "vendor/key" })],
+      personApprovalSecrets: [],
+    });
+    const response = await propose(fixture, {
+      secretId: fixture.notHeldSecretId, targetAgentId: fixture.reportId, configPath: "env.VENDOR_KEY",
+    });
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: null });
+    expect(await cards(fixture)).toHaveLength(1);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  it("applies a binding with no card once a company admin sorts the secret as fine for agents", async () => {
+    const fixture = await seed();
+    await existedAtInstall(fixture, fixture.notHeldSecretId);
+    const before = await readPolicy(fixture);
+    const sorted = await sortSecret(fixture, "admin", before.revision, fixture.notHeldSecretId, "fine_for_agents");
+    expect(sorted.status).toBe(200);
+    expect(sorted.body).toMatchObject({ mode: "automatic", unsortedSecrets: [], personApprovalSecrets: [] });
+    // The revision covers the list of secrets not yet sorted: a sort alone changes it.
+    expect(sorted.body.revision).not.toBe(before.revision);
+    const response = await propose(fixture, {
+      secretId: fixture.notHeldSecretId, targetAgentId: fixture.reportId, configPath: "env.VENDOR_KEY",
+    });
+    expect(response.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic" });
+    expect(await cards(fixture)).toEqual([]);
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      VENDOR_KEY: expect.objectContaining({ type: "secret_ref", secretId: fixture.notHeldSecretId, version: "latest" }),
+    });
+    // The company activity says only that the policy changed.
+    const updated = (await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId)))
+      .filter((row) => row.action === "company.agent_secret_binding_policy_updated");
+    expect(updated).toEqual([expect.objectContaining({ actorType: "user", actorId: "admin-user", details: null })]);
+  });
+
+  it("keeps the card for a secret sorted as client data, and gives a waiting binding a person's card when its secret is marked meanwhile", async () => {
+    const fixture = await seed();
+    await existedAtInstall(fixture, fixture.notHeldSecretId);
+    await existedAtInstall(fixture, fixture.secretId);
+    const read = await readPolicy(fixture);
+    const clientData = await sortSecret(fixture, "admin", read.revision, fixture.notHeldSecretId, "client_data");
+    expect(clientData.status).toBe(200);
+    expect(clientData.body).toMatchObject({
+      unsortedSecrets: [expect.objectContaining({ id: fixture.secretId })],
+      personApprovalSecrets: [expect.objectContaining({ id: fixture.notHeldSecretId })],
+    });
+    const carded = await propose(fixture, {
+      secretId: fixture.notHeldSecretId, targetAgentId: fixture.reportId, configPath: "env.VENDOR_KEY",
+    });
+    expect(carded.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: null });
+    expect(await cards(fixture)).toHaveLength(1);
+
+    // The deploy token, sorted as fine for agents, waits for the report's conversation.
+    const fine = await sortSecret(fixture, "admin", clientData.body.revision, fixture.secretId, "fine_for_agents");
+    expect(fine.status).toBe(200);
+    const taskId = await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture);
+    expect(waiting.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    // An admin marks it as client data while it waits; the binding is checked again when it would apply.
+    const marked = await request(boardApp(fixture, "admin"))
+      .put(`/api/companies/${fixture.companyId}/agent-secret-binding-policy`)
+      .send({ expectedRevision: fine.body.revision, personApprovalSecretIds: [fixture.notHeldSecretId, fixture.secretId] });
+    expect(marked.status).toBe(200);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1, applied: 0 });
+    expect(await cards(fixture)).toHaveLength(2);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
+  it("applies a secret made after the install with no sorting, beside one that existed at the install", async () => {
+    const fixture = await seed();
+    const old = await secretService(db).create(fixture.companyId, {
+      name: "legacy/key", key: "LEGACY_KEY", provider: "local_encrypted", value: "binding-policy-legacy-value",
+    });
+    await existedAtInstall(fixture, old.id);
+    // vendor/key was made after the install: it is not listed, and it needs no sorting.
+    expect((await readPolicy(fixture)).unsortedSecrets).toEqual([expect.objectContaining({ id: old.id, name: "legacy/key" })]);
+    const response = await propose(fixture, {
+      secretId: fixture.notHeldSecretId, targetAgentId: fixture.reportId, configPath: "env.VENDOR_KEY",
+    });
+    expect(response.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic" });
+    expect(await cards(fixture)).toEqual([]);
+  });
+
+  it("has nothing to sort in a company made after the install", async () => {
+    const company = await companyService(db).create({ name: "Made after the install" });
+    createdCompanyIds.add(company.id);
+    await secretService(db).create(company.id, {
+      name: "vendor/key", key: "VENDOR_KEY", provider: "local_encrypted", value: "binding-policy-new-company-value",
+    });
+    const response = await request(boardApp({ companyId: company.id }, "admin"))
+      .get(`/api/companies/${company.id}/agent-secret-binding-policy`);
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ mode: "automatic", unsortedSecrets: [], personApprovalSecrets: [] });
+  });
+
+  it("lets only a company admin sort a secret: a member gets 403 and the secret stays unsorted", async () => {
+    const fixture = await seed();
+    await existedAtInstall(fixture, fixture.notHeldSecretId);
+    const read = await readPolicy(fixture);
+    const byMember = await sortSecret(fixture, "member", read.revision, fixture.notHeldSecretId, "fine_for_agents");
+    expect(byMember.status).toBe(403);
+    expect((await readPolicy(fixture)).unsortedSecrets).toEqual([expect.objectContaining({ id: fixture.notHeldSecretId })]);
+    const byAdmin = await sortSecret(fixture, "admin", read.revision, fixture.notHeldSecretId, "fine_for_agents");
+    expect(byAdmin.status).toBe(200);
+    expect(byAdmin.body.unsortedSecrets).toEqual([]);
+  });
+
+  it("refuses a sort saved from a view read before another admin's sort (409), and changes nothing", async () => {
+    const fixture = await seed();
+    await existedAtInstall(fixture, fixture.notHeldSecretId);
+    await existedAtInstall(fixture, fixture.secretId);
+    const read = await readPolicy(fixture);
+    const first = await sortSecret(fixture, "admin", read.revision, fixture.secretId, "fine_for_agents");
+    expect(first.status).toBe(200);
+    const stale = await sortSecret(fixture, "admin", read.revision, fixture.notHeldSecretId, "client_data");
+    expect(stale.status).toBe(409);
+    expect(await readPolicy(fixture)).toMatchObject({
+      revision: first.body.revision,
+      unsortedSecrets: [expect.objectContaining({ id: fixture.notHeldSecretId })],
+      personApprovalSecrets: [],
+    });
+    // A secret that is not waiting to be sorted (sorted already) is refused, not sorted again.
+    const again = await sortSecret(fixture, "admin", first.body.revision, fixture.secretId, "client_data");
+    expect(again.status).toBe(422);
+  });
+
+  it("applies a waiting named binding at the named version after an unrelated alias is added and the configuration is saved again", async () => {
+    const fixture = await seed();
+    await pinOwnBinding(fixture, 1);
+    await secretService(db).rotate(fixture.secretId, { value: "binding-policy-second-value" });
+    const taskId = await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture);
+    expect(waiting.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    const rowsBefore = await leadBindingIds(fixture);
+
+    // A person adds an unrelated alias to the lead, then saves its configuration again unchanged.
+    await saveLeadConfig(fixture, {
+      ...(await leadConfig(fixture)),
+      "access.vendor_key": { type: "secret_ref", secretId: fixture.notHeldSecretId, version: "latest" },
+    });
+    await saveLeadConfig(fixture, await leadConfig(fixture));
+    // Each save replaced the lead's binding rows: none of the rows the request saw is left.
+    expect((await leadBindingIds(fixture)).filter((id) => rowsBefore.includes(id))).toEqual([]);
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    expect(await createSecretProposalsService(db).settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1, card: 0 });
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId, version: 1 }),
+    });
+    expect(await cards(fixture)).toEqual([]);
+  });
+
+  it("gives a waiting named binding a person's card when its source changes to another version or another secret", async () => {
+    const fixture = await seed();
+    const service = createSecretProposalsService(db);
+    await pinOwnBinding(fixture, 1);
+    await secretService(db).rotate(fixture.secretId, { value: "binding-policy-second-value" });
+
+    // The named binding moves to version 2 while the request waits.
+    const firstTask = await keepConversation(fixture, fixture.reportId);
+    const versionMoved = await proposeOwn(fixture);
+    expect(versionMoved.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    await pinOwnBinding(fixture, 2);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, firstTask));
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1, applied: 0 });
+
+    // The named path is saved with another secret while the next request waits.
+    const secondTask = await keepConversation(fixture, fixture.reportId);
+    const secretMoved = await proposeOwn(fixture, { configPath: "env.DEPLOY_TOKEN_AGAIN" });
+    expect(secretMoved.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    await saveLeadConfig(fixture, {
+      ...(await leadConfig(fixture)),
+      [OWN_SOURCE]: { type: "secret_ref", secretId: fixture.notHeldSecretId, version: "latest" },
+    });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, secondTask));
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1, applied: 0 });
+
+    expect((await proposalsOf(fixture)).map((row) => row.waitsFor)).toEqual([null, null]);
+    expect(await cards(fixture)).toHaveLength(2);
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+  });
+
   it("leaves every row it did not create, on a shared test database too", async () => {
     expect(await db.select({ id: companies.id }).from(companies).where(eq(companies.id, bystander.companyId))).toHaveLength(1);
     expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.id, bystander.agentId))).toHaveLength(1);

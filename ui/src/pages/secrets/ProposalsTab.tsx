@@ -110,6 +110,8 @@ function PendingProposal({
   const canDecide = proposal.viewerCanApprove;
   // The policy applies a waiting binding by itself; it can be rejected, not approved early.
   const waitsForTarget = proposal.waitsFor === "target_conversations";
+  // A card that waited for its target keeps that hold: approving it succeeds once the target is free.
+  const approvalWaitsForTarget = proposal.approvalWaitsFor === "target_conversations";
   const defaultVaultId = vaults.find((vault) => vault.isDefault)?.id ?? "";
 
   const [name, setName] = useState(proposal.proposedName ?? "");
@@ -274,6 +276,12 @@ function PendingProposal({
             <p className="text-xs text-muted-foreground">
               Applies by itself when {proposal.target?.name ?? "this agent"}’s open conversations and unfinished
               runs end, so none of them starts over. Until then it cannot be approved; you can still reject it.
+            </p>
+          ) : null}
+          {approvalWaitsForTarget ? (
+            <p className="text-xs text-muted-foreground">
+              It can be approved once {proposal.target?.name ?? "this agent"}’s open conversations and unfinished
+              runs have ended, so none of them starts over. Approving before then is refused.
             </p>
           ) : null}
           {needsSecret ? (

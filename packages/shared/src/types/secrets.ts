@@ -441,6 +441,13 @@ export interface SecretProposalView {
    * (no person decides, and nothing starts over). Null otherwise.
    */
   waitsFor?: "target_conversations" | null;
+  /**
+   * `target_conversations` on a person's card for a binding that waited for its
+   * target before the policy stopped applying it: a person's approval succeeds
+   * only once the target holds no kept conversation or unfinished run (409
+   * before then), so none of them starts over. Null otherwise.
+   */
+  approvalWaitsFor?: "target_conversations" | null;
   /** Plain words for `waitsFor`, returned to the proposer and readable by the target. */
   waitingNote?: string | null;
   resolvedAt: string | null;
@@ -471,9 +478,16 @@ export interface AgentSecretBindingPolicyView {
   mode: AgentSecretBindingPolicyMode;
   personApprovalSecrets: Array<{ id: string; name: string; key: string }>;
   /**
-   * Names this mode and set of marks. A change sends it back as
-   * `expectedRevision`; if another admin changed the policy meanwhile, the
-   * change is refused with 409 instead of undoing theirs.
+   * Live company secrets that existed when the policy was installed and that
+   * no company admin has sorted yet. A binding of one waits for a person until
+   * an admin sorts it once, as fine for agents or as client data. A secret
+   * made after the install is never listed.
+   */
+  unsortedSecrets: Array<{ id: string; name: string; key: string }>;
+  /**
+   * Names this mode, set of marks and list of secrets not yet sorted. A change
+   * sends it back as `expectedRevision`; if another admin changed the policy
+   * meanwhile, the change is refused with 409 instead of undoing theirs.
    */
   revision: string;
 }

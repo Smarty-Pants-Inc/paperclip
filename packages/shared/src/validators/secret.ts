@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   AGENT_SECRET_BINDING_POLICY_MODES,
+  AGENT_SECRET_SORT_CHOICES,
   SECRET_BINDING_TARGET_TYPES,
   SECRET_MANAGED_MODES,
   SECRET_PROJECTION_CLASSES,
@@ -180,18 +181,27 @@ export type UpdateSecret = z.infer<typeof updateSecretSchema>;
  * whether an agent's binding of an existing company secret applies at once;
  * `personApprovalSecretIds`, when given, replaces the set of secrets marked as
  * holding a client's or another party's data, whose bindings always wait for a
- * person. `expectedRevision` is the `revision` of the policy the change was
- * based on; every change needs it, so a stale view cannot undo another
- * admin's change.
+ * person. `sort` sorts secrets that existed when the policy was installed, each
+ * once: `fine_for_agents`, or `client_data`, which marks it. `expectedRevision`
+ * is the `revision` of the policy the change was based on; every change needs
+ * it, so a stale view cannot undo another admin's change.
  */
 export const updateAgentSecretBindingPolicySchema = z.object({
   mode: z.enum(AGENT_SECRET_BINDING_POLICY_MODES).optional(),
   personApprovalSecretIds: z.array(z.string().guid()).optional()
     .transform((ids) => (ids === undefined ? undefined : [...new Set(ids.map((id) => id.toLowerCase()))])),
+  sort: z.array(z.object({
+    secretId: z.string().guid().transform((id) => id.toLowerCase()),
+    as: z.enum(AGENT_SECRET_SORT_CHOICES),
+  }).strict()).min(1).max(500).optional()
+    .refine((sort) => sort === undefined || new Set(sort.map((entry) => entry.secretId)).size === sort.length, {
+      message: "Sort each secret once per change",
+    }),
   expectedRevision: z.string({ error: "Send expectedRevision, the revision of the policy you read" }).min(1).max(128),
-}).strict().refine((value) => value.mode !== undefined || value.personApprovalSecretIds !== undefined, {
-  message: "Provide mode or personApprovalSecretIds",
-});
+}).strict().refine(
+  (value) => value.mode !== undefined || value.personApprovalSecretIds !== undefined || value.sort !== undefined,
+  { message: "Provide mode, personApprovalSecretIds or sort" },
+);
 
 export type UpdateAgentSecretBindingPolicy = z.infer<typeof updateAgentSecretBindingPolicySchema>;
 

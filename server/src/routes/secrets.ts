@@ -322,8 +322,9 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   // company secret onto itself or a report applies at once (`automatic`, the
   // default) or waits for a person (`approval`), and the
   // secrets a company admin marked as holding a client's or another party's
-  // data, whose bindings always wait for a person. Company admins only, for
-  // reading and changing alike; no agent reaches either route.
+  // data, whose bindings always wait for a person, and the secrets that existed
+  // at the install and wait for an admin to sort them once. Company admins
+  // only, for reading, changing and sorting alike; no agent reaches either route.
   router.get("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertSecretDefinitionAdmin(req, companyId);
@@ -343,6 +344,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     res.json(await proposals.updateBindingPolicy(companyId, {
       mode: parsed.data.mode,
       personApprovalSecretIds: parsed.data.personApprovalSecretIds,
+      sort: parsed.data.sort,
       expectedRevision: parsed.data.expectedRevision,
       actor: { ...actor, userId: req.actor.userId ?? null },
     }));

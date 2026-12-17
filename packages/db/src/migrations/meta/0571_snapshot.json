@@ -20162,6 +20162,81 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.company_secret_binding_unsorted_secrets": {
+      "name": "company_secret_binding_unsorted_secrets",
+      "schema": "",
+      "columns": {
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "company_secret_binding_unsorted_secrets_company_idx": {
+          "name": "company_secret_binding_unsorted_secrets_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "company_secret_binding_unsorted_secrets_secret_id_company_secrets_id_fk": {
+          "name": "company_secret_binding_unsorted_secrets_secret_id_company_secrets_id_fk",
+          "tableFrom": "company_secret_binding_unsorted_secrets",
+          "tableTo": "company_secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_binding_unsorted_secrets_company_id_companies_id_fk": {
+          "name": "company_secret_binding_unsorted_secrets_company_id_companies_id_fk",
+          "tableFrom": "company_secret_binding_unsorted_secrets",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.company_secret_bindings": {
       "name": "company_secret_bindings",
       "schema": "",
@@ -20546,9 +20621,21 @@
           "primaryKey": false,
           "notNull": false
         },
-        "source_binding_id": {
-          "name": "source_binding_id",
-          "type": "uuid",
+        "approval_waits_for": {
+          "name": "approval_waits_for",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_config_path": {
+          "name": "source_config_path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_version_selector": {
+          "name": "source_version_selector",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -20840,6 +20927,10 @@
         "company_secret_proposals_waits_for_check": {
           "name": "company_secret_proposals_waits_for_check",
           "value": "\"company_secret_proposals\".\"waits_for\" is null or \"company_secret_proposals\".\"waits_for\" = 'target_conversations'"
+        },
+        "company_secret_proposals_approval_waits_for_check": {
+          "name": "company_secret_proposals_approval_waits_for_check",
+          "value": "\"company_secret_proposals\".\"approval_waits_for\" is null or \"company_secret_proposals\".\"approval_waits_for\" = 'target_conversations'"
         },
         "company_secret_proposals_shape_check": {
           "name": "company_secret_proposals_shape_check",
