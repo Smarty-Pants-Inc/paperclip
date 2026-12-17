@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, completionContracts, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import type { PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { validatePrpStructuredRunResult, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { issueService } from "../issues.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { NativeRunCoordinatorStore, type NativeRunStoreBinding } from "./native-run-coordinator-store.js";
@@ -100,4 +100,17 @@ export async function postRecoveredReply(db: Db, input: { companyId: string; iss
     if (comment.clientRequestId !== key || comment.authorAgentId !== input.agentId || comment.createdByRunId !== input.runId) throw new Error("lost_box_recovered_reply_not_posted_exactly");
     return { commentId: comment.id, posted: true };
   });
+}
+
+/** The refusals the store would raise, asked BEFORE anything is attached or suspended, so a result that cannot be completed under this continuation falls back to the ordinary recovery
+ * with nothing half done: the proposal is a result, it reports this continuation's contract revision and criteria, and it agrees with the terminal's disposition. */
+export function checkRecoveredCompletion(binding: NativeRunStoreBinding, proposal: Record<string, unknown>, terminal: PrpTerminalState): string | null {
+  const validated = validatePrpStructuredRunResult(proposal);
+  if (!validated.ok) return "native_result_schema_invalid";
+  const claim = validated.result.completionClaim;
+  const ids = claim.criteria.map(criterion => criterion.criterionId);
+  if (claim.contractRevision !== binding.completionContractRevision || ids.length !== binding.completionContractCriterionIds.length
+    || ids.some((id, index) => id !== binding.completionContractCriterionIds[index])) return "native_result_completion_contract_mismatch";
+  if (validated.result.reportedWorkDisposition !== terminal.reportedWorkDisposition) return "native_result_terminal_disposition_mismatch";
+  return terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" ? null : "native_result_terminal_not_succeeded";
 }
