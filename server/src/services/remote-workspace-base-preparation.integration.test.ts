@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, eq, inArray, like, or } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, environments, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { buildSshEnvLabFixtureConfig } from "@paperclipai/adapter-utils/ssh";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -21,6 +21,7 @@ import request from "supertest";
 import { agentWakeupRequests } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { routeApp } from "../__tests__/helpers/route-test-harness.js";
+import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 
 /**
  * A base preparation, through the real heartbeat over SSH: the board asks for it on a task, the run prepares the task's
@@ -155,4 +156,104 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
     expect({ status: res.status, code: (res.body as { details?: { code?: string } }).details?.code ?? null })
       .toEqual({ status: 409, code: "workspace_base_preparation_task_busy" });
   }, 90_000);
+
+  // A board session as the auth middleware makes it, for a real member of the company.
+  const session = (companyId: string, userId: string, membershipRole: string) => ({ type: "board", source: "session", userId,
+    companyIds: [companyId], memberships: [{ companyId, membershipRole, status: "active" }], isInstanceAdmin: false });
+  async function member(companyId: string, membershipRole: string, userId = `base-${membershipRole}-${randomUUID()}`) {
+    if (membershipRole !== "owner") {
+      await fixture.db.insert(authUsers).values({ id: userId, name: membershipRole, email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await fixture.db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole });
+    }
+    await ensureHumanRoleDefaultGrants(fixture.db, { companyId, principalId: userId, membershipRole, grantedByUserId: null });
+    return session(companyId, userId, membershipRole);
+  }
+
+  it("RED: a company member who is not its owner cannot ask for a base preparation (403); the owner's session can", async () => {
+    const f = await setup("6");
+    const operator = await wake(await member(f.companyId, "operator"), f.agentId, f.issueId);
+    const wakes = await fixture.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    const owner = await wake(await member(f.companyId, "owner", f.userId), f.agentId, f.issueId);
+    const run = (owner.body as { id?: string }).id ? await settled((owner.body as { id: string }).id) : null;
+    expect({ operator: operator.status, error: (operator.body as { error?: string }).error, wakes: wakes.length, owner: owner.status,
+      prepared: Boolean(run?.resultJson?.workspaceBasePreparation) }).toEqual({ operator: 403,
+      error: "Only an instance admin or an owner of this company can ask for a workspace base preparation", wakes: 0, owner: 202, prepared: true });
+  }, 90_000);
+
+  // Two admissions for one task, each waiting for the task's lock, which is held here and then let go: the lock decides
+  // their order, as between a person's comment and the board's click arriving together.
+  async function race<A, B>(issueId: string, first: () => Promise<A>, second: () => Promise<B>) {
+    let release!: () => void, locked!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const lockedNow = new Promise<void>(resolve => { locked = resolve; });
+    const holder = fixture.db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+      locked();
+      await released;
+    });
+    await lockedNow;
+    const waiting = () => fixture.db.execute(sql`select count(distinct pid)::int as waiting from pg_locks where not granted`)
+      .then(rows => (rows as unknown as Array<{ waiting: number }>)[0]?.waiting);
+    const settle = <T>(promise: Promise<T>) => promise.then(value => ({ value }), (error: { status?: number; details?: { code?: string } }) =>
+      ({ error: { status: error.status, code: error.details?.code } }));
+    const a = settle(first());
+    await expect.poll(waiting, { timeout: 20_000 }).toBe(1);
+    const b = settle(second());
+    await expect.poll(waiting, { timeout: 20_000 }).toBe(2);
+    release();
+    await holder;
+    return [await a, await b] as const;
+  }
+  async function commentWake(f: { companyId: string; agentId: string; issueId: string; userId: string }, heartbeat: ReturnType<typeof heartbeatService>) {
+    const [comment] = await fixture.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, body: "Please also check the build",
+      authorType: "user", authorUserId: f.userId }).returning();
+    return { commentId: comment!.id, wake: () => heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: comment!.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: comment!.id, wakeCommentId: comment!.id, source: "issue.comment",
+        wakeReason: "issue_commented" } }) };
+  }
+  const commentRun = async (commentId: string) => {
+    for (let tries = 0; tries < 300; tries += 1) {
+      const [row] = await fixture.db.select({ runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+        .where(sql`${agentWakeupRequests.payload} ->> 'commentId' = ${commentId}`);
+      if (row?.runId) return settled(row.runId);
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    throw new Error("the comment's wake never had a run");
+  };
+
+  it("RED: a base preparation that loses the task's lock to a person's comment is refused (409), never left waiting behind it", async () => {
+    const f = await setup("7");
+    const heartbeat = heartbeatService(fixture.db);
+    const comment = await commentWake(f, heartbeat);
+    try {
+      const [, prep] = await race(f.issueId, comment.wake,
+        () => wake({ type: "board", source: "local_implicit", userId: f.userId }, f.agentId, f.issueId));
+      const waitingPreparations = await fixture.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.agentId, f.agentId), sql`${agentWakeupRequests.payload} ->> 'workspaceBasePreparation' = 'true'`));
+      const commented = await commentRun(comment.commentId);
+      expect({ prep: "value" in prep ? { status: prep.value.status, code: (prep.value.body as { details?: { code?: string } }).details?.code } : prep.error,
+        waitingPreparations: waitingPreparations.map(row => row.status), comment: commented.status, turn: Boolean(commented.runtimeModeResolvedAt) })
+        .toEqual({ prep: { status: 409, code: "workspace_base_preparation_task_busy" }, waitingPreparations: [], comment: "succeeded", turn: true });
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 120_000);
+
+  it("RED: a person's comment that arrives behind a base preparation waits for its own run, and gets its turn after", async () => {
+    const f = await setup("8");
+    const heartbeat = heartbeatService(fixture.db);
+    const comment = await commentWake(f, heartbeat);
+    try {
+      const [prep] = await race(f.issueId, () => wake({ type: "board", source: "local_implicit", userId: f.userId }, f.agentId, f.issueId),
+        comment.wake);
+      const prepRun = "value" in prep && (prep.value.body as { id?: string }).id ? await settled((prep.value.body as { id: string }).id) : null;
+      const commented = await commentRun(comment.commentId);
+      expect({ prepared: Boolean(prepRun?.resultJson?.workspaceBasePreparation), prepTurn: Boolean(prepRun?.runtimeModeResolvedAt),
+        ownRun: commented.id !== prepRun?.id, comment: commented.status, turn: Boolean(commented.runtimeModeResolvedAt) })
+        .toEqual({ prepared: true, prepTurn: false, ownRun: true, comment: "succeeded", turn: true });
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 120_000);
 });
