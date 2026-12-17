@@ -45,12 +45,11 @@ const support = await getEmbeddedPostgresTestSupport();
     return { ids, run: run!, issue: freshIssue!, userId };
   }
 
-  it("marks a message saved before the run was created as held for the next run, and the one behind it as behind it", async () => {
+  it("marks a message saved before the run was created as held for its own run, and not the one saved after it", async () => {
     const f = await backlog();
     const queue = await readBoardQueuedComments({ executor: db, issue: f.issue as never, activeRun: f.run as never,
       actor: { actorType: "user", actorId: f.userId, userId: f.userId } as never });
     const holds = Object.fromEntries(queue.entries.map(entry => [entry.comment.body, entry.automaticHold ?? null]));
-    process.stdout.write(`HOLDS ${JSON.stringify(holds)}\n`);
-    expect(holds).toEqual({ OLD: "next_run", NEW: "behind_held" });
+    expect(holds).toEqual({ OLD: "next_run", NEW: null });
   }, 60_000);
 });
