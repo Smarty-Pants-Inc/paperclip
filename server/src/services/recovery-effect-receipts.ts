@@ -31,15 +31,22 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
   return human ? "superseded" : "fenced";
 }
 
+/** GitHub chat tools with their own exact publication receipt (comment, update_comment, submit_review)
+ * or a repeatable preflight (begin_review): never fenced here. */
+const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review", "begin_review"];
+
 /** Generic upstream tools have no common authoritative result-query protocol.
  * Preserve their uncertain mutation fence across recovery. Exact publication
- * protocols can reconcile through their existing owner instead. No transcript
- * assertion or new call/idempotency key clears an old uncertain operation. */
+ * protocols can reconcile through their existing owner instead, and a review's
+ * begin step is a repeatable preflight. No transcript assertion or new
+ * call/idempotency key clears an old uncertain operation. */
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   companyId: string; issueId: string; runId: string; connectionId: string;
-  toolName: string; risk: string;
+  toolName: string; risk: string; providerType?: string | null; upstreamToolName?: string | null;
 }): Promise<string | null> {
   if (input.risk === "read") return null;
+  if (input.providerType === "paperclip_github_chat"
+    && UNFENCED_GITHUB_CHAT_TOOLS.includes(input.upstreamToolName ?? "")) return null;
   const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
     issueId: input.issueId, sourceRunIds: [input.runId] });
   if (!ancestry.some(source => source.id !== input.runId)) return null;

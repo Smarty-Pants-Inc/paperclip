@@ -13995,13 +13995,12 @@ export function createToolGatewayService(
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary = argumentValidation.summary;
 
-      if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read" &&
-          // This owner has an exact publication receipt/reconciliation protocol.
-          !(tool.providerType === "paperclip_github_chat" &&
-            ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? ""))) {
+      if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read") {
+        // GitHub chat publication owners and the review preflight are exempt inside the fence.
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
+          providerType: tool.providerType, upstreamToolName: tool.upstreamToolName,
         });
         if (unresolved) throw new ToolGatewayHttpError(409,
           "A previous operation has an unconfirmed outcome. Reconcile it before repeating this operation; reads and independent work remain available.",
