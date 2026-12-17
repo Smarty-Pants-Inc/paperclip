@@ -11,24 +11,34 @@ import { materializeAsset } from "./runtime-context.js";
 import { SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
 import { executeWorkspaceTool, readAssignedSkill } from "./runner-bridge-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { SKILL_FILE_PAGE, skillPageEnd } from "./skill-file-pages.fork.js";
+import { SKILL_FILE_PAGE, skillPageEnd, textFieldReserve } from "./skill-file-pages.fork.js";
 
 // Agents do not page: load_skill and read_assigned_skill cut every file at a few thousand characters, so a skill's text past the
-// cut was never read. The Runner's tool authority now has both return a page of up to 64,000 UTF-16 characters and at most 18 KiB
-// of UTF-8 (a harness cuts a result near 20 KiB, and a cut loses every field after the text), at a character-safe boundary. In
-// both results nextOffset and the continue line come BEFORE text, so any cut keeps them. A file of 16,366 characters (a real
-// organization skill, with non-ASCII) still comes back whole in one call. workspace_read keeps its page size.
-const PAGE_BYTES = SKILL_FILE_PAGE.bytes;
+// cut was never read. The Runner's tool authority now has both return a page of up to 64,000 UTF-16 characters whose SERIALIZED
+// result, from its start through the end of the text field, is at most 19 KiB (a harness cuts a result near 20 KiB, and a cut loses
+// every field after the text; JSON escaping doubles newlines and quotes and turns a control character into six bytes, and the
+// fields before the text add to it), at a character-safe boundary. In both results nextOffset and the continue line come BEFORE
+// text, so any cut keeps them. A file of 16,366 characters (a real organization skill, with non-ASCII) still comes back whole in
+// one call. workspace_read keeps its page size.
+const LIMIT = SKILL_FILE_PAGE.bytes;
+// How far under the limit a page must reach: the bound reserves for the longest nextOffset and continue line, not for the exact ones.
+const SLACK = 400;
 // load_skill takes versionId for further pages; read_assigned_skill's strict schema takes only skill, path and offset (the turn
 // pins the version), so its line must not ask for a versionId.
 const continuesLibrary = (offset: number) => `The file continues: call again with offset ${offset} (and this versionId) until nextOffset is null`;
 const continuesAssigned = (offset: number) => `The file continues: call again with offset ${offset} until nextOffset is null`;
 type Page = { text: string; nextOffset: number | null; versionId?: string; instruction?: string; sha256: string | null };
 const bytes = (text: string) => Buffer.byteLength(text);
+/** The serialized UTF-8 bytes of the result from its start through the end of the text field. */
+const throughText = (result: object) => {
+  const json = JSON.stringify(result), at = json.indexOf('"text":');
+  return bytes(json.slice(0, at)) + bytes(`"text":${JSON.stringify((result as Page).text)}`);
+};
 /** A 16,366 character SKILL.md with non-ASCII characters, the size of the organization skill (16,369 bytes here). */
 const orgSkill = () => `# Org skill\n\n${"line of guidance\n".repeat(1000)}`.slice(0, 16_364) + "—é";
+const description = "A realistic skill description: when to use it, what it covers, and what it leaves out. ".repeat(6).slice(0, 500);
 
-describe("a skill file is returned in pages bounded in characters and bytes, whole when it fits (fork)", () => {
+describe("a skill file is returned in pages bounded by their serialized size, whole when it fits (fork)", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>> | null = null;
   let db: ReturnType<typeof createDb>;
   const roots: string[] = [];
@@ -67,14 +77,16 @@ describe("a skill file is returned in pages bounded in characters and bytes, who
     }
   };
 
-  /** Reads every page by following the line, and returns them. Each page is within both bounds. */
+  /** Reads every page by following the line, and returns them. Each page is within both bounds, and a page that continues is tight. */
   const readAll = async (read: (offset: number) => Promise<Page>) => {
     const pages: Page[] = [];
     let next: number | null = 0;
     while (next !== null) {
       const page = await read(next);
-      expect(bytes(page.text)).toBeLessThanOrEqual(PAGE_BYTES);
+      expect(throughText(page)).toBeLessThanOrEqual(LIMIT);
+      if (page.nextOffset !== null) expect(throughText(page)).toBeGreaterThan(LIMIT - SLACK);
       expect(page.text.length).toBeLessThanOrEqual(SKILL_FILE_PAGE.chars);
+      expect(page.text.length).toBeGreaterThan(0);
       expect(page.text).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/u);
       pages.push(page);
       next = page.nextOffset;
@@ -83,14 +95,28 @@ describe("a skill file is returned in pages bounded in characters and bytes, who
   };
 
   describe("the page bound", () => {
-    it("is the smaller of the character and the byte bound, and never splits a character", () => {
+    it("is the smaller of the character bound and the serialized-byte bound, and never splits a character", () => {
       expect(skillPageEnd("a".repeat(100), 0, { chars: 10, bytes: 1000 })).toBe(10);
       expect(skillPageEnd("a".repeat(100), 0, { chars: 1000, bytes: 10 })).toBe(10);
+      expect(skillPageEnd("a".repeat(100), 0, { chars: 1000, bytes: 20 }, 10)).toBe(10);
       expect(skillPageEnd("é".repeat(100), 0, { chars: 1000, bytes: 11 })).toBe(5);
       expect(skillPageEnd("a".repeat(8) + "🌍" + "z".repeat(20), 0, { chars: 1000, bytes: 10 })).toBe(8);
       expect(skillPageEnd("a".repeat(8) + "🌍" + "z".repeat(20), 0, { chars: 9, bytes: 1000 })).toBe(8);
       expect(skillPageEnd("a".repeat(5), 2, { chars: 1000, bytes: 1000 })).toBe(5);
       expect(skillPageEnd("a".repeat(100), 90, { chars: 1000, bytes: 4 })).toBe(94);
+    });
+    it("counts each character as JSON escapes it, and always advances", () => {
+      expect(skillPageEnd("\n".repeat(100), 0, { chars: 1000, bytes: 10 })).toBe(5);
+      expect(skillPageEnd('"'.repeat(100), 0, { chars: 1000, bytes: 7 })).toBe(3);
+      expect(skillPageEnd("\\".repeat(100), 0, { chars: 1000, bytes: 7 })).toBe(3);
+      expect(skillPageEnd("\u0001".repeat(100), 0, { chars: 1000, bytes: 13 })).toBe(2);
+      expect(skillPageEnd("é".repeat(5), 0, { chars: 100, bytes: 0 })).toBe(1);
+      expect(skillPageEnd("🌍".repeat(5), 0, { chars: 100, bytes: 0 })).toBe(2);
+    });
+    it("reserves the bytes through the text field: the prefix fields, the key and the quotes", () => {
+      expect(textFieldReserve({})).toBe(10);
+      expect(textFieldReserve({ a: "x" })).toBe(18);
+      expect(textFieldReserve({ a: "é\n" })).toBe(bytes('{"a":"é\\n"') + 1 + bytes('"text":') + 2);
     });
   });
 
@@ -113,40 +139,47 @@ describe("a skill file is returned in pages bounded in characters and bytes, who
       const page = await reader(await assigned(text))();
       expect({ length: page.text.length, nextOffset: page.nextOffset, instruction: page.instruction }).toEqual({ length: 16_366, nextOffset: null, instruction: undefined });
       expect(page.text).toBe(text);
+      expect(throughText(page)).toBeLessThanOrEqual(LIMIT);
       expectCutSafe(page, null);
     });
 
-    it.each(readers)("pages a 40,000 character file by the 18 KiB byte bound, and the line names no versionId (%s)", async (_name, reader) => {
+    it.each(readers)("pages a 40,000 character file within the serialized bound, and the line names no versionId (%s)", async (_name, reader) => {
       const text = "x".repeat(40_000);
       const read = reader(await assigned(text));
       const first = await read();
-      expect({ length: first.text.length, nextOffset: first.nextOffset }).toEqual({ length: PAGE_BYTES, nextOffset: PAGE_BYTES });
-      expect(first.instruction).toBe(continuesAssigned(PAGE_BYTES));
+      expect(first.nextOffset).toBe(first.text.length);
+      expect(first.instruction).toBe(continuesAssigned(first.text.length));
       expect(first.instruction).not.toContain("versionId");
-      expectCutSafe(first, continuesAssigned(PAGE_BYTES));
+      expectCutSafe(first, continuesAssigned(first.text.length));
       const pages = await readAll(read);
-      expect(pages.map(page => page.text.length)).toEqual([PAGE_BYTES, PAGE_BYTES, 40_000 - 2 * PAGE_BYTES]);
+      expect(pages).toHaveLength(3);
       expect(pages.map(page => page.text).join("")).toBe(text);
       expect(pages.at(-1)!.instruction).toBeUndefined();
     });
 
-    it("bounds a page of two-byte characters by bytes, and reassembles the file", async () => {
-      const text = "é".repeat(20_000);
+    it.each([
+      ["newlines and quotes", '"\n'.repeat(30_000)],
+      ["backslashes and tabs", "\\\t".repeat(30_000)],
+      ["control characters", "\u0001".repeat(12_000)],
+      ["two-byte characters", "é".repeat(20_000)],
+    ] as const)("keeps a page of %s within the serialized bound, and reassembles the file", async (_what, text) => {
       const pages = await readAll(throughAuthority(await assigned(text)));
-      expect(pages[0]!.text.length).toBe(PAGE_BYTES / 2);
+      expect(pages.length).toBeGreaterThan(1);
       expect(pages.map(page => page.text).join("")).toBe(text);
     });
 
-    it("never splits a character at the byte bound", async () => {
-      const text = "a".repeat(PAGE_BYTES - 2) + "🌍" + "z".repeat(10);
+    it("never splits a character at the bound", async () => {
+      const probe = await throughAuthority(await assigned("a".repeat(40_000)))();
+      const edge = probe.text.length;
+      const text = "a".repeat(edge - 1) + "🌍" + "z".repeat(10);
       const read = throughAuthority(await assigned(text));
       const first = await read();
-      expect(first.nextOffset).toBe(PAGE_BYTES - 2);
-      expect(first.text).toBe("a".repeat(PAGE_BYTES - 2));
-      expect(first.instruction).toBe(continuesAssigned(PAGE_BYTES - 2));
+      expect(first.nextOffset).toBe(edge - 1);
+      expect(first.text).toBe("a".repeat(edge - 1));
+      expect(first.instruction).toBe(continuesAssigned(edge - 1));
       expect((await readAll(read)).map(page => page.text).join("")).toBe(text);
       // The authority settles a read failure into a failed receipt that names it.
-      expect(await read(PAGE_BYTES - 1)).toMatchObject({ outcome: "failed", code: "runner_bridge_offset_splits_character" });
+      expect(await read(edge)).toMatchObject({ outcome: "failed", code: "runner_bridge_offset_splits_character" });
     });
 
     it("control: the handler's own default page is 6,000 characters, and workspace_read keeps its 6,000 character pages", async () => {
@@ -162,9 +195,9 @@ describe("a skill file is returned in pages bounded in characters and bytes, who
   });
 
   describe("load_skill", () => {
-    const seed = async (markdown: string) => {
+    const seed = async (markdown: string, skillDescription: string | null = null) => {
       const skillId = randomUUID(), versionId = randomUUID(), slug = `s-${skillId.slice(0, 8)}`;
-      await db.insert(companySkills).values({ id: skillId, companyId, key: `company/${slug}`, slug, name: slug, markdown, sharingScope: "company" });
+      await db.insert(companySkills).values({ id: skillId, companyId, key: `company/${slug}`, slug, name: slug, description: skillDescription, markdown, sharingScope: "company" });
       await db.insert(companySkillVersions).values({ id: versionId, companyId, companySkillId: skillId, revisionNumber: 1,
         fileInventory: [{ path: "SKILL.md", kind: "skill", content: markdown, encoding: "utf8" }] });
       await db.update(companySkills).set({ currentVersionId: versionId }).where(eq(companySkills.id, skillId));
@@ -189,42 +222,53 @@ describe("a skill file is returned in pages bounded in characters and bytes, who
       return readAll(async offset => offset === 0 ? first : await load(skill, { versionId: first.versionId, offset }));
     };
 
-    it.each(readers)("returns the 16,366 character skill with non-ASCII whole in one call, with the existing guidance and no continue line (%s)", async (_name, reader) => {
+    it.each(readers)("returns the 16,366 character skill with non-ASCII and a 500 character description whole in one call, with the existing guidance and no continue line (%s)", async (_name, reader) => {
       const markdown = orgSkill();
-      const page = await reader()(await seed(markdown));
+      expect(description).toHaveLength(500);
+      const page = await reader()(await seed(markdown, description));
       expect({ length: page.text.length, nextOffset: page.nextOffset }).toEqual({ length: 16_366, nextOffset: null });
       expect(page.text).toBe(markdown);
       expect(page.instruction).toContain("Loading a skill does not grant tool or connection access");
       expect(page.instruction).not.toContain("The file continues");
+      expect(throughText(page)).toBeLessThanOrEqual(LIMIT);
       expectCutSafe(page, null);
     });
 
-    it.each(readers)("pages a 40,000 character file by the 18 KiB byte bound, with the line and its versionId (%s)", async (_name, reader) => {
+    it.each(readers)("pages a 40,000 character file within the serialized bound, with the line and its versionId (%s)", async (_name, reader) => {
       const markdown = "x".repeat(40_000);
-      const load = reader(), skill = await seed(markdown);
+      const load = reader(), skill = await seed(markdown, description);
       const first = await load(skill);
-      expect({ length: first.text.length, nextOffset: first.nextOffset }).toEqual({ length: PAGE_BYTES, nextOffset: PAGE_BYTES });
-      expect(first.instruction).toContain(continuesLibrary(PAGE_BYTES));
+      expect(first.nextOffset).toBe(first.text.length);
+      expect(first.instruction).toContain(continuesLibrary(first.text.length));
       expect(first.instruction).toContain("Loading a skill does not grant tool or connection access");
-      expectCutSafe(first, continuesLibrary(PAGE_BYTES));
+      expectCutSafe(first, continuesLibrary(first.text.length));
       const pages = await loadAll(load, skill);
-      expect(pages.map(page => page.text.length)).toEqual([PAGE_BYTES, PAGE_BYTES, 40_000 - 2 * PAGE_BYTES]);
+      expect(pages).toHaveLength(3);
       expect(pages.map(page => page.text).join("")).toBe(markdown);
       expect(pages.at(-1)!.instruction).not.toContain("The file continues");
       expect(createHash("sha256").update(markdown).digest("hex")).toBe(first.sha256);
     });
 
-    it("bounds a page of two-byte characters by bytes, and never splits a character at the byte bound", async () => {
+    it.each([
+      ["newlines and quotes", '"\n'.repeat(30_000)],
+      ["backslashes and tabs", "\\\t".repeat(30_000)],
+      ["control characters", "\u0001".repeat(12_000)],
+      ["two-byte characters", "é".repeat(20_000)],
+    ] as const)("keeps a page of %s within the serialized bound, with a 500 character description, and reassembles the file", async (_what, markdown) => {
+      const pages = await loadAll(throughAuthority(), await seed(markdown, description));
+      expect(pages.length).toBeGreaterThan(1);
+      expect(pages.map(page => page.text).join("")).toBe(markdown);
+    });
+
+    it("never splits a character at the bound", async () => {
       const load = throughAuthority();
-      const twoByte = "é".repeat(20_000);
-      const pages = await loadAll(load, await seed(twoByte));
-      expect(pages[0]!.text.length).toBe(PAGE_BYTES / 2);
-      expect(pages.map(page => page.text).join("")).toBe(twoByte);
-      const emoji = "a".repeat(PAGE_BYTES - 2) + "🌍" + "z".repeat(10);
-      const emojiPages = await loadAll(load, await seed(emoji));
-      expect(emojiPages[0]!.nextOffset).toBe(PAGE_BYTES - 2);
-      expect(emojiPages[0]!.instruction).toContain(continuesLibrary(PAGE_BYTES - 2));
-      expect(emojiPages.map(page => page.text).join("")).toBe(emoji);
+      const probe = await load(await seed("a".repeat(40_000), description));
+      const edge = probe.text.length;
+      const emoji = "a".repeat(edge - 1) + "🌍" + "z".repeat(10);
+      const pages = await loadAll(load, await seed(emoji, description));
+      expect(pages[0]!.nextOffset).toBe(edge - 1);
+      expect(pages[0]!.instruction).toContain(continuesLibrary(edge - 1));
+      expect(pages.map(page => page.text).join("")).toBe(emoji);
     });
 
     it("control: the handler's own default page stays at 24,000 characters", async () => {
