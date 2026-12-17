@@ -69,6 +69,8 @@ function createProcessRunDispatch(db: Db) {
   }
 
   return {
+    /** True when PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS limits this process's running runs. */
+    capped: cap !== null,
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
       // A reserved run (reservedRunSql) passes whether or not there is room, so it does not wait behind other claims.
