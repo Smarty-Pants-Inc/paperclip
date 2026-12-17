@@ -74,6 +74,33 @@ export function isPrivateAgentCommentaryHttpRequest(url: string | undefined): bo
   return /^\/api\/companies\/[^/]+\/agent-commentary(?:\/|$)/i.test(pathname);
 }
 
+/**
+ * Write routes whose bodies carry text a person wrote (a message, a title, a decision or approval note, a reason, a
+ * schedule's message) and that the primary-agent read-only rule can refuse: every write under an issue (a person's
+ * chat with their primary agent is an issue), approvals, decisions, attention actions, headless queue events and
+ * schedules. A failed request on them must not copy that text, or who it concerned, into HTTP diagnostics, as agent
+ * feedback is not.
+ */
+const PERSON_TEXT_HTTP_PATHS = [
+  /^\/api\/issues\/[^/]+\/./i,
+  /^\/api\/approvals\/[^/]+\/(?:approve|reject|request-revision|cancel|resubmit|comments)\/?$/i,
+  /^\/api\/companies\/[^/]+\/approvals\/?$/i,
+  /^\/api\/companies\/[^/]+\/attention(?:\/|$)/i,
+  /^\/api\/decisions\/[^/]+\/(?:decide|dismiss|cancel)\/?$/i,
+  /^\/api\/companies\/[^/]+\/schedules(?:\/|$)/i,
+  /^\/api\/companies\/[^/]+\/channels\/posts\/?$/i,
+  /^\/api\/companies\/[^/]+\/issues\/batch\/?$/i,
+];
+
+export function isPrivatePersonTextHttpRequest(method: string | undefined, url: string | undefined): boolean {
+  if (!url || !method || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return false;
+  // Express routes are case-insensitive and also accept absolute-form URLs.
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
+  // The issue itself: its update (title, description) and delete.
+  if (/^\/api\/issues\/[^/]+\/?$/i.test(pathname)) return ["PATCH", "PUT", "DELETE"].includes(method.toUpperCase());
+  return PERSON_TEXT_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+}
+
 const TOOL_CALL_HTTP_PATHS = [
   /^\/api\/tool-gateway\/tools\/call\/?$/i,
   /^\/api\/tool-gateway\/gateways\/[^/]+\/mcp\/?$/i,
