@@ -418,7 +418,7 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
   // agent too.
   const [own] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId,
     responsibleUserId: issues.responsibleUserId }).from(issues).where(and(eq(issues.companyId, stall.companyId),
-    eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
+    eq(issues.originKind, RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery), eq(issues.privacyParentIssueId, stall.issueId),
     eq(issues.originFingerprint, fingerprint), notInArray(issues.status, TERMINAL_ISSUE_STATUSES))).limit(1);
   if (own?.assigneeAgentId && !(await canRead(own.assigneeAgentId, own.responsibleUserId))) {
     const now = new Date();
@@ -436,19 +436,21 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
   }
   if (await stallHasAgentWaiter(db, stall)) return "skipped" as const;
   if (!(await stallIsOpenToCompany(db, stall))) return "skipped" as const;
-  // One open recovery task per stalled task (issues_active_stranded_issue_recovery_uq). An open
-  // one, from an earlier stall or the issue monitor, already holds it; only this stall's own
-  // task is woken. A closed one for this very stall means it was handed over once already.
-  const [open] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId, status: issues.status,
-    originFingerprint: issues.originFingerprint, responsibleUserId: issues.responsibleUserId }).from(issues)
-    .where(and(eq(issues.companyId, stall.companyId),
-      eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
-      isNull(issues.hiddenAt), notInArray(issues.status, TERMINAL_ISSUE_STATUSES))).limit(1);
+  // One open recovery task per stalled task: the issue monitor's (by origin) or an owner-chain one (under it for
+  // privacy). An open one, from an earlier stall or the monitor, already holds it; only this stall's own task is
+  // woken. A closed one for this very stall means it was handed over once already.
+  const openRecoveryTask = (read: Db) => read.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId,
+    status: issues.status, originFingerprint: issues.originFingerprint, responsibleUserId: issues.responsibleUserId })
+    .from(issues).where(and(eq(issues.companyId, stall.companyId), or(
+      and(eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId)),
+      and(eq(issues.originKind, RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery), eq(issues.privacyParentIssueId, stall.issueId))),
+    isNull(issues.hiddenAt), notInArray(issues.status, TERMINAL_ISSUE_STATUSES))).limit(1);
+  const [open] = await openRecoveryTask(db);
   if (open && open.originFingerprint !== fingerprint) return "already" as const;
   let task: { id: string; assigneeAgentId: string | null; status: string; responsibleUserId: string | null } | undefined = open;
   if (!task) {
     const [handed] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, stall.companyId),
-      eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
+      eq(issues.originKind, RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery), eq(issues.privacyParentIssueId, stall.issueId),
       eq(issues.originFingerprint, fingerprint))).limit(1);
     if (handed) return "already" as const;
     const ownerAgentId = await ownerChainAgent(db, { companyId: stall.companyId, issueId: stall.issueId,
@@ -456,30 +458,30 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
       acceptsWakes, (agentId) => canRead(agentId, null));
     if (!ownerAgentId) return "no_owner" as const;
     const { issueService } = await import("../issues.js");
-    try {
-      task = await issueService(db).create(stall.companyId, {
+    // The task holds no id of its source: the source is its privacy parent, set in the same insert, and the read
+    // check shows the task only to those who may read the source (authorization.ts issuePrivacyCondition).
+    task = await db.transaction(async (tx) => {
+      // Two passes or servers check and create under one lock per stalled task.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`owner-chain-recovery:${stall.companyId}:${stall.issueId}`}, 0))`);
+      if ((await openRecoveryTask(tx as unknown as Db)).length) return undefined;
+      return issueService(db).create(stall.companyId, {
         title: "Recover a stalled task",
         description: [
           "A blocked task has a spent saved-work recovery, and no agent waits on it.",
-          `Open it by id: GET /api/issues/${stall.issueId}`,
+          "It is this task's privacy parent: open it from this task.",
           "If you can read it, release it (Retry, or a restore with a board user's Retry grant), reassign it, or raise it to your own manager.",
           "If you cannot read it, close this task. Ask a person only for a call that only they can make.",
         ].join("\n"),
         status: "todo",
         priority: "high",
         assigneeAgentId: ownerAgentId,
-        originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
-        originId: stall.issueId,
+        originKind: RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery,
+        privacyParentIssueId: stall.issueId,
         originFingerprint: fingerprint,
-      });
-    } catch (err) {
-      // Another pass or server opened the stalled task's recovery task first.
-      if (isUniqueViolation(err, "issues_active_stranded_issue_recovery_uq")) return "already" as const;
-      throw err;
-    }
-    // In the source's privacy tree: hidden, at read time, wherever the source is.
-    await db.update(issues).set({ privacyParentIssueId: stall.issueId })
-      .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, task!.id)));
+      }, tx);
+    });
+    // Another pass or server opened the stalled task's recovery task first.
+    if (!task) return "already" as const;
     await logActivity(db, {
       companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
       action: "issue.blocker_stalled_owner_chain_task", entityType: "issue", entityId: stall.issueId,
@@ -522,7 +524,7 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
   try {
     wake = await enqueueWakeup(task.assigneeAgentId, {
       source: "automation", triggerDetail: "system", reason: "issue_assigned",
-      payload: { issueId: task.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId },
+      payload: { issueId: task.id, recoveryActionId: stall.actionId },
       idempotencyKey, requestedByActorType: "system", requestedByActorId: "issue-blocker-stall",
       contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "issue_assigned",
         source: "issue.blocker_stalled_owner_chain" },
@@ -537,7 +539,7 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
     if (!refusal) logger.error({ err, issueId: task.id, stalledIssueId: stall.issueId }, "owner-chain recovery wake failed");
     await logActivity(db, { companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
       action: OWNER_CHAIN_REFUSED_ACTION, entityType: "issue", entityId: task.id, agentId: task.assigneeAgentId,
-      issueId: task.id, details: { idempotencyKey, recoveryActionId: stall.actionId, stalledIssueId: stall.issueId,
+      issueId: task.id, details: { idempotencyKey, recoveryActionId: stall.actionId,
         refusal, error: err instanceof Error ? err.message.slice(0, 200) : "refused" } });
     return { deferredUntil: Date.now() + REFUSED_WAKE_RETRY_MS };
   }

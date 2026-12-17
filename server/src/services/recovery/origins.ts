@@ -3,6 +3,9 @@ export const RECOVERY_ORIGIN_KINDS = {
   // Historical tasks retain their origin and recovery-recursion exclusion.
   issueProductivityReview: "issue_productivity_review",
   strandedIssueRecovery: "stranded_issue_recovery",
+  /** A spent recovery handed up the owner chain (recovery/blocker-stall-wakeups.ts). It holds no id of its source:
+   * the source is its privacy parent, and it is readable only by those who may read the source (authorization.ts). */
+  stalledOwnerChainRecovery: "stalled_owner_chain_recovery",
   staleActiveRunEvaluation: "stale_active_run_evaluation",
 } as const;
 

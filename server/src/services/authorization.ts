@@ -782,11 +782,19 @@ function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
   const userIds = actor.type === "agent"
     ? [...new Set([actor.onBehalfOfUserId, actor.authorizingUserId].filter((id): id is string => !!id))] : [];
   // Shared agent grants cannot amplify either the task owner or external authorizer.
-  return userIds.reduce((condition, userId) => sql<boolean>`(${condition}
+  const readable = userIds.reduce((condition, userId) => sql<boolean>`(${condition}
     and ${issuePrivacyPrincipalCondition({ type: "board", userId, ignoreInstanceAdmin: true })}
     and exists (select 1 from ${companyMemberships} m where m.company_id = ${issues.companyId}
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
+  // An owner-chain recovery task is readable only with its source, its privacy parent, decided by this same
+  // predicate at read time over the source's whole chain (its flag, project, channel and privacy parents). The
+  // subquery's own "issues" is the source row.
+  return sql<boolean>`(${readable} and (${issues.originKind} is distinct from ${STALLED_OWNER_CHAIN_RECOVERY_ORIGIN_KIND}
+    or ${issues.privacyParentIssueId} in (select ${issues.id} from ${issues} where ${readable})))`;
 }
+
+/** Origin kind of an owner-chain recovery task (recovery/origins.ts). */
+const STALLED_OWNER_CHAIN_RECOVERY_ORIGIN_KIND = "stalled_owner_chain_recovery";
 export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
   return db.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), issuePrivacyCondition(actor)))

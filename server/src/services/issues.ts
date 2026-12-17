@@ -4457,14 +4457,14 @@ async function readIssueBlockerAttentionBatch(
       }
       return out;
     })(),
-    // A stalled task whose recovery task an agent holds (blocker-stall-wakeups.ts) has live work.
+    // A stalled task whose owner-chain recovery task an agent holds (blocker-stall-wakeups.ts) has live work.
     (async () => {
       const out: Array<{ originId: string | null }> = [];
       for (const chunk of chunkList(explicitWaitCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-        out.push(...(await dbOrTx.select({ originId: issues.originId }).from(issues).where(and(
+        out.push(...(await dbOrTx.select({ originId: issues.privacyParentIssueId }).from(issues).where(and(
           eq(issues.companyId, companyId),
-          eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery),
-          inArray(issues.originId, chunk),
+          eq(issues.originKind, RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery),
+          inArray(issues.privacyParentIssueId, chunk),
           visibleIssueCondition(),
           notInArray(issues.status, ["done", "cancelled"]),
           isNotNull(issues.assigneeAgentId),
@@ -5280,7 +5280,15 @@ const BLOCKED_INBOX_PENDING_APPROVAL_STATUSES = [
 const BLOCKED_INBOX_RECOVERY_ORIGIN_KINDS = [
   "harness_liveness_escalation",
   "stranded_issue_recovery",
+  "stalled_owner_chain_recovery",
 ] as const;
+
+/** The task a stranded or owner-chain recovery task recovers: by origin, or (owner chain) by its privacy link. */
+function recoverySourceIssueId(row: { originKind: string; originId: string | null; privacyParentIssueId: string | null }) {
+  if (row.originKind === "stranded_issue_recovery") return row.originId;
+  if (row.originKind === "stalled_owner_chain_recovery") return row.privacyParentIssueId;
+  return null;
+}
 const BLOCKED_INBOX_SUCCESSFUL_RUN_HANDOFF_ACTIONS = [
   "issue.successful_run_handoff_required",
   "issue.successful_run_handoff_resolved",
@@ -5701,8 +5709,10 @@ async function listIssueBlockedInboxAttentionMap(
   const rowIssueIds = [...new Set(issueRows.map((row) => row.id))];
   const result = new Map<string, IssueBlockedInboxAttention>();
   if (rowIssueIds.length === 0) return result;
-  const strandedOriginIds = [...new Set(issueRows.flatMap((row) =>
-    row.originKind === "stranded_issue_recovery" && row.originId ? [row.originId] : []))];
+  const strandedOriginIds = [...new Set(issueRows.flatMap((row) => {
+    const sourceId = recoverySourceIssueId(row);
+    return sourceId ? [sourceId] : [];
+  }))];
   let viewerReadableOrigins: Set<string> | null = null;
   if ((viewerReadCondition || originReadable) && strandedOriginIds.length > 0) {
     const origins = await dbOrTx.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
@@ -5956,13 +5966,10 @@ async function listIssueBlockedInboxAttentionMap(
             status: issue.status,
           });
         }
-      } else if (
-        issue.originKind === "stranded_issue_recovery" &&
-        issue.originId
-      ) {
+      } else if (recoverySourceIssueId(issue)) {
         entries.push({
           companyId,
-          issueId: issue.originId,
+          issueId: recoverySourceIssueId(issue)!,
           status: issue.status,
         });
       }
@@ -6136,9 +6143,9 @@ async function listIssueBlockedInboxAttentionMap(
           sourceIssue = issueRef(issuesById.get(parsed.issueId));
           leafIssue = issueRef(issuesById.get(parsed.leafIssueId));
         }
-      } else if (row.originKind === "stranded_issue_recovery" && row.originId
-        && (!viewerReadableOrigins || viewerReadableOrigins.has(row.originId))) {
-        sourceIssue = issueRef(issuesById.get(row.originId));
+      } else if (recoverySourceIssueId(row)
+        && (!viewerReadableOrigins || viewerReadableOrigins.has(recoverySourceIssueId(row)!))) {
+        sourceIssue = issueRef(issuesById.get(recoverySourceIssueId(row)!));
       }
       result.set(
         row.id,
@@ -11112,7 +11119,10 @@ export function issueService(db: Db) {
         }
         // Privacy follows structure: the requested parent (even when placed
         // beside it), the chat that handed this off, or the run's task.
-        let privacyParentIssueId = requestedParentId ?? handoffSource?.id ?? runSourceIssueId;
+        // An owner-chain recovery task names its source only through this link (recovery/blocker-stall-wakeups.ts).
+        const ownerChainRecovery = issueData.originKind === RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery;
+        let privacyParentIssueId = requestedParentId ?? handoffSource?.id ?? runSourceIssueId
+          ?? (ownerChainRecovery ? issueData.privacyParentIssueId ?? null : null);
         let inheritedPrivateSubtree = false;
         if (privacyParentIssueId) {
           const [source] = await tx.select().from(issues)
@@ -11185,7 +11195,8 @@ export function issueService(db: Db) {
         // exposed on the task), or a fully public origin (open, outside private
         // projects and subtrees, not hidden). Otherwise leave it null; createdFrom
         // then resolves the source through the run, which checks access on read.
-        let originIssueId: string | null = runSourceIssueId ?? handoffSource?.id ?? privacyParentIssueId;
+        let originIssueId: string | null = ownerChainRecovery ? null
+          : runSourceIssueId ?? handoffSource?.id ?? privacyParentIssueId;
         if (originIssueId && originIssueId !== issueData.parentId && originIssueId !== privacyParentIssueId) {
           const [origin] = await tx.select({
             visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,

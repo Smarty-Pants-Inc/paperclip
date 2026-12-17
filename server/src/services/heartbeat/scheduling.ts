@@ -279,8 +279,10 @@ export function createHeartbeatScheduling(
       .where(
         and(
           eq(issues.companyId, claimed.companyId),
-          eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery),
-          eq(issues.originId, claimed.id),
+          // One recovery task per task: the monitor's own, or an owner-chain one under it.
+          or(and(eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, claimed.id)),
+            and(eq(issues.originKind, RECOVERY_ORIGIN_KINDS.stalledOwnerChainRecovery),
+              eq(issues.privacyParentIssueId, claimed.id))),
           visibleIssueCondition(),
           notInArray(issues.status, ["done", "cancelled"]),
         ),
