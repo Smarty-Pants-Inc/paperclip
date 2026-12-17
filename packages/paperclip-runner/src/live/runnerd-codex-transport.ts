@@ -302,10 +302,112 @@ function resumeArchivedControlPlane(
     ) {
       throw new Error("native_runner_authority_archive_conflict");
     }
-    rmSync(activeControlPlane, { recursive: true });
+    // The restored copy is a raw journal too: keep it (see retireIntoRoot), never delete it.
+    retireIntoRoot(dirname(activeControlPlane), basename(dirname(archivedControlPlane)), activeControlPlane, "control-plane");
   }
   return archivedState;
 }
+
+/** Keep a copy that a rotation would otherwise delete: move it whole into
+ * <root>/retired-control-planes/<epoch key>/<ms>-<uuid>/<name>, outside authority-epochs (which holds only epoch
+ * archives, so nothing reads it as an authority), in a root entry nothing prunes. Each copy gets its own name; an
+ * existing target refuses rather than replace anything. */
+function retireIntoRoot(root: string, epoch: string, source: string, name: "control-plane" | "runner-state.json"): void {
+  let parent = root;
+  for (const part of [RETIRED_CONTROL_PLANES_ENTRY, epoch.replace(/^epoch-/, ""), `${Date.now()}-${randomUUID()}`]) {
+    parent = resolve(parent, part);
+    if (existsSync(parent)) assertRealDirectory(parent);
+    else mkdirSync(parent, { mode: 0o700 });
+  }
+  const retired = resolve(parent, name);
+  if (existsSync(retired)) throw new Error("native_runner_authority_archive_conflict");
+  renameSync(source, retired);
+}
+
+/** Events of a lost-box owner that a settle must never set aside: a result, a completed turn or a run terminal the
+ * owner had already filed (Pi's proxy can hold a result while its turn is open, and the restore then finalizes it),
+ * credentials it rotated, or usage it reported. Each refuses the settle instead of being diverted, except the Runner's
+ * own closure of the vanished turn (lostBoxRunnerFallbackClosure). */
+const LOST_BOX_REFUSED_EVENT_TYPES = new Set(["turn.completed", "run.terminal", "run.result.proposed", "auth.credentials.updated", "usage.reported"]);
+
+/** The Runner's own conservative closure of a turn that vanished while it was down, for a run bound to a completion
+ * contract: a fallback result that claims nothing (runnerFallback, objective not satisfied, needs review) and a failed
+ * run terminal for that failed turn. It is not a business result: nothing the provider or the run reported. */
+function lostBoxRunnerFallbackClosure(event: { eventType: string; payload?: Record<string, unknown> }): boolean {
+  const payload = event.payload ?? {};
+  if (event.eventType === "run.result.proposed") {
+    const claim = payload.completionClaim;
+    return payload.runnerFallback === true && payload.reportedWorkDisposition === "needs_review"
+      && typeof claim === "object" && claim !== null && (claim as Record<string, unknown>).objectiveSatisfied === false;
+  }
+  return event.eventType === "run.terminal" && payload.runTerminalState === "failed"
+    && payload.turnTerminalState === "failed" && payload.reportedWorkDisposition === "needs_review";
+}
+
+/** What a settle correlates the owner's closure with: the provider turn the cut left open, and the control plane's own
+ * journal (the committed events before this one, each in the wire frame it arrived in). */
+export type LostBoxTail = {
+  vanishedTurnId: string;
+  journal: ReadonlyArray<{ sourceSeq: number; sourceEventId?: string; eventType: string; envelope?: unknown }>;
+};
+
+/** How a settle-only Runner disposes of a committed event: another run's event takes the ordinary routes; the
+ * lost-box owner's event goes to the lost-box receiver, except the kinds that refuse. The owner's turn closure is set
+ * aside only as the Runner closes the VANISHED turn, in its exact order (provider_events.rs with_terminal_outcome):
+ * the fallback proposal (contract-bound runs only), at once the failure of that turn, then the failed terminal, each
+ * once. A replay of an event already committed is that event again. Anything else of those kinds refuses. */
+export function lostBoxEventDisposition(event: { runId: string; eventType: string; payload?: Record<string, unknown>; sourceSeq?: number; sourceEventId?: string },
+  ownerRunId: string | undefined, tail?: LostBoxTail): "ordinary" | "lost_box" | "refuse" {
+  if (ownerRunId === undefined || event.runId !== ownerRunId) return "ordinary";
+  const entryPayload = (entry: { envelope?: unknown }) => record(record(record(entry.envelope).payload).payload);
+  const entryRun = (entry: { envelope?: unknown }) => {
+    const envelope = record(entry.envelope);
+    return typeof envelope.runId === "string" ? envelope.runId : record(envelope.payload).runId;
+  };
+  if (tail && event.sourceEventId !== undefined && tail.journal.some(entry => entry.sourceEventId === event.sourceEventId)) return "lost_box";
+  const prior = tail ? [...tail.journal].filter(entry => entryRun(entry) === ownerRunId
+    && (event.sourceSeq === undefined || entry.sourceSeq < event.sourceSeq)).sort((a, b) => a.sourceSeq - b.sourceSeq) : [];
+  const previous = prior.at(-1), beforePrevious = prior.at(-2);
+  const isProposal = (entry: typeof previous) => entry?.eventType === "run.result.proposed"
+    && lostBoxRunnerFallbackClosure({ eventType: entry.eventType, payload: entryPayload(entry) });
+  const isVanishedFailure = (entry: typeof previous) => entry?.eventType === "turn.failed"
+    && entryPayload(entry).providerTurnId === tail?.vanishedTurnId;
+  const closesVanishedTurn = event.eventType === "turn.failed" && tail !== undefined && record(event.payload).providerTurnId === tail.vanishedTurnId;
+  // The fallback proposal is followed at once by the vanished turn's failure, nothing else.
+  if (isProposal(previous) && !closesVanishedTurn) return "refuse";
+  if (event.eventType === "turn.failed") {
+    return closesVanishedTurn && !prior.some(isVanishedFailure) ? "lost_box" : "refuse";
+  }
+  if (!LOST_BOX_REFUSED_EVENT_TYPES.has(event.eventType)) return "lost_box";
+  if (!tail || !lostBoxRunnerFallbackClosure(event)) return "refuse";
+  if (event.eventType === "run.result.proposed") {
+    return !prior.some(entry => entry.eventType === "run.result.proposed") && !prior.some(isVanishedFailure) ? "lost_box" : "refuse";
+  }
+  return event.eventType === "run.terminal" && isVanishedFailure(previous) && isProposal(beforePrevious)
+    && !prior.some(entry => entry.eventType === "run.terminal") ? "lost_box" : "refuse";
+}
+
+/** Why the next run's attachment after a lost-box settle must refuse a committed event, or null: an event of the owner's
+ * run, one naming the turn the cut left open, or a turn or run ending before this run's own first turn (the owner's
+ * fallback result and terminal name no turn). */
+export function lostBoxPredecessorEventRefusal(event: { runId: string; eventType: string; payload?: Record<string, unknown> },
+  predecessor: { runId: string; providerTurnId: string | null } | undefined, ownTurnStarted: boolean): string | null {
+  if (predecessor === undefined) return null;
+  if (event.runId === predecessor.runId) return "owner_run";
+  const payload = event.payload ?? {};
+  const turn = payload.turn;
+  const named = [payload.providerTurnId, payload.previousProviderTurnId, payload.activeProviderTurnId, payload.turnId,
+    typeof turn === "object" && turn !== null ? (turn as Record<string, unknown>).id : undefined];
+  if (predecessor.providerTurnId && named.includes(predecessor.providerTurnId)) return "owner_turn";
+  if (!ownTurnStarted && ["run.result.proposed", "run.terminal", "turn.failed", "turn.completed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) {
+    return "before_own_turn";
+  }
+  return null;
+}
+
+/** Root entry holding restored copies of a retired authority's journal that a resumed rotation set aside:
+ * retired-control-planes/<epoch key>/<ms>-<uuid>/control-plane. */
+export const RETIRED_CONTROL_PLANES_ENTRY = "retired-control-planes";
 
 /**
  * Recognize a rotation that an earlier attempt already committed.
@@ -466,7 +568,8 @@ function localRunnerStateArchive(root: string): RunnerStateArchive {
         if (!existsSync(archived)) {
           renameSync(live, archived);
         } else if (sameRegularFile(live, archived)) {
-          rmSync(live);
+          // A byte-identical second copy is kept too, never deleted.
+          retireIntoRoot(root, archiveKey, live, "runner-state.json");
         } else {
           throw new Error("native_runner_authority_archive_conflict");
         }
@@ -563,7 +666,8 @@ export function revertUnattachedRelaunchRotation(root: string, source: DurableRe
     || !Array.isArray(target.committedEvents) || target.committedEvents.length !== 0
     || Object.keys(record(target.leases)).length !== 0
     || Object.values(record(target.tickets)).some(ticket => record(ticket).usedAt !== null))) return false;
-  rmSync(active, { recursive: true });
+  // The unattached successor's journal is kept, never deleted, before the source authority comes back.
+  retireIntoRoot(root, basename(epoch), active, "control-plane");
   renameSync(archived, active);
   if (readdirSync(epoch).length === 0) rmdirSync(epoch);
   return true;
@@ -1831,7 +1935,21 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   cursorCloud?: import("../contracts/cursor-cloud.js").NativeCursorCloudConfig;
   cursorCloudProxyPath?: string;
   cursorCloudProxySha256?: string;
-  recoveryPurpose?: "execution" | "stop_cleanup";
+  /** stop_cleanup: settle a stopped run's provider for its Stop. settle_only: relaunch a run's Runner once only to settle
+   * and suspend it (its turn already lost); neither dispatches, recovers or replays a semantic tool input. */
+  recoveryPurpose?: "execution" | "stop_cleanup" | "settle_only";
+  /** settle_only for a result-less owner whose box the product stopped: every committed event of this run goes to
+   * onLostBoxEvent instead of either accounting route (the control plane still commits and acknowledges it). Requires
+   * provider pi_rpc, prpIdentity.runId === lostBoxOwnerRunId, and authorityRunId = the successor run (never the owner). */
+  lostBoxOwnerRunId?: string;
+  /** settle_only: the provider turn the owner's cut left open; the owner's closure is set aside only for that turn. */
+  lostBoxVanishedTurnId?: string;
+  /** The next run's attachment after a lost-box settle: the owner's run and the provider turn the cut left open. Any
+   * committed event of that run, naming that turn, or ending a turn or the run before this run's own first turn is
+   * refused and fails the transport, so no ordering slip can charge the owner's turn to this run or file its result. */
+  lostBoxPredecessor?: { runId: string; providerTurnId: string | null };
+  /** Receives each of the owner's committed events with the whole wire envelope it arrived in, before the ACK. */
+  onLostBoxEvent?: (event: PrpEvent, envelope: Record<string, unknown>) => Promise<void>;
   /** Cacheless preparation requires an authenticated authorityRunId throughout this transport's lifetime. */
   recoveryLaunch?: { requirements: RunnerProviderLaunchRequirements };
   opencodePermissionMode?: NativeOpenCodePermissionMode;
@@ -4560,6 +4678,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pendingTraceRehydrations: PendingTraceRehydration[] = [];
   #pendingDriverTraceInterpretations: PendingDriverTraceInterpretation[] = [];
   #restoredRuntimeRequests: CodexRpcServerRequest[] = [];
+  #lostBoxSuccessorTurnStarted = false;
   readonly #bridgedRuntimeInputs = new Map<string, { durableTurnId: string; permission?: boolean }>();
 
   constructor(readonly options: CapabilityRunnerdCodexTransportOptions) {
@@ -4581,6 +4700,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (options.prepareLaunch && (!options.runnerProcessLauncher || !options.controlPlaneRegistration || !options.runnerArtifact)) {
       throw new Error("runner_launch_preparation_requires_process_owner_and_artifact");
+    }
+    // A settle-only Runner is the lost-box owner's own Pi Runner, relaunched under the successor's explicit authority (so
+    // the control plane admits only maintenance commands under the owner), and only it may divert the owner's events
+    // away from accounting, to a named receiver.
+    if ((options.recoveryPurpose === "settle_only" || options.lostBoxOwnerRunId !== undefined || options.onLostBoxEvent !== undefined)
+      && (options.recoveryPurpose !== "settle_only" || options.provider !== "pi_rpc" || !options.lostBoxOwnerRunId || !options.onLostBoxEvent
+        || options.prpIdentity?.runId !== options.lostBoxOwnerRunId
+        || typeof options.lostBoxVanishedTurnId !== "string" || !options.lostBoxVanishedTurnId.trim()
+        || typeof options.authorityRunId !== "string" || !options.authorityRunId.trim() || options.authorityRunId === options.lostBoxOwnerRunId)) {
+      throw new Error("native_runner_lost_box_settle_options_invalid");
+    }
+    if (options.lostBoxPredecessor !== undefined && (options.recoveryPurpose === "settle_only" || !options.lostBoxPredecessor.runId
+      || options.lostBoxPredecessor.runId === options.prpIdentity?.runId)) {
+      throw new Error("native_runner_lost_box_predecessor_options_invalid");
     }
     resolveClaudeEffort(options.provider === "acpx" ? options.acpxAgent ?? "codex" : "", options.claudeEffort);
     resolveGrokEffort(options.provider === "acpx" ? options.acpxAgent ?? "codex" : "", options.grokEffort);
@@ -4765,6 +4898,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    */
   recoversForStop(): boolean {
     return this.options.recoveryPurpose === "stop_cleanup";
+  }
+
+  /** A Stop cleanup or a settle-only relaunch neither dispatches, recovers nor replays a semantic tool input. */
+  #retainsSemanticInputsOnly(): boolean {
+    return this.options.recoveryPurpose === "stop_cleanup" || this.options.recoveryPurpose === "settle_only";
   }
 
   runnerExitConfirmed(): boolean {
@@ -5135,7 +5273,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   #recoverPendingSemanticInputsWhenReady(atAttach = false): void {
-    if (!this.#retainsSourceInputs() && this.options.recoveryPurpose !== "stop_cleanup"
+    if (!this.#retainsSourceInputs() && !this.#retainsSemanticInputsOnly()
       && (atAttach || (this.#startupComplete && this.#handlerInstalled))
       && this.#sourceRecoveryIdentity === null && this.#pendingWarmRecoveryCompletion === null) {
       void Promise.resolve().then(() => this.#core?.recoverPendingSemanticInputs())
@@ -6228,7 +6366,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let runnerLost = false;
     let runnerRetained = false;
     const remoteRunnerRetainable = this.#retainUnsettledRemoteRunner
-      && this.options.recoveryPurpose !== "stop_cleanup"
+      && !this.#retainsSemanticInputsOnly()
       && (this.options.runnerProcessLauncher !== undefined || adoptedRunner !== undefined);
     let lastSuspensionState: Record<string, unknown> | null = null;
     let suspensionExitCommitted = false;
@@ -7045,10 +7183,31 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
-      semanticInputMode: this.#retainsSourceInputs() || this.options.recoveryPurpose === "stop_cleanup" ? "retain_only" : "dispatch",
-      onSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : (call) => this.#dispatchSemanticToolInput(call),
-      recoverSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : call => this.#recoverSemanticToolInput(call),
-      onCommittedEvent: async (event) => {
+      semanticInputMode: this.#retainsSourceInputs() || this.#retainsSemanticInputsOnly() ? "retain_only" : "dispatch",
+      onSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : (call) => this.#dispatchSemanticToolInput(call),
+      recoverSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : call => this.#recoverSemanticToolInput(call),
+      committedEventFrame: this.options.recoveryPurpose === "settle_only",
+      onCommittedEvent: async (event, wire) => {
+        // The lost-box owner's own events (its vanished turn's end, its reconciliation) are kept in this journal and
+        // acknowledged, but never accounted: its run is final and was never a succeeded source. A throw commits
+        // nothing and acknowledges nothing, so the settle stops there.
+        const lostBox = lostBoxEventDisposition(event, this.options.lostBoxOwnerRunId, this.options.lostBoxVanishedTurnId === undefined
+          ? undefined : { vanishedTurnId: this.options.lostBoxVanishedTurnId, journal: this.#core?.store.state.committedEvents ?? [] });
+        if (lostBox === "refuse") throw new Error(`native_runner_lost_box_event_refused:${event.eventType}`);
+        if (lostBox === "lost_box") {
+          if (!wire) throw new Error("native_runner_lost_box_event_envelope_missing");
+          await this.options.onLostBoxEvent!(event, wire.envelope);
+          return;
+        }
+        if (this.options.lostBoxPredecessor) {
+          const refusal = lostBoxPredecessorEventRefusal(event, this.options.lostBoxPredecessor, this.#lostBoxSuccessorTurnStarted);
+          if (refusal) {
+            const error = new Error(`native_runner_lost_box_predecessor_event_refused:${event.eventType}:${refusal}`);
+            this.#failTransport(error);
+            throw error;
+          }
+          if (event.eventType === "turn.accepted" || event.eventType === "turn.started") this.#lostBoxSuccessorTurnStarted = true;
+        }
         const source = this.#sourceAccountingIdentity();
         if (source && event.runId === source.runId) {
           if (!this.options.onRecoveryAccountingEvent && this.options.onAccountingEvent) throw new Error("native_runner_source_accounting_unavailable");
@@ -7293,6 +7452,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       controlPlaneState = existsSync(controlPlaneStatePath)
         ? readControlPlaneState(controlPlaneDirectory)
         : null;
+      // A settle-only Runner settles the lost-box owner's own journal and nothing else: not another run's (a stale
+      // settler after the successor rotated would rotate the authority back to the owner), not an absent one, and not
+      // an owner's journal whose authority was already rotated away. It refuses before anything is moved or rotated.
+      if (this.options.recoveryPurpose === "settle_only" && (!controlPlaneState
+        || controlPlaneIdentity(controlPlaneState).runId !== this.options.lostBoxOwnerRunId
+        || existsSync(resolve(authorityArchiveDirectory(this.#root, controlPlaneIdentity(controlPlaneState)), "control-plane")))) {
+        throw new Error("native_runner_lost_box_settle_owner_mismatch");
+      }
       // Normalize before any check trusts the active copy. Every later lane
       // then sees the same archive-only state that the rotation committed.
       if (controlPlaneState && supportsColdRotation) {
@@ -7305,11 +7472,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       throw error;
     }
+    // A settle relaunches only a cut Runner, never a suspended one: a second settle after the first suspended the box
+    // would launch the owner again only to resume and suspend it.
+    if (this.options.recoveryPurpose === "settle_only") {
+      const runnerState = localStateOwner ? candidateRunnerState : await this.options.readRunnerState?.();
+      if (!runnerState || runnerState.lifecycle === "suspended") throw new Error("native_runner_lost_box_settle_runner_not_cut");
+    }
     let identity = controlPlaneState
       ? controlPlaneIdentity(controlPlaneState)
       : desiredIdentity;
     const predecessor = this.#authorityRunId() !== undefined
       && this.#authorityRunId() !== identity.runId && recoveryIdentityMatches(identity, desiredIdentity);
+    // The one lost predecessor a Pi Runner may be relaunched for: the lost-box owner itself, settle-only, whose journal
+    // names it. It runs no business command (the control plane's maintenance fence under the successor's authority),
+    // and the provider check below certifies stopped idle providers, not this settle.
+    const lostBoxSettle = this.options.recoveryPurpose === "settle_only" && this.options.provider === "pi_rpc"
+      && this.options.lostBoxOwnerRunId !== undefined && this.options.lostBoxOwnerRunId === identity.runId;
     const lostPredecessor = predecessor && !this.options.adoptExistingRunner;
     if (predecessor && (!controlPlaneState || !recoveryIdentityMatches(identity, desiredIdentity)
       || controlPlaneState.warmTransition || controlPlaneState.stagedRunAttachment
@@ -7319,9 +7497,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       })))) {
       throw new Error("native_runner_source_reconciliation_requires_exact_authority");
     }
-    if (lostPredecessor && (!["codex", "acpx"].includes(this.options.provider ?? "codex") || this.options.acpxCandidateAdmission)) throw new Error("native_runner_recovery_integrity_unsupported");
+    if (lostPredecessor && !lostBoxSettle && (!["codex", "acpx"].includes(this.options.provider ?? "codex") || this.options.acpxCandidateAdmission)) throw new Error("native_runner_recovery_integrity_unsupported");
     const recoveryCapability = this.options.provider === "acpx" ? this.options.acpxSourceRecoveryVersion : this.options.codexSourceRecoveryVersion;
-    if (lostPredecessor && recoveryCapability !== 1) {
+    if (lostPredecessor && !lostBoxSettle && recoveryCapability !== 1) {
       throw new Error("native_runner_recovery_integrity_unsupported");
     }
     const hasControlPlaneWarmBoundary =
@@ -7614,10 +7792,31 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
-      semanticInputMode: this.#retainsSourceInputs() || this.options.recoveryPurpose === "stop_cleanup" ? "retain_only" : "dispatch",
-      onSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : (call) => this.#dispatchSemanticToolInput(call),
-      recoverSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : call => this.#recoverSemanticToolInput(call),
-      onCommittedEvent: async (event) => {
+      semanticInputMode: this.#retainsSourceInputs() || this.#retainsSemanticInputsOnly() ? "retain_only" : "dispatch",
+      onSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : (call) => this.#dispatchSemanticToolInput(call),
+      recoverSemanticToolInput: this.#retainsSemanticInputsOnly() ? undefined : call => this.#recoverSemanticToolInput(call),
+      committedEventFrame: this.options.recoveryPurpose === "settle_only",
+      onCommittedEvent: async (event, wire) => {
+        // The lost-box owner's own events (its vanished turn's end, its reconciliation) are kept in this journal and
+        // acknowledged, but never accounted: its run is final and was never a succeeded source. A throw commits
+        // nothing and acknowledges nothing, so the settle stops there.
+        const lostBox = lostBoxEventDisposition(event, this.options.lostBoxOwnerRunId, this.options.lostBoxVanishedTurnId === undefined
+          ? undefined : { vanishedTurnId: this.options.lostBoxVanishedTurnId, journal: this.#core?.store.state.committedEvents ?? [] });
+        if (lostBox === "refuse") throw new Error(`native_runner_lost_box_event_refused:${event.eventType}`);
+        if (lostBox === "lost_box") {
+          if (!wire) throw new Error("native_runner_lost_box_event_envelope_missing");
+          await this.options.onLostBoxEvent!(event, wire.envelope);
+          return;
+        }
+        if (this.options.lostBoxPredecessor) {
+          const refusal = lostBoxPredecessorEventRefusal(event, this.options.lostBoxPredecessor, this.#lostBoxSuccessorTurnStarted);
+          if (refusal) {
+            const error = new Error(`native_runner_lost_box_predecessor_event_refused:${event.eventType}:${refusal}`);
+            this.#failTransport(error);
+            throw error;
+          }
+          if (event.eventType === "turn.accepted" || event.eventType === "turn.started") this.#lostBoxSuccessorTurnStarted = true;
+        }
         const source = this.#sourceAccountingIdentity();
         if (source && event.runId === source.runId) {
           if (!this.options.onRecoveryAccountingEvent && this.options.onAccountingEvent) throw new Error("native_runner_source_accounting_unavailable");
@@ -7650,8 +7849,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     this.#core = core;
     this.#followCommittedEvents(core);
-    if (this.options.adoptExistingRunner || this.options.withdrawOwedRunnerClose) {
-      const withdrawn = core.withdrawUndeliveredTerminalCommands();
+    // A settle also withdraws the suspension and the turn stop the lost-box owner's dead controller queued after the
+    // cut and never delivered: a suspension sent first suspends the relaunched Runner before it closes the vanished
+    // turn (its closure then reaches the next run's attachment), and a stop sent to the restored provider stops a turn
+    // the restore is about to close itself (the provider's history then no longer holds the turn the checkpoint names).
+    if (this.options.adoptExistingRunner || this.options.withdrawOwedRunnerClose || this.options.recoveryPurpose === "settle_only") {
+      const withdrawn = core.withdrawUndeliveredTerminalCommands(this.options.recoveryPurpose === "settle_only" ? ["turn.stop"] : []);
       if (withdrawn.length > 0) {
         this.#diagnostic(`withdrew ${withdrawn.join(", ")} queued by an earlier attempt before ${this.options.adoptExistingRunner
           ? "reattaching the live runner" : "relaunching the gone runner"}`);
@@ -8837,7 +9040,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await completing;
         this.#assertStartupOpen();
         if (this.#pendingWarmRecoveryCompletion === completion) {
-          if (this.options.recoveryPurpose !== "stop_cleanup") core.enableSemanticInputDispatch(completion.identity);
+          if (!this.#retainsSemanticInputsOnly()) core.enableSemanticInputDispatch(completion.identity);
           this.#pendingWarmRecoveryCompletion = null;
           this.#recoverPendingSemanticInputsWhenReady();
         }

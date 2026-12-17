@@ -316,6 +316,10 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
+                    expectedPath: transport.listenPath,
+                    onUpgradeRejected: ({ statusCode, route }) => {
+                      void input.onLog?.("stderr", `[paperclip-runner] transport mode=provider_ingress upgrade_refused status=${statusCode} route=${route}\n`);
+                    },
                     onStateChange: (state, failureCode) => {
                       void input.onLog?.(
                         "stderr",

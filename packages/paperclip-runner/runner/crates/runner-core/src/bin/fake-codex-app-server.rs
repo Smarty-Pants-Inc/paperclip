@@ -683,6 +683,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .any(|value| value == "--require-existing-resume-state")
         && !state_path.exists();
+    // The first provider process of a state file is the one that starts with no saved thread.
+    let first_process = !state_path.exists();
     let call_log = argument(&args, "--call-log").map(PathBuf::from);
     let request_log = argument(&args, "--request-log").map(PathBuf::from);
     if args.iter().any(|value| value == "--record-process-start") {
@@ -767,6 +769,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
         })
         .transpose()?;
+    // A verified provider proxy (Pi, OpenCode) that reports the turn's result as a
+    // paperclip/runResult notification and keeps the provider turn open.
+    let proxy_run_result = argument(&args, "--proxy-run-result-file")
+        .map(|path| -> Result<Value, Box<dyn std::error::Error>> {
+            Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+        })
+        .transpose()?;
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -813,9 +822,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let expected_canonical_task_context = argument(&args, "--expected-canonical-task-context")
         .map(|value| serde_json::from_str::<Value>(&value))
         .transpose()?;
+    // A Pi proxy reports its session as the thread itself (the provider session id equals the thread id).
+    let account_session_is_thread = args
+        .iter()
+        .any(|value| value == "--account-session-is-thread");
+    // --linger-first-process-only lingers like --linger-after-turn-start in the first provider process of the state file
+    // only: a provider started again later (a settle, the next run) completes its turns.
     let linger_after_turn_start = args
         .iter()
-        .any(|value| value == "--linger-after-turn-start");
+        .any(|value| value == "--linger-after-turn-start")
+        || (first_process
+            && args
+                .iter()
+                .any(|value| value == "--linger-first-process-only"));
     // A tool job that leaves the provider's session (like `nohup job &` in a
     // Bash tool) and outlives the provider's process group.
     let escaped_tool_pid_file = argument(&args, "--spawn-escaped-tool-job");
@@ -1291,7 +1310,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 send(json!({
                 "id": id,
-                "result": {"user": {"sessionId": "codex-account-session"}}
+                "result": {"user": {"sessionId": if account_session_is_thread { state.thread_id.as_str() } else { "codex-account-session" }}}
                 }))?;
             }
             "initialized" => {}
@@ -1396,7 +1415,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 send(json!({
                     "id": id,
-                    "result": {"thread": {"id": state.thread_id, "sessionId": "codex-account-session"},
+                    "result": {"thread": {"id": state.thread_id, "sessionId": if account_session_is_thread { state.thread_id.as_str() } else { "codex-account-session" }},
                         "model": argument(&args, "--returned-model").map(Value::String).unwrap_or_else(|| message.pointer("/params/model").filter(|model| model.is_string()).cloned().unwrap_or(json!("gpt-test")))}
                 }))?;
                 if agent_created_goal {
@@ -1483,7 +1502,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 send(json!({
                     "id": id,
-                    "result": {"thread": {"id": state.thread_id, "sessionId": "codex-account-session"}}
+                    "result": {"thread": {"id": state.thread_id, "sessionId": if account_session_is_thread { state.thread_id.as_str() } else { "codex-account-session" }}}
                 }))?;
                 if args.iter().any(|arg| arg == "--resume-usage-snapshot")
                     && state.active_turn_id.is_none()
@@ -2047,6 +2066,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "method": "turn/started",
                     "params": {"turn": {"id": provider_turn_id}}
                 }))?;
+                // A provider-internal command (a shell tool's long command) still running when the box is lost: the
+                // first durable turn starts it for real, its command line names the marker so the box's loss kills it,
+                // and its item never completes. Every start and finish is appended to the marker.
+                if let Some(marker) = argument(&args, "--start-provider-command-on-first-turn") {
+                    if state.next_turn == 1 {
+                        std::process::Command::new("sh")
+                            .args([
+                                "-c",
+                                "echo started >> \"$0\"; i=0; while [ $i -lt 150 ]; do sleep 1; i=$((i + 1)); done; echo finished >> \"$0\"",
+                                &marker,
+                            ])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()?;
+                        send(json!({
+                            "method": "item/started",
+                            "params": {
+                                "threadId": state.thread_id,
+                                "turnId": provider_turn_id,
+                                "item": {"id": "command-cut-1", "type": "commandExecution", "status": "inProgress", "command": "sleep 150"}
+                            }
+                        }))?;
+                    }
+                }
                 if consume_steer {
                     // Real Codex records the turn's own input as its first userMessage item.
                     for method in ["item/started", "item/completed"] {
@@ -2280,6 +2324,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "callId": id, "tool": "paperclip_finish", "arguments": result }
                         }))?;
                     }
+                } else if let Some(result) = proxy_run_result.as_ref() {
+                    send(json!({
+                        "method": "paperclip/runResult",
+                        "params": { "threadId": state.thread_id, "turnId": provider_turn_id, "result": result }
+                    }))?;
+                    log_call(call_log.as_deref(), "proxy-run-result:sent")?;
                 } else if let Some(result) =
                     terminal_result.as_ref().filter(|_| tool_burst_count == 0)
                 {
