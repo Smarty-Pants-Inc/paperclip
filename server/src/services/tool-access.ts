@@ -4902,6 +4902,22 @@ export function toolAccessService(
       };
     });
 
+  // Fork: a GitHub App connection lends its repositories only while it is installed. A cached
+  // catalog is read again when one of its App connections has lost its last install, whatever path
+  // removed it (another process, or a transaction-scoped service this cache never hears from).
+  const cachedGitHubAppsStillInstalled = async (companyId: string, catalog: GitHubRepositoryCatalogResult) => {
+    const connectionIds = [...new Set(catalog.connections.map((connection) => connection.id))];
+    if (!connectionIds.length) return true;
+    const [rows, installs] = await Promise.all([
+      db.select({ id: toolConnections.id, config: toolConnections.config }).from(toolConnections)
+        .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, connectionIds))),
+      db.select({ connectionId: toolConnectionInstalls.connectionId }).from(toolConnectionInstalls)
+        .where(and(eq(toolConnectionInstalls.companyId, companyId), inArray(toolConnectionInstalls.connectionId, connectionIds))),
+    ]);
+    const installed = new Set(installs.map((install) => install.connectionId));
+    return rows.every((row) => !isGitHubAppConnection(row) || installed.has(row.id));
+  };
+
   const listProjectRepositories = async (
     companyId: string,
     userId: string | null,
@@ -4923,12 +4939,14 @@ export function toolAccessService(
         const satisfiesRequired =
           allowCachedEntry &&
           (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
-        if (satisfiesRequired) {
+        if (satisfiesRequired && await cachedGitHubAppsStillInstalled(companyId, cached.value)) {
           // Refresh LRU recency on cache hit.
           cache.entries.delete(cacheKey);
           cache.entries.set(cacheKey, cached);
           return cloneGitHubRepositoryCatalogResult(cached.value);
         }
+        // Fork: an App connection in this catalog was uninstalled since it was read.
+        if (satisfiesRequired && cache.entries.get(cacheKey) === cached) cache.entries.delete(cacheKey);
       } else {
         cache.entries.delete(cacheKey);
       }
@@ -5757,8 +5775,18 @@ export function toolAccessService(
     ...toolActivity,
 
     listConnectionInstalls,
-    putConnectionInstalls: connectionInstalls.putConnectionInstalls,
-    ensureAgentConnectionInstalls: connectionInstalls.ensureAgentConnectionInstalls,
+    // Fork: installs decide which GitHub App connections lend repositories, so a committed
+    // install change drops this company's cached catalog.
+    putConnectionInstalls: async (...args: Parameters<typeof connectionInstalls.putConnectionInstalls>) => {
+      const snapshot = await connectionInstalls.putConnectionInstalls(...args);
+      invalidateGitHubRepositoryCatalog(db, (await getConnectionRow(snapshot.connectionId)).companyId);
+      return snapshot;
+    },
+    ensureAgentConnectionInstalls: async (...args: Parameters<typeof connectionInstalls.ensureAgentConnectionInstalls>) => {
+      const snapshot = await connectionInstalls.ensureAgentConnectionInstalls(...args);
+      invalidateGitHubRepositoryCatalog(db, (await getConnectionRow(snapshot.connectionId)).companyId);
+      return snapshot;
+    },
 
     updateConnection: async (
       connectionId: string,
