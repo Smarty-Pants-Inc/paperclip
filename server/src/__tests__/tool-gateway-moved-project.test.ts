@@ -69,7 +69,8 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
   const callTool = (gateway: ReturnType<typeof createTestToolGatewayService>, f: Awaited<ReturnType<typeof movedTask>>, projectId?: string) =>
     gateway.executePluginTool({ actor: { type: "agent", companyId: f.company.id, agentId: f.agent.id, runId: f.run.id },
       tool: "fixture:read_status", parameters: {},
-      runContext: { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, ...(projectId ? { projectId } : {}) } });
+      runContext: projectId ? { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, projectId }
+        : { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id } });
   const succeeded = async () => (await h.db.select().from(toolInvocations)).filter(row => row.status === "succeeded");
   const blockIn = (f: Awaited<ReturnType<typeof movedTask>>, projectId: string) => h.db.insert(toolPolicies).values({
     companyId: f.company.id, name: "Blocked in a project", policyType: "block", priority: 0,

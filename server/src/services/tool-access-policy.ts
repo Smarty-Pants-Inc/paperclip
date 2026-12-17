@@ -1861,7 +1861,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       projectId = runProjectId ?? projectId;
       if (runIssueId && runProjectId) {
         const savedIssueId = runIssueId;
-        const savedKey = `issue:${savedIssueId}`;
+        const savedKey = `run-saved-issue:${savedIssueId}`;
         const cachedSaved = cacheState?.resolved.get(savedKey) as IssueContextRows | undefined;
         const [savedIssue] = cachedSaved !== undefined
           ? cachedSaved
