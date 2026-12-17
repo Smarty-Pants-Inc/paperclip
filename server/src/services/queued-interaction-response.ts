@@ -10,6 +10,7 @@ import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
 import type { IssueComment, IssueQueuedCommentEntry } from "@paperclipai/shared";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -133,7 +134,9 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
           AND response_reply.author_user_id IS NULL
           AND response_reply.author_type IS DISTINCT FROM 'user'
           AND response_reply.deleted_at IS NULL AND length(btrim(response_reply.body)) > 0
-          AND response_reply.created_at >= response_read.created_at)
+          AND response_reply.created_at >= response_read.created_at
+          -- Prose shown beside a card is display only: it is no reply to the answer.
+          AND coalesce(response_reply.client_request_id, '') NOT LIKE ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'})
       ${runId ? sql`AND consuming_run.id = ${runId}` : sql``}
       ${agentId ? sql`AND consuming_run.agent_id = ${agentId}` : sql``})`;
 }
@@ -263,6 +266,8 @@ export async function hasConsumedInteractionResponse(db: Pick<Db, "select">, inp
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, agentId),
     sql`${issueComments.authorUserId} is null and ${issueComments.authorType} is distinct from 'user' and length(btrim(${issueComments.body})) > 0`,
+    // Prose shown beside a card is display only: it is no reply to the answer.
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`,
   )).orderBy(issueComments.createdAt).limit(1);
   if (!reply || reply.deletedAt || !run.runnerInstanceId || !run.nativeSessionId) return false;
   const field = (path: string) => sql<string | null>`${heartbeatRunEvents.payload} #>> ${`{prpEvent,${path}}`}::text[]`;
