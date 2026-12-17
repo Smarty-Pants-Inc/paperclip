@@ -178,7 +178,9 @@ interface TaskChatComposerProps {
     /** The agent's own default for a plain Send while it works (Queue or Interrupt); absent keeps Steer as today. */
     defaultMode?: Exclude<ChatSendMode, "steer">;
     /** The server would take a Steer into this reply now; absent falls back to canSteer. */
-    offersSteer?: boolean; };
+    offersSteer?: boolean;
+    /** The server would apply a saved default the page holds back: a plain Send and a picked Steer post Steer explicitly. */
+    postSteer?: boolean; };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -1355,10 +1357,13 @@ export function TaskChatComposer({
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
       // A person's choice for this message wins; then the agent's default; then Steer where the reply takes it.
-      const deliveryMode = mode ?? offerDelivery?.defaultMode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
+      const deliveryMode = mode ?? offerDelivery?.defaultMode ??
+        (offerDelivery?.canSteer || offerDelivery?.steersByDefault || offerDelivery?.postSteer ? "steer" : undefined);
       // Only a person's pick goes to the server; a plain Send lets the server apply the agent's default. Steer is
-      // sent only against a Queue or Interrupt default, where leaving it out would let the default win.
-      const posted = mode !== undefined && (mode !== "steer" || offerDelivery?.defaultMode !== undefined);
+      // sent only against a Queue or Interrupt default, where leaving it out would let the default win, and always
+      // where the server would apply a saved default the page holds back (postSteer), plain Send included.
+      const posted = offerDelivery?.postSteer && deliveryMode === "steer" ? true
+        : mode !== undefined && (mode !== "steer" || offerDelivery?.defaultMode !== undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
