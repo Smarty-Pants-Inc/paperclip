@@ -246,6 +246,62 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  // The policy must see what the action executes: each action normalizes its arguments (trims, lowercases, drops
+  // content-type parameters), and a condition is evaluated on that result, never on the raw text.
+  async function refusedBy(authority: PaperclipRunnerToolAuthority, call: { tool: string; callId: string; arguments: Record<string, unknown> }) {
+    const error = await authority.execute(call).then(() => null, (e: { status?: number; message?: string }) => e);
+    return error?.status === 403 && /does not run here/.test(error.message ?? "");
+  }
+
+  it("RED 11: a register_deliverable condition sees the normalized content type", async () => {
+    const raw = { tool: "register_deliverable", callId: "norm-deliverable", arguments: {
+      idempotencyKey: "norm-deliverable", filename: "note.txt", title: "Note", byteSize: 4, sha256: "a".repeat(64),
+      contentRef: "note.txt", contentType: "Text/Plain; charset=utf-8" } };
+    const notPlain = await block("Block all but text/plain", { projectIds: [mailProjectId] }, { arguments: { fieldNotEquals: { contentType: "text/plain" } } });
+    try {
+      // The action executes it as text/plain, so this block must not match: the call goes on to its own checks.
+      const { authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, raw)).toBe(false);
+    } finally { await removePolicy(notPlain.id); }
+    const onlyPlain = await block("Block text/plain", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { contentType: "text/plain" } } });
+    try {
+      const { authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, raw)).toBe(true);
+    } finally { await removePolicy(onlyPlain.id); }
+  });
+
+  it("RED 11b: a set_task_title condition sees the trimmed title", async () => {
+    const policy = await block("Block this title", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { title: "Renamed" } } });
+    try {
+      const { issueId, authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, { tool: "set_task_title", callId: "norm-title", arguments: { title: "  Renamed  ", idempotencyKey: "norm-title" } })).toBe(true);
+      expect((await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId)))[0]!.title).toBe("Task");
+    } finally { await removePolicy(policy.id); }
+  });
+
+  it("RED 11c: a request_human_input condition sees the trimmed interaction kind", async () => {
+    const policy = await block("Block checkbox cards", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { interactionKind: "checkbox" } } });
+    try {
+      const { issueId, authority } = await startTask({ projectId: mailProjectId });
+      const call = card("norm-card");
+      expect(await refusedBy(authority, { ...call, arguments: { ...call.arguments, interactionKind: " checkbox " } })).toBe(true);
+      expect(await cardsOn(issueId)).toEqual([]);
+    } finally { await removePolicy(policy.id); }
+  });
+
+  it("RED 11d: a submit_complaint and a set_dependencies condition see the normalized values", async () => {
+    const complaint = await block("Block this feedback key", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { idempotencyKey: "feedback-key" } } });
+    try {
+      const { authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, { tool: "submit_complaint", callId: "norm-feedback", arguments: { body: "Not working", idempotencyKey: "  feedback-key  " } })).toBe(true);
+    } finally { await removePolicy(complaint.id); }
+    const dependencies = await block("Block this dependency key", { projectIds: [mailProjectId] }, { arguments: { fieldEquals: { idempotencyKey: "deps-key" } } });
+    try {
+      const { authority } = await startTask({ projectId: mailProjectId });
+      expect(await refusedBy(authority, { tool: "set_dependencies", callId: "norm-deps", arguments: { blockedByTaskIds: [], idempotencyKey: " deps-key " } })).toBe(true);
+    } finally { await removePolicy(dependencies.id); }
+  });
+
   it("RED 2: a trusted run elsewhere raises its card as before, with the block in force", async () => {
     const policy = await block("Block the intake project", { projectIds: [mailProjectId] });
     try {
