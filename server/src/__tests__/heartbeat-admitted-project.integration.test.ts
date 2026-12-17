@@ -1,5 +1,5 @@
 /**
- * #2350: a run keeps the project it was ADMITTED under through heartbeat preparation.
+ * A run keeps the project it was ADMITTED under through heartbeat preparation.
  *
  * A task moved to another project while its run waits is honored at the next admission for the workspace
  * (execution-workspaces.ts), so preparation re-reads the task's LIVE project into context.projectId. That live value
