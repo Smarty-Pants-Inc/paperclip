@@ -10,7 +10,7 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
-import { withholdUnsendableAnswers } from "../withheld-answers.js";
+import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { maskProviderContext } from "../provider-input-redaction.js";
@@ -184,6 +184,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ? await withholdUnsendableAnswers(db, builtExecutionContinuation, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id })
     : builtExecutionContinuation;
   context.executionContinuation = executionContinuation;
+  // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before the
+  // wake is built from the context.
+  if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
   let parkedWithheld: string[] = [];
   const paperclipWakePayload = await buildPaperclipWakePayload({
     db,
