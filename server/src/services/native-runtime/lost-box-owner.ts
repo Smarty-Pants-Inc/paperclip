@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, ne, or } from "drizzle-orm";
+import { and, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
 
@@ -39,4 +39,46 @@ export async function isKeptContinuationCandidate(db: Db, input: { companyId: st
     eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.nativeIssueId, input.issueId)));
   const context = (row?.context ?? {}) as Record<string, unknown>;
   return context.keptSessionContinuation === true && context.forceFreshSession !== true && typeof context.retryOfRunId === "string" && context.retryOfRunId.length > 0;
+}
+
+/**
+ * The settle's one attempt per owner, shared across servers: a small record on the owner's ended lease row (`lostBoxCustody`): who claimed it, and the state it reached, in order
+ * claimed -> copied -> dispatch_consumed -> saved. Every move is a compare-and-set in the database, so a second settler, on another server with another local root, finds the claim
+ * (or the consumed dispatch) and settles nothing. The local attempt file stays the same root's own check.
+ */
+export type LostBoxClaimState = "claimed" | "copied" | "dispatch_consumed" | "saved";
+type ClaimDb = Pick<Db, "update" | "select">;
+
+export async function claimLostBoxCustody(db: ClaimDb, input: { companyId: string; leaseId: string; settlerRunId: string; now?: Date }): Promise<boolean> {
+  const rows = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object('lostBoxCustody',
+    jsonb_build_object('claimedBy', ${input.settlerRunId}::text, 'state', 'claimed', 'at', ${(input.now ?? new Date()).toISOString()}::text))` })
+    .where(and(eq(environmentLeases.id, input.leaseId), eq(environmentLeases.companyId, input.companyId),
+      sql`NOT jsonb_exists(coalesce(${environmentLeases.metadata}, '{}'::jsonb), 'lostBoxCustody')`)).returning({ id: environmentLeases.id });
+  return rows.length === 1;
+}
+
+/** One move of the claim: only by its claimant, only from the named state; `extra` fields are added to the record. False when the claim is not exactly there. */
+export async function advanceLostBoxClaim(db: ClaimDb, input: { companyId: string; leaseId: string; settlerRunId: string; from: LostBoxClaimState; to: LostBoxClaimState;
+  extra?: Record<string, unknown>; now?: Date }): Promise<boolean> {
+  const rows = await db.update(environmentLeases).set({ metadata: sql`jsonb_set(coalesce(${environmentLeases.metadata}, '{}'::jsonb), '{lostBoxCustody}',
+    (${environmentLeases.metadata}->'lostBoxCustody') || ${JSON.stringify({ ...(input.extra ?? {}), state: input.to, at: (input.now ?? new Date()).toISOString() })}::jsonb)` })
+    .where(and(eq(environmentLeases.id, input.leaseId), eq(environmentLeases.companyId, input.companyId),
+      sql`${environmentLeases.metadata}->'lostBoxCustody'->>'claimedBy' = ${input.settlerRunId}`, sql`${environmentLeases.metadata}->'lostBoxCustody'->>'state' = ${input.from}`))
+    .returning({ id: environmentLeases.id });
+  return rows.length === 1;
+}
+
+/** The claim on an owner's lease row, as it stands. */
+export async function readLostBoxClaim(db: ClaimDb, input: { companyId: string; leaseId: string }): Promise<{ claimedBy: string | null; state: LostBoxClaimState | null }> {
+  const [row] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(eq(environmentLeases.id, input.leaseId), eq(environmentLeases.companyId, input.companyId)));
+  const claim = (row?.metadata as { lostBoxCustody?: { claimedBy?: unknown; state?: unknown } } | null)?.lostBoxCustody;
+  return { claimedBy: typeof claim?.claimedBy === "string" ? claim.claimedBy : null,
+    state: ["claimed", "copied", "dispatch_consumed", "saved"].includes(String(claim?.state)) ? claim!.state as LostBoxClaimState : null };
+}
+
+/** True when an attempt dispatched the settle's relaunch and never saved: the box may be half settled, and nothing may go on as if the original were untouched. */
+export async function lostBoxSettleIncomplete(db: ClaimDb, input: { companyId: string; ownerRunId: string }): Promise<boolean> {
+  const rows = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+    eq(environmentLeases.heartbeatRunId, input.ownerRunId)));
+  return rows.some(row => (row.metadata as { lostBoxCustody?: { state?: unknown } } | null)?.lostBoxCustody?.state === "dispatch_consumed");
 }

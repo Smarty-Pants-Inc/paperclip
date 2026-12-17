@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { advanceLostBoxClaim, claimLostBoxCustody } from "./lost-box-owner.js";
 import { nativeSha256 } from "./canonical.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
@@ -385,5 +386,28 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
     expect(readFileSync(resolve(kept!.directory, "preimage-control-plane-state.json"), "utf8")).toBe('{"local":"journal before the restore"}');
     expect(readFileSync(resolve(kept!.directory, "preimage-supervisor-checkpoint.json"), "utf8")).toBe('{"local":"supervisor before the restore"}');
     expect(verifyLostBoxCustody(kept!.directory)).toMatchObject({ ok: true });
+  }, 120_000);
+
+  // The attempt is shared across servers: a claim of another settler refuses this one before anything is read from or written to the box, and a dispatched settle that never saved holds.
+  it.each([
+    ["claimed by another settler", "claimed", /lost_box_custody_claimed_elsewhere/, true],
+    ["dispatched and never saved", "dispatch_consumed", /lost_box_settle_incomplete/, false],
+  ] as Array<[string, "claimed" | "dispatch_consumed", RegExp, boolean]>)("refuses a settle whose owner's attempt is %s, before anything is sent to the box", async (_name, state, reason, logged) => {
+    const c = await cutTurnChain();
+    const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.heartbeatRunId, c.ownerId), eq(environmentLeases.providerLeaseId, BOX)));
+    const other = randomUUID();
+    const claim = { companyId: c.companyId, leaseId: lease!.id, settlerRunId: other };
+    expect(await claimLostBoxCustody(db as never, claim)).toBe(true);
+    if (state === "dispatch_consumed") {
+      expect(await advanceLostBoxClaim(db as never, { ...claim, from: "claimed", to: "copied" })).toBe(true);
+      expect(await advanceLostBoxClaim(db as never, { ...claim, from: "copied", to: "dispatch_consumed" })).toBe(true);
+    }
+    const logs: string[] = [];
+    await expect(createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true,
+      runnerExecutionTarget: c.target as never, remoteWarmRecovery: { ...recoveryHandedTo(c) }, onLog: async (_stream: string, line: string) => { logs.push(line); } } as never)).rejects.toThrow();
+    expect(logs.join("\n") + (logged ? "" : "")).toMatch(logged ? reason : /./);
+    const sent = c.execute.mock.calls.map(call => (call[0] as { args: string[] }).args[2] ?? "");
+    expect(sent).not.toContain("paperclip-lost-box-custody");
+    expect(sent).not.toContain("paperclip-runner-predecessor-reap");
   }, 120_000);
 });
