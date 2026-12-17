@@ -1,5 +1,5 @@
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 
 const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
@@ -41,7 +41,21 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, message.issueId), eq(issueComments.createdByRunId, run.id),
         eq(issueComments.authorAgentId, run.agentId), isNull(issueComments.deletedAt), gt(issueComments.createdAt, ack.acknowledgedAt),
         sql`btrim(${issueComments.body}) <> ''`, sql`${issueComments.body} <> ${NO_SUMMARY_PLACEHOLDER}`)).limit(1);
-      if (reply) continue;
+      if (reply) {
+        // The save time of a reply says nothing about what the model had read when it wrote it. Where the run's events show the message ENTERING the turn, only a final written AFTER that
+        // entry covers it; a final written before it, saved late, does not. Without the entry event the save-time rule stands.
+        const [entered] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "item.started"),
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${ack.commentId}`)).orderBy(heartbeatRunEvents.seq).limit(1);
+        if (!entered) continue;
+        const [later] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "item.completed"),
+          gt(heartbeatRunEvents.seq, entered.seq),
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'agentMessage'`,
+          sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'channel' = 'final'`)).limit(1);
+        if (later) continue;
+      }
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
       if (!wake || wake.status !== "cancelled") continue;
@@ -58,4 +72,14 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     }
     return done;
   });
+}
+
+/** A release that failed is visible on the run, not only in a log: the run's result names it, so a person or a sweeper can find the message that was left without an owner. */
+export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date }): Promise<void> {
+  const now = input.now ?? new Date();
+  const message = (input.error instanceof Error ? input.error.message : String(input.error)).slice(0, 300);
+  await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: { at: now.toISOString(), message } })}::jsonb`,
+    updatedAt: now,
+  }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
 }
