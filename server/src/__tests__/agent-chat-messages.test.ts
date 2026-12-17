@@ -4,7 +4,8 @@ import { eq, sql } from "drizzle-orm";
 import { activityLog, agentApiKeys, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, heartbeatRuns, issueComments, issueThreadInteractions, issues, projects } from "@paperclipai/db";
 import type { AgentApiKeyScope } from "@paperclipai/shared";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
-import { sendAgentChatMessage } from "../services/agent-chat-messages.js";
+import { CHAT_MESSAGE_CONTENTION_MESSAGE, CHAT_MESSAGE_TRANSACTION_ATTEMPTS, sendAgentChatMessage } from "../services/agent-chat-messages.js";
+import * as activityLogService from "../services/activity-log.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -125,6 +126,112 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     expect(await outcomes).toMatchObject([{ status: "fulfilled" }, { status: "fulfilled" }]);
     const receipt = (await delivery)!;
     expect((await issueService(server.db).getById(receipt.conversationId))?.title).toBe("Chat with Renamed chat sender");
+  });
+
+  // Every insert that references a run or an agent (run events, activity,
+  // comments) holds FOR KEY SHARE on that row until it commits. Such a writer
+  // that then waits for the company row the send holds must not deadlock it.
+  it.each(["agent row", "run row"] as const)("posts once while a writer holding KEY SHARE on the %s waits for the send's company lock", async variant => {
+    const f = await fixture();
+    const otherRunId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: otherRunId, companyId: f.companyId, agentId: f.agentId,
+      status: "running", responsibleUserId: f.responsibleUserId });
+    const reached = Promise.withResolvers<number>(), resume = Promise.withResolvers<void>();
+    let attempts = 0;
+    const realIssueService = issueServices.issueService;
+    const spy = vi.spyOn(issueServices, "issueService").mockImplementation(database => {
+      const service = realIssueService(database);
+      return { ...service, getConversation: async (...args: Parameters<typeof service.getConversation>) => {
+        if (args[1] === f.agentId && ++attempts === 1) {
+          // The send holds the company row here and has not locked the run or agent yet.
+          const [backend] = await database.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          reached.resolve(backend.pid);
+          await resume.promise;
+        }
+        return service.getConversation(...args);
+      } };
+    });
+    const writer = await server.db.$client.reserve();
+    try {
+      await writer`begin`;
+      // As in production, the send waits first, so it is the one PostgreSQL would abort.
+      await writer`set local deadlock_timeout = '10s'`;
+      await writer`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, stream)
+        values (${f.companyId}, ${variant === "agent row" ? otherRunId : f.runId}, ${f.agentId}, 900000, 'test.key_share', 'system')`;
+      const delivery = f.authority.execute({ tool: "send_chat_message", arguments: input, callId: randomUUID() })
+        .then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+      const pid = await Promise.race([reached.promise, delivery.then(() => { throw new Error("Delivery ended before taking chat locks"); })]);
+      const companyRow = writer`select id from companies where id = ${f.companyId} for no key update`
+        .then(() => "granted", (error: { code?: string }) => `failed ${error.code}`);
+      try {
+        await waitForBlockedBy(pid);
+      } finally {
+        resume.resolve();
+      }
+      // The writer gets the company row once the send commits (or is aborted).
+      expect(await companyRow).toBe("granted");
+      await writer`rollback`;
+      const outcome = await delivery;
+      const failure = outcome.ok ? null : outcome.error as { message?: string; cause?: { code?: string } };
+      expect(failure && `${failure.cause?.code}: ${failure.message?.slice(0, 120)}`).toBeNull();
+      expect(outcome.ok && outcome.value).toMatchObject({ replayed: false });
+      expect(attempts).toBe(1);
+      expect((await f.snapshot()).comments.filter(c => c.body === input.body)).toHaveLength(1);
+    } finally {
+      resume.resolve();
+      spy.mockRestore();
+      await writer`rollback`.catch(() => undefined);
+      writer.release();
+    }
+  }, 30_000);
+
+  it.each(["40P01", "40001"])("replays the whole send once PostgreSQL rolls it back with %s, and publishes only what committed", async sqlState => {
+    const f = await fixture();
+    const published = vi.spyOn(activityLogService, "publishActivity");
+    let attempts = 0;
+    try {
+      const receipt = (await sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
+        if (++attempts === 1) await tx.execute(sql.raw(`do $$ begin raise exception using errcode = '${sqlState}', message = 'injected'; end $$`));
+      } }))!;
+      expect(attempts).toBe(2);
+      expect(receipt).toMatchObject({ replayed: false });
+      const snapshot = await f.snapshot();
+      expect(snapshot.issues.filter(issue => issue.conversationAgentId === f.agentId).map(issue => issue.id)).toEqual([receipt.conversationId]);
+      expect(snapshot.comments.map(comment => comment.id)).toEqual([receipt.commentId]);
+      expect(published.mock.calls.map(([publication]) => [publication.payload.action, publication.payload.entityId])).toEqual([
+        ["issue.conversation_opened", receipt.conversationId], ["issue.comment_added", receipt.conversationId]]);
+    } finally {
+      published.mockRestore();
+    }
+  });
+
+  it("stops after bounded attempts with a short SQL-free answer that nothing was saved, and the same key then posts once", async () => {
+    const f = await fixture();
+    let attempts = 0;
+    const failure = await sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
+      attempts += 1;
+      await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'injected deadlock'; end $$`);
+    } }).then(() => null, (error: unknown) => error as Error & { status?: number; details?: unknown });
+    expect(attempts).toBe(CHAT_MESSAGE_TRANSACTION_ATTEMPTS);
+    expect(failure).toMatchObject({ status: 503, message: CHAT_MESSAGE_CONTENTION_MESSAGE,
+      details: { code: "chat_message_not_saved", sqlState: "40P01", attempts: CHAT_MESSAGE_TRANSACTION_ATTEMPTS, saved: false } });
+    expect(failure?.message).toMatch(/Nothing was posted.*same idempotencyKey/);
+    expect(failure?.message).not.toMatch(/select|query|heartbeat_runs|deadlock/i);
+    expect((await f.snapshot()).comments).toHaveLength(0);
+    expect((await f.snapshot()).issues.filter(issue => issue.conversationAgentId)).toHaveLength(0);
+    expect(await send(f)).toMatchObject({ replayed: false });
+    expect((await f.snapshot()).comments).toHaveLength(1);
+  });
+
+  it("does not replay a failure PostgreSQL did not prove rolled back by contention", async () => {
+    const f = await fixture();
+    let attempts = 0;
+    await expect(sendAgentChatMessage(server.db, f, input, { authorizeNative: async tx => {
+      attempts += 1;
+      await tx.execute(sql`do $$ begin raise exception using errcode = 'XX000', message = 'injected internal error'; end $$`);
+    } })).rejects.toMatchObject({ cause: { code: "XX000" } });
+    expect(attempts).toBe(1);
+    expect((await f.snapshot()).comments).toHaveLength(0);
   });
 
   it.each(["native", "http"])("enforces the shared run cap for %s delivery without creating an empty chat", async transport => {
