@@ -270,7 +270,7 @@ async function importSource(cache: string, pointer: string, manifest: ProviderPa
  * installed /srv/provider-pack/pinned-* directories, with the store set to /srv/provider-pack).
  *
  * The entry is resolved once to its real directory; a link that leaves the store, a dangling link, or an archive
- * receipt or archive directory beside it that is a link is refused, never skipped. The real directory's manifest is
+ * receipt, archive directory or single archive (`.tar.zst`) beside it that is a link is refused, never skipped. The real directory's manifest is
  * read once, without following links, and must be the admitted pack. That real directory, not the entry name, is the
  * source: the uploader reads its archive receipt and archives from it, checks the receipt names the admitted digest
  * and each archive's hash, and checks the installed bytes against the admitted identity, as for the mapped root.
@@ -297,7 +297,7 @@ async function storedProviderPack(manifest: ProviderPackIdentity): Promise<strin
     const inside = relative(store, root);
     if (!inside || inside.startsWith("..") || isAbsolute(inside)) fail();
     if (!(await lstat(root)).isDirectory()) fail();
-    for (const beside of [`${root}.archive.json`, `${root}.archives`]) {
+    for (const beside of [`${root}.archive.json`, `${root}.archives`, `${root}.tar.zst`]) {
       const metadata = await lstat(beside).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
       if (metadata?.isSymbolicLink()) fail();
     }

@@ -62,9 +62,10 @@ A kept session resumes on the pack it was admitted with. When that is not the
 controller's current pack, and the public registry has no image of it, set
 `PAPERCLIP_RUNNER_PROVIDER_PACK_STORE` (fork) to a directory whose entries,
 named `<digest hex>` or `pinned-<digest hex>`, are installed pack roots inside
-it, with their `.archive.json` and `.archives` beside them. An entry may be a
-link only if it resolves inside the store; a link that leaves the store, a
-dangling link, or a linked archive receipt or archive directory is refused. The
+it, with their `.archive.json` and their `.archives` or `.tar.zst` beside them.
+An entry may be a link only if it resolves inside the store; a link that leaves
+the store, a dangling link, or a linked archive receipt, archive directory or
+archive file is refused. The
 controller sources the admitted pack from there and verifies it as it verifies
 its own pack. Keep an entry while any kept session admits it.
 

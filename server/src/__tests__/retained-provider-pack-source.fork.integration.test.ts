@@ -17,7 +17,7 @@ import { uploadVerifiedProviderPack } from "../services/native-runtime/provider-
 import { stageRemoteRunnerDirectory } from "../services/native-runtime/native-session-executor.js";
 
 const archiveScript = pathToFileURL(path.resolve(import.meta.dirname, "../../../scripts/create-provider-pack-archive.mjs")).href;
-const { createProviderPackLayers } = await import(archiveScript);
+const { createProviderPackArchive, createProviderPackLayers } = await import(archiveScript);
 const { PROVIDER_PACK_SCHEMA } = await import(pathToFileURL(path.resolve(import.meta.dirname, "../../../scripts/runner-image-layout.mjs")).href);
 const exec = promisify(execFile);
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -254,3 +254,31 @@ for (const transport of ["archive", "directory"] as const) {
     await escaping.untouched();
   });
 }
+
+it("sources a store entry with a single-archive receipt and its real .tar.zst on the archive path", async () => {
+  const input = await setup();
+  const entry = await input.install(input.kept, input.store, `pinned-${input.hex}`, true);
+  await createProviderPackArchive(entry);
+  await expect(fs.access(`${entry}.archives`)).rejects.toThrow();
+  const verifyUploaded = vi.fn(async () => {
+    expect(await treeOf(input.targetPath)).toEqual(await treeOf(entry));
+    await installedKept(input)();
+  });
+  const stageDirectory = vi.fn(input.executorDirectory.stageDirectory);
+  await input.resume(verifyUploaded, { ...input.executorDirectory, stageDirectory });
+  expect(verifyUploaded).toHaveBeenCalledOnce();
+  expect(stageDirectory).not.toHaveBeenCalled();
+  expect(input.requests).toEqual([]);
+});
+
+it("refuses an entry whose single archive beside it is a link out of the store", async () => {
+  const input = await setup();
+  const entry = await input.install(input.kept, input.store, `pinned-${input.hex}`, true);
+  await createProviderPackArchive(entry);
+  const archive = path.join(input.root, "archive.tar.zst");
+  await fs.rename(`${entry}.tar.zst`, archive);
+  await fs.symlink(archive, `${entry}.tar.zst`);
+  await expect(input.resume(async () => {}, input.executorDirectory)).rejects.toThrow("runner_remote_provider_source_invalid");
+  expect(input.requests).toEqual([]);
+  await input.untouched();
+});
