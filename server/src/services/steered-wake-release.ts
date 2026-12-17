@@ -44,10 +44,14 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
+    // An open failure record is settled, never erased: its first and last codes and its count stay as the run's history.
+    const openFailure = record(result.steeredWakeReleaseFailure);
+    const failureOpen = result.steeredWakeReleaseFailure != null && openFailure.settledAt == null;
+    const settledFailure = failureOpen ? { steeredWakeReleaseFailure: { ...openFailure, settledAt: now.toISOString() } } : {};
     const settleFailureMark = async () => {
-      if (!result.steeredWakeReleaseFailure) return;
-      const { steeredWakeReleaseFailure: _settled, ...kept } = result;
-      await tx.update(heartbeatRuns).set({ resultJson: kept, updatedAt: now }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
+      if (!failureOpen) return;
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, ...settledFailure }, updatedAt: now })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     };
     if (acknowledgements.length === 0) { await settleFailureMark(); return []; }
     if (result.steeredWakeReviewed) return [];
@@ -108,14 +112,13 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       await tx.update(agentWakeupRequests).set({
         status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
         payload: withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, ordered),
-      }).where(eq(agentWakeupRequests.id, wake.id));
+      }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, input.companyId)));
       // The wake is a saved row again: tell the deferred-wake worker in this same transaction, or an idle chat keeps it until unrelated work happens to look.
       await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
     }
     // Every acknowledged message of a finished run is decided once: released, covered, or owned by the Stop path (the rule above).
-    if (done.length > 0 || decided || result.steeredWakeReleaseFailure) {
-      const { steeredWakeReleaseFailure: _settled, ...kept } = result;
-      await tx.update(heartbeatRuns).set({ resultJson: { ...kept, ...(done.length > 0 ? { steeredWakeReleases: released } : {}),
+    if (done.length > 0 || decided || failureOpen) {
+      await tx.update(heartbeatRuns).set({ resultJson: { ...result, ...settledFailure, ...(done.length > 0 ? { steeredWakeReleases: released } : {}),
         ...(decided ? { steeredWakeReviewed: now.toISOString() } : {}) }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     }
@@ -127,14 +130,58 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
  * A release that failed is visible on the run, not only in a log: the run's result names it, so a person or a sweeper can find the message that was left without an owner. The mark also
  * tells the scheduler's work to look at the run again (`notify`, on by default; the work itself passes false: its own failure backoff retries it).
  */
-export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date; notify?: boolean }): Promise<void> {
+/** How many failed releases of one run the scheduler's work retries before it records that it gave up. */
+export const STEERED_WAKE_RELEASE_MAX_FAILURES = 5;
+
+/**
+ * A failed release's stored reason: a fixed code, never an error's text (a driver's message can quote a connection string or
+ * a value). A database error keeps its SQLSTATE; an error whose whole message is one of our snake_case codes keeps that code.
+ */
+export function steeredWakeReleaseFailureCode(error: unknown): string {
+  for (let current: unknown = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return `sqlstate_${code}`;
+  }
+  const message = error instanceof Error ? error.message : "";
+  return /^[a-z][a-z0-9_]{2,80}$/.test(message) ? message : "steered_wake_release_failed";
+}
+
+/** Whether the run's open failure record says the work gave up on it (a person or a repair takes it from there). */
+export function steeredWakeReleaseGaveUp(resultJson: unknown): boolean {
+  const failure = record(record(resultJson).steeredWakeReleaseFailure);
+  return typeof failure.gaveUpAt === "string" && failure.settledAt == null;
+}
+
+/**
+ * Records a failed release on the run, keeping its history: the first failure, the last one and the count (a second failure never
+ * replaces the first). At STEERED_WAKE_RELEASE_MAX_FAILURES the record says the work gave up. Returns whether it has.
+ */
+export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date; notify?: boolean }): Promise<boolean> {
   const now = input.now ?? new Date();
-  const message = (input.error instanceof Error ? input.error.message : String(input.error)).slice(0, 300);
-  await db.transaction(async tx => {
+  const code = steeredWakeReleaseFailureCode(input.error);
+  return db.transaction(async tx => {
+    const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
+    if (!run) return false;
+    const previous = record(record(run.resultJson).steeredWakeReleaseFailure);
+    // A settled record starts a new episode; its history is kept under the new one.
+    const open = Object.keys(previous).length > 0 && previous.settledAt == null;
+    const count = (open && typeof previous.count === "number" ? previous.count : 0) + 1;
+    const gaveUp = count >= STEERED_WAKE_RELEASE_MAX_FAILURES;
+    const failure = {
+      firstAt: open && typeof previous.firstAt === "string" ? previous.firstAt : now.toISOString(),
+      firstCode: open && typeof previous.firstCode === "string" ? previous.firstCode : code,
+      lastAt: now.toISOString(), lastCode: code, count,
+      ...(gaveUp ? { gaveUpAt: open && typeof previous.gaveUpAt === "string" ? previous.gaveUpAt : now.toISOString() } : {}),
+      // The episode before a settled one is kept (without its own earlier one), with the number of episodes so far.
+      episode: (typeof previous.episode === "number" ? previous.episode : Object.keys(previous).length > 0 ? 1 : 0) + (open ? 0 : 1),
+      ...(!open && Object.keys(previous).length > 0 ? { earlier: { ...previous, earlier: undefined } } : open && previous.earlier ? { earlier: previous.earlier } : {}),
+    };
     await tx.update(heartbeatRuns).set({
-      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: { at: now.toISOString(), message } })}::jsonb`,
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: failure })}::jsonb`,
       updatedAt: now,
     }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-    if (input.notify !== false) await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: input.runId });
+    if (input.notify !== false && !gaveUp) await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: input.runId });
+    return gaveUp;
   });
 }

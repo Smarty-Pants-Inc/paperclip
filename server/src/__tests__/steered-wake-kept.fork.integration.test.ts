@@ -40,6 +40,18 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
+  /** The work's unscoped reload, read page by page (one company per page) until it finds the run or completes. */
+  async function findEntry(runId: string) {
+    const loader = steeredWakeReleaseWork(db);
+    for (let page = 0; page < 10_000; page += 1) {
+      const { rows, complete } = await loader.load();
+      const hit = rows.find(row => row.id === runId);
+      if (hit) return hit;
+      if (complete) return undefined;
+    }
+    return undefined;
+  }
+
   async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "late_save_early_write" | "progress_note" | "failure_notice" | "none"; waiting?: boolean; second?: boolean; noEntryEvent?: boolean; task?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
@@ -114,8 +126,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const endAfterGrace = async () => {
       await end();
       await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - PRESENTATION_GRACE_MS - 60_000) }).where(eq(heartbeatRuns.id, runId));
-      const { rows } = await steeredWakeReleaseWork(db).load();
-      const entry = rows.find(row => row.id === runId);
+      const entry = await findEntry(runId);
       if (entry) await steeredWakeReleaseWork(db).check(entry);
     };
     /** Another run of the same company ends (its own release is what retries a failed one). */
@@ -156,7 +167,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   // The scheduler's owner of the release (steered-wake-release-work.ts): a run that ended with acknowledged steered messages and no recorded decision about them is decided here.
   const work = () => steeredWakeReleaseWork(db);
-  const entryFor = async (runId: string) => { const { rows } = await work().load(); return rows.find(row => row.id === runId); };
+  const entryFor = (runId: string) => findEntry(runId);
 
   // The failure record is a fixed code, never an error's text (it can quote a connection string or a value).
   it("a release failure is recorded as a fixed code, never the error's text", async () => {
