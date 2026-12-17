@@ -60,7 +60,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
       if (!wake || wake.status !== "cancelled") continue;
       await tx.update(agentWakeupRequests).set({
-        status: "deferred_issue_execution", finishedAt: null, error: null, errorCode: null, updatedAt: now,
+        status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
         payload: { ...record(wake.payload), steeredWakeReleasedFromRun: run.id },
       }).where(eq(agentWakeupRequests.id, wake.id));
       released[ack.commentId] = { wakeId: wake.id, at: now.toISOString() };
