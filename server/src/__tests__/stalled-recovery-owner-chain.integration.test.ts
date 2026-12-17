@@ -351,10 +351,11 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const ownerRow = (await list(person)).find((issue) => issue.id === task!.id);
     expect(ownerRow?.blockedInboxAttention?.sourceIssue?.id).toBe(spent.issueId);
 
-    // (b) The task's person sees the stalled task in the Blocked view exactly as before the hand-off:
-    // the private recovery task adds no item and changes none.
+    // (b) Before the hand-off the person was asked to act on the stalled task; once an agent holds
+    // its recovery task, the Blocked view no longer asks.
+    expect(before?.blockedInboxAttention).toMatchObject({ reason: "blocked_chain_stalled" });
     const after = await ownerView();
-    expect(after?.blockedInboxAttention).toEqual(before?.blockedInboxAttention);
+    expect(after?.blockedInboxAttention ?? null).toBeNull();
   }, 60_000);
 
   it("never lets another person find a private source by searching the Blocked view", async () => {
@@ -462,5 +463,10 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
 
     expect(await forYou(), "an agent holds its recovery task").toEqual([]);
+
+    // The agent closes its recovery task without releasing the stalled one: the person is asked again.
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, task!.id));
+    expect(await forYou()).toHaveLength(1);
   }, 60_000);
 });

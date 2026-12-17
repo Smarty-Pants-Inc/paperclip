@@ -4271,6 +4271,7 @@ async function readIssueBlockerAttentionBatch(
     recoveryRows,
     recoveryActionRows,
     agentRows,
+    strandedRecoveryRows,
   ] = await Promise.all([
     (async () => {
       const out: Array<{ id: string }> = [];
@@ -4450,7 +4451,23 @@ async function readIssueBlockerAttentionBatch(
       }
       return out;
     })(),
+    // A stalled task whose recovery task an agent holds (blocker-stall-wakeups.ts) has live work.
+    (async () => {
+      const out: Array<{ originId: string | null }> = [];
+      for (const chunk of chunkList(explicitWaitCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+        out.push(...(await dbOrTx.select({ originId: issues.originId }).from(issues).where(and(
+          eq(issues.companyId, companyId),
+          eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery),
+          inArray(issues.originId, chunk),
+          visibleIssueCondition(),
+          notInArray(issues.status, ["done", "cancelled"]),
+          isNotNull(issues.assigneeAgentId),
+        ))));
+      }
+      return out;
+    })(),
   ]);
+  for (const row of strandedRecoveryRows) if (row.originId) activeIssueIds.add(row.originId);
 
   for (const row of activeRunRows) {
     const issueId = issueIdByExecutionRunId.get(row.id);
