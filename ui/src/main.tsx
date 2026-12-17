@@ -39,6 +39,7 @@ import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
+import { browserBuildCommit } from "./lib/build-commit";
 import "@mdxeditor/editor/style.css";
 import "./index.css";
 
@@ -95,7 +96,7 @@ applyLiveEventFreeQueryDefaults(queryClient);
 // live queries refresh once when the server answers again.
 bindConnectivity(queryClient, connectivity);
 startPersistedQueryCache(queryClient, {
-  buildId: typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null,
+  buildId: browserBuildCommit(),
 });
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
