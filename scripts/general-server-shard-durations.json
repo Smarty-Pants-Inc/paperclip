@@ -1514,6 +1514,7 @@
     "server/src/services/native-runtime/native-scheduled-resume-lock.test.ts": 7536,
     "server/src/services/native-runtime/native-session-diagnostics.test.ts": 2121,
     "server/src/services/native-runtime/native-session-executor.test.ts": 145454,
+    "server/src/services/native-runtime/native-session-resume-lease-failed-follower.integration.test.ts": 4000,
     "server/src/services/native-runtime/native-session-resume-projection.test.ts": 7997,
     "server/src/services/native-runtime/native-session-resume.test.ts": 25545,
     "server/src/services/native-runtime/native-session-root-entries.test.ts": 752,
