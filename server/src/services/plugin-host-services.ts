@@ -1,5 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
-import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
+import { INBOX_READ_DROPPED_WARNING, retireInboxReadWhenRestrictionLifted, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -3552,11 +3552,18 @@ export function buildHostServices(
           const agent = requireInCompany("Agent", await agents.getById(params.resourceId), companyId);
           await db.transaction(async tx => {
             await assertAgentInteraction(tx, { companyId, operation: "configure", targetAgentId: agent.id, lock: "update" });
-            await tx.update(agentsTable)
+            const [{ permissions: before } = { permissions: null }] = await tx.select({ permissions: agentsTable.permissions })
+              .from(agentsTable).where(eq(agentsTable.id, agent.id));
+            const [saved] = await tx.update(agentsTable)
               .set({ permissions: policy
                 ? sql`jsonb_set(${agentsTable.permissions}, '{authorizationPolicy}', ${JSON.stringify(policy)}::jsonb)`
                 : sql`${agentsTable.permissions} - 'authorizationPolicy'`, updatedAt: new Date() })
-              .where(eq(agentsTable.id, agent.id));
+              .where(eq(agentsTable.id, agent.id))
+              .returning({ permissions: agentsTable.permissions });
+            // Fork: a policy update that lifts the agent's restriction retires its inbox:read grant.
+            if (saved) await retireInboxReadWhenRestrictionLifted(tx as unknown as Db, {
+              companyId, agentId: agent.id, before, after: saved.permissions, source: "plugin_policy_update",
+            });
           });
         } else if (params.resourceType === "project") {
           const project = requireInCompany("Project", await projects.getById(params.resourceId), companyId);

@@ -165,6 +165,23 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
     expect(JSON.stringify(res.body)).not.toContain("P first");
   });
 
+  it("a paused agent holding the grant is refused at read time; resumed, it reads again with the same grant", async () => {
+    const f = await seedCompany();
+    await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+    for (const status of ["paused", "pending_approval", "terminated"] as const) {
+      await ctx.db.update(agents).set({ status }).where(eq(agents.id, f.reader.id));
+      const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`);
+      expect(res.status, status).toBe(403);
+      expect(JSON.stringify(res.body), status).not.toContain("P first");
+    }
+    expect(await ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, f.reader.id), eq(principalPermissionGrants.permissionKey, "inbox:read")))).toHaveLength(1);
+    for (const status of ["idle", "active", "running", "error"] as const) {
+      await ctx.db.update(agents).set({ status }).where(eq(agents.id, f.reader.id));
+      await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+    }
+  });
+
   it("RED 4: a low-trust run of a granted agent is refused", async () => {
     const f = await seedCompany();
     const lowTrust = await addReader(f.companyId, {

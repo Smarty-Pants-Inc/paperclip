@@ -5344,6 +5344,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     // Fork: a package never carries inbox:read. It is granted only by a person with permission management,
     // one agent at a time, through the permission-grants route. The entry is dropped with a warning in the
     // result and a logged reason.
+    // Some callers hand the service a bare db stand-in; without a query builder nothing is held.
+    const agentHoldsInboxRead = async (companyId: string, agentId: string) =>
+      typeof (db as { select?: unknown }).select === "function" && await db.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, companyId),
+        eq(principalPermissionGrants.principalType, "agent"),
+        eq(principalPermissionGrants.principalId, agentId),
+        eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
+      )).limit(1).then((rows) => rows.length > 0);
     const importedGrants = async (companyId: string, agent: { id: string; role: string }, manifestAgent: { slug?: string; permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) => {
       const kept: PortableAgentPermissionGrant[] = [];
       for (const grant of manifestAgent.permissionGrants ?? []) {
@@ -5835,9 +5843,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
             if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
+            // Fork: a Replace that lifts the agent's low-trust restriction retires its retained inbox:read grant
+            // (in the same transaction as the update); say so, as the other drops do.
+            const inboxReadBefore = await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId);
             let updated = await updateImportedAgent(planAgent.existingAgentId, {
               ...patch,
             });
+            if (inboxReadBefore && updated && !await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId)) {
+              warnings.push(`The inbox:read grant of replaced agent ${planAgent.existingAgentId} was removed because the import lifted its restriction: ${INBOX_READ_DROPPED_WARNING}`);
+            }
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
               warnings.push(`Skipped update for missing agent ${planAgent.existingAgentId}.`);
