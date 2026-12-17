@@ -8,6 +8,8 @@ import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
+import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
+import { NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
@@ -28,6 +30,25 @@ function steeringSqlState(error: unknown): string | undefined {
   }
 }
 
+/**
+ * An error code that is the answer for ONE message, not a failure of the worker: the live turn cannot take it now, or an earlier uncertain send of it is still unsettled, or the queue entry
+ * went stale. Such a message stays queued for its own turn; the drain goes on to the next one. Anything else (a database error, a send whose outcome is unknown, an owner change) ends the pass
+ * as before: nothing behind it is sent past an unknown.
+ */
+function refusesOneMessage(error: unknown): boolean {
+  // Only a failure the send path marked as BEFORE the provider took the message: after it, the message may have been delivered and the pass ends.
+  if (!(error instanceof Error) || (error as { steeringPreSend?: unknown }).steeringPreSend !== true) return false;
+  if (error instanceof NativeSessionSteeringError) return error.code === "steering_temporarily_unavailable" || error.code === "steering_unsupported";
+  if (error instanceof QueuedCommentMutationError) return error.code === "queued_comment_stale_target" || error.code === "queued_comment_already_dispatching";
+  return false;
+}
+
+/** The error's class and code only (both static): the message may name private input. */
+function steeringErrorFields(error: unknown) {
+  const code = error instanceof Error ? (error as { code?: unknown }).code : undefined;
+  return { errorName: error instanceof Error ? error.name : typeof error, errorCode: typeof code === "string" ? code : undefined };
+}
+
 export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): Promise<void> {
   const key = steeringScopeKey(scope);
   const current = drains.get(key);
@@ -40,14 +61,16 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
   state.promise = (async () => {
     do {
       state.requested = false;
+      // The messages this pass found the live turn cannot take: each stays queued for its own turn, and the pass goes on to the next one instead of stopping at it.
+      const refused = new Set<string>();
       for (;;) {
-        const accepted = await steerCommittedQueuedComment(db, scope);
+        const accepted = await steerCommittedQueuedComment(db, { ...scope, refused });
         if (!accepted) break;
       }
     } while (state.requested);
   })().catch(error => {
     // Drizzle exceptions can contain private input in SQL parameters or in the driver cause.
-    logger.warn({ issueId: scope.issueId, sqlState: steeringSqlState(error) }, "automatic queued-comment steering left input pending");
+    logger.warn({ issueId: scope.issueId, sqlState: steeringSqlState(error), ...steeringErrorFields(error) }, "automatic queued-comment steering left input pending");
   });
   void state.promise.finally(() => {
     if (drains.get(key) !== state) return;
@@ -65,7 +88,7 @@ export function automaticSteeringInput<Input extends Omit<SteerQueuedCommentInpu
 
 export async function steerCommittedQueuedComment(
   db: Db,
-  scope: SteeringScope & { commentId?: string },
+  scope: SteeringScope & { commentId?: string; refused?: Set<string> },
 ) {
   const [row] = await db.select({ issue: issues, run: heartbeatRuns }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
@@ -77,12 +100,25 @@ export async function steerCommittedQueuedComment(
     const manual = await resumePendingManualSteer(db, row.issue, row.run);
     if (manual) return manual;
   }
-  const head = await findAutomaticSteeringHead(db, row.issue, row.run, true);
+  const head = await findAutomaticSteeringHead(db, row.issue, row.run, true, "automatic", scope.refused);
   if (!head) return;
   if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
     return;
   }
+  // With a refused-set (the drain's), a refusal that belongs to this one message is recorded and the drain continues with the next message; callers without one see the error, as before.
+  try {
+    return await deliverHead(db, scope, row, head, split);
+  } catch (error) {
+    if (!scope.refused || !refusesOneMessage(error)) throw error;
+    scope.refused.add(head.commentId);
+    logger.info({ issueId: scope.issueId, ...steeringErrorFields(error) }, "automatic queued-comment steering: a message the live turn cannot take stays queued; going on to the next");
+    return "refused" as const;
+  }
+}
+
+async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; refused?: Set<string> }, row: { issue: typeof issues.$inferSelect; run: typeof heartbeatRuns.$inferSelect },
+  head: { queueId: string; commentId: string; answeredByUserId?: string }, split: boolean) {
   const { answeredByUserId } = head;
   const isAnswer = answeredByUserId !== undefined;
   const [wake] = await db.select().from(agentWakeupRequests).where(and(
@@ -91,7 +127,7 @@ export async function steerCommittedQueuedComment(
   ));
   if (!wake || wake.payload?.issueId !== scope.issueId ||
       !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (isAnswer && (!answeredByUserId || queuedInteractionId(wake.payload) !== head.commentId ||
+  if (isAnswer && (!answeredByUserId || split || queuedInteractionId(wake.payload) !== head.commentId ||
       wake.payload?.interactionStatus !== "answered")) return;
   if (!isAnswer && wake.payload?.mutation === "interaction") return;
   const comment = isAnswer ? undefined : (await db.select().from(issueComments).where(and(
@@ -126,9 +162,9 @@ export async function steerCommittedQueuedComment(
   } else if (entry.source?.kind === "interaction") return;
   if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
   const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
-    targetRunId: row.run.id, commentId: head.commentId });
+    targetRunId: row.run.id, commentId: head.commentId, ...(scope.refused ? { skipCommentIds: scope.refused } : {}) });
   const accepted = split
-    ? await createAutomaticQueuedCommentSteering(db, isAnswer ? { automaticAnswer: true } : {})(input)
+    ? await createAutomaticQueuedCommentSteering(db)(input)
     : await createBoardQueuedCommentSteering(db, {
       requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
       ...(isAnswer ? { automaticAnswer: true as const } : {}),

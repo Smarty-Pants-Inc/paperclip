@@ -67,7 +67,6 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("a run that ends failed gives the cancelled wake back to its steered message", async () => {
     const ended = await failedRun("failed");
-    process.stdout.write(`FAILEDEND status=${ended.status} wake=${ended.wakeStatus} releases=${JSON.stringify(ended.releases)} notices=${JSON.stringify(ended.notices)}\n`);
     expect(ended.status).toBe("failed");
     expect(ended.wakeStatus).not.toBe("cancelled");
     expect(ended.releases).toHaveProperty(ended.messageId);
