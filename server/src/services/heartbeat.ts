@@ -2358,8 +2358,10 @@ export function heartbeatService(
       });
       if (handBack?.outcome === "handed_back") {
         nativeSessionResumeScheduled = true;
+        // Due when the hand-back made it due: never past the bound of an owner wait the retry carries.
+        const dueAt = handBack.nextAttemptAt;
         logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: RESUME_PREPARATION_MAX_HAND_BACKS, ...failure,
-          nextAttemptAt: nextAttemptAt.toISOString() }, "preparation failed on a same-run retry before provider work; the same run is retried");
+          nextAttemptAt: dueAt.toISOString() }, "preparation failed on a same-run retry before provider work; the same run is retried");
         try {
           publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
             payload: { runId: run.id, agentId: run.agentId, issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
@@ -2369,7 +2371,7 @@ export function heartbeatService(
               currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
         } catch { /* Notification remains best-effort; the run event is already durable. */ }
         resumeHandedBack = true;
-        if (!awaitingPredecessorRetirement) scheduleNativeSessionResumeDispatch(run.id, nextAttemptAt);
+        if (!awaitingPredecessorRetirement) scheduleNativeSessionResumeDispatch(run.id, dueAt);
         return "handed_back";
       }
       if (handBack?.outcome === "released") {

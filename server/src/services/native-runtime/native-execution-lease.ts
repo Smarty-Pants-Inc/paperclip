@@ -15,6 +15,8 @@ import { appendHeartbeatRunEvent, type AppendHeartbeatRunEventResult } from "../
 import type { ReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
+import { dueWithinOwnerWaitBound, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
+import { WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 
 export const NATIVE_SESSION_EXECUTION_LEASE_TTL_MS = 20 * 60_000;
 const NATIVE_SESSION_EXECUTION_LEASE_RENEW_INTERVAL_MS = 5 * 60_000;
@@ -347,7 +349,8 @@ export const RESUME_PREPARATION_RETIREMENT_BOUND_MS = 6 * 60_000;
 export const RESUME_PREPARATION_FAILED = NATIVE_RESUME_PREPARATION_FAILED;
 
 export type ResumePreparationHandBack =
-  | { outcome: "handed_back"; count: number; event: AppendHeartbeatRunEventResult["row"] }
+  | { outcome: "handed_back"; count: number; event: AppendHeartbeatRunEventResult["row"];
+      /** When the retry is due: never past the bound of an owner wait it carries. */ nextAttemptAt: Date }
   | { outcome: "released"; reason: "bound_reached" | "stop_requested"; count: number }
   | { outcome: "not_owned" };
 
@@ -400,14 +403,15 @@ export async function handBackFailedResumePreparation(input: {
         .where(eq(heartbeatRuns.id, input.runId));
       return { outcome: "released" as const, reason: stopRequested ? "stop_requested" as const : "bound_reached" as const, count };
     }
-    // The resume claim kept what the retry it consumed was waiting for; the next claim reads the same.
-    const claimed = Array.isArray(coordinator.recoveryHistory) ? coordinator.recoveryHistory.at(-1) as Record<string, unknown> | undefined : undefined;
-    const evidence = (claimed?.evidence ?? {}) as Record<string, unknown>;
+    // The resume claim kept what the retry it consumed was waiting for; the next claim reads the same. It is this
+    // attempt's own claim, read past any later entry of another writer (restart recovery's own ownership wait).
+    const evidence = sameRunClaimOwnerWait(coordinator);
     const profile = (run.runnerProfileJson ?? {}) as Record<string, unknown>;
-    // A retry that waited on a named warm owner keeps that name: the owner's checkpoint fence admits this run as its
-    // successor only while it waits on that owner (or on none).
-    const waitingForOwner = evidence.waitingForOwner !== null && typeof evidence.waitingForOwner === "object"
-      ? evidence.waitingForOwner as Record<string, unknown> : null;
+    // A retry that waited on a named warm owner keeps that name and when it started waiting: the owner's checkpoint
+    // fence admits this run as its successor only while it waits on that owner (or on none), and the wait keeps its
+    // bound. The retry is never due past that bound.
+    const waitingForOwner = evidence.waitingForOwner ?? null;
+    const nextAttemptAt = dueWithinOwnerWaitBound(input.nextAttemptAt, evidence.waitingForOwner, WARM_OWNER_HANDOVER_TIMEOUT_MS);
     if (inheritedProcessIdentity) {
       await tx.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null, updatedAt: new Date() })
         .where(eq(heartbeatRuns.id, input.runId));
@@ -416,7 +420,7 @@ export async function handBackFailedResumePreparation(input: {
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: coordinator.issueId, runId: input.runId });
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.nextAttemptAt, failureCode: RESUME_PREPARATION_FAILED,
+      nextAttemptAt, failureCode: RESUME_PREPARATION_FAILED,
       failureDetail: { originalFailureCode: RESUME_PREPARATION_FAILED,
         message: "Preparation failed on a same-run retry before any provider work; the same run is retried.",
         recoveryMode: typeof evidence.recoveryMode === "string" ? evidence.recoveryMode
@@ -431,10 +435,10 @@ export async function handBackFailedResumePreparation(input: {
       eventType: "lifecycle", stream: "system", level: "warn",
       message: "Preparation failed on a same-run retry before any provider work; the same run is retried",
       payload: { retryReasonCode: RESUME_PREPARATION_FAILED, handBack: count + 1, maxHandBacks, ...input.failure,
-        nextAttemptAt: input.nextAttemptAt.toISOString() },
+        nextAttemptAt: nextAttemptAt.toISOString() },
       runUpdate: { contextSnapshot: { ...context, resumePreparationHandBacks: count + 1 } },
     });
-    return { outcome: "handed_back" as const, count: count + 1, event: event.row };
+    return { outcome: "handed_back" as const, count: count + 1, event: event.row, nextAttemptAt };
   });
 }
 

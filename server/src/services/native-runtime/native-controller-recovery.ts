@@ -6,7 +6,7 @@ import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type Dura
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
@@ -257,7 +257,18 @@ export async function deferNativeControllerRecovery(db: Db, input: {
 
 export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
   companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+  /** The time the deferred run is due: `retryAt`, or earlier at the bound of an owner wait it carries. */
+  onDeferred?: (dueAt: Date) => void;
 }): Promise<"deferred" | "pre_admission" | "refused"> {
+  let dueAt = input.retryAt;
+  const outcome = await deferNativeRunForBusyAgentDirectoryInTransaction(db, input, due => { dueAt = due; });
+  if (outcome === "deferred") input.onDeferred?.(dueAt);
+  return outcome;
+}
+
+async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
+  companyId: string; runId: string; leaseOwner?: string; retryAt: Date; maxDeferrals: number;
+}, deferredUntil: (dueAt: Date) => void): Promise<"deferred" | "pre_admission" | "refused"> {
   return db.transaction(async tx => {
     const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -288,12 +299,20 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
     const detail = record(owner.failureDetail);
+    // A same-run retry's claim cleared the coordinator's detail; what it carried from the wait it consumed (the warm
+    // owner and since when, the recovery mode) goes back, so the next claim waits on the same owner on the same clock,
+    // and the retry is never due past that wait's bound.
+    const claimed = sameRunClaimOwnerWait(owner);
+    const dueAt = dueWithinOwnerWaitBound(input.retryAt, claimed.waitingForOwner, WARM_OWNER_HANDOVER_TIMEOUT_MS);
+    deferredUntil(dueAt);
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+      nextAttemptAt: dueAt,
+      recoveryState: "resuming_session", failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
       failureDetail: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
+        ...claimed,
         ...detail,
         originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
         message: "Waiting for another run of this agent to finish with its files.",
