@@ -3,6 +3,7 @@ import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAu
 import { RunnerReasoningDisplay, useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { useTaskChatExpansion } from "./expansion-state";
+import { useTaskChatReaderAway } from "./reader-position";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -472,10 +473,9 @@ function RunnerTurnContent({
   ));
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
   const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff" || row.kind === "task_created");
-  const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
-  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
-  const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
-    row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
+  // Only a real final answer folds the work rows. Streaming prose is drawn (as the answer's shell) but is not
+  // the end of the work, so it must not fold what is above it.
+  const finalAnswered = !failed && !personStopped && !carriesTaskCards && Boolean(final || savedResponses?.length);
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
   // work from the same disclosure as an answered run's.
   // Once the person opens it, the read work stays under this fold (the read settled: no message), so
@@ -483,7 +483,22 @@ function RunnerTurnContent({
   const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
     !carriesTaskCards && Boolean(workHistory?.label) &&
     (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
-  const workDisclosure = completedDisclosure || failedWorkDisclosure;
+  // A reader who has scrolled away from the end of a running reply keeps its work rows drawn: folding them
+  // would make the thread shorter under the text they are reading. The fold waits until they are back at
+  // the end (the scroller is following again). A turn first drawn after it ended, or read by a reader at the
+  // end, folds at once, as before.
+  const foldWanted = finalAnswered || failedWorkDisclosure;
+  const readerAway = useTaskChatReaderAway();
+  const foldState = useRef({ drawnRunning: false, folded: false });
+  if (!terminal) foldState.current.drawnRunning = true;
+  if (!foldWanted) foldState.current.folded = false;
+  const keepWorkDrawn = foldWanted && foldState.current.drawnRunning && !foldState.current.folded && readerAway;
+  if (foldWanted && !keepWorkDrawn) foldState.current.folded = true;
+  const completedDisclosure = finalAnswered && !keepWorkDrawn;
+  const workDisclosure = foldWanted && !keepWorkDrawn;
+  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
+  const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
+    row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
