@@ -12,6 +12,7 @@ import type { Db } from "@paperclipai/db";
 import { companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import { conflict, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 export const INBOX_READ_PERMISSION = "inbox:read";
 
@@ -142,6 +143,45 @@ export async function dropInboxReadOnReactivation(
     entityType: "agent",
     entityId: input.principalId,
     details: { reason: "retained_inbox_read_not_restored_on_reactivation", previousStatus: input.previousStatus, hadScope: removed[0]!.scope !== null },
+  });
+  return true;
+}
+
+/**
+ * The agent's own restriction: a low-trust policy (or one that cannot be read, which fails closed) on its
+ * permissions. Low-trust runs are refused inbox:read, so while this holds a stored grant is dormant.
+ */
+export function agentIsRestricted(companyId: string, permissions: unknown): boolean {
+  return resolveCoreTrustPreset({ companyId, agent: { companyId, permissions } }).kind !== "standard";
+}
+
+/**
+ * A write that lifts an agent's restriction must not bring a dormant inbox:read grant back to life: nobody
+ * re-granted it. Call inside the transaction of every writer of an agent's permissions, with the permissions
+ * before and after. When the agent was restricted and no longer is, its inbox:read grant is deleted and the
+ * reason logged. A write that leaves the restriction in place, or that restricts the agent, retires nothing.
+ * Returns whether a grant was retired.
+ */
+export async function retireInboxReadWhenRestrictionLifted(
+  tx: Db,
+  input: { companyId: string; agentId: string; before: unknown; after: unknown; source: string },
+): Promise<boolean> {
+  if (!agentIsRestricted(input.companyId, input.before) || agentIsRestricted(input.companyId, input.after)) return false;
+  const removed = await tx.delete(principalPermissionGrants).where(and(
+    eq(principalPermissionGrants.companyId, input.companyId),
+    eq(principalPermissionGrants.principalType, "agent"),
+    eq(principalPermissionGrants.principalId, input.agentId),
+    eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
+  )).returning({ scope: principalPermissionGrants.scope });
+  if (removed.length === 0) return false;
+  await logActivity(tx, {
+    companyId: input.companyId,
+    actorType: "system",
+    actorId: "restriction_lift",
+    action: "agent.inbox_read_grant_retired_on_restriction_lift",
+    entityType: "agent",
+    entityId: input.agentId,
+    details: { reason: "restriction_lifted_inbox_read_retired", source: input.source, hadScope: removed[0]!.scope !== null },
   });
   return true;
 }

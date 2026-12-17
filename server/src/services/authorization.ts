@@ -40,6 +40,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   LOW_TRUST_REVIEW_PRESET,
+  isAgentStatusInvokable,
   extractAgentMentionIds,
   trustPresetSchema,
   lowTrustBoundarySchema,
@@ -2543,14 +2544,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // Read only. A grantable permission, decided like inbox:manage's grant: an agent holding an
       // inbox:read grant may read the inbox of every active member the grant's scope covers (an
       // unscoped grant covers every member). There is no default-allow rule here; the default is
-      // written as data, by granting the permission. Low-trust runs are denied above.
-      if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
-        return deny({
-          action: input.action,
-          reason: "deny_missing_membership",
-          explanation: "Actor agent is not active in the target company.",
-        });
-      }
+      // written as data, by granting the permission. Low-trust runs are denied above. The agent must be
+      // eligible to run at the moment of the read (a paused agent keeps its grant but cannot read): the
+      // status is checked beside the memberships below, so a writer that re-activates a membership or
+      // resumes an agent without clearing the grant still fails closed.
       const targetUserId = typeof input.scope?.userId === "string" ? input.scope.userId.trim() : "";
       if (!targetUserId) {
         return deny({
@@ -2573,6 +2570,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           action: input.action,
           reason: "deny_missing_membership",
           explanation: "This agent is not an active member of this company.",
+        });
+      }
+      if (!isAgentStatusInvokable(actorAgent.status)) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_membership",
+          explanation: "Actor agent is not active in the target company.",
         });
       }
       const readGrant = await findGrant(companyId, "agent", actorAgentId, INBOX_READ_PERMISSION);
