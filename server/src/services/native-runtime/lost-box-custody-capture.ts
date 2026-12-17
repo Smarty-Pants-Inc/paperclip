@@ -3,6 +3,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, re
 import { posix, resolve } from "node:path";
 import { LOST_BOX_CUSTODY_ENTRY, lostBoxCustodyDirectories, writeLostBoxCustody, type LostBoxCustodyFile } from "./lost-box-custody.js";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
+import { nativeInFlightTerminalIs } from "./native-accepted-outcome.js";
 
 /**
  * Take the custody copy of a product-stopped box's owner from the box itself, before anything touches it (lost-box-custody.ts holds the writer and its rules):
@@ -186,7 +187,7 @@ function isRunnerFallbackClosure(event: PrpEvent): boolean {
     return payload.runnerFallback === true && claim?.objectiveSatisfied === false && payload.reportedWorkDisposition === "needs_review";
   }
   if (event.eventType === ("run.terminal" as string)) {
-    return payload.runTerminalState === "failed" && payload.turnTerminalState === "failed" && payload.reportedWorkDisposition === "needs_review";
+    return nativeInFlightTerminalIs(payload, { run: "failed", turn: "failed", disposition: "needs_review" });
   }
   return false;
 }
