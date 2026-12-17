@@ -379,17 +379,26 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
    * The native gate still accepts only a saved block that is exactly the standing block with this run's notice, and skill changes only
    * when versions are all that changed.
    */
-  const authorizeSavedContext = async (digests: { saved: string | null | undefined; current: string | null | undefined }) => {
+  const authorizeSavedContext = async (digests: {
+    saved: string | null | undefined; current: string | null | undefined;
+    /** The run whose checkpoint the native layer selected as the session's source. */
+    savedRunId: string | null | undefined;
+  }) => {
     if (resetTaskSession || !taskSession || (digests.saved && digests.saved === digests.current)) {
       return { connectionNoticeReplayed, skillVersionsReplayed };
     }
-    if (storedFingerprintDiffers) return { connectionNoticeReplayed, skillVersionsReplayed };
-    const lateOmissions = input.config.connectionInstructionOmissions?.length
+    // Built at preparation against the row's last run; right only when that run is the selected source. A session id names a
+    // conversation, not a run: a failed run can follow the selected source and write the row, so anything else is verified again against
+    // the selected source, and with no source named nothing is authorized.
+    if (storedFingerprintDiffers && digests.savedRunId === taskSession.lastRunId) return { connectionNoticeReplayed, skillVersionsReplayed };
+    // A fingerprint that differs matched a candidate built for the row's last run: that is no evidence for another source.
+    if (!digests.savedRunId || storedFingerprintDiffers) return { connectionNoticeReplayed: [], skillVersionsReplayed: [] };
+    const sourceOmissions = input.config.connectionInstructionOmissions?.length
       ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
-        savedRunId: taskSession.lastRunId }) : [];
-    const lateSkills = piSession && storedConfig?.version === sessionConfigMetadata.version
-      ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries) : null;
-    return { connectionNoticeReplayed: [...lateOmissions], skillVersionsReplayed: lateSkills ?? [] };
+        savedRunId: digests.savedRunId }) : [];
+    const sourceSkills = piSession && storedConfig?.version === sessionConfigMetadata.version
+      ? await previousRunSkillVersionChanges(db, agent.companyId, digests.savedRunId, runtimeSkillEntries) : null;
+    return { connectionNoticeReplayed: [...sourceOmissions], skillVersionsReplayed: sourceSkills ?? [] };
   };
   const taskSessionCredentialCompatible = !managedAiRuntime || (managedAiSession
     ? managedAiSession.compatible
