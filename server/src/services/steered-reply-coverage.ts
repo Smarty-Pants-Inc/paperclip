@@ -10,7 +10,7 @@ export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summa
  * report_progress receipt is a status line, never the answer), and is bound to the run's own events:
  *  - the message entered the turn (an `item.started` user message named `<turn>:input:<message>`), and the reply is attributed to that entry: the run's presentation decision names this
  *    comment and the exact source event of a FINAL assistant message of the SAME turn written after the entry, and, when that final carries the driver's list of the messages it answers
- *    (`answers`), the list names this message. An agent-saved comment the decision reused (`existing_issue_comment`) covers nothing: no final names the message. A final written before the entry, a final of another turn, a suppressed final that left no reply, and a pure Stop marker ('Stopped.') cover nothing.
+ *    (`answers`, an empty list included), the list names this message. An agent-saved comment the decision reused (`existing_issue_comment`) covers nothing: no final names the message. A final written before the entry, a final of another turn, a suppressed final that left no reply, and a pure Stop marker ('Stopped.') cover nothing.
  *    A reply with no recorded attribution (no decision yet) covers nothing.
  *  - where the run's events show no entry of the message at all, nothing covers it: a lost message is never acceptable, a second answer is a stated limit.
  *  - the server's own summary of a run (a failure or stop notice) is never an answer.
@@ -46,7 +46,8 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
               and rr.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
               and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text
               and rr.result_json#>>'{presentationDecision,sourceEventId}' = fe.source_event_id
-              and (case when jsonb_typeof(fe.payload->'prpEvent'->'payload'->'answers') = 'array' and fe.payload->'prpEvent'->'payload'->'answers' <> '[]'::jsonb
+              -- every answer list the driver supplied must name the message: an empty list (a tail block after the answer) answers nothing
+              and (case when jsonb_typeof(fe.payload->'prpEvent'->'payload'->'answers') = 'array'
                 then fe.payload->'prpEvent'->'payload'->'answers' ? ${commentId} else true end))
       ))`;
 }
