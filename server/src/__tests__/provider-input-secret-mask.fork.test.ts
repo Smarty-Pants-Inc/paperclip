@@ -7,12 +7,15 @@
 // keeps the saved answer for the session recovery. (c) A wake's own comments (heartbeat/run-preparation.ts) and (d) the
 // messages a run's first turn takes (first-turn-queued-input.ts) were masked with the issue's run registry only: a value
 // in a run's OUTPUT registry (its resolved environment secrets) reached the provider. They take the same union, read
-// strictly: an unreadable registry fails the preparation rather than sending an unmasked copy.
+// strictly: an unreadable registry fails the preparation rather than sending an unmasked copy. (c) also covers the other
+// copies of a wake's text: the full wake comment a Pi chat receives whole when its preview was clipped, and a value this
+// run's environment resolved to after the wake was built. (e) A goal-comment steer
+// refused for an unreadable registry is not sent later by the automatic steering worker: it waits for the next run.
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 
 // The live runner boundary: its command queue is observed where the text is queued (no runner in a database test).
 const queued = vi.hoisted(() => [] as Array<{ type: string; payload: Record<string, unknown> }>);
@@ -32,12 +35,25 @@ vi.mock("../services/runner-goals.js", async (importOriginal) => {
   }) };
 });
 
+// The live session's steer: the text a steer would put in the running turn, and its steering state (no live session in a
+// database test).
+const steered = vi.hoisted(() => [] as string[]);
+vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>(),
+  steerNativeSession: vi.fn(async (input: { message: string }) => { steered.push(input.message); return { turnId: "turn-1" }; }),
+  // The live session accepts steering (a connected runner in production).
+  getNativeSessionSteeringState: vi.fn(async () => ({ disposition: "available", activeTurnId: "turn-1" })),
+}));
+
 const { issueRoutes } = await import("../routes/issues.js");
 const { createRunOutputSecretStore, createRunSecretRedactionRegistry } = await import("../services/run-secret-redaction.js");
 const { deliverNativeQuestionResponse, registerNativeQuestionCommandTarget } = await import("../services/native-runtime/native-question-bridge.js");
 const { buildPaperclipWakePayload } = await import("../services/heartbeat.js");
 const { claimFirstTurnQueuedInput } = await import("../services/native-runtime/first-turn-queued-input.js");
 const { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } = await import("./helpers/route-test-harness.js");
+const { prepareHeartbeatTaskContext } = await import("../services/heartbeat/task-context.js");
+const { steerCommittedQueuedComment } = await import("../modules/wake-queue/adapters/automatic-comment-steering.js");
+const providerInputRedaction = await import("../services/provider-input-redaction.js") as Record<string, unknown>;
 
 // A value registered for the task's run, and one its environment resolved to (the run's output registry only).
 const REGISTERED = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
@@ -45,7 +61,7 @@ const OUTPUT_ONLY = "ZXWVTSRQPNMLKJHGZXWVTSRQPN";
 
 describeEmbeddedPostgres("a person's input sent to a live provider outside a wake", () => {
   const ctx = useEmbeddedPostgres("paperclip-provider-input-mask-");
-  afterEach(() => { queued.length = 0; });
+  afterEach(() => { queued.length = 0; steered.length = 0; });
 
   /** A task with a running native run that holds both kinds of registered values. */
   async function task() {
@@ -148,5 +164,66 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect(firstTurn).not.toBeNull();
     expect({ outputOnly: firstTurn!.includes(OUTPUT_ONLY), keepsTheRest: firstTurn!.includes("also use ") })
       .toEqual({ outputOnly: false, keepsTheRest: true });
+  }, 60_000);
+
+  /** The task context a run's preparation builds for its wake comment (heartbeat/task-context.ts). */
+  async function taskContext(f: Awaited<ReturnType<typeof task>>, commentId: string) {
+    const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const [agent] = await ctx.db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issue] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented",
+      source: "issue.comment", wakeCommentId: commentId, wakeCommentIds: [commentId] };
+    await prepareHeartbeatTaskContext(ctx.db, { run: run!, agent: agent!,
+      task: { issueRef: issue as never, issueContext: issue as never, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} as never, recovering: false },
+      services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
+    return context;
+  }
+
+  it("(c) the full wake comment a Pi chat receives past its clipped preview is masked with the output registry too", async () => {
+    const f = await task();
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: `${"long notes ".repeat(500)}and at the end the key ${OUTPUT_ONLY} with ${REGISTERED}` }).returning();
+    const context = await taskContext(f, comment!.id);
+    const full = String((context.paperclipWakeComment as { body?: unknown } | undefined)?.body ?? "");
+    expect({ outputOnly: full.includes(OUTPUT_ONLY), registered: full.includes(REGISTERED), keepsTheEnd: full.includes("at the end the key ") })
+      .toEqual({ outputOnly: false, registered: false, keepsTheEnd: true });
+  }, 60_000);
+
+  it("(c) a value this run's environment resolved to after its wake was built is masked before dispatch", async () => {
+    const f = await task();
+    const NEW_TO_RUN = "PLKMJNHBGVFCDXSZPLKMJNHBGV";
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: `rotate ${NEW_TO_RUN} please` }).returning();
+    const context = await taskContext(f, comment!.id);
+    // The environment resolves (heartbeat.ts prepareHeartbeatExecutionConfiguration) and its values are registered.
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [NEW_TO_RUN]);
+    const maskProviderContext = providerInputRedaction.maskProviderContext as undefined |
+      ((db: unknown, scope: { companyId: string; issueId: string; runId: string }, context: Record<string, unknown>) => Promise<void>);
+    expect(typeof maskProviderContext).toBe("function");
+    await maskProviderContext!(ctx.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId }, context);
+    const text = JSON.stringify(context.paperclipWakeComment ?? null);
+    expect({ newValue: text.includes(NEW_TO_RUN), keepsTheRest: text.includes("rotate ") }).toEqual({ newValue: false, keepsTheRest: true });
+  }, 60_000);
+
+  it("(e) a goal-comment steer refused for an unreadable registry is not steered later by the automatic worker", async () => {
+    const f = await task();
+    // The live run's runner announced its turn (a steer needs one).
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1,
+      eventType: "turn.started", payload: { prpEvent: { turnId: "turn-1" } } });
+    await f.breakRegistry();
+    const res = await request(f.app).post(`/api/issues/${f.issueId}/comments`).send({ body: `use ${REGISTERED} now` });
+    expect(res.status).toBe(201);
+    expect(queued.filter(command => command.type === "turn.steer")).toEqual([]);
+    // The route queues the comment's wake after it answers; the live run defers it to the queue.
+    const wake = await vi.waitFor(async () => {
+      const [row] = await ctx.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, f.agentId));
+      if (!row) throw new Error("no wake yet");
+      return row;
+    }, { timeout: 15_000, interval: 100 });
+    await steerCommittedQueuedComment(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId });
+    expect({ wake: wake.status, steered: steered.length, raw: steered.some(text => text.includes(REGISTERED)) })
+      .toEqual({ wake: "deferred_issue_execution", steered: 0, raw: false });
   }, 60_000);
 });
