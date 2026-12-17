@@ -1939,14 +1939,19 @@ export function heartbeatService(
           return;
         }
         nativeRecoveryDeadlines.delete(runId);
+        // This timer is the due-time trigger, and a Node timer may fire a millisecond before Date.now() reaches its
+        // due time: judge the run as of the time it was armed for, or the claim finds it not yet due and nothing
+        // re-arms it (the run stays running with no retry).
+        const dueNow = new Date(Math.max(Date.now(), nextAttemptAt.getTime()));
         if (mode === "restart") {
-          await recoverNativeRunsAfterRestart(new Date(), [runId]);
+          await recoverNativeRunsAfterRestart(dueNow, [runId]);
           return;
         }
         await dispatchNativeSessionResumptions({
           db,
           runnerInstanceId:
             runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
+          now: dueNow,
           runIds: [runId],
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
