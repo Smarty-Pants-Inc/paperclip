@@ -293,6 +293,37 @@ describe.skipIf(!support.supported)("a full server and the runs of a member's ow
         await f.settle();
         expect(f.deps.executeRun.mock.calls.map(([id]) => id)).toEqual([own.id, earlier.id]);
       }, 120_000);
+
+      // Reserved first means reserved RUNS first, not every run of an agent that has one. Agent A has a person's chat
+      // (reserved) and an ordinary task; member two's own agent has a task (reserved); another agent's ordinary task has
+      // waited longer than A's. With two slots free, the reserved runs start, then the oldest ordinary run.
+      it("starts only the reserved runs first, then ordinary runs oldest first, with two slots free", async () => {
+        const f = await server(arm, { fill: 0 });
+        const [a, other] = [f.others[0]!, f.others[1]!];
+        await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 5 } } }).where(eq(agents.id, a.id));
+        const [chat] = await db.insert(issues).values({ companyId: f.company.id, title: "Chat with agent A",
+          status: "in_progress", assigneeAgentId: a.id, conversationAgentId: a.id, conversationUserId: "member-two",
+          conversationState: "active" }).returning();
+        const ago = (seconds: number) => new Date(Date.now() - seconds * 1000);
+        const taskRun = async (agent: { id: string }, seconds: number) => {
+          const task = await f.task(agent);
+          return f.queued(agent.id, { createdAt: ago(seconds),
+            contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "issue_assigned" } });
+        };
+        // A's chat has waited longest: its age must not pull A's ordinary task ahead of older ordinary work.
+        const aChat = await f.queued(a.id, { createdAt: ago(90), invocationSource: "on_demand", triggerDetail: "manual",
+          contextSnapshot: { issueId: chat!.id, taskId: chat!.id, conversationSessionGeneration: 0,
+            wakeReason: "issue_commented", wakeCommentId: randomUUID() } });
+        const olderOrdinary = await taskRun(other, 60);
+        const aOrdinary = await taskRun(a, 30);
+        const memberTwo = await taskRun(f.ownTwo, 0);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect({ aChat: await f.status(aChat.id), memberTwo: await f.status(memberTwo.id),
+          olderOrdinary: await f.status(olderOrdinary.id), aOrdinary: await f.status(aOrdinary.id) })
+          .toEqual({ aChat: "running", memberTwo: "running", olderOrdinary: "running", aOrdinary: "queued" });
+        expect(f.deps.executeRun.mock.calls.map(([id]) => id)).toEqual([aChat.id, memberTwo.id, olderOrdinary.id]);
+      }, 120_000);
     });
   }
 });
