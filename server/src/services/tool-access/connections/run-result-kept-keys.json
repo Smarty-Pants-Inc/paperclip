@@ -133,6 +133,8 @@
     "continuationScheduling",
     "queuedCommentInterruptQueueId",
     "queuedSteeringAcknowledgements",
+    "steeredWakeReleases",
+    "steeredWakeReleaseFailure",
     "continuousReplies",
     "replacedProviderLeaseIds",
     "nativeStartupCleanup",
