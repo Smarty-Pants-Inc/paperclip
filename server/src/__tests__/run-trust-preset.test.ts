@@ -62,7 +62,7 @@ it("dispatch retains raw trust before workspace and broker setup", () => {
   expect(end).toBeGreaterThan(start);
   const dispatch = heartbeat.slice(start, end);
   expect(dispatch).toContain(
-    "executionWorkspacePolicy: admittedProjectContext.executionWorkspacePolicy",
+    "executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy",
   );
   expect(dispatch).toContain(
     "executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy",

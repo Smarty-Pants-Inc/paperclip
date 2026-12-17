@@ -1,4 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
+import { insertHeartbeatRun } from "../../../services/admitted-project.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -648,8 +649,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
-      const newRun = await tx
-        .insert(heartbeatRuns)
+      const newRun = await insertHeartbeatRun(tx)
         .values({
           companyId: input.deferredAgent.companyId,
           agentId: input.deferredAgent.id,
@@ -810,8 +810,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId, issueId: issue.id });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await insertHeartbeatRun(tx)
         .values({
           companyId,
           agentId: recoveryAgent.id,
@@ -889,8 +888,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0]);
 
       await notifyRunDispatch(tx, { companyId, issueId: issue.id });
-      const queuedRun = await tx
-        .insert(heartbeatRuns)
+      const queuedRun = await insertHeartbeatRun(tx)
         .values({
           companyId,
           agentId: recoveryAgent.id,
