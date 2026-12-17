@@ -58,6 +58,7 @@ import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldNativeTerminalHoldCondition }
   from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
@@ -837,6 +838,8 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
       .returning({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
         sourceIssueId: issueRecoveryActions.sourceIssueId });
     for (const action of handedOff) {
+      // The stall sweep wakes whoever waits on the task: tell it now, as a quiet server sweeps nothing by itself.
+      await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
       await persistActivity(tx as unknown as Db, {
         companyId: action.companyId, actorType: "system", actorId: "execution-recovery",
         action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: action.sourceIssueId,
