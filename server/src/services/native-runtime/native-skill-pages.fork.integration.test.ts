@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,6 +45,13 @@ const shaped = (shape: { chars: number; newlines: number; quotes: number; backsl
   for (const special of specials) { while (out[at] !== "a") at++; out[at] = special; at += 37; if (at >= shape.chars) at = 3 + (at % 31); }
   return out.join("");
 };
+/**
+ * Two files bundled in this repository, which a reader measured at the old bound: a page of the reference has 428 newlines and 978 quotes,
+ * and the script (18,241 characters) 603 newlines, 624 quotes and 110 backslashes. They are read from the tree, and go through the real
+ * serializer path: JSON, then JSON again.
+ */
+const BUNDLED = (["references/api-reference.md", "scripts/paperclip-upload-artifact.sh"] as const).map(name =>
+  [name, readFileSync(new URL(`../../../../skills/paperclip/${name}`, import.meta.url), "utf8")] as const);
 /** The shapes of real bundled skill files, by their counts only (no body is copied): the organization skill, and the largest of the repository's own. */
 const SHAPES = [
   ["the organization skill", { chars: 16_366, newlines: 73, quotes: 44, backslashes: 0, threeByte: 2, twoByte: 0 }],
@@ -195,8 +203,14 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       expect({ chars: text.length, newlines: text.split("\n").length - 1 }).toEqual({ chars: shape.chars, newlines: shape.newlines });
       const pages = await readAll(throughAuthority(await assigned(text)));
       expect(pages.map(page => page.text).join("")).toBe(text);
-      // What fits whole comes back whole: the organization skill in one call, the larger ones in two or three.
-      expect(pages.length).toBe(shape.chars < 17_000 ? 1 : shape.chars < 25_000 ? 2 : 3);
+      // What fits whole comes back whole: the organization skill in one call, the larger ones in two.
+      expect(pages.length).toBe(shape.chars < 17_000 ? 1 : 2);
+    });
+
+    it.each(BUNDLED)("pages the bundled file %s within the bound, and reassembles it byte for byte", async (_name, text) => {
+      const pages = await readAll(throughAuthority(await assigned(text)));
+      expect(pages.length).toBeGreaterThan(1);
+      expect(pages.map(page => page.text).join("")).toBe(text);
     });
 
     it("never splits a character at the bound", async () => {
@@ -295,7 +309,13 @@ describe("a skill file is returned in pages bounded by their serialized size, wh
       const markdown = shaped(shape);
       const pages = await loadAll(throughAuthority(), await seed(markdown, description));
       expect(pages.map(page => page.text).join("")).toBe(markdown);
-      expect(pages.length).toBe(shape.chars < 17_000 ? 1 : shape.chars < 25_000 ? 2 : 3);
+      expect(pages.length).toBe(shape.chars < 17_000 ? 1 : 2);
+    });
+
+    it.each(BUNDLED)("pages the bundled file %s within the bound, with a 500 character description, and reassembles it byte for byte", async (_name, markdown) => {
+      const pages = await loadAll(throughAuthority(), await seed(markdown, description));
+      expect(pages.length).toBeGreaterThan(1);
+      expect(pages.map(page => page.text).join("")).toBe(markdown);
     });
 
     it("keeps the final item within the bound when the file inventory is long, and lists every file across the pages", async () => {

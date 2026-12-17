@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
-import { fileContinuesInstruction, skillPageEnd, textFieldReserve, type SkillPage } from "./skill-file-pages.fork.js";
+import { fileContinuesInstruction, itemReserve, skillPageEnd, type SkillPage } from "./skill-file-pages.fork.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
@@ -152,9 +152,11 @@ export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, r
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  // The fields before the text, longest case: nextOffset is at most the 16 MiB file cap, and the page may continue.
-  const reserved = typeof page === "number" ? 0 : textFieldReserve({ skill: skill.key, versionId: skill.versionId, path: args.path,
-    nextOffset: 16 * 1024 * 1024, instruction: fileContinuesInstruction(16 * 1024 * 1024, { versionId: false }) });
+  // Every other field of the item, longest case: nextOffset is at most the 16 MiB file cap, the page may continue, and the digest and
+  // size follow the text. The budget is the whole item as finally encoded.
+  const reserved = typeof page === "number" ? 0 : itemReserve({ skill: skill.key, versionId: skill.versionId, path: args.path,
+    nextOffset: 16 * 1024 * 1024, instruction: fileContinuesInstruction(16 * 1024 * 1024, { versionId: false }),
+    sha256: "0".repeat(64), byteSize: 16 * 1024 * 1024 });
   const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, typeof page === "number" ? page : { page, reserved });
   if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
   // nextOffset and the continue line come before the text: a harness that cuts a long result loses the fields after it.
