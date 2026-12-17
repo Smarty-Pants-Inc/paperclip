@@ -123,5 +123,7 @@ export async function forgetHandoffAfterDeletedRuns(db: Db, run: { id: string; c
         and earlier.created_at < ${run.createdAt.toISOString()}::timestamptz and earlier.result_json ? ${RUN_CONTENT_DELETED_MARKER})`,
     ))
     .returning({ id: heartbeatRuns.id });
+  // Ours (a shared AI connection): the handoff removed here may be in this run's conversation already.
+  if (cleared.length > 0) await recordTaskContentWithdrawn(db, { companyId: run.companyId, issueIds: [run.issueId] });
   return cleared.length > 0;
 }

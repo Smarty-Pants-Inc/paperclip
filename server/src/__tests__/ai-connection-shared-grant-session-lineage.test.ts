@@ -34,6 +34,8 @@ import { documentRevisions } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { getIssueContinuationSummaryDocument } from "../services/issue-continuation-summary.js";
 import { forgetRunCopies } from "../services/tool-access/connections/run-copies.js";
+import { issueThreadInteractions, toolActionRequests, toolApplications, toolConnections, toolInvocations } from "@paperclipai/db";
+import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 
 // What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
 // newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
@@ -678,6 +680,43 @@ describe("shared AI connection: the whole native session decides, not the task r
       const observed = { tookIn, before, after: await f.continues(row, daveRuntime, f.dave) };
       console.log("OBS withdrawn-revision-in-place", JSON.stringify(observed));
       expect(observed).toEqual({ tookIn: true, before: true, after: false });
+    }, 60_000);
+
+    it("RED: an app result an approval saved on the task, which a clean session took in, is deleted with the app's data; dave does not continue", async () => {
+      const marker = `app-result-${randomUUID().slice(0, 8)}`;
+      let connection = { id: "", companyId: "" };
+      let tookIn = false;
+      const { f, row, daveRuntime } = await carolsCleanTurn(async f => {
+        const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Docs", type: "mcp_http" }).returning();
+        const [docs] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id, name: "Docs", uid: randomUUID(),
+          transport: "mcp_remote", status: "active" }).returning();
+        connection = { id: docs!.id, companyId: f.companyId };
+        const summary = { summary: marker, sizeBytes: 42, sha256: "hash-42", redactedFields: [] };
+        // An "Ask first" approval through the task's board gateway: the call has a task and no run (tool-gateway.ts), and its approved result is
+        // saved on the task's interaction.
+        const [call] = await db.insert(toolInvocations).values({ companyId: f.companyId, connectionId: docs!.id, runId: null, toolName: "read_doc",
+          status: "succeeded", argumentsSummary: summary, resultSummary: summary, resultHash: "hash-42", resultSizeBytes: 42,
+          createdAt: new Date(Date.now() - 30_000) }).returning();
+        const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.shared, kind: "request_confirmation",
+          status: "resolved", payload: { version: 1, prompt: "Approve?", toolAction: { version: 1, previewMarkdown: "Read doc-1", argumentsSummaryJson: "{}" } } as never,
+          result: { version: 1, toolAction: { version: 1, status: "executed", resultSummary: marker } } as never }).returning();
+        await db.insert(toolActionRequests).values({ companyId: f.companyId, issueId: f.shared, invocationId: call!.id, interactionId: interaction!.id,
+          status: "executed", canonicalArgumentsHash: "args-hash", canonicalArgumentsSummary: summary, signedArguments: "signed", previewMarkdown: "Read doc-1" });
+      }, async (f, runId) => {
+        // carol's clean turn starts a fresh session: the continuation gives it the task's interaction outcomes, the approved result included.
+        const continuation = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.shared, agentId: f.agentId,
+          context: { issueId: f.shared }, runId, summary: null, exposeLowTrustRaw: false });
+        tookIn = JSON.stringify(continuation.interactionOutcomes ?? []).includes(marker);
+      });
+      const before = await f.continues(row, daveRuntime, f.dave);
+      // Apps, Delete data: the real deletion job for that app, run to its end.
+      const deletion = createConnectionContentDeletion(db, { runLogStore: () => ({ remove: async () => undefined }) as never });
+      await deletion.request(connection, { actorType: "user", actorId: f.carol } as never);
+      for (let i = 0; i < 20 && await deletion.nextDeadline() !== null; i++) await deletion.processPending(new AbortController().signal);
+      const [saved] = await db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.shared));
+      const observed = { tookIn, before, resultDeleted: !JSON.stringify(saved!.result).includes(marker), after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-approval-result", JSON.stringify(observed));
+      expect(observed).toEqual({ tookIn: true, before: true, resultDeleted: true, after: false });
     }, 60_000);
 
     // What must still work: an edit that keeps the earlier text (a document's new revision), and the system rewriting its own notice
