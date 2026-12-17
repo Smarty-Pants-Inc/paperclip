@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -20,12 +20,12 @@ import { nativeSha256 } from "./canonical.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { createRunnerdBackend, executePaperclipNativeSession, nativeControllerMigrationDescriptor } from "./native-session-executor.js";
+import { createRunnerdBackend, executePaperclipNativeSession, nativeControllerMigrationDescriptor, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
-import { verifyLostBoxCustody } from "./lost-box-custody.js";
+import { LOST_BOX_CUSTODY_ENTRY, verifyLostBoxCustody } from "./lost-box-custody.js";
 import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable, LOCAL_BOX_RUNNERD } from "../../__tests__/helpers/local-sandbox-pi-box.js";
 
 // The options every runnerd transport is built with (a pass-through spy: the real transport is still built), so the executor's call sites can be read: the settle's transport and
@@ -438,6 +438,8 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       const hBackend = await createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
         controllerPersistence: { bootId: controller.bootId, onOwnerLost: async () => undefined },
+        // As the executor builds the settle backend (the custody log of the owner's events, written before each ACK):
+        lostBoxSettle: { ownerRunId: ownerId, eventsFile: resolve(scopedRunnerdStateRoot(execution), LOST_BOX_CUSTODY_ENTRY, `events-${ownerId}.jsonl`) },
         onAccountingEvent: async (event: { eventType?: string }) => { accounting.push(String(event.eventType)); },
         onLog: async (_stream: string, line: string) => { logs.push(line); },
         remoteWarmRecovery: { ...recovery!, launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
@@ -451,6 +453,20 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       expect(recovered.recovered, "the settle's recovery recovered the cut session").toBe(true);
       await recovered.session.close({ reason: "settle the stopped box's owner" });
       const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
+      // The custody log of the owner's events: kept, never delivered. It holds the owner's closure (the settle's reconcile of the vanished turn) and none of it is H's.
+      const eventsFile = resolve(scopedRunnerdStateRoot(execution), LOST_BOX_CUSTODY_ENTRY, `events-${ownerId}.jsonl`);
+      const kept2 = existsSync(eventsFile) ? (await readFile(eventsFile, "utf8")).split("\n").filter(Boolean) : [];
+      const keptRows = kept2.map(line => JSON.parse(line) as { sourceEventId: string; frameDigest: string; envelope: { kind: string; runId: string; payload: { eventType?: string; payload?: Record<string, unknown> } } });
+      const keptTypes = keptRows.map(row => String(row.envelope.payload.eventType));
+      process.stdout.write(`CASE3 owner custody log: ${keptTypes.join(",")}\n`);
+      if (journalAs !== "post-cut") {
+        expect(kept2.length, "the owner's events were kept in the custody log").toBeGreaterThan(0);
+        expect(keptRows.every(row => row.envelope.kind === "event" && row.envelope.runId === ownerId && /^[0-9a-f]{64}$/.test(row.frameDigest)), "each is a whole owner frame with its digest").toBe(true);
+        for (const type of ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"]) expect(keptTypes, `the owner's ${type} is kept`).toContain(type);
+        // The Runner's own fallback closure: a claim of nothing (not satisfied, needs review), never a business result.
+        const proposed = keptRows.find(row => row.envelope.payload.eventType === "run.result.proposed")!.envelope.payload.payload as { runnerFallback?: boolean; reportedWorkDisposition?: string };
+        expect(proposed).toMatchObject({ runnerFallback: true, reportedWorkDisposition: "needs_review" });
+      }
       const calls = { start: await box.calls("thread/start"), resume: await box.calls("thread/resume"), turn: await box.calls("turn/start") };
       if (journalAs !== "post-cut") {
         const copyAt = box.sent.findIndex(entry => entry.label === "paperclip-lost-box-custody" && (entry.args[1] ?? "").includes("cp -p"));
