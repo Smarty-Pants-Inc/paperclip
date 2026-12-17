@@ -444,18 +444,37 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
  * - one coalesced into the run, while it was queued.
  * Returns how many it failed.
  */
+/**
+ * The deliveries a run carries to its agent: a wake-fallback delivery that names the run, one that names no run whose
+ * wake (question-response:ID) the run took when it was promoted, and one coalesced into the run while it was queued.
+ * A coalesced row names the run it was coalesced into; when the answer's own wake was bound to another run since, that
+ * run carries it, not this one.
+ */
+function carriedByRunCondition(runId: string) {
+  const d = issueQuestionResponseDeliveries, w = agentWakeupRequests;
+  const answerWake = sql`${w.companyId} = ${d.companyId} and ${w.idempotencyKey} = 'question-response:' || ${d.interactionId}::text`;
+  return or(
+    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), or(eq(d.targetRunId, runId),
+      and(isNull(d.targetRunId), sql`exists (select 1 from ${w} where ${answerWake} and ${w.runId} = ${runId})`))),
+    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), eq(d.targetRunId, runId),
+      sql`not exists (select 1 from ${w} where ${answerWake} and ${w.runId} is not null and ${w.runId} <> ${runId})`));
+}
+
+/** The cards whose answers a run carries (carriedByRunCondition). */
+export async function carriedAnswerInteractionIds(db: Db, input: { companyId: string; runId: string }) {
+  const d = issueQuestionResponseDeliveries;
+  const rows = await db.selectDistinct({ interactionId: d.interactionId }).from(d)
+    .where(and(eq(d.companyId, input.companyId), carriedByRunCondition(input.runId)));
+  return rows.map(row => row.interactionId);
+}
+
 export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; runId: string; errorCode: string;
   /** Only the answers to these cards (a continuation that left them out, withheld-answers.ts); otherwise all it carried. */
   interactionIds?: string[] }) {
   const publications: ActivityPublication[] = [];
   const at = new Date();
   const d = issueQuestionResponseDeliveries;
-  const carriedByRun = or(
-    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), or(eq(d.targetRunId, input.runId),
-      and(isNull(d.targetRunId), sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${d.companyId}
-        and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${d.interactionId}::text
-        and ${agentWakeupRequests.runId} = ${input.runId})`))),
-    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), eq(d.targetRunId, input.runId)));
+  const carriedByRun = carriedByRunCondition(input.runId);
   const cards = input.interactionIds ? inArray(d.interactionId, input.interactionIds) : undefined;
   const failed = await db.transaction(async (tx) => {
     const candidates = await tx.select({ id: d.id, issueId: d.issueId }).from(d)
