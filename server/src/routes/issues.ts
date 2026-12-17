@@ -448,6 +448,7 @@ import {
   type ParentPlacement,
 } from "../services/issue-hierarchy.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import {
   authorizationDeniedDetails,
   issueReadSqlCondition,
@@ -9795,46 +9796,9 @@ export function issueRoutes(
     }
     const companyId = req.actor.companyId;
     const targetUserId = String(req.params.userId ?? "").trim();
-    const reader = getActorInfo(req);
-    // A refused read is on the record too: whose inbox, which agent, why. Never any contents.
-    const recordDenial = (reason: string) => logActivity(db, {
-      companyId,
-      actorType: "agent",
-      actorId: reader.actorId,
-      agentId: reader.agentId,
-      runId: reader.runId,
-      agentApiKeyId: reader.agentApiKeyId,
-      action: "inbox.read_by_agent_denied",
-      entityType: "user",
-      entityId: targetUserId.slice(0, 200) || "unknown",
-      details: { reason },
-    });
-    const refuse = async (reason: string, message: string, details?: ReturnType<typeof authorizationDeniedDetails>): Promise<never> => {
-      await recordDenial(reason);
-      throw forbidden(message, details);
-    };
-    if (isTaskBridgeKeyActor(req) || isSkillTestScopedActor(req)) {
-      await refuse("key_scope", "This key cannot read inboxes");
-    }
-    // An agent acting for a person who is suspended or gone is refused by the company-access check, which the
-    // snapshot handler would otherwise run outside this route's refusals: run it here so that refusal is on the
-    // record too (one row, then the same 403 the check raises).
-    try {
-      assertCompanyAccess(req, companyId);
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 403) {
-        const code = (error.details as { code?: unknown } | null | undefined)?.code;
-        await recordDenial(typeof code === "string" ? code.toLowerCase() : "company_access");
-      }
-      throw error;
-    }
-    const decision = await access.decide({
-      actor: req.actor,
-      action: "inbox:read",
-      resource: { type: "company", companyId },
-      scope: { userId: targetUserId },
-    });
-    if (!decision.allowed) await refuse(decision.reason, decision.explanation, authorizationDeniedDetails(decision));
+    // The one authority for an agent's read of a person's inbox view, shared with GET /agents/me/inbox/mine?userId=
+    // (agent-inbox-read.fork.ts): the key scope, company access and the inbox:read grant, each refusal logged.
+    await authorizeAgentInboxRead(db, access, req, companyId, targetUserId);
     const membership = await access.getMembership(companyId, "user", targetUserId);
     // The person's own read applies their admin rights. On a cloud-managed instance that elevation comes
     // from the request's stack role, which is not stored for the person, so the delegated view carries
@@ -9853,18 +9817,7 @@ export function issueRoutes(
       userId: targetUserId,
       actor: viewer,
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
-      onRead: (body) => logActivity(db, {
-        companyId,
-        actorType: "agent",
-        actorId: reader.actorId,
-        agentId: reader.agentId,
-        runId: reader.runId,
-        agentApiKeyId: reader.agentApiKeyId,
-        action: "inbox.read_by_agent",
-        entityType: "user",
-        entityId: targetUserId,
-        details: { itemCount: body.issues.length },
-      }).then(() => undefined),
+      onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length),
     });
   });
 

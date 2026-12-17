@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, authUsers, heartbeatRuns, issueAccessGrants, issueRelations, issues } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, heartbeatRuns, issueAccessGrants, issueRelations, issues, principalPermissionGrants } from "@paperclipai/db";
 import { type CompactIssue } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -94,6 +94,9 @@ describeEmbeddedPostgres("Mine inbox snapshot routes (fork guards)", () => {
     const f = await nestedAttentionFixture();
     await ctx.db.insert(issueAccessGrants).values({ issueId: f.hidden.id, subjectType: "user", subjectId: f.userId, source: "explicit" });
     const actor = { type: "agent" as const, agentId: f.agent.id, companyId: f.companyId, source: "agent_key" as const };
+    // Another person's Mine view needs the inbox:read grant (and the agent a company membership), as on the grant route.
+    await ctx.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "agent", principalId: f.agent.id, status: "active", membershipRole: "member", updatedAt: new Date() });
+    await ctx.db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: f.agent.id, permissionKey: "inbox:read", scope: null });
     for (const readable of [false, true]) {
       if (readable) await ctx.db.insert(issueAccessGrants).values({ issueId: f.hidden.id, subjectType: "agent", subjectId: f.agent.id, source: "explicit" });
       const res = await request(appFor(null, {}, actor)).get("/api/agents/me/inbox/mine").query({ userId: f.userId }).expect(200);
