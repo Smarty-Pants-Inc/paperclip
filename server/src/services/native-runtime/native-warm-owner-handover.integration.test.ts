@@ -40,7 +40,8 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
     } };
 });
 import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory } from "./native-session-executor.js";
-import { deferNativeControllerRecovery } from "./native-controller-recovery.js";
+import { deferNativeControllerRecovery, warmOwnerHandoverHint } from "./native-controller-recovery.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -211,6 +212,33 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         runId: randomUUID(), canReuse: async () => false })).toBeNull();
       expect(owner.closeFailures).toEqual([]);
       expect(await waiting.waitFromOtherController()).toBeNull();
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  // A retry of the session past its first provider attempt, with no provider work of its own, waits unleased on this
+  // owner (its claim deferred it under the claim lock, after a failed preparation or a busy agent directory). Asked to
+  // hand over, the owner's close passes its checkpoint fence with that retry as its successor and records the close,
+  // so the retry is resumed instead of the owner looking wedged until the bound.
+  it.each(["resume_preparation_failed", "agent_directory_operation_busy"])(
+    "hands its session over to an untouched retry past its first provider attempt that waits on it (%s)", async failureCode => {
+    const owner = await idleOwnerWithWaitingSuccessor(`WARM-RETRY-${failureCode}`, 900_000);
+    const { waiting } = owner;
+    try {
+      await waiting.db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt: 1, failureCode, leaseOwner: null,
+        leaseExpiresAt: null, nextAttemptAt: new Date(Date.now() + 5_000), failureDetail: { originalFailureCode: failureCode,
+          recoveryMode: "bootstrap_retry", providerSessionEstablished: false,
+          waitingForOwner: { runId: waiting.ownerRunId, controllerBootId: waiting.ownerBootId, since: new Date().toISOString() } } })
+        .where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+      expect(await waiting.waitFromOtherController()).toBeInstanceOf(Date);
+      // The hand-over request the retry's claim sends when it defers it (native-finalization-reconciler.ts).
+      await waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+        warmOwnerHandoverHint({ runId: waiting.ownerRunId, controllerBootId: waiting.ownerBootId })));
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
+      expect(owner.closeFailures).toEqual([]);
+      // The retry's next re-check finds nothing left to wait for, though the owner's process is still alive.
+      await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
     } finally {
       await owner.release();
     }
