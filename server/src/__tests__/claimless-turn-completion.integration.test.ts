@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  workspaceOperations } from "@paperclipai/db";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { reconcileNativeFinalizations } from "../services/native-runtime/native-finalization-reconciler.js";
@@ -13,8 +14,9 @@ const suite = support.supported ? describe : describe.skip;
 /**
  * A provider turn on a task can end with neither a finish nor a block. The Runner then proposes a result of its own
  * (runnerFallback) that claims the task done, citing only the agent's last message. That claim is nobody's: it must
- * never close the task, even where the task's completion policy accepts an agent's claim. An agent's own finish still
- * closes it.
+ * never close the task, even where the task's completion policy accepts an agent's claim. The task gets one
+ * continuation on the same session; when that also ends without a claim, a named recovery owner. An agent's own
+ * finish still closes it.
  */
 suite("a task turn that ends without a finish or a block", () => {
   let db!: ReturnType<typeof createDb>;
@@ -27,9 +29,9 @@ suite("a task turn that ends without a finish or a block", () => {
 
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
-  /** A low-risk task whose completion policy accepts the agent's claim, and a finished turn that proposed `result`. */
-  async function turnEndedWith(result: Record<string, unknown>) {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), contractId = randomUUID(), runId = randomUUID();
+  /** A low-risk task whose completion policy accepts the agent's claim, worked by one agent. */
+  async function lowRiskTask() {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), contractId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Claims", issuePrefix: `CL${companyId.slice(0, 4)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Writer", adapterType: "paperclip_runner", status: "running" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Write the note", status: "in_progress",
@@ -40,22 +42,32 @@ suite("a task turn that ends without a finish or a block", () => {
       contractJson: { revision: "standalone-v1", objective: "Write the note",
         criteria: [{ id: "objective", requirement: "The note is written" }] },
       canonicalSha256: `contract-${contractId}`, createdByActorType: "system", createdByActorId: "test" });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
-      runtimeModeReason: "persisted_before_kill_switch", nativeIssueId: issueId, nativeSessionId: runId,
-      runnerInstanceId: contractId, completionContractId: contractId, completionContractSha256: `contract-${contractId}`,
-      contextSnapshot: { issueId } });
-    const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId: runId,
-      completionContractId: contractId, completionContractSha256: `contract-${contractId}`, sourceInstanceId: contractId,
-      controlPlaneSourceInstanceId: `control-${runId}` });
-    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: { companyId, issueId, runId, agentId, sessionId: runId },
-      sourceInstanceId: contractId });
-    await port.completeRun({ result: result as never, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
-      callerResultId: `result-${runId}` });
-    await db.insert(workspaceOperations).values({ companyId, heartbeatRunId: runId, issueId,
-      phase: "workspace_finalize", status: "succeeded" });
-    await reconcileNativeFinalizations(db, [runId]);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return issue!;
+    /** A turn on the task that ended having proposed `result`, finalized by the server. */
+    const turn = async (result: Record<string, unknown>, wakeupRequestId: string | null = null) => {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
+        runtimeModeReason: "persisted_before_kill_switch", nativeIssueId: issueId, nativeSessionId: runId,
+        runnerInstanceId: contractId, completionContractId: contractId, completionContractSha256: `contract-${contractId}`,
+        wakeupRequestId, contextSnapshot: { issueId } });
+      const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId: runId,
+        completionContractId: contractId, completionContractSha256: `contract-${contractId}`, sourceInstanceId: contractId,
+        controlPlaneSourceInstanceId: `control-${runId}` });
+      await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: { companyId, issueId, runId, agentId, sessionId: runId },
+        sourceInstanceId: contractId });
+      await port.completeRun({ result: result as never, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        callerResultId: `result-${runId}` });
+      await db.insert(workspaceOperations).values({ companyId, heartbeatRunId: runId, issueId,
+        phase: "workspace_finalize", status: "succeeded" });
+      await reconcileNativeFinalizations(db, [runId]);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      return issue!.status;
+    };
+    /** The continuations queued for the agent after an incomplete report. */
+    const continuations = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+      .filter((wake) => (wake.payload as Record<string, unknown> | null)?.continuationIdempotencyKey === "native-completion-incomplete");
+    const recoveryOwners = async () => (await db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, issueId))).filter((action) => action.status === "active");
+    return { agentId, turn, continuations, recoveryOwners };
   }
 
   /** What the Runner proposes for a turn that ended without the agent's own claim (provider_backend.rs). */
@@ -71,13 +83,22 @@ suite("a task turn that ends without a finish or a block", () => {
     ...extra,
   });
 
-  it("does not close the task on the Runner's own fallback claim", async () => {
-    const issue = await turnEndedWith(claimDone({ runnerFallback: true }));
-    expect(issue.status).not.toBe("done");
+  it("does not close the task on the Runner's own fallback claim: one continuation, then a named owner", async () => {
+    const { agentId, turn, continuations, recoveryOwners } = await lowRiskTask();
+    expect(await turn(claimDone({ runnerFallback: true })), "not closed").toBe("in_progress");
+    const [continuation, ...more] = await continuations();
+    expect(continuation, "one continuation on the same session").toBeTruthy();
+    expect(more).toEqual([]);
+
+    // The continuation also ends without a claim: no endless loop, a named owner instead.
+    expect(await turn(claimDone({ runnerFallback: true }), continuation!.id), "still not closed").toBe("in_progress");
+    expect(await continuations(), "no second continuation").toHaveLength(1);
+    expect(await recoveryOwners(), "a named recovery owner").toEqual([
+      expect.objectContaining({ ownerType: "agent", ownerAgentId: agentId, cause: "completion_evidence_incomplete" })]);
   }, 60_000);
 
   it("control: the agent's own claim closes it under the same policy", async () => {
-    const issue = await turnEndedWith(claimDone({}));
-    expect(issue.status).toBe("done");
+    const { turn } = await lowRiskTask();
+    expect(await turn(claimDone({}))).toBe("done");
   }, 60_000);
 });

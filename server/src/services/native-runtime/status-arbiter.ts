@@ -139,6 +139,15 @@ function humanBlockerOwner(blocker: NativeEvidenceAssessment["blocker"]): IssueU
  * away (to another agent or to a user) keeps its accepted result as history,
  * but its done report cannot close the new owner's task.
  */
+/**
+ * A result the Runner proposed itself for a task turn that ended with neither a finish nor a block
+ * (provider_backend.rs, `runnerFallback`). It is nobody's claim: a completion policy that accepts the agent's own
+ * claim never accepts it, so the turn takes the incomplete path (one continuation, then a named finalization error).
+ */
+export function isRunnerFallbackResult(result: Record<string, unknown>): boolean {
+  return result.runnerFallback === true;
+}
+
 export function ownsNativeTaskCompletion(
   issue: { assigneeAgentId: string | null; assigneeUserId: string | null },
   agentId: string,

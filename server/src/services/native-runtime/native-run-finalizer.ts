@@ -84,6 +84,7 @@ import {
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
   gateDoneOnConfiguredReview,
+  isRunnerFallbackResult,
 } from "./status-arbiter.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
@@ -2018,7 +2019,8 @@ export async function finalizeNativeRun(input: {
       allowIncompleteContinuation,
       completionClaimPolicyAccepted:
         contractRow.risk === "low" &&
-        contractRow.completionAuthority === "agent_claim_policy",
+        contractRow.completionAuthority === "agent_claim_policy" &&
+        !isRunnerFallbackResult(result),
       hasUnresolvedIssueBlockers:
         dependencyReadiness.unresolvedBlockerCount > 0,
       governanceResolvedForRun: resolvedInteraction !== null,
