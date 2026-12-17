@@ -8,6 +8,7 @@ import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from 
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
+import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
@@ -29,7 +30,7 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
@@ -1572,7 +1573,9 @@ export async function claimNativeRestartRecoveries(input: {
         isNull(nativeRunFinalizations.resultId),
         // A pre-provider retained-owner wait belongs to normal same-run
         // resumption, including when its deadline elapsed while we were down.
-        or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT)),
+        // So does a same-run retry handed back after its preparation failed before provider work.
+        or(isNull(nativeRunFinalizations.failureCode),
+          notInArray(nativeRunFinalizations.failureCode, [NATIVE_RETAINED_OWNER_WAIT, NATIVE_RESUME_PREPARATION_FAILED])),
         or(
           eq(nativeRunFinalizations.phase, "observed"),
           and(

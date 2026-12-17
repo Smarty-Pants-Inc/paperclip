@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, heartbeatRuns, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
-import { and, eq, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
+import { and, eq, gt, inArray, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { currentNativeControllerIdentity, type NativeControllerIdentity } from "./native-restart-recovery.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-recovery.js";
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
@@ -11,6 +12,8 @@ import { holdControllerInstanceForLeaseWrite } from "../controller-instance-leas
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { appendHeartbeatRunEvent, type AppendHeartbeatRunEventResult } from "../heartbeat-run-events.js";
 import type { ReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
+import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
+import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 
 export const NATIVE_SESSION_EXECUTION_LEASE_TTL_MS = 20 * 60_000;
 const NATIVE_SESSION_EXECUTION_LEASE_RENEW_INTERVAL_MS = 5 * 60_000;
@@ -330,6 +333,120 @@ export async function handBackFailedReattachPreparation(input: {
     });
     return { handedBack: true, count: count + 1, event: event.row };
   });
+}
+
+/** How often one run's same-run retry may be handed back after its preparation failed before provider work. */
+export const RESUME_PREPARATION_MAX_HAND_BACKS = 3;
+/** When a same-run retry handed back after a failed preparation is due again. */
+export const RESUME_PREPARATION_RETRY_MS = 5_000;
+/** When it is due at the latest while its failed attempt still retires the warm predecessor it reserved: past the
+ * longest retirement wait (300 s for the predecessor's agent directory), so a controller that dies first still retries. */
+export const RESUME_PREPARATION_RETIREMENT_BOUND_MS = 6 * 60_000;
+/** The failure code of a same-run retry handed back after its preparation failed before provider work. */
+export const RESUME_PREPARATION_FAILED = NATIVE_RESUME_PREPARATION_FAILED;
+
+export type ResumePreparationHandBack =
+  | { outcome: "handed_back"; count: number; event: AppendHeartbeatRunEventResult["row"] }
+  | { outcome: "released"; reason: "bound_reached" | "stop_requested"; count: number }
+  | { outcome: "not_owned" };
+
+/**
+ * A same-run retry holds the run's own coordinator lease (taken by its resume claim), and its
+ * preparation failed before any provider work. That lease is this attempt's own, not another
+ * owner's hold on the run's workspace: left in place, the run stays running and leased, and nothing
+ * retries it until the lease expires. Hand the run back to its same-run retry instead: the
+ * coordinator returns to `retryable_failure`, due at `nextAttemptAt`, with no lease, and the reason
+ * event is written in the same transaction. Counted on the run and bounded; past the bound, or
+ * after a Stop, only the lease is released, so the caller's ordinary failure settles the run.
+ * Any other owner, a result, or a run that is no longer running is left unchanged (`not_owned`).
+ */
+export async function handBackFailedResumePreparation(input: {
+  db: Db; companyId: string; runId: string; leaseOwner: string; failure: ReattachPreparationFailure; nextAttemptAt: Date;
+  maxHandBacks?: number;
+}): Promise<ResumePreparationHandBack> {
+  const maxHandBacks = input.maxHandBacks ?? RESUME_PREPARATION_MAX_HAND_BACKS;
+  return input.db.transaction(async tx => {
+    const [coordinator] = await tx.select().from(nativeRunFinalizations)
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)))
+      .for("update");
+    const [run] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId, contextSnapshot: heartbeatRuns.contextSnapshot,
+      resultJson: heartbeatRuns.resultJson, runnerProfileJson: heartbeatRuns.runnerProfileJson, processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
+    if (!coordinator || !run || run.status !== "running" || coordinator.phase !== "observed" || coordinator.resultId
+      || coordinator.leaseOwner !== input.leaseOwner) return { outcome: "not_owned" as const };
+    // Runtime selection may have re-taken the predecessor's Runner process identity for this attempt. Every retry
+    // path skips a run that carries a process identity, so a handed-back run must not keep one: an inherited
+    // identity this attempt never started a process under is cleared, as the retained-owner wait does. A process
+    // this attempt started itself may still run; that run is not handed back.
+    const hasProcessIdentity = Boolean(run.processPid || run.processGroupId || run.processStartedAt);
+    const inheritedProcessIdentity = hasProcessIdentity
+      && typeof (run.runnerProfileJson as Record<string, unknown> | null)?.inheritedProcessIdentityRunId === "string"
+      && !(await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.runId),
+        isNull(heartbeatRunEvents.sourceEventId),
+        inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))).limit(1)).length;
+    if (hasProcessIdentity && !inheritedProcessIdentity) return { outcome: "not_owned" as const };
+    const context = { ...(run.contextSnapshot ?? {}) } as Record<string, unknown>;
+    const count = typeof context.resumePreparationHandBacks === "number" ? context.resumePreparationHandBacks : 0;
+    const result = (run.resultJson ?? {}) as Record<string, unknown>;
+    const stopRequested = result.cancellation != null || result.startupCancellation != null || result.nativeCancellation != null;
+    if (stopRequested || count >= maxHandBacks) {
+      await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+        .where(eq(nativeRunFinalizations.runId, input.runId));
+      return { outcome: "released" as const, reason: stopRequested ? "stop_requested" as const : "bound_reached" as const, count };
+    }
+    // The resume claim kept what the retry it consumed was waiting for; the next claim reads the same.
+    const claimed = Array.isArray(coordinator.recoveryHistory) ? coordinator.recoveryHistory.at(-1) as Record<string, unknown> | undefined : undefined;
+    const evidence = (claimed?.evidence ?? {}) as Record<string, unknown>;
+    const profile = (run.runnerProfileJson ?? {}) as Record<string, unknown>;
+    // A retry that waited on a named warm owner keeps that name: the owner's checkpoint fence admits this run as its
+    // successor only while it waits on that owner (or on none).
+    const waitingForOwner = evidence.waitingForOwner !== null && typeof evidence.waitingForOwner === "object"
+      ? evidence.waitingForOwner as Record<string, unknown> : null;
+    if (inheritedProcessIdentity) {
+      await tx.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null, updatedAt: new Date() })
+        .where(eq(heartbeatRuns.id, input.runId));
+    }
+    // Any controller's same-run retry sweep may take it when it is due.
+    await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: coordinator.issueId, runId: input.runId });
+    await tx.update(nativeRunFinalizations).set({
+      phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
+      nextAttemptAt: input.nextAttemptAt, failureCode: RESUME_PREPARATION_FAILED,
+      failureDetail: { originalFailureCode: RESUME_PREPARATION_FAILED,
+        message: "Preparation failed on a same-run retry before any provider work; the same run is retried.",
+        recoveryMode: typeof evidence.recoveryMode === "string" ? evidence.recoveryMode
+          : profile.sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
+        providerSessionEstablished: evidence.providerSessionEstablished === true, providerEventsExist: false,
+        ...(waitingForOwner ? { waitingForOwner } : {}),
+        resumePreparationFailure: { ...input.failure } },
+      updatedAt: new Date(),
+    }).where(eq(nativeRunFinalizations.runId, input.runId));
+    const event = await appendHeartbeatRunEvent(tx as unknown as Db, {
+      companyId: input.companyId, runId: input.runId, agentId: run.agentId,
+      eventType: "lifecycle", stream: "system", level: "warn",
+      message: "Preparation failed on a same-run retry before any provider work; the same run is retried",
+      payload: { retryReasonCode: RESUME_PREPARATION_FAILED, handBack: count + 1, maxHandBacks, ...input.failure,
+        nextAttemptAt: input.nextAttemptAt.toISOString() },
+      runUpdate: { contextSnapshot: { ...context, resumePreparationHandBacks: count + 1 } },
+    });
+    return { outcome: "handed_back" as const, count: count + 1, event: event.row };
+  });
+}
+
+/**
+ * A handed-back retry whose failed attempt still held its warm predecessor's agent directory is first due only after
+ * that predecessor's retirement can have ended; once the attempt confirms the retirement, it is due at `nextAttemptAt`.
+ * Changes nothing when the retry was claimed, settled or is already due sooner.
+ */
+export async function dueHandedBackResumeAfterRetirement(db: Db, input: { companyId: string; runId: string; nextAttemptAt: Date }) {
+  const due = await db.update(nativeRunFinalizations).set({ nextAttemptAt: input.nextAttemptAt, updatedAt: new Date() })
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.phase, "retryable_failure"), eq(nativeRunFinalizations.failureCode, RESUME_PREPARATION_FAILED),
+      isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.resultId),
+      gt(nativeRunFinalizations.nextAttemptAt, input.nextAttemptAt)))
+    .returning({ runId: nativeRunFinalizations.runId });
+  return due.length > 0;
 }
 
 /**
