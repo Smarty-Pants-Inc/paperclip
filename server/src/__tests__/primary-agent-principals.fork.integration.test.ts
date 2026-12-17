@@ -66,9 +66,10 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     await person("viewer-v", "Vic Viewer"); await person("kay-k", "Kay K"); await person("local-board", "Local user");
     // The setup-like account hires an agent, which makes it that account's primary on hire.
     const setupMade = await hire(c, "Sync helper", "local-board");
-    // A person's Smarty is created by the setup-like account; the person then picks it as their own.
+    // A person's Smarty is created by the setup-like account; the person then picks it as their own (as an instance
+    // admin may: a member picks only an agent they created).
     const kates = await plainAgent(c, "Kay's main agent");
-    await request(app(actor(c, "kay-k"))).put(`/api/companies/${c}/primary-agent/me`).send({ primaryAgentId: kates.id }).expect(200);
+    await request(app(actor(c, "kay-k", { isInstanceAdmin: true }))).put(`/api/companies/${c}/primary-agent/me`).send({ primaryAgentId: kates.id }).expect(200);
     const listed = await request(app(actor(c, "viewer-v"))).get(`/api/companies/${c}/primary-agents`).expect(200);
     expect(listed.body.map((entry: { agentId: string }) => entry.agentId)).toEqual([kates.id]);
     expect(JSON.stringify(listed.body)).not.toContain(setupMade.id);
@@ -286,7 +287,7 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
   it("does not offer an agent still being set up as a primary to choose", async () => {
     const c = await company(["owner-o"]);
     await person("owner-o", "Olive Owner");
-    const draft = (await db.insert(agents).values({ companyId: c, name: "Draft agent", adapterType: "process", lifecycleHolds: ["setup"] }).returning())[0]!;
+    const draft = (await db.insert(agents).values({ companyId: c, name: "Draft agent", adapterType: "process", lifecycleHolds: ["setup"], createdByUserId: "owner-o" }).returning())[0]!;
     const refused = await request(app(actor(c, "owner-o"))).put(`/api/companies/${c}/primary-agent/me`).send({ primaryAgentId: draft.id });
     expect(refused.status, JSON.stringify(refused.body)).toBe(422);
     expect(await primaryOf(c, "owner-o")).toBeNull();

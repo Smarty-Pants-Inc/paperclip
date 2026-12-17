@@ -6,6 +6,7 @@ import { badRequest, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { readAgentInteractionPermissions, updateAgentInteractionPermissions } from "../services/agent-interaction-permissions.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 
 export function agentInteractionPermissionRoutes(db: Db) {
   const router = Router();
@@ -26,6 +27,8 @@ export function agentInteractionPermissionRoutes(db: Db) {
     assertAuthenticated(req);
     assertBoard(req);
     const agent = await target(req);
+    // Which agents may message or configure another person's primary agent is theirs to decide.
+    await assertMayControlPrimaryAgent(db, req, { companyId: agent.companyId, agentId: agent.id });
     res.json(await updateAgentInteractionPermissions(db, req.actor, agent.companyId, agent.id, req.body));
   });
   return router;

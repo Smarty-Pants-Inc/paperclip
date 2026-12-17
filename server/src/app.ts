@@ -6,6 +6,7 @@ import { startMcpRevocationIndexSync } from "./services/public-mcp/revocation-in
 import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-handoff-expiry.js";
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
+import { primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -111,6 +112,7 @@ import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js
 import { cloudRoutes } from "./routes/cloud.js";
 import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
 import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
+import { chatPinnedMessageBeaconRoutes } from "./routes/chat-pinned-message-beacon.js";
 import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
@@ -832,11 +834,14 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   api.use(agentAvatars.router);
   api.use(boardMutationGuard());
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
+  api.use(primaryConversationWriteGate(db));
   api.use("/health", health);
   api.use(openApiRoutes());
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
+  api.use(chatPinnedMessageBeaconRoutes(db));
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(headlessChannelsSchemasRoutes(db, {

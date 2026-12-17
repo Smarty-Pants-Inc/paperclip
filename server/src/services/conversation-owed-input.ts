@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { issueComments, issues, type Db } from "@paperclipai/db";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { isUuidLike } from "@paperclipai/shared";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -102,6 +103,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
+            and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
             and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',

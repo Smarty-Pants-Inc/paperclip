@@ -24,6 +24,7 @@ import { dashboardOwner } from "./responsibility-owner.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -163,6 +164,11 @@ export function routineRoutes(
     }
   }
 
+  /** Routines assign recurring work: never to another person's primary agent, nor taken from it, but by its owner. */
+  async function assertMayRoutineTarget(req: Request, companyId: string, ...agentIds: Array<string | null | undefined>) {
+    for (const agentId of new Set(agentIds)) await assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign");
+  }
+
   async function assertCanManageExistingRoutine(req: Request, routineId: string) {
     const routine = await svc.get(routineId);
     if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
@@ -223,6 +229,7 @@ export function routineRoutes(
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    await assertMayRoutineTarget(req, companyId, req.body.assigneeAgentId);
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -514,6 +521,7 @@ export function routineRoutes(
       await assertBoardCanAssignTasks(req, routine.companyId);
       await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
     }
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId, assigneeWillChange ? req.body.assigneeAgentId : null);
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
@@ -572,11 +580,21 @@ export function routineRoutes(
     // person it acts for must be allowed to assign. (The service refuses any agent restore that would
     // hand the routine to another agent.)
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
-    const result = await svc.restoreRevision(routine.id, req.params.revisionId as string, {
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
+    const restoreActor = {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
-    });
+    };
+    const revisionId = req.params.revisionId as string;
+    // The restored revision may assign another agent: decided inside the restore transaction, for an actor
+    // the primary agent rule could refuse (the rule lets the others through).
+    const result = primaryAgentRuleAlwaysAllows(req.actor)
+      ? await svc.restoreRevision(routine.id, revisionId, restoreActor)
+      : await svc.restoreRevision(routine.id, revisionId, restoreActor, {
+        assertMayRestoreAssignee: (agentId: string | null, txDb: Db) =>
+          assertMayControlPrimaryAgent(txDb, req, { companyId: routine.companyId, agentId }, "tasks:assign"),
+      });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: routine.companyId,
@@ -621,6 +639,7 @@ export function routineRoutes(
     if (req.body.kind === "heartbeat" && (await instanceSettingsService(db).getExperimental()).enableResponsibilities !== true) {
       throw unprocessable("Standing checks are not enabled", { code: "standing_checks_not_enabled" });
     }
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     const created = await svc.createTrigger(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -663,6 +682,7 @@ export function routineRoutes(
     }
     await assertBoardCanAssignTasks(req, routine.companyId);
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     const updated = await svc.updateTrigger(trigger.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -707,6 +727,7 @@ export function routineRoutes(
     }
     // Removing a schedule changes when the routine runs, like changing it.
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
     const deleted = await svc.deleteTrigger(trigger.id, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -752,6 +773,8 @@ export function routineRoutes(
         res.status(404).json({ error: "Routine trigger not found" });
         return;
       }
+      // A trigger secret starts the routine's agent from outside.
+      await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId);
       const rotated = await svc.rotateTriggerSecret(trigger.id, {
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -791,6 +814,7 @@ export function routineRoutes(
     await assertBoardCanAssignTasks(req, routine.companyId);
     // Starting another agent's routine starts that agent's work, as an assignment does.
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    await assertMayRoutineTarget(req, routine.companyId, routine.assigneeAgentId, req.body.assigneeAgentId);
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
       ...(input.executionWorkspaceSettings?.sandboxSize !== undefined && { workspaceSelectionActor: req.actor }),
