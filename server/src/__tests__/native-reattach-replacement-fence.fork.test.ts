@@ -101,7 +101,7 @@ describePostgres("reattach claims that launch a replacement Runner pass the cons
       run: f.run, agent: f.agent,
       task: { issueId: f.issueId, context: { issueId: f.issueId }, responsibleUserId: f.userId,
         adoptingLiveRunner: true,
-        liveRunnerAdoption: (() => adoptsLiveRunner(adoption)) as unknown as boolean,
+        liveRunnerAdoption: () => adoptsLiveRunner(adoption),
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
         taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
       config: { sourceWorkspaceConfig: f.adapterConfig, aiBinding: undefined },
@@ -189,4 +189,51 @@ describePostgres("reattach claims that launch a replacement Runner pass the cons
       expect(error).toBeInstanceOf(ConfigurationIncompleteFailure);
       expect((error as Error).message).toBe("The required secret version is missing or revoked.");
     });
+
+  // The guarded admission the executor runs before a fallback launch, as the heartbeat wires it.
+  const admitReplacement = async (f: Fixture, prepared: Awaited<ReturnType<typeof prepareRecovery>>) => {
+    const admission = await createRunDispatch(db).admitReplacementRunnerLaunch({ runId: f.run.id, companyId: f.companyId,
+      expectedStatus: "running", enforceContinuationOwnership: false, configurationFence: prepared.assertReplacementLaunchCurrent });
+    if (!admission.admitted) throw new Error(admission.reason);
+  };
+
+  it("unverified reattach: the gate adopts, the Runner proves gone, and a rotation before the relaunch is refused", async () => {
+    const f = await seed("deploy-token-unverified-before-0123456789");
+    const prepared = await prepareRecovery(f, "unverified");
+    const { launched, outcome } = await dispatch(f, prepared, async () => {
+      // After the gate: verification found no live process. The secret rotates before the relaunch.
+      await rotate(f, "deploy-token-unverified-after-9876543210");
+      await admitReplacement(f, prepared);
+    });
+    expect(launched).toEqual([]);
+    expect("error" in outcome && outcome.error).toBeInstanceOf(ConfigurationSupersededFailure);
+  });
+
+  it("unverified reattach: a revocation before the gate does not refuse adoption, but blocks the fallback relaunch", async () => {
+    const f = await seed("deploy-token-unverified-revoked-0123456789");
+    const prepared = await prepareRecovery(f, "unverified");
+    await revoke(f);
+    const { launched, outcome } = await dispatch(f, prepared, () => admitReplacement(f, prepared));
+    expect(launched).toEqual([]);
+    const error = "error" in outcome ? outcome.error : null;
+    expect(error).toBeInstanceOf(ConfigurationIncompleteFailure);
+    expect((error as Error).message).toBe("The required secret version is missing or revoked.");
+  });
+
+  it("unverified reattach: genuine live adoption keeps its earlier environment and is not refused", async () => {
+    const f = await seed("deploy-token-live-0123456789");
+    const prepared = await prepareRecovery(f, "unverified");
+    await revoke(f);
+    const { launched, outcome } = await dispatch(f, prepared);
+    expect(outcome).toEqual({ value: { dispatched: true } });
+    expect(launched).toHaveLength(1);
+  });
+
+  it("unverified reattach: an unchanged configuration admits the fallback relaunch", async () => {
+    const f = await seed("deploy-token-unchanged-0123456789");
+    const prepared = await prepareRecovery(f, "unverified");
+    const { launched, outcome } = await dispatch(f, prepared, () => admitReplacement(f, prepared));
+    expect(outcome).toEqual({ value: { dispatched: true } });
+    expect(launched).toEqual(["deploy-token-unchanged-0123456789"]);
+  });
 });

@@ -294,6 +294,7 @@ import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
 
 
 import {
+  readClaimedNativeStopRecovery,
   startupCancellationFence,
 } from "./native-runtime/native-cancellation-request.js";
 import {
@@ -384,6 +385,7 @@ import {
   hasQualifiedGitHubLauncherTemplates,
   prepareGitHubExecutionEnvironment,
   startAdapterExecutionTargetPaperclipBridge,
+  type AdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
 import { agentInstructionWorkingCopyService } from "./agent-instruction-working-copies.js";
 
@@ -3258,12 +3260,21 @@ export function heartbeatService(
       if (workspaceSelection.detachedCrossStorageReview) {
         requestedExecutionWorkspaceMode = "isolated_workspace";
       }
+      // Realized below, before dispatch. The fence reads it to tell a reattach claim whose box restarted.
+      let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
         run, agent,
         task: { issueId, issueLaunchConfiguration: issueContext,
           context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
           adoptingLiveRunner: adoptsLiveRemoteRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }),
-          liveRunnerAdoption: adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }),
+          liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
+            leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
+          claimedStopCleanup: async transaction => {
+            if (runOptions.nativeRestartRecovery?.kind !== "reattach_remote_runner") return false;
+            const [current] = await transaction.select().from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+            return !!current && await readClaimedNativeStopRecovery(transaction, current, runOptions.nativeLeaseOwner);
+          },
           protectedRecovery: runOptions.nativeLeaseOwner !== undefined },
         config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
         policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
@@ -3426,6 +3437,7 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      fenceExecutionTarget = executionTarget;
       const preparedAgentFilesConfig = selectedEnvironment?.driver === "sandbox" ? parseObject(selectedEnvironment.config) : {};
       const instructionsTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
         && typeof preparedAgentFilesConfig.from === "string" && preparedAgentFilesConfig.from.trim()
@@ -3539,6 +3551,18 @@ export function heartbeatService(
           );
         }
         return { dispatched: false };
+      };
+      // A recovery whose reattach claim named a Runner that proved gone after the gate launches a
+      // replacement with the environment resolved above. It never launches unchecked: the same fence
+      // runs again under the final ownership locks first. A refusal fails like the gate's own refusal.
+      const admitReplacementRunnerLaunch = async () => {
+        const admission = await runDispatch.admitReplacementRunnerLaunch({
+          runId: run.id, companyId: run.companyId, expectedStatus: "running",
+          enforceContinuationOwnership: false,
+          configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
+          ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
+        });
+        if (!admission.admitted) throw conflict(admission.reason);
       };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
@@ -4202,6 +4226,7 @@ export function heartbeatService(
             executionControl,
             executionPhaseContext,
             dispatchResolvedInteractionContinuationWithAtomicGate,
+            admitReplacementRunnerLaunch,
           },
           output: {
             identityRedactor,

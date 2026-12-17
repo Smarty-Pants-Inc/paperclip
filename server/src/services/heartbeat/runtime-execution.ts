@@ -221,6 +221,8 @@ export interface HeartbeatRuntimeExecutionInput {
     dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
+    /** Guarded admission for a replacement Runner that a reattach claim launches after the gate. */
+    admitReplacementRunnerLaunch?: () => Promise<void>;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
@@ -815,6 +817,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               pluginTaskDescription: input.runtime.pluginTaskDescription,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
+              admitReplacementRunnerLaunch: input.control.admitReplacementRunnerLaunch,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),

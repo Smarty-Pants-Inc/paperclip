@@ -92,6 +92,8 @@ import {
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
+  AdmitReplacementRunnerLaunchInput,
+  AdmitReplacementRunnerLaunchOutcome,
   DispatchResolvedInteractionInput,
   DispatchResolvedInteractionOutcome,
   DueRetryRun,
@@ -1689,12 +1691,33 @@ export function createPostgresRunDispatchAdapter(
     }, "ownership", undefined, input.configurationFence);
   }
 
+  /** Guarded admission for a replacement Runner launched after the handoff (see the port). It mutates
+   * nothing: it runs the caller's fence under the same final locks, then requires that this run is still
+   * handed off to the same recovery owner. A refusal leaves the launch to the caller's failure path. */
+  async function admitReplacementRunnerLaunch(input: AdmitReplacementRunnerLaunchInput): Promise<AdmitReplacementRunnerLaunchOutcome> {
+    return withRunOwnershipLocks<AdmitReplacementRunnerLaunchOutcome>(input,
+      () => ({ admitted: false as const, reason: "The run no longer exists" }), async (tx, run) => {
+        const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
+        if (run.status !== input.expectedStatus || run.costAccountedAt || !claim.handedOffAt
+          || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
+          return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
+        if (input.recoveryLeaseOwner) {
+          const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+            eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+            eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
+          if (!owner) return { admitted: false as const, reason: "Native recovery no longer owns provider dispatch" };
+        }
+        return { admitted: true as const };
+      }, "ownership", undefined, input.configurationFence);
+  }
+
   return {
     evaluateScheduledRetryGate,
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
     dispatchResolvedInteractionIfCurrent,
+    admitReplacementRunnerLaunch,
     promoteOrCancelDueRetry,
   };
 }

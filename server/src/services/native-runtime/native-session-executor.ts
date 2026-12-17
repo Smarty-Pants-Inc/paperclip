@@ -12817,6 +12817,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   turnTimeoutMs?: number;
   leaseOwner?: string;
   restartRecovery?: NativeRestartRecoveryClaim;
+  /** Guarded admission (the dispatch fence under the final ownership locks) required before a reattach
+   * claim launches a replacement Runner with the newly resolved environment. Absent outside heartbeat. */
+  admitReplacementRunnerLaunch?: () => Promise<void>;
   /** Release recovery preparation's renewal after execution owns its reference. */
   onExecutionLeaseAcquired?: () => Promise<void>;
   onSpawn?: (meta: {
@@ -13445,6 +13448,8 @@ async function executePaperclipNativeSessionAttempt(
           generation: claim.controllerGeneration, leaseOwner: claim.leaseOwner } });
       throw new NativeCancellationPendingRecoveryError();
     }
+    // The replacement consumes the environment resolved for this dispatch: admit it under the final locks.
+    await input.admitReplacementRunnerLaunch?.();
     const onSpawn = input.onSpawn;
     const binding = input.execution.binding;
     input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
@@ -13460,6 +13465,7 @@ async function executePaperclipNativeSessionAttempt(
   // Keep the exact checkpoint, but a reboot receipt proves the old process
   // cannot be reattached. The stock dead-runner path preserves session identity.
   if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
+    await input.admitReplacementRunnerLaunch?.();
     input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
   }
   const stagedRestart = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -14321,6 +14327,7 @@ async function executePaperclipNativeSessionAttempt(
       input = await prepareAfterClaim();
       await leaveRetiredRunner();
       if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
+        await input.admitReplacementRunnerLaunch?.();
         input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
       }
     }
@@ -20963,6 +20970,9 @@ export async function createRunnerdBackend(input: {
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   restartRecovery?: NativeRestartRecoveryClaim;
   recoveryPurpose?: "execution" | "stop_cleanup";
+  /** Guarded admission (the dispatch fence under the final ownership locks) required before a reattach
+   * claim launches a replacement Runner with the newly resolved environment. Absent outside heartbeat. */
+  admitReplacementRunnerLaunch?: () => Promise<void>;
   durableEnvironmentLeaseId?: string;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
     launchOwner?: { leaseOwner: string; bootId: string; generation: number };
@@ -24163,6 +24173,11 @@ async function createRunnerdBackendWithinSessionClaim(
         : undefined;
   if ((input.restartRecovery?.kind === "reattach_remote_runner" || settledWarmRelaunch
       || (exitedIdlePredecessor && requiresRemoteProviderPack)) && !adoptedProcess) {
+    // The claimed Runner proved gone after the gate: this relaunch consumes the environment
+    // resolved for the dispatch, so it passes the guarded admission first (a Stop launches nothing new).
+    if (input.restartRecovery?.kind === "reattach_remote_runner" && input.recoveryPurpose !== "stop_cleanup") {
+      await input.admitReplacementRunnerLaunch?.();
+    }
     // Bind the relaunch to the pack this session was admitted with (the saved
     // authority, verified as an exact installed identity), never a newer one.
     relaunchesSettledRemoteRunner = true;
@@ -24912,6 +24927,9 @@ async function createRunnerdBackendWithinSessionClaim(
         throw new Error("native_runner_replacement_requires_fresh_launch");
       }
       let verifiedStagedStop: Awaited<ReturnType<typeof stopRemoteRunnerForReplacement>> | null = null;
+      // A fresh bootstrap below replaces the adopted Runner with the newly resolved environment.
+      // Admit it before anything is stopped, so a refusal changes nothing.
+      if (reattachClaim && input.recoveryPurpose !== "stop_cleanup") await input.admitReplacementRunnerLaunch?.();
       if (reattachClaim) {
         verifiedStagedStop = await stopRemoteRunnerForReplacement({
           execution: input.execution,

@@ -7,7 +7,7 @@ import {
   createPromoteDueScheduledRetries,
   createPromoteScheduledRetry,
 } from "./application/use-cases.js";
-import type { RunDispatchWriter, ScheduledRetryReader } from "./application/ports.js";
+import type { AdmitReplacementRunnerLaunchInput, RunDispatchWriter, ScheduledRetryReader } from "./application/ports.js";
 
 export {
   MAX_TURN_CONTINUATION_RETRY_REASON,
@@ -96,6 +96,10 @@ export function createRunDispatch(db: Db, deps: RunDispatchDeps = {}) {
     dispatchResolvedInteractionIfCurrent: createDispatchResolvedInteractionIfCurrent({
       writer: adapter,
     }),
+    admitReplacementRunnerLaunch: (input: AdmitReplacementRunnerLaunchInput) => {
+      if (!adapter.admitReplacementRunnerLaunch) throw new Error("run-dispatch: replacement Runner admission is unavailable");
+      return adapter.admitReplacementRunnerLaunch(input);
+    },
   };
 }
 

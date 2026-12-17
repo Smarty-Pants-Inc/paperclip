@@ -106,8 +106,12 @@ export interface HeartbeatExecutionConfigurationInput {
     /** Restart recovery is reconnecting to this run's live remote Runner. */
     adoptingLiveRunner?: boolean;
     /** Restart recovery adopts this run's still-running Runner, local or remote (including its Stop).
-     * No new environment reaches a Runner, so the dispatch fence has no consumed manifest to check. */
-    liveRunnerAdoption?: boolean;
+     * No new environment reaches a Runner, so the dispatch fence has no consumed manifest to check.
+     * A function is evaluated by the fence itself, once the execution target is known: a claim whose
+     * Runner is already known to be gone (retired, or its box restarted) is not an adoption. */
+    liveRunnerAdoption?: boolean | (() => boolean);
+    /** Read under the fence's transaction: a claimed Stop of a reattach claim launches no Runner. */
+    claimedStopCleanup?: (transaction: Db) => Promise<boolean>;
     /** Restart recovery owns this run (native lease owner). Its dispatch must not take a NEW lock on the
      * issue row, which a chat-control gate may hold: the fence compares issue content without locking it. */
     protectedRecovery?: boolean;
@@ -195,13 +199,20 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       .where(eq(heartbeatRuns.id, run.id));
   };
   // The dispatch fence compares the rows read above with the rows at dispatch, and the secret manifest the run uses.
-  const configurationFence = (secretManifest: Parameters<typeof assertExecutionConfigurationCurrent>[2], onChanged?: () => void) =>
+  // replacementLaunch: a guarded admission for a Runner launch that replaces a claimed adoption after the
+  // gate (its liveness check failed). It always checks the newly consumed manifest.
+  const configurationFence = (secretManifest: Parameters<typeof assertExecutionConfigurationCurrent>[2], onChanged?: () => void,
+    replacementLaunch = false) =>
     async (transaction: unknown, ownershipIssueId: string | null, lockIssue: () => Promise<void>) => {
       if (!configurationRows) {
         // Recovery keeps its immutable saved input. Adopting a still-running Runner (or its Stop) consumes
         // no new environment, so there is nothing to check. Any other recovery launch starts a fresh
         // Runner with the environment resolved above: check that manifest under these locks too.
-        if (!input.task.liveRunnerAdoption) {
+        const adoption = input.task.liveRunnerAdoption;
+        const adopts = !replacementLaunch && (typeof adoption === "function" ? adoption() : adoption === true);
+        const claimedStop = !replacementLaunch && !adopts && input.task.claimedStopCleanup !== undefined
+          && await input.task.claimedStopCleanup(transaction as Db);
+        if (!adopts && !claimedStop) {
           try {
             await assertRuntimeSecretManifestCurrent(transaction as Db, agent.companyId, secretManifest, supersessions);
           } catch (error) {
@@ -522,6 +533,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         secretManifest: cached.secretManifest,
         // A changed configuration also drops this cached preparation, so the next attempt resolves afresh.
         assertConfigurationCurrent: configurationFence(cached.secretManifest, () => warmCache.invalidate(warmCacheKey)),
+        assertReplacementLaunchCurrent: configurationFence(cached.secretManifest, () => warmCache.invalidate(warmCacheKey), true),
         runtimeSkillEntries: cached.runtimeSkillEntries,
         nativeRunnerPreparationSpans: warmCacheSpans,
         runtimeConfig: cached.runtimeConfig,
@@ -611,6 +623,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       trustPreset,
     }));
   const assertConfigurationCurrent = configurationFence(secretManifest);
+  const assertReplacementLaunchCurrent = configurationFence(secretManifest, undefined, true);
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
   identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
   if (secretManifest.length > 0) {
@@ -1091,7 +1104,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   return {
     prepared: true as const,
     mergedConfig, configSnapshot, runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-    resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, assertConfigurationCurrent,
+    resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, assertConfigurationCurrent, assertReplacementLaunchCurrent,
     runtimeSkillEntries, nativeRunnerPreparationSpans, runtimeConfig, agentIdentity, observability,
   };
 }
