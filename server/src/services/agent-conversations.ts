@@ -32,6 +32,7 @@ import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/ti
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { ensureChatCardWaitNotice } from "./chat-card-wait-notice.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
@@ -346,6 +347,8 @@ export async function prepareConversationTurn(
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot"> & { errorCode?: string | null },
+  /** Ours: a run-end caller asks for the fixed chat line when the turn parks on its own card (chat-card-wait-notice.ts). */
+  options: { cardWaitNotice?: boolean } = {},
 ) {
   const modelSelectionFailed = run.status === "failed" && run.errorCode === PI_MODEL_PROVIDER_REQUIRED;
   if (run.status !== "succeeded" && !modelSelectionFailed) return false;
@@ -354,6 +357,8 @@ export async function settleConversationTurn(
   if (!issueId) return false;
   let publication: ActivityPublication | null = null;
   let onboardingWelcomeCommentId: string | undefined;
+  // Ours: the turn parks on its own pending card with no reply; the chat gets one fixed line (chat-card-wait-notice.ts).
+  let cardWait: { issueId: string; agentId: string; ownerUserId: string | null } | null = null;
   const settled = await db.transaction(async (tx) => {
     const [issue] = await tx
       .select({
@@ -453,6 +458,10 @@ export async function settleConversationTurn(
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
     }
+    // Only a turn that succeeded: the model-selection failure path also parks the chat, on a system notice of its own.
+    if (run.status === "succeeded" && !pending && !response && interaction) {
+      cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
+    }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
     if (
@@ -499,6 +508,11 @@ export async function settleConversationTurn(
     return true;
   });
   if (publication) publishActivity(publication);
+  if (settled && cardWait && options.cardWaitNotice) {
+    const wait: { issueId: string; agentId: string; ownerUserId: string | null } = cardWait;
+    await ensureChatCardWaitNotice(db, { companyId: run.companyId, runId: run.id, ...wait })
+      .catch((err) => logger.warn({ err, issueId: wait.issueId, runId: run.id }, "Could not post the chat card-wait line"));
+  }
   if (onboardingWelcomeCommentId) {
     try {
       await ensureOnboardingWelcomeChoice(db, { id: issueId, companyId: run.companyId }, onboardingWelcomeCommentId);
@@ -513,6 +527,7 @@ export async function settleConversationTurnForRun(
   db: Db,
   companyId: string,
   runId: string,
+  options: { cardWaitNotice?: boolean } = {},
 ) {
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
@@ -527,7 +542,7 @@ export async function settleConversationTurnForRun(
         'commentId', ${heartbeatRuns.contextSnapshot}->'commentId'
       ) else null end`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-  return run ? settleConversationTurn(db, run) : false;
+  return run ? settleConversationTurn(db, run, options) : false;
 }
 
 /** Fresh provider context uses only messages in this session, up to this turn. */
