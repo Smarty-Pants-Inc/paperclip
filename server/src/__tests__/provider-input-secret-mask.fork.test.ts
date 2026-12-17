@@ -270,6 +270,21 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       .toEqual({ requests: true, newValue: false, keepsTheRest: true });
   }, 60_000);
 
+  // The 4,000-byte cap is the Codex provider's (the Runner's Codex question response); OpenCode takes the portable contract's longer answers.
+  it("(b) the answer cap is the bound provider's: a 4,500-byte OpenCode answer is sent, the same answer to Codex is not", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const kind of ["opencode", "codex"] as const) {
+      const f = await task();
+      await ctx.db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind } } } }).where(eq(heartbeatRuns.id, f.runId));
+      const q = await answeredQuestion(f, `${"é".repeat(2_000)}${"a".repeat(500)}`);
+      try {
+        outcomes[kind] = await deliverNativeQuestionResponse(ctx.db, q.interaction as never).then(String, (error: Error) => `error:${error.message}`);
+      } finally { q.unregister(); }
+      outcomes[`${kind}Sent`] = q.sent.length;
+    }
+    expect(outcomes).toEqual({ opencode: "queued", opencodeSent: 1, codex: "error:provider_input_masked_too_long", codexSent: 0 });
+  }, 60_000);
+
   it("(b) a valid 4,000-character answer whose mask makes it longer is never sent over the limit: it fails bounded, and the person is told", async () => {
     const f = await task();
     // An 8-character value: its mask (***REDACTED***) is 6 characters longer than the value itself.
