@@ -29,6 +29,15 @@ function savedAgentChatDelivery(agent: Pick<Agent, "runtimeConfig"> | null | und
   return DELIVERIES.includes(value as AgentChatDelivery) ? value as AgentChatDelivery : "steer";
 }
 
+/**
+ * Whether the server would apply a saved default the page holds back: an Interrupt default while it is not enabled.
+ * The server applies the saved default to a send with no delivery choice, so every Steer, plain Send included, then
+ * posts an explicit Steer, which wins over the saved default.
+ */
+export function agentChatDeliveryNeedsExplicitSteer(agent: Pick<Agent, "runtimeConfig"> | null | undefined): boolean {
+  return !INTERRUPT_DEFAULT_ENABLED && savedAgentChatDelivery(agent) === "interrupt";
+}
+
 /** The default a plain Send applies: the saved one, except an Interrupt default while it is not enabled. */
 export function agentChatDeliveryDefault(agent: Pick<Agent, "runtimeConfig"> | null | undefined): AgentChatDelivery {
   const saved = savedAgentChatDelivery(agent);
