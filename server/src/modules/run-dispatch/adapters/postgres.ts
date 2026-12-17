@@ -1684,7 +1684,9 @@ export function createPostgresRunDispatchAdapter(
       catch (error) { resultPromise = Promise.reject(error); }
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };
-    }, "ownership", "read committed", input.configurationFence);
+      // The ownership transaction keeps the database's default isolation, as it
+      // did before the fence moved here; only the fence argument is added.
+    }, "ownership", undefined, input.configurationFence);
   }
 
   return {
