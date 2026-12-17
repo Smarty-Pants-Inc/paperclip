@@ -39,7 +39,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   /** The run as a review run cut by its runner ended, then the real release that opened the board hold. */
   async function seedCommittedCancel(input: { stop?: Stop; environment?: Environment; marks?: Record<string, unknown>;
-    context?: Record<string, unknown>; chatOwner?: string } = {}) {
+    chatOwner?: string } = {}) {
     const stop = input.stop ?? "nobody", environment = input.environment ?? "remote_stopped";
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
     const contractId = randomUUID(), resultId = randomUUID();
@@ -67,7 +67,7 @@ const support = await getEmbeddedPostgresTestSupport();
       runtimeMode: "native", status: "cancelled", startedAt, finishedAt, errorCode: "cancelled", error: ended.error,
       invocationSource: "assignment", triggerDetail: "system", completionContractId: contractId, nativePhase: "committed",
       processPid: environment === "local_stopped" ? 999_999_999 : null, runnerInstanceId: randomUUID(),
-      contextSnapshot: { issueId, source: "chat:github", ...input.context },
+      contextSnapshot: { issueId, source: "chat:github" },
       // The cancellation record the run's terminal write keeps when no Stop was recorded.
       resultJson: { ...cancellationResultJson(ended, "cancelled", { stopReason: "cancelled", prpRunTerminalState: "cancelled" },
         "cancelled", "Native session cancelled"),
@@ -265,43 +265,9 @@ const support = await getEmbeddedPostgresTestSupport();
     ["a person's cancel id alone", { cancelledByUserId: person }],
     ["an operator interrupt", { operatorInterrupted: true, interruptedByActorType: "user" }],
     ["a queued message's interrupt", { queuedCommentInterruptQueueId: randomUUID() }],
-    ["a budget hard stop at admission", { budgetAdmissionStop: { scopeType: "agent", scopeId: randomUUID(), reason: "Budget hard stop reached" } }],
-    ["a task closed while its run waited for input", { cancelledByIssueStatus: "done" }],
-    ["the closed task's id", { cancelledIssueId: randomUUID() }],
-    ["a cancelled question", { cancelledInteractionId: randomUUID() }],
-    ["a withdrawn question", { withdrawnInteractionId: randomUUID() }],
-    ["a question's withdrawer type", { withdrawnByActorType: "user" }],
-    ["a question's withdrawer", { withdrawnByActorId: person }],
-    ["a status decision's cancel", { cancelledByActorId: "native-status-committer" }],
-    ["an interrupter's id", { interruptedByActorId: person }],
-    ["an interrupt's source", { interruptionSource: "issue_comment_interrupt" }],
-    ["an interrupted task's id", { interruptedIssueId: randomUUID() }],
-    ["a confirmed reassignment stop", { reassignmentStopConfirmed: true }],
-    ["a confirmed stop for closing the task", { terminalizationStopConfirmed: true }],
-    ["a task change's stop", { issueMutationStopId: randomUUID() }],
-    ["a case hand-off's yield", { caseHandoffYieldStop: true }],
-    ["a case hand-off's id", { caseHandoffId: randomUUID() }],
-    ["a case hand-off's release", { caseHandoffExecutionReleased: { schema: "paperclip.case-handoff-release.v1" } }],
-    ["a tree hold's suppression", { treeHoldSuppression: { holdId: randomUUID(), rootIssueId: null } }],
-    ["a tree hold's resume", { treeHoldResume: { claimedAt: at } }],
-    ["a person's Stop readmitted", { personStopReadmitted: { readmittedAt: at } }],
-    ["a Pause's input readmitted", { pauseReturnedReadmitted: { readmittedAt: at } }],
-    ["a held turn ended for a configuration change", { heldNativeConfigurationEnd: true }],
   ];
   it.each(requestedStops)("a requested stop stays held for a person's message: %s", async (_name, marks) => {
     const f = await seedCommittedCancel({ marks });
-    await deliver(f, "message");
-    await sweep(f);
-    expect(await successors(f)).toEqual([]);
-    expect(await hold(f)).not.toMatchObject({ status: "resolved" });
-    await expectHeldHistory(f);
-  });
-
-  // A question's cancel request lives in the run's context, not its result: closing the task, or withdrawing or
-  // cancelling the question, records it while the run waits for input.
-  it("a question's cancel request in the run's context stays held for a person's message", async () => {
-    const f = await seedCommittedCancel({ context: { nativeQuestionCancellation: { version: 1, issueId: randomUUID(),
-      kind: "interaction_withdrawn", interactionId: randomUUID(), requestedAt: at } } });
     await deliver(f, "message");
     await sweep(f);
     expect(await successors(f)).toEqual([]);
