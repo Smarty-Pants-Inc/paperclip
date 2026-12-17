@@ -1,7 +1,9 @@
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { companyMemberships, toolApplications, toolConnections } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { logger } from "../middleware/logger.js";
+import { prepareConnectionInstructionDelivery } from "../services/connection-instructions.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { toolAccessService } from "../services/tool-access.js";
 import {
@@ -13,17 +15,20 @@ import {
 } from "./helpers/tool-gateway-service-harness.js";
 
 const OMISSION_LOG = "Connection instructions omitted for unavailable GitHub identity";
+const OMISSION_REASON = "Instructions were omitted because this connection is not available to this run's managed GitHub identity.";
+type Omission = { id: string; name: string; reason: string };
 
 describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (fork)", () => {
   const harness = createToolGatewayDbHarness();
 
-  it("tells the agent and logs when a second GitHub connection's guidance is dropped for the run's identity", async () => {
+  /** Two GitHub connections with guidance, both the agent's; the run's managed identity can use only one of them. */
+  async function twoGitHubConnections() {
     const db = harness.db;
     const run = await createRunFixture(db);
     const service = toolAccessService(db);
     const texts = ["Use the alpha release checklist.", "Use the beta release checklist."];
     const names = ["GitHub alpha", "GitHub beta"];
-    const connections = [];
+    const connections = [], catalogEntries = [];
     for (const [index, text] of texts.entries()) {
       const { application, connection, catalogEntry } = await createRemoteMcpToolFixture(db, run.company.id);
       await db.update(toolApplications).set({ name: names[index]! }).where(eq(toolApplications.id, application.id));
@@ -36,6 +41,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
         enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [run.agent.id] },
       });
       connections.push(connection);
+      catalogEntries.push(catalogEntry);
     }
     // A connection the agent cannot use must stay out of the prompt, even by name.
     const hidden = await createRemoteMcpToolFixture(db, run.company.id);
@@ -48,19 +54,23 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     });
     await db.insert(companyMemberships).values({ companyId: run.company.id, principalType: "user", principalId: "instruction-owner", membershipRole: "member", status: "active" });
     await initializeRunIdentity(db, { companyId: run.company.id, runId: run.run.id, issueId: run.issue.id, responsibleUserId: "instruction-owner", cause: "instruction" });
+    return { db, run, service, texts, names, connections, catalogEntries, gateway: createTestToolGatewayService(db),
+      binding: { companyId: run.company.id, agentId: run.agent.id, runId: run.run.id } };
+  }
+
+  it("tells the agent and logs when a second GitHub connection's guidance is dropped for the run's identity", async () => {
     const warn = vi.spyOn(logger, "warn");
     try {
-      const gateway = createTestToolGatewayService(db);
-      const binding = { companyId: run.company.id, agentId: run.agent.id, runId: run.run.id };
-      const snapshot = await gateway.resolveConnectionInstructionsForRun(binding);
+      const { texts, names, connections, gateway, binding } = await twoGitHubConnections();
+      const unavailable: Omission[] = [];
+      const snapshot = await gateway.resolveConnectionInstructionsForRun(binding, unavailable);
       const kept = texts.findIndex((text) => snapshot?.text.includes(text));
       expect(kept).toBeGreaterThanOrEqual(0);
       const dropped = 1 - kept;
       // The agent keeps the selected guidance, is told which connection was left out and why,
       // and never receives the withheld text or any unassigned connection.
       expect(snapshot?.text).not.toContain(texts[dropped]!);
-      expect(snapshot?.text).toContain(`## Unavailable connection instructions\n\n- ${JSON.stringify(names[dropped])}: Instructions were omitted because this connection is not available to this run's managed GitHub identity.`);
-      expect(snapshot?.text.split("## Unavailable connection instructions")[1]).not.toContain(names[kept]!);
+      expect(unavailable).toEqual([{ id: connections[dropped]!.id, name: names[dropped], reason: OMISSION_REASON }]);
       expect(snapshot?.text).not.toContain("GitHub hidden");
       expect(snapshot?.text).not.toContain("must not be disclosed");
       const logged = warn.mock.calls.filter(([, message]) => message === OMISSION_LOG);
@@ -70,5 +80,42 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     } finally {
       warn.mockRestore();
     }
+  });
+
+  // The standing snapshot is the session's configuration (adapterConfig.paperclipConnectionInstructions),
+  // so a notice in it reset every holder's session when a connection became visible but unavailable to its identity.
+  it("keeps the standing snapshot, and so the session, when a connection is unavailable to the run's identity; the turn's wake tells the agent", async () => {
+    const { run, service, texts, names, connections, catalogEntries, gateway, binding } = await twoGitHubConnections();
+    const unavailable: Omission[] = [];
+    const standing = await gateway.resolveConnectionInstructionsForRun(binding, unavailable);
+    const kept = texts.findIndex((text) => standing?.text.includes(text));
+    expect(kept).toBeGreaterThanOrEqual(0);
+    const dropped = 1 - kept;
+    const notice = `## Unavailable connection instructions\n\n- ${JSON.stringify(names[dropped])}: ${OMISSION_REASON}`;
+    // The standing snapshot holds the guidance the run can use and nothing about the connection it cannot.
+    expect(standing?.text).not.toContain("## Unavailable connection instructions");
+    expect(standing?.text).not.toContain(names[dropped]!);
+    expect(unavailable).toEqual([{ id: connections[dropped]!.id, name: names[dropped], reason: OMISSION_REASON }]);
+    // The same snapshot as when that connection is not the agent's at all: the session's fingerprint input does not move.
+    await service.finishGalleryAppConnection(run.company.id, connections[dropped]!.id, {
+      enabledCatalogEntryIds: [catalogEntries[dropped]!.id], askFirstCatalogEntryIds: [], access: { agentIds: [] },
+    });
+    const none: Omission[] = [];
+    expect(await gateway.resolveConnectionInstructionsForRun(binding, none)).toEqual(standing);
+    expect(none).toEqual([]);
+    // Native delivery: the session's config and context carry the standing snapshot; this turn's wake carries the notice.
+    const context: Record<string, unknown> = {};
+    const config = await prepareConnectionInstructionDelivery({ resolve: async () => standing, unavailable, context, config: {}, native: true });
+    expect(config.paperclipConnectionInstructions).toEqual(standing);
+    expect(context.connectionInstructions).toEqual(standing);
+    expect(renderPaperclipWakePrompt(context.paperclipWake)).toContain(notice);
+    // Other adapters read one combined text for the turn; their config still holds only the standing snapshot.
+    const legacyContext: Record<string, unknown> = {};
+    const legacy = await prepareConnectionInstructionDelivery({ resolve: async () => standing, unavailable, context: legacyContext, config: {}, native: false });
+    expect(legacy.paperclipConnectionInstructions).toEqual(standing);
+    expect((legacyContext.connectionInstructions as { text: string }).text).toBe(`${standing!.text}\n\n${notice}`);
+    // A real change to the usable connection's guidance still changes the standing snapshot.
+    await service.updateConnection(connections[kept]!.id, { agentInstructions: { enabled: true, text: "Use the gamma release checklist." } });
+    expect((await gateway.resolveConnectionInstructionsForRun(binding))?.digest).not.toBe(standing?.digest);
   });
 });
