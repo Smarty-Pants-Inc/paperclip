@@ -284,4 +284,35 @@ suite("a kept Pi session never receives another person's text", () => {
     expect(observed.delivered).toEqual(expect.arrayContaining([f.owed[0]!, f.next]));
     expect(observed.kept && observed.delivered.includes(f.owed[1]!)).toBe(false);
   }, 60_000);
+
+  /**
+   * alice's stamped restore of her failed Pi run waits queued (the agent's only slot is taken) on a task that is not a chat; then `author` comments
+   * on the task through the real wake admission, which may join that queued run. Returns the restored run's context afterwards.
+   */
+  async function commentJoinsQueuedRestore(author: string) {
+    const f = await failedPiRun(async issueId => [await comment(issueId, alice, "Use the March numbers.")]);
+    const restored = await continuationOf(f);
+    expect(kept(restored)).toMatchObject({ kept: true, fresh: false });
+    const joining = await comment(f.issueId, author, author === alice ? "And the April ones." : "Also add my private note.");
+    await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+      requestedByActorId: author, payload: { issueId: f.issueId, commentId: joining, mutation: "comment" },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: joining, wakeCommentId: joining, source: "issue.comment", wakeReason: "issue_commented" } });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    return { owed: f.owed, joining, status: after!.status, ...kept(after!.contextSnapshot as Record<string, unknown>) };
+  }
+
+  it("RED (a person's comment joins a stamped restore waiting queued): bob's comment starts a new session, both delivered", async () => {
+    const observed = await commentJoinsQueuedRestore(bob);
+    console.log("OBS join-mixed", JSON.stringify(observed));
+    expect(observed.delivered).toEqual(expect.arrayContaining([...observed.owed, observed.joining]));
+    expect(observed).toMatchObject({ status: "queued", kept: false, fresh: true });
+  }, 60_000);
+
+  // What must still work: alice's own comment joining her stamped restore keeps her session.
+  it("alice's own comment joining her stamped restore keeps the session", async () => {
+    const observed = await commentJoinsQueuedRestore(alice);
+    console.log("OBS join-own", JSON.stringify(observed));
+    expect(observed.delivered).toEqual(expect.arrayContaining([...observed.owed, observed.joining]));
+    expect(observed).toMatchObject({ status: "queued", kept: true, fresh: false });
+  }, 60_000);
 });
