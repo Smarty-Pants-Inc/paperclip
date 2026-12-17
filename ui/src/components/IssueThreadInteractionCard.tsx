@@ -262,16 +262,14 @@ function askWords(text: string): Set<string> {
 }
 
 /**
- * Whether a card's title only restates its one question, so the question can head the card alone: the same ask, or
- * sharing at least 60% of the shorter one's content words. A title that adds context ("Deploy to production" over
- * "Proceed?") is not a restatement and keeps heading the card.
+ * Whether a card's title adds nothing to its one question, so the question can head the card alone: the same ask, or
+ * every content word of the title is in the question. The title is drawn nowhere else on the card, so a title with
+ * any word of its own ("Deploy to production" over "Should we deploy?") keeps heading the card.
  */
 function titleRestatesAsk(title: string, prompt: string): boolean {
   if (sameAsk(title, prompt)) return true;
-  const [a, b] = [askWords(title), askWords(prompt)];
-  const [shorter, longer] = a.size <= b.size ? [a, b] : [b, a];
-  if (shorter.size === 0) return false;
-  return [...shorter].filter(word => longer.has(word)).length / shorter.size >= 0.6;
+  const asked = askWords(prompt);
+  return [...askWords(title)].every(word => asked.has(word));
 }
 
 function CompactDecisionNote({ note }: { note: string | null }) {
