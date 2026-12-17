@@ -387,15 +387,14 @@ async function stallIsOpenToCompany(db: Db, stall: StallRow) {
       cross join lateral (values (i.parent_id), (i.privacy_parent_issue_id)) link(id)
       where link.id is not null and above.depth < ${BLOCKER_STALL_MAX_ANCESTORS}
     )
-    select count(distinct above.id)::int as reached,
-      count(distinct above.id) filter (where i.id is null or i.visibility = 'private' or p.visibility = 'private'
-        or ch.visibility = 'private' or above.depth >= ${BLOCKER_STALL_MAX_ANCESTORS})::int as closed
+    select count(distinct above.id) filter (where i.visibility = 'private' or p.visibility = 'private'
+        or ch.visibility = 'private')::int as closed
     from above
     left join issues i on i.id = above.id and i.company_id = ${stall.companyId}
     left join projects p on p.id = i.project_id and p.company_id = i.company_id
     left join channels ch on ch.id = i.channel_id and ch.company_id = i.company_id`);
-  const [row] = rows as unknown as Array<{ reached: number; closed: number }>;
-  return Boolean(row) && row!.reached > 0 && row!.closed === 0;
+  const [row] = rows as unknown as Array<{ closed: number }>;
+  return row?.closed === 0;
 }
 
 async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, stall: StallRow,

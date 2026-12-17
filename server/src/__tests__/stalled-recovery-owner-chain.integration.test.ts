@@ -10,6 +10,8 @@ import {
   channelAccessMembers,
   channels,
   companies,
+  projectAccessMembers,
+  projects,
   companyMemberships,
   createDb,
   heartbeatRuns,
@@ -525,6 +527,20 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     await sweep(companyId);
 
     expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private task").toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
+
+  it("never opens a recovery task for a task in a private project, even when its own flag was left open", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const projectId = randomUUID(), sourceId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Private project", status: "in_progress",
+      visibility: "private" });
+    await db.insert(projectAccessMembers).values({ companyId, projectId, subjectType: "agent", subjectId: ids.lead! });
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, projectId });
+
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private project's task").toEqual([]);
     expect(await wakesFor(ids.lead!)).toEqual([]);
   }, 60_000);
 
