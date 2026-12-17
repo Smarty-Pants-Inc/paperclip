@@ -18,6 +18,8 @@ import { dueHandedBackResumeAfterRetirement, handBackFailedResumePreparation, RE
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
+import { deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
+import { waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 
 // A same-run retry (the run's own coordinator lease, taken by a resume claim) whose preparation fails before any
@@ -216,25 +218,28 @@ describe("a same-run retry whose preparation fails before provider work", () => 
   }, 60_000);
 
   // A handed-back warm bootstrap retry that carries its predecessor's session (a checkpoint with the provider's
-  // session, no provider event yet) waits while the predecessor's controller still holds that session warm. The
-  // same-run dispatcher defers it to that owner's release and checks again; it never hands it to a restart-only
-  // route that excludes its code, which left it running with no dispatcher. When the owner exits, it is taken.
-  it("keeps a handed-back warm bootstrap retry on the same-run path while its predecessor's owner lives, and takes it after the owner exits", async () => {
+  // session, no provider event yet) meets that predecessor's live warm owner. It stays with the same-run dispatcher
+  // (restart recovery leaves its code alone, so a restart-only route left it with no dispatcher at all). Exactly one
+  // claimant takes it, and its attempt waits on the owner like every run of the session: the wait is recorded and the
+  // owner asked to hand over, the wait is never due past the hand-over bound, at that bound the run ends with the
+  // session kept, and once the owner has exited nothing waits.
+  it("keeps a handed-back warm bootstrap retry with the same-run dispatcher, waits on its predecessor's owner, and ends the wait at the bound", async () => {
     const { companyId, agentId, issueId, runId } = await waitingRetry();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const profile = run!.runnerProfileJson as Record<string, unknown>;
+    const execution = profile.nativeExecutionInput as NativeExecutionInputV1;
     const checkpoint = { providerSessionId: "provider-session-a" };
     await db.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, sessionCheckpoint: checkpoint } }).where(eq(heartbeatRuns.id, runId));
     // The predecessor: the session's last turn, finished a minute ago and held warm by a live controller (this process's
     // identity under another boot, so its liveness proof answers alive).
     const owner = await currentControllerProcess();
-    const predecessorId = randomUUID();
+    const predecessorId = randomUUID(), ownerBootId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: predecessorId, companyId, agentId, status: "succeeded", runtimeMode: "native",
       nativeIssueId: issueId, issueId, nativeSessionId: run!.nativeSessionId, contextSnapshot: { issueId }, invocationSource: "on_demand",
       createdAt: new Date(Date.now() - 300_000), startedAt: new Date(Date.now() - 299_000), finishedAt: new Date(Date.now() - 60_000),
       runnerProfileJson: { nativeExecutionInput: profile.nativeExecutionInput, sessionCheckpoint: checkpoint } });
     await db.insert(nativeRunFinalizations).values({ runId: predecessorId, companyId, issueId, phase: "committed",
-      controllerBootId: randomUUID(), controllerPid: owner.pid, controllerHostHash: owner.hostHash,
+      controllerBootId: ownerBootId, controllerPid: owner.pid, controllerHostHash: owner.hostHash,
       controllerProcessStartedAt: owner.processStartedAt ? new Date(owner.processStartedAt) : null });
     // The hand-back of its failed preparation.
     await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode: "resume_preparation_failed",
@@ -242,15 +247,41 @@ describe("a same-run retry whose preparation fails before provider work", () => 
         providerEventsExist: false }, leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(eq(nativeRunFinalizations.runId, runId));
     const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
-    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper", runIds: [runId] })).toEqual([]);
-    const waiting = await readOwner();
-    expect(waiting).toMatchObject({ phase: "retryable_failure", failureCode: "resume_preparation_failed", leaseOwner: null });
-    expect((waiting.failureDetail as Record<string, unknown>).restartOnlyRouting).toBeUndefined();
-    expect(waiting.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now() - 1_000);
-    // The owner's controller exits: the next same-run sweep takes the retry.
+    const waitedOn = { runId: predecessorId, controllerBootId: ownerBootId };
+
+    // Two sweeps at once: exactly one claims it, and neither routes it away.
+    const sweeps = await Promise.all([1, 2].map(n => claimNativeSessionResumptions({ db, runnerInstanceId: `sweeper-${n}`, runIds: [runId] })));
+    const claims = sweeps.flat();
+    expect(claims).toHaveLength(1);
+    expect(((await readOwner()).failureDetail as Record<string, unknown> | null)?.restartOnlyRouting).toBeUndefined();
+    // Its attempt waits on the live owner before anything else, and the wait is recorded with whom it waits on.
+    const attemptWait = (leaseOwner: string) => waitForWarmPredecessorOfSameRunRetry({ db, execution, leaseOwner });
+    const waiting = await attemptWait(claims[0]!.leaseOwner).then(() => null, (error: unknown) => error);
+    expect(waiting).toBeInstanceOf(NativeControllerRecoveryWaitingError);
+    expect((waiting as NativeControllerRecoveryWaitingError).owner).toEqual(waitedOn);
+    await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: claims[0]!.leaseOwner,
+      retryAt: (waiting as NativeControllerRecoveryWaitingError).retryAt, waitingForOwner: waitedOn });
+    const recorded = await readOwner();
+    const since = Date.parse(String(((recorded.failureDetail as Record<string, unknown>).waitingForOwner as Record<string, unknown>).since));
+    expect(recorded).toMatchObject({ phase: "retryable_failure", failureCode: "native_controller_recovery_waiting_for_owner", leaseOwner: null });
+    // Never due past the hand-over bound.
+    expect(recorded.nextAttemptAt!.getTime()).toBeLessThanOrEqual(since + WARM_OWNER_HANDOVER_TIMEOUT_MS);
+
+    // At the bound (the owner still alive): the next claim's attempt ends the run before any provider turn, session kept.
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000), failureDetail: {
+      ...(recorded.failureDetail as Record<string, unknown>), waitingForOwner: { ...waitedOn,
+        since: new Date(Date.now() - WARM_OWNER_HANDOVER_TIMEOUT_MS - 1_000).toISOString() } } })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    const [boundClaim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-3", runIds: [runId] });
+    expect(boundClaim).toBeDefined();
+    const boundWait = await attemptWait(boundClaim!.leaseOwner).then(() => null, (error: unknown) => error) as NativeControllerRecoveryWaitingError;
+    await expect(deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: boundClaim!.leaseOwner,
+      retryAt: boundWait.retryAt, waitingForOwner: boundWait.owner })).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+    expect(await readOwner()).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout", nextAttemptAt: null });
+
+    // Once the owner's controller has exited, an attempt of the session waits on nothing.
     await db.update(nativeRunFinalizations).set({ controllerPid: 2_000_000_077, controllerProcessStartedAt: new Date(Date.now() - 600_000) })
       .where(eq(nativeRunFinalizations.runId, predecessorId));
-    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper", runIds: [runId],
-      now: new Date(waiting.nextAttemptAt!.getTime() + 1_000) })).toHaveLength(1);
+    await expect(attemptWait(boundClaim!.leaseOwner)).resolves.toBeUndefined();
   }, 60_000);
 });

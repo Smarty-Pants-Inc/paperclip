@@ -219,4 +219,32 @@ describe("a run that ended on a controller lease before any provider turn", () =
     else expect({ sessionIdBefore: next!.sessionIdBefore, forceFreshSession: next!.contextSnapshot?.forceFreshSession ?? false })
       .toEqual({ sessionIdBefore: sessionId, forceFreshSession: false });
   }, 60_000);
+
+  // The other early entry: the automatic task Retry of a person's message (its run lost its re-attachment) admitted
+  // before the recorded continuation is delivered. It becomes the continuation and keeps the session too.
+  it("keeps the task's session when the automatic Retry of a person's message arrives before the continuation is delivered", async () => {
+    const { issueId, runId, sessionId } = await leaseFailedTask({ code: NO_REPLAY,
+      error: "native_remote_recovery_lease_mismatch: stage=runner_verification field=identity_run_id" });
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
+      body: "What did the last run find?" }).returning();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "finished", requestedByActorType: "user", requestedByActorId: owner, runId,
+      payload: { issueId, commentId: comment!.id } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, invocationSource: "automation",
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", commentId: comment!.id, wakeCommentId: comment!.id } })
+      .where(eq(heartbeatRuns.id, runId));
+    expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const retry = await requestInterruptedNativeTurnRetry(db, runId);
+    expect(retry).toMatchObject({ requested: true });
+    const heartbeat = noProviderWork();
+    await heartbeat.resumeTaskRetry(companyId, (retry as { requestId: string }).requestId);
+    const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${(retry as { requestId: string }).requestId}`));
+    await heartbeat.drainActiveRunExecutions();
+    expect(next, "the retry run").toBeDefined();
+    expect(next!.contextSnapshot).toMatchObject({ retryOfRunId: runId });
+    expect({ sessionIdBefore: next!.sessionIdBefore, forceFreshSession: next!.contextSnapshot?.forceFreshSession ?? false })
+      .toEqual({ sessionIdBefore: sessionId, forceFreshSession: false });
+  }, 60_000);
 });
