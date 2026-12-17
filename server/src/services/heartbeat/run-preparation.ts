@@ -113,7 +113,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -3099,12 +3099,11 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  return issueId
-    ? createRunSecretRedactionRegistry(input.db).redactForIssue(
-        input.companyId,
-        issueId,
-        payload,
-      )
+  // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly:
+  // a value in a run's output registry (its resolved environment secrets) is masked too, and an unreadable registry
+  // fails the preparation instead of sending an unmasked copy.
+  return issueId || input.runId
+    ? (await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null }))(payload)
     : payload;
 }
 
