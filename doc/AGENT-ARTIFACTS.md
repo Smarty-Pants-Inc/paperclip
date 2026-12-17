@@ -97,7 +97,7 @@ as an uploaded file.
 
 With workspace-relative file access, create or copy task deliverables into the
 directory returned by `get_workspace.cwd` before registration. `AGENT_HOME`
-holds personal instructions and memory. If registration reports a missing
+holds personal instructions. If registration reports a missing
 workspace file, copy the file to that task directory and retry with a relative
 `contentRef`.
 
