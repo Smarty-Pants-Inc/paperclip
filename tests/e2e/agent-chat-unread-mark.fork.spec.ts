@@ -137,8 +137,9 @@ test("on a phone a task opened from Mine still shows the unread count on the but
   } finally { await f.restore(); }
 });
 
-// A pin of another person's main agent opens the viewer's own chat with it, so that pin is the mark and no link is added.
-test("an unread chat with another person's main agent that the viewer pinned is marked on its pin only", async ({ page, request }) => {
+// Every agent shown in the agents section stays out of the pins, so a pin of another person's main agent is not drawn:
+// the unread chat with it is counted in the link, and no row is marked.
+test("an unread chat with another person's main agent that the viewer pinned is shown once, as the link", async ({ page, request }) => {
   const f = await setup(request, { agentCount: 2 });
   const theirs = f.agents[1];
   try {
@@ -150,8 +151,8 @@ test("an unread chat with another person's main agent that the viewer pinned is 
     const nav = page.getByRole("navigation", { name: "Workspace navigation" });
     await expect(nav.getByText(theirs.name).first()).toBeVisible({ timeout: 30_000 });
     await digestFrom(request, f, theirs.id);
-    await expect(page.locator(".design-sidebar-pinned-row").getByLabel(/unread chats/)).toHaveCount(1, { timeout: 45_000 });
-    await expect(unreadMarks(page)).toHaveCount(1);
-    await expect(nav.getByRole("link", { name: /^\d+ unread chats$/ })).toHaveCount(0);
+    await expect(nav.getByRole("link", { name: "1 unread chats" })).toHaveCount(1, { timeout: 45_000 });
+    await expect(page.locator(".design-sidebar-pinned-row")).toHaveCount(0);
+    await expect(unreadMarks(page)).toHaveCount(0);
   } finally { await f.restore(); }
 });

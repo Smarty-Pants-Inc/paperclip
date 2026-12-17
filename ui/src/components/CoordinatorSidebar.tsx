@@ -197,7 +197,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [location.pathname, projectList, scope]);
   // An unread chat is marked once: on the person's own row in the agents section, else on its pin, else in Recents.
   // Another person's main agent has a read-only row that opens that person's conversation, never this person's chat,
-  // so that row is never marked; a pin of that agent opens this person's chat and is.
+  // so that row is never marked and, as every agent shown in the agents section stays out of the pins, such a chat
+  // is counted in the link below.
   const ownRowMarks = Boolean(primaryPresentation?.primaryAgent) && smartiesOpen;
   const pinnedItems = useMemo(() => orderedPins.map(item => {
     const agentId = item.key.startsWith(`agent-chat:${companyId}:`) ? item.key.slice(`agent-chat:${companyId}:`.length) : null;
