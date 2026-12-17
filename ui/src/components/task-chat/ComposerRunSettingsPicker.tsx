@@ -43,7 +43,7 @@ interface Props {
   mobile?: boolean;
   /** The phone row uses a single two-line model/level trigger. */
   triggerLayout?: "inline" | "stacked";
-  /** Level changes affect the next message, never an in-flight reply. */
+  /** A reply is running. Not read since the one "Applies from your next message." line covers it; kept for callers. */
   replyRunning?: boolean;
   triggerRef?: Ref<HTMLButtonElement>;
   /** Storybook can supply a fixed catalog; the app loads it for the selected harness. */
