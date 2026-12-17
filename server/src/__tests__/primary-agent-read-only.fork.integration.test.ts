@@ -449,7 +449,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await asKey(await keyFor(report, member), "POST", `/agents/${manager}/pause`, {}), "a report pauses its manager").toBe(403);
   });
 
-  it("(2n) only the owner or an instance admin makes an agent report to someone's primary agent, through every writer", async () => {
+  it("(2q) only the owner or an instance admin makes an agent report to someone's primary agent, through every writer", async () => {
     const manager = await mainAgent(owner);
     // A report names its own manager: the owner's primary agent.
     const report = await agent(admin);
@@ -503,7 +503,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await managerOf(byAdmin)).toBe(manager);
   });
 
-  it("(2o) a report handing a new task to its manager still needs everything else the person it acts for needs", async () => {
+  it("(2r) a report handing a new task to its manager still needs everything else the person it acts for needs", async () => {
     const manager = await mainAgent(owner);
     // The manager takes assignments only from those holding an assignment grant.
     await server.db.update(agents).set({ permissions: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } })
@@ -522,7 +522,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       { title: "For my manager, from a granted person", assigneeAgentId: manager }), "control: acting for a person with it").toBe(201);
   });
 
-  it("(2p) a report may not hand an existing task to its manager, nor point a routine at it", async () => {
+  it("(2s) a report may not hand an existing task to its manager, nor point a routine at it", async () => {
     const manager = await mainAgent(owner);
     const report = await reportTo(await agent(admin), manager);
     const key = await keyFor(report, member);
