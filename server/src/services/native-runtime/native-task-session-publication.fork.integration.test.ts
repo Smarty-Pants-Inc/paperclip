@@ -53,7 +53,8 @@ describe("a stale task session on a blocked task (fork)", () => {
   }
 
   /** One comment's run on the task: its goal event, its accepted result, then its terminal checkpoint. */
-  async function commentRun(task: Awaited<ReturnType<typeof blockedTask>>, input: { sessionId?: string; fingerprint: string }) {
+  async function commentRun(task: Awaited<ReturnType<typeof blockedTask>>, input: { sessionId?: string; fingerprint: string;
+    identity?: { lastRunId: string | null; identityCompatible: boolean } }) {
     const { companyId, agentId, issueId, contractId } = task;
     const runId = randomUUID(), sessionId = input.sessionId ?? randomUUID(), runner = randomUUID(), control = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
@@ -66,8 +67,11 @@ describe("a stale task session on a blocked task (fork)", () => {
     const binding: PaperclipControlPlaneBinding = { companyId, agentId, issueId, runId, sessionId,
       completionContractId: contractId, completionContractSha256: "stale-contract", sourceInstanceId: runner,
       controlPlaneSourceInstanceId: control };
+    // What this run's session preparation decided about the row it read (session-preparation.ts taskSessionCredentialCompatible).
+    const [row] = await db.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
     const context: NativeTaskSessionPublicationContext = { taskKey: issueId, adapterType: "paperclip_runner",
-      sessionParamsJson: { cwd: "/working", __paperclipConfigFingerprint: input.fingerprint, __paperclipConfigFingerprintVersion: 1 } };
+      sessionParamsJson: { cwd: "/working", __paperclipConfigFingerprint: input.fingerprint, __paperclipConfigFingerprintVersion: 1 },
+      staleTakeover: input.identity ?? { lastRunId: row?.lastRunId ?? null, identityCompatible: true } } as NativeTaskSessionPublicationContext;
     const snapshot: PersistedNativeSession = { backendKind: "mock", sessionId, identity: { companyId, agentId, issueId, runId, sessionId },
       providerSessionId: `provider-${runId}`, activeTurnId: null, pendingRuntimeRequests: [], goal: null,
       semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL };
@@ -117,4 +121,17 @@ describe("a stale task session on a blocked task (fork)", () => {
       expect(run.outcome).toBe("suppressed_newer");
       expect(run.session).toMatchObject({ lastRunId: task.priorRunId, sessionParamsJson: { sessionId: task.priorSessionId } });
     });
+
+  // The row's saved session belongs to an AI identity. A run whose identity could not have resumed it (another person on an
+  // organization grant across a personal-credential boundary: session preparation's taskSessionCredentialCompatible is false)
+  // must not take the row over: the writer's next run would lose its own conversation. A row changed since this run read it
+  // is not taken over either.
+  it.each(["identity incompatible", "row changed since preparation"] as const)("keeps the writer's row (%s)", async kind => {
+    const task = await blockedTask("fingerprint-before");
+    const identity = kind === "identity incompatible"
+      ? { lastRunId: task.priorRunId, identityCompatible: false } : { lastRunId: randomUUID(), identityCompatible: true };
+    const run = await commentRun(task, { fingerprint: "fingerprint-now", identity });
+    expect(run.outcome).toBe("suppressed_newer");
+    expect(run.session).toMatchObject({ lastRunId: task.priorRunId, sessionParamsJson: { sessionId: task.priorSessionId } });
+  });
 });
