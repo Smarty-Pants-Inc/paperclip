@@ -937,25 +937,20 @@ export function piRuntimePromptOnlyChanged(previous: NativeExecutionInput, curre
  * Fork (pi_rpc): a session saved while connection-availability notices were part of the standing connection instructions.
  * Its saved block is exactly this run's standing block with this run's notice appended (the previous composition,
  * connection-instructions.ts). The previous context with the current block in its place, or null when it is not exactly
- * that. With `omissions` (the fingerprint's own authorization for this saved task session) the notice must be this run's;
- * without them (warm recovery) the appended part must be an availability notice and nothing else. A Pi launch, a resumed
+ * that. `omissions` is the fingerprint's own authorization for this saved task session: this run's omissions, verified by
+ * connection id (verifiedLegacyNoticeOmissions); without them nothing is accepted, and no text is recognized. A Pi launch, a resumed
  * session included, carries the connection instructions in its system text, so the session takes the standing text at its
  * next turn, and this turn's notice reaches it in the wake.
  */
 export function piConnectionNoticeMoved(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
-  omissions?: ReadonlyArray<ConnectionInstructionOmission>,
+  omissions: ReadonlyArray<ConnectionInstructionOmission> | undefined,
 ): NativeRuntimeContextSnapshot | null {
   const saved = previous.connectionInstructions, standing = current.connectionInstructions ?? null;
-  if (!saved || isDeepStrictEqual(saved, standing)) return null;
-  if (omissions) {
-    if (!omissions.length || !isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, omissions), saved)) return null;
-  } else {
-    const notice = standing ? saved.text.startsWith(`${standing.text}\n\n`) && saved.text.slice(standing.text.length + 2) : saved.text;
-    if (typeof notice !== "string" || !/^## Unavailable connection instructions\n\n- "[^\n]*": [^\n]+(?:\n- "[^\n]*": [^\n]+)*$/.test(notice)
-      || saved.digest !== createHash("sha256").update(saved.text).digest("hex")) return null;
-  }
+  if (!saved || isDeepStrictEqual(saved, standing) || !omissions?.length) return null;
+  // Exactly the previous composition of this run's standing block and this run's verified omissions, byte for byte.
+  if (!isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, omissions), saved)) return null;
   const { aggregateDigest: _digest, connectionInstructions: _saved, ...parts } = previous;
   const moved = { ...parts, ...(standing ? { connectionInstructions: standing } : {}) };
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;

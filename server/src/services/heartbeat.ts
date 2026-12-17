@@ -4201,6 +4201,7 @@ export function heartbeatService(
             getNativeFreshSessionHandoff,
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
+            allowPiConnectionNotice: runtimeSelection.allowPiConnectionNotice,
             getFreshSessionHandoff,
             runOptions,
           },
