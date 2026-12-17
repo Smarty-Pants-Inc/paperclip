@@ -18,6 +18,7 @@ import { createRunnerdBackend, executePaperclipNativeSession, nativeControllerMi
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { LOST_BOX_CUSTODY_ENTRY, verifyLostBoxCustody } from "./lost-box-custody.js";
+import { lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
 import { createLocalSandboxPiBox, localSandboxPiBoxUnavailable, LOCAL_BOX_RUNNERD } from "../../__tests__/helpers/local-sandbox-pi-box.js";
 
 // The options every runnerd transport is built with (a pass-through spy: the real transport is still built), so the executor's call sites can be read.
@@ -56,7 +57,7 @@ const suite = process.platform === "linux" && !runnerdProblem && !localSandboxPi
 suite("a Pi turn cut after it filed its result: the next run delivers the filed result without a redo", () => {
   const environment = nativeRestartFixture();
 
-  it("settles the cut run's Runner, completes its filed result under the continuation with no turn, and keeps the session for a third run", async () => {
+  const scenario = async (fault?: "other_path" | "query" | "extensions") => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
@@ -167,6 +168,7 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
 
       // H's executor: ONE call on the restored box.
       box.restore();
+      if (fault) box.setIngressFault(fault);
       await box.phase("H");
       const hTarget = box.target({ environmentId, leaseId: keptLeaseId, providerLeaseId, outcome: "resumed" });
       const events: string[] = [];
@@ -186,6 +188,21 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       process.stdout.write(`CASE5 settle transport lostBoxHeldResult=${JSON.stringify(settleTransport?.lostBoxHeldResult)} vanished=${String(settleTransport?.lostBoxVanishedTurnId)}\n`);
       process.stdout.write(`CASE5 H result keys=${Object.keys(ended?.result ?? {}).join(",")} sessionParams=${JSON.stringify((ended?.result as Record<string, unknown> | undefined)?.sessionParams)?.slice(0, 600)} sessionDisplayId=${String((ended?.result as Record<string, unknown> | undefined)?.sessionDisplayId)}\n`);
       expect(ended, "H's executor call ended").toBeDefined();
+      if (fault) {
+        // The relaunched Runner's listener refused the controller's upgrade (400): it never authenticated, the settle never saved, and H's start fails as the product's did.
+        const refusedRunnerState = JSON.parse(await readFile(join(box.runtime, "sessions", hash(normalizedSessionId), "runner", "runner-state.json"), "utf8")) as { diagnostics?: unknown[] };
+        process.stdout.write(`CASE5 FAULT ${fault}: H error=${ended?.error?.message.slice(0, 300)} runner diagnostics=${JSON.stringify((refusedRunnerState.diagnostics ?? []).slice(-6))}\n`);
+        expect(ended?.error?.message, "H's start fails").toContain("remote_warm_session_unproven");
+        expect(JSON.stringify(refusedRunnerState.diagnostics ?? []), "the Runner's listener refused the upgrade").toContain("runner ingress WebSocket upgrade failed: HTTP error: 400 Bad Request");
+        const refusedEvents = resolve(scopedRunnerdStateRoot(h.execution), LOST_BOX_CUSTODY_ENTRY, `events-${ownerId}.jsonl`);
+        expect(existsSync(refusedEvents), "no owner event ever reached the custody log").toBe(false);
+        expect((await box.calls("turn/start"))["B-turn"]).toBe(1);
+        // The attempt dispatched the relaunch and never saved: the box may be half settled, so every later start of this conversation is held (lost_box_settle_incomplete)
+        // until a person releases it. No turn was submitted anywhere.
+        expect(await readLostBoxClaim(db, { companyId, leaseId: ownerLeaseId })).toMatchObject({ claimedBy: keptId, state: "dispatch_consumed" });
+        expect(await lostBoxSettleIncomplete(db, { companyId, ownerRunId: ownerId })).toBe(true);
+        return;
+      }
       expect(ended?.error?.message, "H's executor call did not fail").toBeUndefined();
       expect(ended!.result?.exitCode, "H's executor call succeeded").toBe(0);
 
@@ -260,5 +277,10 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       try { process.stdout.write(`CASE5_CALLLOG ${(await box.callLog()).join(" | ").slice(-1500)}\n`); } catch { /* box closed */ }
       throw error;
     } finally { await box.close(); }
-  }, 360_000);
+  };
+
+  it("settles the cut run's Runner, completes its filed result under the continuation with no turn, and keeps the session for a third run", () => scenario(), 360_000);
+
+  // The same cut, but the box's ingress alters the settle relaunch's upgrade as a faulty provider proxy would.
+  it.each(["other_path", "query", "extensions"] as const)("a settle relaunch whose upgrade request is altered by the ingress (%s) is refused by the Runner with a 400 and never authenticates", fault => scenario(fault), 360_000);
 });
