@@ -2481,10 +2481,14 @@ async function startServerWithDatabaseTeardown(
     // An older server still serving (rollback, failed deploy) starts runs again at once:
     // the release starts when run admission closes, and shutdown waits for it below.
     let runStartRelease: Promise<void> | undefined;
+    // The runs this server still owns keep calling it through this listener (the local runtime API, and their
+    // Runners' tunnels) until the run drain below ends: it stays open for their calls only, and closes in the
+    // final teardown. Every other request is refused at the signal as new work.
     await closeHttpListenerForShutdown({ server, signal, timeoutMs: 30_000, log: logger, closeRunAdmission: () => {
       closeProcessRunAdmission();
       runStartRelease = runStartHandover?.release();
     },
+      servesLiveRunsUntilRunDrain: true,
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
     // Every step before the session close shares only preDrain.stops; the rest
