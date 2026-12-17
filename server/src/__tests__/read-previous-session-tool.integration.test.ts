@@ -177,18 +177,58 @@ describe("read_previous_session", () => {
     expect(result.sessionId).toBe(ids.piSession);
   });
 
-  it("masks a value cut at the 4,000-character edge, then marks the cut after the mask", async () => {
-    // The service cuts without a marker and says how much it cut; the cut ends inside a registered value.
-    const cutText = `${"y".repeat(3_985)}${PREVIOUS_RUN_VALUE.slice(0, 15)}`;
+  const oneEntry = (entry: Record<string, unknown>) => {
     answer = body => ({ status: 200, body: { ...page(String(body.sessionId)), entries: [
-      { index: 5, kind: "tool_result", ts: "2026-12-17T06:12:00.000Z", text: cutText, truncated: true, cutChars: 120,
-        toolName: "bash", toolCallId: "call_7", isError: false }] } });
-    const result = await call(ids.caller, {});
-    const [entry] = result.entries as Array<Record<string, unknown>>;
-    expect(entry!.text).toBe(`${"y".repeat(3_985)}${REDACTED_EVENT_VALUE}…[cut: 120 more characters]`);
+      { index: 5, kind: "tool_result", ts: "2026-12-17T06:12:00.000Z", toolName: "bash", toolCallId: "call_7", isError: false, ...entry }] } });
+  };
+  const shown = async () => ((await call(ids.caller, {})).entries as Array<Record<string, unknown>>)[0]!;
+
+  it("masks the WHOLE window, then cuts at 4,000 and marks: a registered value across the cut", async () => {
+    // The service sends a window (here the whole entry) and never cuts for display.
+    oneEntry({ text: `${"y".repeat(3_985)}${PREVIOUS_RUN_VALUE}${"w".repeat(100)}` });
+    const entry = await shown();
+    const masked = `${"y".repeat(3_985)}${REDACTED_EVENT_VALUE}${"w".repeat(100)}`;
+    expect(entry.text).toBe(`${masked.slice(0, 4_000)}…[cut: ${masked.length - 4_000} more characters]`);
     expect(entry).toMatchObject({ truncated: true, toolCallId: "call_7" });
-    expect(entry).not.toHaveProperty("cutChars");
-    expect(JSON.stringify(result)).not.toContain(PREVIOUS_RUN_VALUE.slice(0, 8));
+    expect(entry).not.toHaveProperty("chars");
+    expect(JSON.stringify(entry)).not.toContain(PREVIOUS_RUN_VALUE.slice(0, 8));
+  });
+
+  it("masks a JSON password that crosses the 4,000-character cut (a shape rule needs its closing quote)", async () => {
+    const secret = "correct-horse-battery-staple-42";
+    oneEntry({ text: `${"y".repeat(3_980)}{"password":"${secret}"}${"z".repeat(200)}`, truncated: true, chars: 20_000 });
+    const entry = await shown();
+    expect(JSON.stringify(entry)).not.toContain(secret.slice(0, 6));
+    expect(String(entry.text)).toMatch(/…\[cut: \d+ more characters\]$/);
+  });
+
+  it("shows no part of an unbroken run that crosses the cut and runs past the service's window", async () => {
+    // 12,384+ characters with no break: no shape rule could see it whole, so the display stops before it.
+    const run = "Q".repeat(16_384 - 3_990);
+    oneEntry({ text: `${"y".repeat(3_989)} ${run}`, truncated: true, chars: 40_000 });
+    const entry = await shown();
+    expect(entry.text).toBe(`${"y".repeat(3_989)} …[cut: ${40_000 - 3_990} more characters]`);
+  });
+
+  it("masks an invitation link in an old entry, as the product's screen does", async () => {
+    oneEntry({ text: "Join with https://app.example.test/invite/AbCdEf0123456789token and pcp_invite_ZyXw9876" });
+    const entry = await shown();
+    expect(entry.text).not.toContain("AbCdEf0123456789token");
+    expect(entry.text).not.toContain("pcp_invite_ZyXw9876");
+    expect(entry.text).toContain("/invite/");
+  });
+
+  it("withholds a Paperclip tool's result (it may hold another task's text the reader cannot see now); keeps the call", async () => {
+    // A search from this task returned another task's title and body; that task may since have been made private.
+    answer = body => ({ status: 200, body: { ...page(String(body.sessionId)), entries: [
+      { index: 4, kind: "tool_call", ts: "2026-12-17T06:11:00.000Z", text: '{"query":"release"}', toolName: "search_tasks", toolCallId: "call_9" },
+      { index: 5, kind: "tool_result", ts: "2026-12-17T06:12:00.000Z", text: "PRV-9 Private launch plan: the board approved it",
+        toolName: "search_tasks", toolCallId: "call_9", isError: false }] } });
+    const entries = (await call(ids.caller, {})).entries as Array<Record<string, unknown>>;
+    expect(entries[0]).toMatchObject({ kind: "tool_call", toolName: "search_tasks", text: '{"query":"release"}' });
+    expect(entries[1]).toMatchObject({ kind: "tool_result", toolName: "search_tasks", withheld: true });
+    expect(JSON.stringify(entries)).not.toContain("Private launch plan");
+    expect(String(entries[1]!.text)).toMatch(/run search_tasks again/);
   });
 
   it("accepts the previous session by its Paperclip native id too, and reads the same Pi session", async () => {
