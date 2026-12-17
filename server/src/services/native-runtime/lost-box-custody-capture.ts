@@ -62,6 +62,8 @@ export async function captureLostBoxCustody(input: {
   root: string;
   ownerRunId: string;
   normalizedSessionId: string;
+  /** The provider session the owner's checkpoint names: the Pi file's header must carry exactly this id before anything is kept, reaped or relaunched (a later save checks the same). */
+  expectedProviderSessionId: string;
   providerStateFilename: string;
   /** Server-side files taken whole with the rest (for example the warm checkpoint, which a later step replaces): name in the custody directory and the path to read. */
   localFiles?: ReadonlyArray<{ name: string; path: string }>;
@@ -76,6 +78,10 @@ export async function captureLostBoxCustody(input: {
   const sessionFile = posix.join(input.remoteStateDirectory, "pi-sessions", createHash("sha256").update(input.normalizedSessionId).digest("hex"), "session.jsonl");
   const head = fromBase64(await run(input.runner, HEAD_SCRIPT, [sessionFile, String(PI_HEADER_BYTES)], "pi_session_unreadable"));
   if (piSessionHeaderVersion(head) !== 3) throw new Error("lost_box_custody_pi_session_header_unsupported");
+  const headerId = (() => {
+    try { const bytes = Buffer.from(head); return String((JSON.parse(bytes.subarray(0, bytes.indexOf(10)).toString("utf8")) as { id?: unknown }).id ?? ""); } catch { return ""; }
+  })();
+  if (!input.expectedProviderSessionId || headerId !== input.expectedProviderSessionId) throw new Error("lost_box_custody_pi_session_not_the_owners");
   const runnerState = fromBase64(await run(input.runner, READ_SCRIPT, [posix.join(input.remoteStateDirectory, "runner-state.json"), String(SMALL_FILE_MAX_BYTES)], "runner_state_unreadable"));
   const providerState = fromBase64(await run(input.runner, READ_SCRIPT, [posix.join(input.remoteStateDirectory, input.providerStateFilename), String(SMALL_FILE_MAX_BYTES)], "provider_state_unreadable"));
   // The process-lineage journal and the process marker are removed by the reap that follows (the dead writer's lineage), so they are part of the original too.

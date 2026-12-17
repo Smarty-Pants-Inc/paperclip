@@ -215,7 +215,7 @@ async function cutTurnChain(options: { processAlive?: boolean } = {}) {
   // answers "process not running" (exit 45): the product stopped the box, so B's Runner is gone while its state files remain.
   const marker = ["nonce_lost_box", "4242", at(0).toISOString(), RUNNER_INSTANCE, "linux:00000000-0000-4000-8000-000000000001:123456"].join("\n") + "\n";
   // The Pi session file of the cut turn: a version-3 header and one message, the last line cut mid-write by the kill.
-  const piSession = Buffer.from(`${JSON.stringify({ type: "session", version: 3, id: "abc" })}\n${JSON.stringify({ type: "message", text: "hello" })}\n{"type":"message","te`);
+  const piSession = Buffer.from(`${JSON.stringify({ type: "session", version: 3, id: "provider-thread-1" })}\n${JSON.stringify({ type: "message", text: "hello" })}\n{"type":"message","te`);
   const piSessionSha = createHash("sha256").update(piSession).digest("hex");
   const execute = vi.fn(async (request: { command?: string; args: string[] }) => {
     const script = request.args[1] ?? "";
