@@ -23397,7 +23397,7 @@ describe("runnerd provider runtime wiring", () => {
   it.each([
     ["moves live state into a new archive", "live", null, 0, "live"],
     ["returns state that is already archived", null, "archived", 0, "archived"],
-    ["drops a byte-identical live copy beside the archive", "same", "same", 0, "same"],
+    ["moves a byte-identical live copy aside instead of deleting it", "same", "same", 0, "same"],
     ["keeps a different live copy beside the archive", "live", "archived", 1, null],
     ["fails when no state exists", null, null, 1, null],
   ] as const)("remote authority archive script %s", async (_name, live, archived, exitCode, printed) => {

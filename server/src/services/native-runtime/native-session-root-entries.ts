@@ -23,6 +23,10 @@ export const NATIVE_CONTINUITY_STATE_ENTRIES: readonly string[] = [
   "authority-epochs",
   // Runner transport: execution-owned launch preparation keyed by identity.
   "launch-preparation.json",
+  // The untouched original of a product-stopped box's owner (lost-box-custody.ts): created once, never rewritten. A continuity break moves it aside whole.
+  "lost-box-custody",
+  // A control-plane journal a resumed rotation found restored beside its archived copy: moved here whole instead of deleted (runnerd-codex-transport.ts RETIRED_CONTROL_PLANES_ENTRY).
+  "retired-control-planes",
 ];
 
 /**
