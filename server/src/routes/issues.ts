@@ -1,4 +1,5 @@
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
+import { agentVisibleInteractions } from "../services/withheld-answers.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -19654,8 +19655,13 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
+    const listed =
       await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    // Ours: an agent reads the cards as its provider input carries them: masked, and without a card whose id holds a
+    // registered value (withheld-answers.ts).
+    const interactions = req.actor.type === "agent"
+      ? await agentVisibleInteractions(db, listed, { companyId: issue.companyId, issueId: issue.id, runId: req.actor.runId ?? null })
+      : listed;
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.

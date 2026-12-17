@@ -42,3 +42,47 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
   return { ...continuation, ...(humanResponses ? { humanResponses } : {}), interactionOutcomes,
     withheldAnswers: { count: withheld.size, note: WITHHELD_ANSWER_NOTE } };
 }
+
+/** Each item masked on its own with `mask`: one whose ids hold a registered value is left out (its id is returned). */
+function maskEachLeavingOutRefused<T extends Record<string, unknown>>(mask: <V>(value: V) => V, items: T[], idOf: (item: T) => string) {
+  const kept: T[] = [], left: string[] = [];
+  for (const item of items) {
+    try {
+      kept.push(mask(item));
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+      left.push(idOf(item));
+    }
+  }
+  return { kept, left };
+}
+
+/**
+ * The answers a run takes as interaction responses (runtime-selection.ts), each masked on its own. One whose question or
+ * choice id holds a registered value is left out, as the continuation leaves it out, and its siblings are sent, so the
+ * run that carries it starts. The answers this run was carrying to the agent for those cards fail, and the person is told
+ * once (the same notice as the continuation's).
+ */
+export async function sendableInteractionResponses<T extends { interactionId: string }>(db: Db, mask: <V>(value: V) => V,
+  responses: T[], scope: { companyId: string; runId: string }): Promise<T[]> {
+  const { kept, left } = maskEachLeavingOutRefused(mask, responses as unknown as Array<T & Record<string, unknown>>,
+    response => response.interactionId);
+  if (left.length > 0) {
+    await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId, errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE,
+      interactionIds: left });
+  }
+  return kept;
+}
+
+/**
+ * What an agent reads of a task's cards (GET /issues/:id/interactions): each card masked with the values registered for
+ * the task's runs and the reading run, as its provider input is. A card whose question or choice id holds one of them is
+ * left out, so an agent never reads back an id the provider input refused to send.
+ */
+export async function agentVisibleInteractions<T extends { id: string }>(db: Db, interactions: T[],
+  scope: { companyId: string; issueId: string; runId: string | null }): Promise<T[]> {
+  if (interactions.length === 0) return interactions;
+  const mask = await providerInputRedactor(db, scope);
+  if (mask.values.length === 0) return interactions;
+  return maskEachLeavingOutRefused(mask, interactions as unknown as Array<T & Record<string, unknown>>, item => item.id).kept;
+}
