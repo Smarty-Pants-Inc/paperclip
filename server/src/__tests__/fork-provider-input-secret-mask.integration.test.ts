@@ -107,14 +107,14 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
   }, 60_000);
 
   /** A native question of the run, answered by the person with written text. */
-  async function answeredQuestion(f: Awaited<ReturnType<typeof task>>, text: string) {
-    const questionSet = { schema: "paperclip.question_set.v1" as const, questions: [{ id: "why", prompt: "Why?", required: true, answerMode: "text" as const }] };
+  async function answeredQuestion(f: Awaited<ReturnType<typeof task>>, text: string, questionId = "why") {
+    const questionSet = { schema: "paperclip.question_set.v1" as const, questions: [{ id: questionId, prompt: "Why?", required: true, answerMode: "text" as const }] };
     const [interaction] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
       kind: "ask_user_questions", sourceRunId: f.runId, status: "answered", continuationPolicy: "none",
       idempotencyKey: `paperclip-runner-question:${f.runId}:question-1`,
-      payload: { version: 1, questions: [{ id: "why", prompt: "Why?", selectionMode: "single", required: true, allowOther: true, options: [] }],
+      payload: { version: 1, questions: [{ id: questionId, prompt: "Why?", selectionMode: "single", required: true, allowOther: true, options: [] }],
         questionSet, runtimeRequestId: "question-1" },
-      result: { version: 1, answers: [{ questionId: "why", optionIds: [], otherText: text }] } }).returning();
+      result: { version: 1, answers: [{ questionId: questionId, optionIds: [], otherText: text }] } }).returning();
     const sent: Array<Record<string, unknown>> = [];
     const unregister = registerNativeQuestionCommandTarget({
       binding: { companyId: f.companyId, issueId: f.issueId, runId: f.runId, agentId: f.agentId },
@@ -132,6 +132,17 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const text = JSON.stringify(q.sent);
     expect({ sent: q.sent.length, registered: text.includes(REGISTERED), outputOnly: text.includes(OUTPUT_ONLY), keepsTheRest: text.includes("the key is ") })
       .toEqual({ sent: 1, registered: false, outputOnly: false, keepsTheRest: true });
+  }, 60_000);
+
+  it("(b) only an answer's text is masked: a question id the redaction treats as special keeps its answer", async () => {
+    const f = await task();
+    const q = await answeredQuestion(f, "the second option, please", "credentialAccess");
+    try {
+      expect(await deliverNativeQuestionResponse(ctx.db, q.interaction as never)).toBe("queued");
+    } finally { q.unregister(); }
+    const response = q.sent[0]?.response as { answers?: Record<string, { text?: string; customText?: string }> } | undefined;
+    const answer = response?.answers?.credentialAccess;
+    expect(answer?.text ?? answer?.customText).toBe("the second option, please");
   }, 60_000);
 
   it("(b) a native question's answer is not sent when the values cannot be read: its delivery fails, to be retried", async () => {
