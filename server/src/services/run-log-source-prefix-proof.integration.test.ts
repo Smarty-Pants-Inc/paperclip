@@ -32,7 +32,7 @@ import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
 const endpoint = process.env.PAPERCLIP_LOG_TEST_S3_ENDPOINT;
 
 async function faultHop(target: string) {
-  const faults = { refuseProofWrites: false, holdHeadReads: false };
+  const faults = { refuseProofWrites: false, holdHeadReads: false, loseHeadWriteReply: false, failHeadReads: false };
   const held = new Set<http.ServerResponse>();
   const upstream = new URL(target);
   const server = http.createServer((request, response) => {
@@ -43,6 +43,15 @@ async function faultHop(target: string) {
       response.end("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
       return;
     }
+    // The next head write reaches S3 and lands, but its reply is lost; head reads then fail until the case clears them.
+    const lostReply = faults.loseHeadWriteReply && request.method === "PUT" && /\/head\.json(?:\?|$)/u.test(url);
+    if (lostReply) { faults.loseHeadWriteReply = false; faults.failHeadReads = true; }
+    if (faults.failHeadReads && !lostReply && request.method === "GET" && /\/head\.json(?:\?|$)/u.test(url)) {
+      request.resume();
+      response.writeHead(503, { "content-type": "application/xml" });
+      response.end("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Slow Down</Message></Error>");
+      return;
+    }
     if (faults.holdHeadReads && request.method === "GET" && /\/head\.json(?:\?|$)/u.test(url)) {
       held.add(response);
       response.on("close", () => held.delete(response));
@@ -51,6 +60,7 @@ async function faultHop(target: string) {
     }
     const forward = http.request({ host: upstream.hostname, port: upstream.port, method: request.method, path: url,
       headers: request.headers }, answer => {
+      if (lostReply) { answer.resume(); answer.on("end", () => response.destroy()); return; }
       response.writeHead(answer.statusCode ?? 502, answer.headers);
       answer.pipe(response);
     });
@@ -326,6 +336,39 @@ describe.skipIf(!endpoint)("the server's run log store and the proof a re-attach
     process.stdout.write(`PROOF_REFUSED_AFTER_CURSOR ${JSON.stringify(observed)}\n`);
     expect(observed).toEqual({ watermark: 0, afterCursor: cursors[1], queued: "saved", later: "saved", native: "exported",
       sealedBytes: true, lines: ["queued while", "written after"], seqs: [1, 2, 3] });
+  }, 120_000);
+
+  // The same older log; the next writer's cursor head write lands on S3 but its reply is lost, and the head reads after it
+  // fail, so the writer cannot know which head it holds. Its next write finds the journal at exactly the head it intended.
+  it("RED: a cursor head write whose reply was lost, and whose re-read failed, does not fence the writer that made it", async () => {
+    const run = await nativeRun();
+    const older = await begin(run.ids, true);
+    const olderRecords = createNativeRunLogExporter({ db, companyId: run.ids.companyId, runId: run.ids.runId, afterCursor: 0,
+      enqueue: async (_cursor, chunk) => { await older.append(chunk, undefined, true); }, flush: () => store.flush!(older.handle) });
+    for (const seq of [1, 2]) await run.port.appendEvent(run.event(seq));
+    await olderRecords.recover();
+    await store.flush!(older.handle);
+    let observed: Record<string, unknown>;
+    try {
+      const next = await begin(run.ids, false);
+      hop.faults.loseHeadWriteReply = true;
+      const nextExport = await exporter(run.ids, next);
+      const lost = { headWriteLost: !hop.faults.loseHeadWriteReply, headReadsFailed: hop.faults.failHeadReads };
+      hop.faults.failHeadReads = false;
+      const later = await next.append("[paperclip] a plain line written after it\n", undefined, true);
+      await run.port.appendEvent(run.event(3));
+      const native = await nextExport.records.recover().then(() => "exported", (error: Error) => `failed: ${error.message}`);
+      const summary = await store.finalize(next.handle).catch(() => null);
+      const content = (await store.read(next.handle)).content;
+      observed = { ...lost, later: await later.receipt, native, sealedBytes: typeof summary?.bytes === "number",
+        line: content.includes("written after it"), seqs: nativeSeqs(content) };
+    } finally {
+      hop.faults.loseHeadWriteReply = false;
+      hop.faults.failHeadReads = false;
+    }
+    process.stdout.write(`HEAD_WRITE_REPLY_LOST ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ headWriteLost: true, headReadsFailed: true, later: "saved", native: "exported", sealedBytes: true,
+      line: true, seqs: [1, 2, 3] });
   }, 120_000);
 
   it("RED: a re-attached run whose inherited log does not match its events is reported and left unsealed for repair", async () => {
