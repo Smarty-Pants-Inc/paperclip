@@ -164,6 +164,13 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         waitOnOwner: (controllerBootId: string) => deferNativeControllerRecovery(fixture.db, { companyId, agentId,
           issueId: fixture.issueId, runId: successorRunId, retryAt: new Date(Date.now() + 5_000),
           waitingForOwner: { runId: fixture.runId, controllerBootId } }),
+        // What a same-run resume claim carries forward: this run has waited on that owner since `waitedMs` ago.
+        waitedSince: (controllerBootId: string, waitedMs: number) => fixture.db.update(nativeRunFinalizations).set({
+          recoveryHistory: [{ disposition: "same_run_resume", at: new Date().toISOString(), controllerBootId: otherControllerBootId,
+            controllerGeneration: 0, evidence: { waitingForOwner: { runId: fixture.runId, controllerBootId,
+              since: new Date(Date.now() - waitedMs).toISOString() } } }],
+        }).where(eq(nativeRunFinalizations.runId, successorRunId)),
+        successorRunId, ownerRunId: fixture.runId, db: fixture.db,
       },
     };
   }
@@ -208,5 +215,40 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await owner.release();
     }
     expect(readNativeSessionIdleWork()).toBe("none");
+  }, 45_000);
+
+  // A controller that holds the session warm and does not hand it over (wedged, or never hearing the request) must not
+  // hold the next message until its idle timeout. After 10 minutes of asking, the waiting run ends before any provider
+  // turn, so the task keeps its session, and it names the owner. A third such end on one task within the hour names
+  // the owner as wedged, once. The owner itself is left to a person.
+  it("ends a run's wait on a warm owner that has not handed its session over in 10 minutes, naming the owner", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-WAITING-TIMEOUT", 900_000);
+    const { waiting } = owner;
+    const silentOwner = randomUUID();
+    const { db } = waiting, { companyId, agentId } = environment.current;
+    try {
+      // Two earlier runs of this task already stopped waiting on that owner within the hour.
+      await db.insert(heartbeatRunEvents).values([20, 40].map((minutes, index) => ({ companyId, runId: waiting.ownerRunId, agentId,
+        seq: 2_000_000 + index, eventType: "lifecycle", createdAt: new Date(Date.now() - minutes * 60_000),
+        payload: { code: "native_warm_owner_handover_timeout", ownerRunId: waiting.ownerRunId, ownerControllerBootId: silentOwner } })));
+      await waiting.waitedSince(silentOwner, 11 * 60_000);
+      await expect(waiting.waitOnOwner(silentOwner)).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+      const [ended] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+      expect(ended).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout",
+        leaseOwner: null, nextAttemptAt: null, failureDetail: expect.objectContaining({ providerSessionEstablished: false,
+          waitingForOwner: expect.objectContaining({ runId: waiting.ownerRunId, controllerBootId: silentOwner }) }) });
+      const events = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+        .where(eq(heartbeatRunEvents.runId, waiting.successorRunId));
+      expect(events.map(event => event.payload)).toEqual([
+        expect.objectContaining({ code: "native_warm_owner_handover_timeout", ownerRunId: waiting.ownerRunId,
+          ownerControllerBootId: silentOwner, waitedSeconds: expect.any(Number) }),
+        expect.objectContaining({ code: "native_warm_owner_wedged", ownerRunId: waiting.ownerRunId,
+          ownerControllerBootId: silentOwner, timeouts: 3 }),
+      ]);
+      // The owner was never touched: its idle session is still there.
+      expect(readNativeSessionIdleWork()).toBe("present");
+    } finally {
+      await owner.release();
+    }
   }, 45_000);
 });
