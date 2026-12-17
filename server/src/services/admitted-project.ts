@@ -49,12 +49,12 @@ export async function withMintedAdmittedProject(db: Pick<Db, "select">, companyI
   snapshot: Record<string, unknown> | null | undefined): Promise<Record<string, unknown> | null | undefined> {
   if (!snapshot) return snapshot;
   // Neither the copied admission project nor the copied project names the new run's project: both come from the task now.
-  const { [ADMITTED_PROJECT_ID_KEY]: _previous, projectId: copiedProjectId, ...rest } = snapshot;
-  const withoutTask = copiedProjectId === undefined ? rest : { ...rest, projectId: copiedProjectId };
+  const { [ADMITTED_PROJECT_ID_KEY]: _previous, projectId: _copiedProjectId, ...rest } = snapshot;
   const id = issueId ?? (typeof snapshot.issueId === "string" ? snapshot.issueId : typeof snapshot.taskId === "string" ? snapshot.taskId : null);
-  if (!id || !isUuidLike(id)) return withoutTask;
+  // A run with no task keeps what its admission minted (a routine or project run has no task row to read).
+  if (!id || !isUuidLike(id)) return snapshot;
   const [issue] = await db.select({ projectId: issues.projectId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, id)));
-  if (!issue) return withoutTask;
+  if (!issue) return snapshot;
   // A task with no project is admitted under NO project (an explicit null), and the stale project name is dropped: a
   // run must not fall back to the project the task has left.
   return issue.projectId ? { ...rest, projectId: issue.projectId, [ADMITTED_PROJECT_ID_KEY]: issue.projectId } : { ...rest, [ADMITTED_PROJECT_ID_KEY]: null };

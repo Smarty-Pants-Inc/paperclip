@@ -1931,7 +1931,9 @@ export function createFreshIssueRunStore(
     },
     async insertQueuedRun(seed) {
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
-      const [run] = await tx.insert(heartbeatRuns).values({
+      // Under the issue admission lock: the admission project is minted from the LOCKED task row here, not from a read taken
+      // before the lock (a project edit committed in between must not pass the old project through).
+      const [run] = await insertHeartbeatRun(tx).values({
         ...seed, companyId, status: "queued",
       }).returning();
       return run;

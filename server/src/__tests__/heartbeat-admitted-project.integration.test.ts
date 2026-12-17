@@ -40,6 +40,20 @@ vi.mock("../services/execution-workspaces.js", async importOriginal => {
   } };
 });
 
+/** Runs once, in the admission's own read of the experimental settings: after the task was sampled, before its lock. */
+const betweenSampleAndLock = vi.hoisted(() => ({ hook: null as null | (() => Promise<void>) }));
+vi.mock("../services/instance-settings.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/instance-settings.js")>();
+  return { ...actual, instanceSettingsService: (...args: Parameters<typeof actual.instanceSettingsService>) => {
+    const service = actual.instanceSettingsService(...args);
+    return { ...service, getExperimental: async (...input: Parameters<typeof service.getExperimental>) => {
+      const hook = betweenSampleAndLock.hook; betweenSampleAndLock.hook = null;
+      await hook?.();
+      return service.getExperimental(...input);
+    } };
+  } };
+});
+
 function fixtureDispatcher(): PluginToolDispatcher {
   return {
     initialize: async () => {}, teardown: () => {},
@@ -243,6 +257,18 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(await snapshotOf(newRunId)).toMatchObject({ admittedProjectId: f.p2 });
   }, 60_000);
 
+  it("mints the admission project from the task row it locks, not from a read taken before the lock", async () => {
+    const f = await seed();
+    // A project edit commits after the wake sampled the task and before its admission locks it.
+    betweenSampleAndLock.hook = async () => { await f.moveTask(); };
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    betweenSampleAndLock.hook = null;
+    expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p2, projectId: f.p2 });
+  }, 60_000);
+
   it("keeps the admitted project's trust boundary when the task moves to a project with no restriction", async () => {
     const f = await seed();
     const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
@@ -296,12 +322,26 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
 
   describe("two low-trust boundaries on one task are intersected on what each EFFECTIVELY allows", () => {
     const lowTrust = (f: Awaited<ReturnType<typeof seed>>, lists: Record<string, string[]>) => ({ authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
-      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, issueIds: [f.issueId], ...lists } } });
+      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, ...("issueIds" in lists ? {} : { issueIds: [f.issueId] }), ...lists } } });
     async function retainedBoundary(f: Awaited<ReturnType<typeof seed>>) {
       const run = await runMovedAtPreparation(f);
       const policy = (await snapshotOf(run.id)).executionPolicy as { authorizationPolicy?: { trustBoundary?: Record<string, unknown> } } | undefined;
       return policy?.authorizationPolicy?.trustBoundary ?? {};
     }
+
+    it("an issue and an agent only the admitted project names are not added to the run's reach after the move", async () => {
+      const f = await seed();
+      const other = randomUUID(), outsider = randomUUID();
+      const rootOnly = { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
+        trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId } } };
+      // The agent and the project the task moved INTO both name only this task's tree; the admitted project names more.
+      await db.update(agents).set({ permissions: rootOnly }).where(eq(agents.id, f.agentId));
+      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { issueIds: [f.issueId, other], allowedAgentIds: [outsider] }) }).where(eq(projects.id, f.p1));
+      await db.update(projects).set({ executionWorkspacePolicy: rootOnly }).where(eq(projects.id, f.p2));
+      const boundary = await retainedBoundary(f);
+      expect(boundary.issueIds ?? []).not.toContain(other);
+      expect(boundary.allowedAgentIds ?? []).not.toContain(outsider);
+    });
 
     it("a secret binding only the admitted project names is refused when the project the task moved INTO names none", async () => {
       const f = await seed();

@@ -2935,7 +2935,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    let matchingPolicies = policyMatch.matching;
     if (ctx.movedToProjectId) {
       // A block of the project the task moved to refuses as well: the blocks of either project apply.
       const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
@@ -2958,6 +2958,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
           effectiveProfileIds, [...new Set(movedBlocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
             policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
+      }
+      // A required approval of the project the task moved to is asked before any grant (an allow of the admitted project, or a
+      // global one, must not turn it off): its policies go first, in the moved-to project's own order.
+      const movedApprovals = movedMatch.matching.filter(({ policy }) => policy.policyType === "require_approval");
+      if (movedApprovals.length > 0) {
+        matchingPolicies = [...movedApprovals, ...matchingPolicies.filter(({ policy }) => !movedApprovals.some(entry => entry.policy.id === policy.id))];
       }
       // An explicit exclusion in a profile bound to the moved-to project refuses too.
       const movedProfiles = await effectiveProfiles(movedCtx, cache);
