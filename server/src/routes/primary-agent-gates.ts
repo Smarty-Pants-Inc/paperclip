@@ -3,7 +3,12 @@ import { eq, type SQL } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
-import { authorizationDeniedDetails, authorizationService, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import {
+  authorizationDeniedDetails,
+  authorizationService,
+  primaryAgentRuleAlwaysAllows,
+  type AuthorizationActor,
+} from "../services/authorization.js";
 
 export { primaryAgentRuleAlwaysAllows };
 import { hasCompanyAccess } from "./authz.js";
@@ -65,6 +70,43 @@ export async function assertMayControlPrimaryAgent(
     actor: req.actor, action, companyId: target.companyId, agentId: target.agentId,
   });
   if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+}
+
+/**
+ * An agent may hand new work to its own manager even when that manager is a person's primary agent, so naming a
+ * person's primary agent as an agent's manager is that person's or an instance admin's choice. Every writer of an
+ * agent's reportsTo calls this with the manager it would set (create, hire, update, revision rollback, import,
+ * invitations). No manager, the agent's current manager, or an agent that is no one's primary agent passes.
+ */
+export async function assertMayReportToPrimaryAgent(
+  db: Db,
+  actor: AuthorizationActor,
+  target: { companyId: string; managerAgentId: string | null | undefined; currentManagerAgentId?: string | null },
+) {
+  const denial = await primaryAgentManagerDenial(db, actor, target);
+  if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+}
+
+/**
+ * For the import writers (company import, catalog team install): why this request's actor may not make an agent
+ * report to a manager, or null. Undefined for the actors the rule always lets through, so nothing is looked up.
+ */
+export function primaryAgentManagerRefusal(db: Db, req: Request) {
+  if (primaryAgentRuleAlwaysAllows(req.actor)) return undefined;
+  return async (companyId: string, managerAgentId: string) =>
+    (await primaryAgentManagerDenial(db, req.actor, { companyId, managerAgentId }))?.explanation ?? null;
+}
+
+/** The refusal assertMayReportToPrimaryAgent throws, or null; for writers that skip a link rather than fail. */
+export async function primaryAgentManagerDenial(
+  db: Db,
+  actor: AuthorizationActor,
+  target: { companyId: string; managerAgentId: string | null | undefined; currentManagerAgentId?: string | null },
+) {
+  if (!target.managerAgentId || target.managerAgentId === target.currentManagerAgentId) return null;
+  return authorizationService(db).decidePrimaryAgentManager({
+    actor, companyId: target.companyId, managerAgentId: target.managerAgentId,
+  });
 }
 
 /**

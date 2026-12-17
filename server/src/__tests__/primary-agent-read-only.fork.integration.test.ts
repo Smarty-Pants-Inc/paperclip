@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { activityLog, agentApiKeys, agentConfigRevisions, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -407,24 +407,30 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     } finally { services.dispose(); }
   });
 
+  // An agent's manager, written directly as an instance admin would; and the agent's key, acting for a person.
+  const reportTo = async (agentId: string, to: string | null) => {
+    await server.db.update(agents).set({ reportsTo: to }).where(eq(agents.id, agentId));
+    return agentId;
+  };
+  const keyFor = async (agentId: string, userId: string) => {
+    const token = `pcp_${randomUUID()}`;
+    await server.db.insert(agentApiKeys).values({ companyId, agentId, name: "Manager chain", responsibleUserId: userId,
+      scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(token).digest("hex") });
+    return token;
+  };
+  const keyCall = async (token: string, method: string, path: string, body: unknown, runId?: string) => {
+    const response = await fetch(`${server.apiUrl}/api${path}`, { method, body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(runId ? { "X-Paperclip-Run-Id": runId } : {}) } });
+    if (process.env.DEBUG_RO) console.log(method, path, response.status, (await response.clone().text()).slice(0, 200));
+    return response;
+  };
+  const asKey = async (token: string, method: string, path: string, body: unknown, runId?: string) =>
+    (await keyCall(token, method, path, body, runId)).status;
+  const managerOf = async (agentId: string) =>
+    (await server.db.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, agentId)))[0]?.reportsTo ?? null;
+
   it("(2m) lets an agent assign work to its own manager, someone's primary agent, whoever it acts for; nothing else", async () => {
     const manager = await mainAgent(owner);
-    const reportTo = async (agentId: string, to: string | null) => {
-      await server.db.update(agents).set({ reportsTo: to }).where(eq(agents.id, agentId));
-      return agentId;
-    };
-    const keyFor = async (agentId: string, userId: string) => {
-      const token = `pcp_${randomUUID()}`;
-      await server.db.insert(agentApiKeys).values({ companyId, agentId, name: "Manager chain", responsibleUserId: userId,
-        scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(token).digest("hex") });
-      return token;
-    };
-    const asKey = async (token: string, method: string, path: string, body: unknown) => {
-      const response = await fetch(`${server.apiUrl}/api${path}`, { method,
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
-      if (process.env.DEBUG_RO) console.log(method, path, response.status, (await response.clone().text()).slice(0, 200));
-      return response.status;
-    };
     // A report of the owner's primary agent, acting for an instance admin (the setup account's shape) or for a member.
     const report = await reportTo(await agent(admin), manager);
     const deepReport = await reportTo(await agent(admin), report);
@@ -441,6 +447,102 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect.soft(await asKey(await keyFor(report, member), "PATCH", `/agents/${manager}`, { name: "Renamed by a report" }),
       "a report edits its manager").toBe(403);
     expect.soft(await asKey(await keyFor(report, member), "POST", `/agents/${manager}/pause`, {}), "a report pauses its manager").toBe(403);
+  });
+
+  it("(2n) only the owner or an instance admin makes an agent report to someone's primary agent, through every writer", async () => {
+    const manager = await mainAgent(owner);
+    // A report names its own manager: the owner's primary agent.
+    const report = await agent(admin);
+    expect.soft(await asKey(await keyFor(report, member), "PATCH", `/agents/${report}`, { reportsTo: manager }),
+      "an agent sets its own manager").toBe(403);
+    expect.soft(await managerOf(report), "its manager is unchanged").toBeNull();
+    // A member does it to an agent they may configure.
+    const members = await agent(member);
+    expect.soft(await status(member, "PATCH", `/agents/${members}`, { reportsTo: manager }), "a member sets an agent's manager").toBe(403);
+    expect.soft(await managerOf(members)).toBeNull();
+    expect.soft(await status(member, "POST", `/companies/${companyId}/agents`, { name: `Made ${randomUUID().slice(0, 6)}`, role: "engineer",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, reportsTo: manager }), "a member creates an agent under it").toBe(403);
+    expect.soft(await server.db.select({ id: agents.id }).from(agents).where(eq(agents.reportsTo, manager)), "no agent reports to it").toHaveLength(0);
+    // A rollback to a revision in which the owner had set that manager.
+    const restored = await agent(owner);
+    expect(await status(owner, "PATCH", `/agents/${restored}`, { reportsTo: manager }), "control: the owner sets it").toBe(200);
+    expect(await status(owner, "PATCH", `/agents/${restored}`, { reportsTo: null }), "control: the owner clears it").toBe(200);
+    const [revision] = await server.db.select({ id: agentConfigRevisions.id }).from(agentConfigRevisions)
+      .where(and(eq(agentConfigRevisions.agentId, restored), sql`${agentConfigRevisions.afterConfig}->>'reportsTo' = ${manager}`));
+    expect(revision, "the owner's revision is recorded").toBeDefined();
+    expect.soft(await asKey(await keyFor(restored, member), "POST", `/agents/${restored}/config-revisions/${revision!.id}/rollback`, {}),
+      "an agent rolls back to it").toBe(403);
+    expect.soft(await managerOf(restored)).toBeNull();
+    // An import that links an imported agent to it.
+    const imported = `chain-${randomUUID().slice(0, 6)}`;
+    const importResponse = await call(member, "POST", `/companies/${companyId}/imports/apply`, {
+      source: { type: "inline", files: {
+        "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported"\n---\n',
+        [`agents/${imported}/AGENTS.md`]: `---\nname: "${imported}"\nrole: engineer\n---\nWork.`,
+        ".paperclip.yaml": `schemaVersion: 7\nagents:\n  ${imported}:\n    adapterType: paperclip_runner\n    reportsToExistingAgentId: "${manager}"\n`,
+      } },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId }, collisionStrategy: "rename",
+      adapterOverrides: { [imported]: { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } } },
+    });
+    if (process.env.DEBUG_RO) console.log("import", importResponse.status, (await importResponse.clone().text()).slice(0, 300));
+    expect(importResponse.status, "the import ran").toBe(200);
+    expect.soft(((await importResponse.json()) as { warnings: string[] }).warnings.join("\n"), "the import says why")
+      .toContain("Only its owner or an instance admin can make another agent report to it.");
+    const [importedRow] = await server.db.select({ reportsTo: agents.reportsTo }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.name, imported)));
+    expect(importedRow, "the import ran").toBeDefined();
+    expect.soft(importedRow?.reportsTo ?? null, "an import links an agent to it").toBeNull();
+    // Controls: the owner and an instance admin may; an unchanged manager is no new choice.
+    const byOwner = await agent(owner);
+    expect(await status(owner, "PATCH", `/agents/${byOwner}`, { reportsTo: manager }), "the owner").toBe(200);
+    const byAdmin = await agent(admin);
+    expect(await status(admin, "PATCH", `/agents/${byAdmin}`, { reportsTo: manager }), "an instance admin").toBe(200);
+    expect(await asKey(await keyFor(byAdmin, member), "PATCH", `/agents/${byAdmin}`, { reportsTo: manager, title: "Same manager" }),
+      "a report resaves its unchanged manager").toBe(200);
+    expect(await managerOf(byAdmin)).toBe(manager);
+  });
+
+  it("(2o) a report handing a new task to its manager still needs everything else the person it acts for needs", async () => {
+    const manager = await mainAgent(owner);
+    // The manager takes assignments only from those holding an assignment grant.
+    await server.db.update(agents).set({ permissions: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } })
+      .where(eq(agents.id, manager));
+    const ungranted = `ungranted-${randomUUID()}`;
+    await server.db.insert(authUsers).values({ id: ungranted, name: "Ungranted person", email: `${ungranted}@fixture.invalid`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await server.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: ungranted, status: "active", membershipRole: "member" });
+    const report = await reportTo(await agent(admin), manager);
+    // The report itself holds the grant.
+    await server.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: report, status: "active", membershipRole: "member" });
+    await server.db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: report, permissionKey: "tasks:assign" });
+    expect.soft(await asKey(await keyFor(report, ungranted), "POST", `/companies/${companyId}/issues`,
+      { title: "For my manager", assigneeAgentId: manager }), "acting for a person without the grant").toBe(403);
+    expect(await asKey(await keyFor(report, member), "POST", `/companies/${companyId}/issues`,
+      { title: "For my manager, from a granted person", assigneeAgentId: manager }), "control: acting for a person with it").toBe(201);
+  });
+
+  it("(2p) a report may not hand an existing task to its manager, nor point a routine at it", async () => {
+    const manager = await mainAgent(owner);
+    const report = await reportTo(await agent(admin), manager);
+    const key = await keyFor(report, member);
+    // A task the member gave the report, worked in a run the member directed.
+    const created = await call(member, "POST", `/companies/${companyId}/issues`, { title: "Yours for now", assigneeAgentId: report });
+    expect(created.status).toBe(201);
+    const issueId = ((await created.json()) as { id: string }).id;
+    const runId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: report, issueId, status: "running", responsibleUserId: member,
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
+    expect.soft(await asKey(key, "PATCH", `/issues/${issueId}`, { assigneeAgentId: manager }, runId), "reassign an existing task to it").toBe(403);
+    const [issueRow] = await server.db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues).where(eq(issues.id, issueId));
+    expect.soft(issueRow?.assigneeAgentId, "the task stays with the report").toBe(report);
+    // A routine the report runs, for the member it acts for.
+    const routine = await call(member, "POST", `/companies/${companyId}/routines`, { title: "Weekly", assigneeAgentId: report });
+    expect(routine.status).toBe(201);
+    const routineId = ((await routine.json()) as { id: string }).id;
+    expect.soft(await asKey(key, "PATCH", `/routines/${routineId}`, { assigneeAgentId: manager }, runId), "point a routine at it").toBe(403);
+    const [routineRow] = await server.db.select({ assigneeAgentId: routines.assigneeAgentId }).from(routines).where(eq(routines.id, routineId));
+    expect.soft(routineRow?.assigneeAgentId, "the routine stays with the report").toBe(report);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

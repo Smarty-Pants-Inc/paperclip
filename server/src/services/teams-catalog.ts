@@ -65,6 +65,8 @@ export interface CatalogTeamImportOptions {
   secretValues?: CompanyPortabilityImport["secretValues"];
   sourcePolicy?: CatalogTeamSourcePolicy;
   actor?: CatalogTeamActorContext | null;
+  /** Why the actor may not make an agent report to this manager, or null (see the import's option of that name). */
+  managerRefusal?: (companyId: string, managerAgentId: string) => Promise<string | null>;
 }
 
 export type CatalogTeamSkillPreparationAction =
@@ -793,6 +795,8 @@ export function teamsCatalogService(db: Db) {
     errors.push(...skillPrep.errors);
 
     const targetManager = await resolveTargetManagerReference(companyId, options);
+    const managerRefusal = targetManager ? await options.managerRefusal?.(companyId, targetManager.agentId) : null;
+    if (managerRefusal) throw forbidden(managerRefusal);
     const files = await readCatalogTeamSourceFiles(team);
     const existingExtension =
       typeof files[".paperclip.yaml"] === "string"
@@ -949,6 +953,7 @@ export function teamsCatalogService(db: Db) {
       {
         mode: "agent_safe",
         sourceCompanyId: companyId,
+        managerRefusal: options.managerRefusal,
       },
     );
     warnings.push(...await prepareSkillInstalls(companyId, prepared));

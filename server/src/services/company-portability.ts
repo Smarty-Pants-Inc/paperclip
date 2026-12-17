@@ -778,6 +778,8 @@ type ImportBehaviorOptions = {
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
   assertMayReplaceAgents?: (companyId: string, agentIds: string[]) => Promise<void>;
+  /** Why the actor may not make an imported agent report to this manager, or null. A refused link is not written. */
+  managerRefusal?: (companyId: string, managerAgentId: string) => Promise<string | null>;
 };
 
 type AgentLike = {
@@ -5968,6 +5970,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               ? importedSlugToAgentId.get(managerSlug) ?? existingSlugToAgentId.get(managerSlug) ?? null
               : null);
           if (!managerId || managerId === agentId) continue;
+          const refusal = await options?.managerRefusal?.(targetCompany.id, managerId);
+          if (refusal) {
+            warnings.push(`Did not assign manager ${managerSlug ?? manifestAgent.reportsToExistingAgentSlug ?? managerId} for imported agent ${manifestAgent.slug}: ${refusal}`);
+            continue;
+          }
           try {
             await updateImportedAgent(agentId, { reportsTo: managerId });
           } catch {

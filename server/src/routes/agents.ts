@@ -1,4 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
+import { assertMayReportToPrimaryAgent } from "./primary-agent-gates.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
@@ -4779,6 +4780,11 @@ export function agentRoutes(
       defaultEnvironmentId: rollbackEnvironmentId, pluginWorkers: options.pluginWorkerManager,
     });
     const rollbackWarnings = await checkAgentProtectedEnvironmentKeys(db, rollbackAdapterConfig, rollbackEnvironmentId);
+    // A rollback restores the revision's manager too.
+    await assertMayReportToPrimaryAgent(db, req.actor, {
+      companyId: existing.companyId, currentManagerAgentId: existing.reportsTo,
+      managerAgentId: typeof rollbackConfig.reportsTo === "string" ? rollbackConfig.reportsTo : null,
+    });
 
     const actor = getActorInfo(req);
     const updated = await svc.rollbackConfigRevision(id, revisionId, {
@@ -5056,6 +5062,7 @@ export function agentRoutes(
       adapterConfig: normalizedAdapterConfig,
       runtimeConfig: normalizedRuntimeConfig,
     };
+    await assertMayReportToPrimaryAgent(db, req.actor, { companyId, managerAgentId: hireInput.reportsTo });
     await assertAgentEnvironmentSelection(companyId, hireInput.adapterType, hireInput.defaultEnvironmentId);
     await assertAntigravityCandidateCoversEnvironment(companyId, hireInput.adapterType, hireInput.adapterConfig, hireInput.defaultEnvironmentId);
     await assertAgentDefaultEnvironmentSelection(companyId, hireInput.defaultEnvironmentId, {
@@ -5355,6 +5362,7 @@ export function agentRoutes(
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
+    await assertMayReportToPrimaryAgent(db, req.actor, { companyId, managerAgentId: createInput.reportsTo });
     let configurationWarnings: AgentConfigurationWarning[] = [];
     const submittedNativeCreate = createInput.adapterType === "paperclip_runner";
     createInput.adapterConfig = applyModelCreateDefaults(createInput.adapterType, createInput.adapterConfig, requestedCreateConfig);
@@ -6338,6 +6346,12 @@ export function agentRoutes(
       await assertCanApplyAgentProfileChange(req, existing);
     } else {
       await assertCanConfigureAgentSetup(req, existing);
+    }
+    // The edited agent's own check does not cover its new manager.
+    if (hasOwn(patchData, "reportsTo")) {
+      await assertMayReportToPrimaryAgent(db, req.actor, {
+        companyId: existing.companyId, managerAgentId: patchData.reportsTo as string | null, currentManagerAgentId: existing.reportsTo,
+      });
     }
 
     const actor = getActorInfo(req);
