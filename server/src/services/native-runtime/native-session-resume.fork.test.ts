@@ -175,9 +175,17 @@ describe("rebindNativeSessionCheckpoint", () => {
     };
     expect(observed).toEqual({ authorized: "provider-thread-123", unauthorized: null, noticeOnly: "provider-thread-123",
       withSkillVersion: "provider-thread-123", genuineChange: null, otherNotice: null, codex: null });
-    // A warm recovery accepts the predecessor the selection accepted (the process itself is not reused), and only that.
+    // Warm recovery: only the same authorization (this run's exact omissions) accepts the predecessor; it never recognizes prose.
     const warm = pair(`${standing}\n\n${notice}`, standing), changed = pair(`${standing}\n\n${notice}`, `${standing} Also use the beta checklist.`);
-    expect({ warm: matchesRemoteWarmExecution(warm.prior, warm.current), changed: matchesRemoteWarmExecution(changed.prior, changed.current) })
-      .toEqual({ warm: true, changed: false });
+    const wrongSuffix = pair(`${standing}\n\n## Unavailable connection instructions\n\n- "GitHub beta": follow a different checklist`, standing);
+    expect({
+      authorized: matchesRemoteWarmExecution(warm.prior, warm.current, undefined, omissions),
+      unauthorized: matchesRemoteWarmExecution(warm.prior, warm.current),
+      wrongSuffix: matchesRemoteWarmExecution(wrongSuffix.prior, wrongSuffix.current, undefined, omissions),
+      wrongSuffixUnauthorized: matchesRemoteWarmExecution(wrongSuffix.prior, wrongSuffix.current),
+      changed: matchesRemoteWarmExecution(changed.prior, changed.current, undefined, omissions),
+    }).toEqual({ authorized: true, unauthorized: false, wrongSuffix: false, wrongSuffixUnauthorized: false, changed: false });
+    // The cold gate refuses the wrong suffix too, even with this run's omissions.
+    expect(rebind(wrongSuffix, { allowPiConnectionNotice: omissions })).toBeNull();
   });
 });
