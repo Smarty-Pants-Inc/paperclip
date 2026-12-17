@@ -9,7 +9,7 @@ import { skillPackageRuntime } from "../skill-package-runtime.js";
 import { assertSkillSnapshotPath } from "../skill-snapshot.js";
 import { MAX_SKILL_PACKAGE_PATH_LENGTH, SkillPackageFileTooLarge } from "../skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR } from "../skill-repository-package.js";
-import { settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { SKILL_FILE_PAGE_CHARS, fileContinuesInstruction, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
 type SkillText = { text: string; sha256: string; byteSize: number };
@@ -133,14 +133,14 @@ export async function executeSkillLibraryTool(input: {
     const splitsCharacter = (offset: number) => offset > 0 && offset < text.length
       && /[\uD800-\uDBFF]/u.test(text[offset - 1]!) && /[\uDC00-\uDFFF]/u.test(text[offset]!);
     if (args.offset > text.length || splitsCharacter(args.offset)) return fail("runner_skill_invalid_offset", "Use nextOffset from the previous page.");
-    let end = Math.min(args.offset + 6000, text.length);
+    let end = Math.min(args.offset + SKILL_FILE_PAGE_CHARS, text.length);
     if (splitsCharacter(end)) end--;
     return { ...skill, skillId: skill.id, versionId, path: args.path, text: text.slice(args.offset, end),
       sha256: args.offset === 0 && args.fileOffset === 0 ? content.sha256 : null, byteSize: content.byteSize,
       nextOffset: end < text.length ? end : null,
       files: files.slice(args.fileOffset, args.fileOffset + 50), fileCount: files.length,
       nextFileOffset: args.fileOffset + 50 < files.length ? args.fileOffset + 50 : null,
-      instruction: "Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions." };
+      instruction: `${end < text.length ? `${fileContinuesInstruction(end)}. ` : ""}Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions.` };
   });
   await skillAccessService(input.db, await input.authorize()).assertSkill(input.companyId, skill.id);
   return result;
