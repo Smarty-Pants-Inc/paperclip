@@ -271,7 +271,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
-    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--linger-after-turn-start"] });
+    const box = await createLocalSandboxPiBox({ remoteCwd: join(runtimeRoot, ownerId), providerFlags: ["--linger-after-turn-start", "--account-session-is-thread"] });
     process.stdout.write(`RUNNERD_UNDER_TEST sha256=${box.runnerdSha256} path=${box.runnerBinary}\n`);
     const logs: string[] = [];
     try {
@@ -386,12 +386,15 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       process.stdout.write(`CASE3 settle backend built; custody kept=${String(!!kept)} sent=${box.sent.map(entry => entry.label).slice(-12).join(",")}\n`);
       const recovered = await hBackend.recoverSession!(snapshot, { signal: new AbortController().signal });
       process.stdout.write(`CASE3 recoverSession recovered=${String(recovered.recovered)} reason=${String((recovered as { reason?: unknown }).reason ?? "")} cause=${String((recovered as { cause?: unknown }).cause ?? "").slice(0, 200)}\n`);
-      if (recovered.recovered) await recovered.session.close({ reason: "settle the stopped box's owner" });
+      expect(recovered.recovered, "the settle's recovery recovered the cut session").toBe(true);
+      await recovered.session.close({ reason: "settle the stopped box's owner" });
       const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
       const calls = { start: await box.calls("thread/start"), resume: await box.calls("thread/resume"), turn: await box.calls("turn/start") };
       if (journalAs === "pre-cut") {
-        const labels = box.sent.map(entry => entry.label);
-        expect(labels.indexOf("paperclip-runner-predecessor-reap"), "the reap ran after the custody copy").toBeGreaterThan(labels.lastIndexOf("paperclip-lost-box-custody") - 7);
+        const copyAt = box.sent.findIndex(entry => entry.label === "paperclip-lost-box-custody" && (entry.args[1] ?? "").includes("cp -p"));
+        const reapAt = box.sent.findIndex(entry => entry.label === "paperclip-runner-predecessor-reap");
+        expect(copyAt, "the Pi session was copied").toBeGreaterThanOrEqual(0);
+        expect(reapAt, "the reap ran after the custody copy").toBeGreaterThan(copyAt);
         expect(kept, "the original of the stopped box was kept").toBeDefined();
         expect(verifyLostBoxCustody(kept!.directory)).toMatchObject({ ok: true });
         expect(calls.turn.settle ?? 0, "the settle starts no turn").toBe(0);
@@ -411,10 +414,9 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       throw error;
     } finally { await box.close(); }
   };
-  // The fake app server reports a provider "account session" that differs from the thread id (hard-coded), while the real Pi box's two ids are equal (a real stopped box's
-  // provider state: providerSessionId === threadId). With the real snapshot the executor's lost-box check (checkpoint.providerSessionId against the box's threadId) refuses on the
-  // fake's ids; with the thread id as the checkpoint's provider session, the executor's checks pass and the relaunched session's own exactness check then refuses on the same
-  // difference. Neither is a finding about the product: the case uses the thread id and does NOT assert recoverSession's own result (it prints it), only what the settle did to the box.
-  real("settles a really cut Pi turn: custody before the reap, a suspend-only relaunch (no turn start), the box left suspended with an empty outbox", case3("pre-cut", "thread_id"), 180_000);
-  real("admits a really cut Pi turn whose controller journal B's own executor extended after the cut", case3("post-cut"), 180_000);
+  // The fake runs with --account-session-is-thread: its provider session id is its thread id, as a real Pi box's two ids are (providerSessionId === threadId).
+  // The H-resume phase is NOT here: H's own resume runs through the executor's warm-resume path (its own run identity and attach), which this case does not drive; a bare
+  // recoverSession of the settled snapshot is not that path (tried: run.attach refused it for unexpected active work, which says nothing about H).
+  real("settles a really cut Pi turn: custody before the reap, a suspend-only relaunch (no turn start), the box left suspended with an empty outbox", case3("pre-cut"), 240_000);
+  real("admits a really cut Pi turn whose controller journal B's own executor extended after the cut", case3("post-cut"), 240_000);
 });
