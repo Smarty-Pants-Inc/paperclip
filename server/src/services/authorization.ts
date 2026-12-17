@@ -179,6 +179,7 @@ export type AuthorizationDecision = {
     | "deny_dashboard_conversation_private"
     | "deny_project_private"
     | "deny_primary_agent_owner"
+    | "deny_primary_agent_choice"
     | "deny_scope"
     | "deny_unsupported_action";
   grant?: {
@@ -235,6 +236,7 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
   deny_project_private: (subject) => `${subject} cannot see this private project.`,
   deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: only its owner or an instance admin can change, wake or assign work to another person's primary agent.`,
+  deny_primary_agent_choice: (subject) => `${subject} cannot choose this primary agent: a person picks only an agent they created, and only while they have none; after that only an instance admin sets one.`,
   inbox_target_user_unresolved: () => "Paperclip could not tell whose inbox this is.",
   inbox_management_disabled: () => "This person has turned off agent management of their inbox.",
   inbox_agent_not_allowed: () => "This agent is not on the list of agents this person allows to manage their inbox.",
@@ -1071,6 +1073,26 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       reason: "deny_primary_agent_owner",
       explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
     });
+  }
+
+  /**
+   * Choosing one's own primary agent: a person picks only an agent they created, and only while they have
+   * none; once they have one, only an instance admin sets or changes it, and only their own. Instance admins
+   * (and the local board) pick any agent. Returns the denial, or null.
+   */
+  async function decidePrimaryAgentChoice(input: {
+    actor: AuthorizationActor;
+    agent: { createdByUserId: string | null };
+    currentPrimaryAgentId: string | null;
+  }): Promise<AuthorizationDecision | null> {
+    if (await exemptFromPrimaryAgentRule(input.actor)) return null;
+    const person = input.actor.type === "board" ? input.actor.userId ?? null : null;
+    const explanation = input.currentPrimaryAgentId
+      ? "You already have a primary agent. Only an instance admin can change it."
+      : !person || input.agent.createdByUserId !== person
+        ? "You can choose as your primary agent only an agent you created."
+        : null;
+    return explanation ? deny({ action: "agent_config:update", reason: "deny_primary_agent_choice", explanation }) : null;
   }
 
   /**
@@ -3282,6 +3304,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
     decidePrimaryAgentControl,
+    decidePrimaryAgentChoice,
     decidePrimaryConversationWrite,
   };
 }

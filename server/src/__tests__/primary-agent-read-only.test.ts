@@ -319,9 +319,35 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const [mine] = await server.db.select().from(userCompanyPreferences)
       .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, member)));
     expect(mine?.primaryAgentId ?? null).not.toBe(agentId);
-    // controls: the owner may choose it again, an instance admin may choose it, a member may choose a free agent
-    expect(await status(owner, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: agentId })).toBe(200);
+    // controls: an instance admin may choose it; a member with none may choose an agent they created
     expect(await status(admin, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: agentId })).toBe(200);
+    await server.db.update(userCompanyPreferences).set({ primaryAgentId: null })
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, member)));
     expect(await status(member, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: await agent(member) })).toBe(200);
+  });
+
+  it("(5b) lets a person choose only an agent they created, only while they have none; an instance admin any agent", async () => {
+    const choose = (userId: string, primaryAgentId: string) => call(userId, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId });
+    const primaryOf = (userId: string) => server.db.select({ id: userCompanyPreferences.primaryAgentId }).from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId))).then(rows => rows[0]?.id ?? null);
+    await server.db.update(userCompanyPreferences).set({ primaryAgentId: null })
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, member)));
+    const shared = await agent(admin), own = await agent(member), second = await agent(member);
+
+    const sharedPick = await choose(member, shared);
+    expect.soft(sharedPick.status, "a member picks a shared agent someone else created").toBe(403);
+    expect.soft(await sharedPick.text()).toContain("only an agent you created");
+    expect(await primaryOf(member), "nothing chosen").toBeNull();
+
+    expect((await choose(member, own)).status, "control: an agent they created, while they have none").toBe(200);
+    const again = await choose(member, own);
+    expect.soft(again.status, "the same one again").toBe(403);
+    expect.soft(await again.text()).toContain("Only an instance admin can change it");
+    expect.soft((await choose(member, second)).status, "a second one they created").toBe(403);
+    expect(await primaryOf(member), "their first choice stands").toBe(own);
+
+    expect(await (await choose(admin, shared)).status, "an instance admin picks any agent").toBe(200);
+    expect(await (await choose(admin, second)).status, "and changes their own").toBe(200);
+    expect(await primaryOf(admin)).toBe(second);
   });
 });
