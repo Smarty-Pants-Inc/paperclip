@@ -267,7 +267,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
   const real = localSandboxPiBoxUnavailable ? it.skip : it;
   // B's server-side controller journal, as the database holds it for H's inspection: "pre-cut" = as persisted when the box was cut (the last command is the completed turn.start,
   // the shape the product's B had when its box was stopped); "post-cut" = after B's own executor, still alive in this process, reacted to the dead transport.
-  const case3 = (journalAs: "pre-cut" | "post-cut", providerSession: "as_snapshotted" | "thread_id" = "as_snapshotted") => async () => {
+  const case3 = (journalAs: "pre-cut" | "post-cut" | "post-cut-maintenance-admitted", providerSession: "as_snapshotted" | "thread_id" = "as_snapshotted") => async () => {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, issueId, runId: ownerId, native } = await environment.seedRun(randomUUID());
     const { normalizedSessionId, runnerInstanceId } = native;
@@ -367,18 +367,26 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       const control = JSON.parse(await readFile(join(nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc")).root, "control-plane", "control-plane-state.json"), "utf8"));
       process.stdout.write(`CASE3 control-plane dir=${(await readdir(join(nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc")).root, "control-plane"))).join(",")} keys=${Object.keys(control).join(",")}\n`);
       process.stdout.write(`CASE3 real journal: commands=${(control.commands ?? []).map((command: { type: string; status: string }) => `${command.type}:${command.status}`).join(",")} committedEvents=${(control.committedEvents ?? []).map((event: { eventType: string }) => event.eventType).join(",")} ackedSourceSeq=${control.ackedSourceSeq}\n`);
+      // "post-cut-maintenance-admitted": B's journal is the real one after B's executor closed its dead transport (a trailing pending turn.stop / runner.suspend). The inspection
+      // reads the journal without that maintenance suffix, standing for an inspection that admits it; the settle itself (transport, accounting) still runs on the real rows.
+      const MAINTENANCE = new Set(["turn.stop", "runner.suspend", "runner.drain", "session.snapshot"]);
+      const inspected = journalAs === "post-cut-maintenance-admitted"
+        ? { ...control, commands: (() => { const commands = [...control.commands]; while (commands.length > 0 && MAINTENANCE.has(commands[commands.length - 1].type) && commands[commands.length - 1].status === "pending") commands.pop(); return commands; })() }
+        : control;
       const recovery = await inspectRemoteWarmSessionRecovery({ db, execution, target: hTarget, identity: { runId: state.runId, normalizedSessionId: state.normalizedSessionId, runnerInstanceId: state.runnerInstanceId,
-        environmentLeaseId: state.environmentLeaseId, turnId: state.turnId, itemId: state.itemId } as never, readControlState: () => control,
+        environmentLeaseId: state.environmentLeaseId, turnId: state.turnId, itemId: state.itemId } as never, readControlState: () => inspected,
         matchesExecution: saved => saved.binding.runId === ownerId && saved.session.normalizedSessionId === normalizedSessionId,
         loadCheckpoint: () => snapshot, canReuseProcess: () => false, lostBoxKeptRunId: keptId });
       process.stdout.write(`CASE3 inspection=${recovery ? `recovery lostBoxOwner=${String(recovery.lostBoxOwner)}` : "null"}\n`);
       expect(recovery).not.toBeNull();
       // The settle: H's backend under the recovery relaunches B's Runner (settle only), suspends it and saves; no turn is started and the provider session is not resumed by H.
+      const accounting: string[] = [];
       logs.push("\n=== SETTLE ===\n");
       let kept: { directory: string } | undefined;
       const hBackend = await createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: box.runnerBinary, runnerRemoteProviderPackPath: box.providerPackPath, runnerExecutionTarget: hTarget,
         controllerPersistence: { bootId: controller.bootId, onOwnerLost: async () => undefined },
+        onAccountingEvent: async (event: { eventType?: string }) => { accounting.push(String(event.eventType)); },
         onLog: async (_stream: string, line: string) => { logs.push(line); },
         remoteWarmRecovery: { ...recovery!, launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => undefined,
@@ -390,7 +398,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       await recovered.session.close({ reason: "settle the stopped box's owner" });
       const after = JSON.parse(await readFile(join(runnerStateDir, "runner-state.json"), "utf8"));
       const calls = { start: await box.calls("thread/start"), resume: await box.calls("thread/resume"), turn: await box.calls("turn/start") };
-      if (journalAs === "pre-cut") {
+      if (journalAs !== "post-cut") {
         const copyAt = box.sent.findIndex(entry => entry.label === "paperclip-lost-box-custody" && (entry.args[1] ?? "").includes("cp -p"));
         const reapAt = box.sent.findIndex(entry => entry.label === "paperclip-runner-predecessor-reap");
         expect(copyAt, "the Pi session was copied").toBeGreaterThanOrEqual(0);
@@ -401,6 +409,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
         expect(calls.start.settle ?? 0, "the settle opens no new thread").toBe(0);
         expect(after.lifecycle).toBe("suspended");
         expect(after.outbox).toEqual([]);
+        expect(accounting.filter(type => ["session.reconciled", "run.result.proposed", "turn.failed", "run.terminal"].includes(type)), "none of the owner's closure is charged to H's accounting").toEqual([]);
         expect(calls.start["B-turn"]).toBe(1);
         expect(calls.turn["B-turn"]).toBe(1);
       }
@@ -410,6 +419,7 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
         const st = JSON.parse(await readFile(join(box.runtime, "sessions", hash(normalizedSessionId), "runner", "runner-state.json"), "utf8"));
         process.stdout.write(`CASE3_STATE lifecycle=${st.lifecycle} runId=${st.runId === ownerId ? "owner" : st.runId} warmTransition=${JSON.stringify(st.warmTransition)} pendingTerminalDelivery=${JSON.stringify(st.pendingTerminalDelivery)} pendingProviderCleanup=${JSON.stringify(st.pendingProviderCleanup)} outbox=${JSON.stringify((st.outbox ?? []).map((item: { eventType: string }) => item.eventType))}\n`);
       } catch (readError) { process.stdout.write(`CASE3_STATE unreadable: ${(readError as Error).message}\n`); }
+      try { process.stdout.write(`CASE3_CALLLOG ${(await box.callLog()).join(" | ")}\n`); } catch { /* box closed */ }
       process.stdout.write(`CASE3_FAILED ${(error as Error).message}\nlogs=${logs.join("").split("=== SETTLE ===").pop()!.slice(-2500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nsent=${box.sent.map(entry => entry.label).join(",")}\n`);
       throw error;
     } finally { await box.close(); }
@@ -418,5 +428,6 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
   // The H-resume phase is NOT here: H's own resume runs through the executor's warm-resume path (its own run identity and attach), which this case does not drive; a bare
   // recoverSession of the settled snapshot is not that path (tried: run.attach refused it for unexpected active work, which says nothing about H).
   real("settles a really cut Pi turn: custody before the reap, a suspend-only relaunch (no turn start), the box left suspended with an empty outbox", case3("pre-cut"), 240_000);
+  real("settles a really cut Pi turn whose journal B's own executor extended after the cut (a trailing pending maintenance command admitted): nothing of the owner reaches H's accounting", case3("post-cut-maintenance-admitted"), 240_000);
   real("admits a really cut Pi turn whose controller journal B's own executor extended after the cut", case3("post-cut"), 240_000);
 });
