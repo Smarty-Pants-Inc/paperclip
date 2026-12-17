@@ -283,7 +283,8 @@ async function sealAnswers(tx: Pick<Db, "select" | "update" | "insert">, binding
 }) {
   const answers = await answerCustody.seal(tx, binding);
   if (!answers.length) return {};
-  const safe = await createRunSecretRedactionRegistry(tx as Db).redactForIssue(binding.companyId, binding.issueId, answers);
+  // Ours: the same union as the queued messages (provider-input-redaction.ts), read strictly.
+  const safe = (await providerInputRedactor(tx as Db, { companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId }))(answers);
   return { answers: safe, interactionIds: safe.map(answer => answer.interactionId) };
 }
 

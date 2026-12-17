@@ -1,4 +1,4 @@
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -852,7 +852,8 @@ async function steer(tx: Store, target: Target, wake: typeof agentWakeupRequests
   if (!ids?.length) return message;
   const sealed = await seal(tx, target, { turnId, commentId });
   if (sealed.length !== ids.length) throw new Error("question_response_steer_binding_changed");
-  const safe = await createRunSecretRedactionRegistry(tx as Db).redactForIssue(target.companyId, target.issueId, sealed);
+  // Ours: the union of both registries of the issue's runs and the live run (provider-input-redaction.ts), read strictly.
+  const safe = (await providerInputRedactor(tx as Db, { companyId: target.companyId, issueId: target.issueId, runId: target.runId }))(sealed);
   return [message, ...safe.map(answer => answer.text)].join("\n\n");
 }
 
