@@ -6,12 +6,13 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
+import { memberOwnAgentSql, readReservedRunIds } from "./run-slot-admission.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 
 export const WARM_RUN_DISPATCH_AFFINITY_MS = 5_000;
 const MAX_PENDING_DISPATCH_SCOPES = 4_096;
 
-type DispatchScope = { companyId: string; agentId: string };
+type DispatchScope = { id: string; companyId: string; agentId: string };
 type Run = typeof heartbeatRuns.$inferSelect;
 
 function maxOwnedRunningRuns(): number | null {
@@ -57,7 +58,9 @@ function createProcessRunDispatch(db: Db) {
     const [row] = await db.select({ owned: count() }).from(heartbeatRuns)
       .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
         eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(heartbeatRuns.runtimeMode, "native")))
-      .where(and(sql`${heartbeatRuns.status} = 'running'`, or(
+      // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
+      .where(and(sql`${heartbeatRuns.status} = 'running'`,
+        sql`not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}`, or(
         and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, bootId)),
         and(eq(heartbeatRuns.runtimeMode, "native"), sql`coalesce(${nativeRunFinalizations.controllerBootId},
           ${heartbeatRuns.controllerProcess}->>'bootId') = ${bootId}`),
@@ -68,6 +71,9 @@ function createProcessRunDispatch(db: Db) {
   return {
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
+      // A reserved run (reservedRunSql) passes whether or not there is room, so it does not wait behind other claims.
+      if ((await readReservedRunIds(db, [scope.id])).has(scope.id))
+        return { full: false as const, result: canClaim() ? await attempt() : null };
       const next = claims.then(async () => {
         if (!canClaim()) return { full: false as const, result: null };
         const generation = settlements;
