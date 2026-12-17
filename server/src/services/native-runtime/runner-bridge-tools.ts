@@ -6,6 +6,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
+import { fileContinuesInstruction } from "./skill-file-pages.fork.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
@@ -119,12 +120,8 @@ export async function openWorkspaceUploadFile(root: string, name: string, maxByt
     throw error;
   }
 }
-// A skill file is returned whole up to this many UTF-16 characters (agents do not page); workspace_read keeps its smaller page.
-export const SKILL_FILE_PAGE_CHARS = 64_000;
+// Upstream's page size, kept as the tools' own default: workspace_read uses it, and the Runner's authority passes a larger one for skills.
 const WORKSPACE_PAGE_CHARS = 6000;
-/** What an agent reads when a file continues past this page. */
-export const fileContinuesInstruction = (nextOffset: number) =>
-  `The file continues: call again with offset ${nextOffset} (and this versionId) until nextOffset is null`;
 async function readFilePage(file: string, offset: number, pageChars = WORKSPACE_PAGE_CHARS) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
@@ -144,7 +141,7 @@ async function readFilePage(file: string, offset: number, pageChars = WORKSPACE_
     return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
-export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown) {
+export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown, pageChars = WORKSPACE_PAGE_CHARS) {
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
   const key = resolvePaperclipSkillReference(args.skill, context.skills);
   const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
@@ -155,10 +152,10 @@ export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, r
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, SKILL_FILE_PAGE_CHARS);
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, pageChars);
   if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
   return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result,
-    ...(result.nextOffset !== null ? { instruction: fileContinuesInstruction(result.nextOffset) } : {}) };
+    ...(result.nextOffset !== null ? { instruction: fileContinuesInstruction(result.nextOffset, { versionId: false }) } : {}) };
 }
 // Read failures have no ambiguous external effect. Return a bounded terminal
 // receipt so a missing file or rejected path cannot leave the turn pending.

@@ -90,7 +90,8 @@ describe("a skill file is returned whole up to 64,000 characters (fork)", () => 
       expect(first.instruction).toBe(continuesAssigned(WHOLE - 1));
       const second = await read(first.nextOffset!);
       expect(first.text + second.text).toBe(text);
-      await expect(read(WHOLE)).rejects.toThrow("offset_splits_character");
+      // The authority settles a read failure into a failed receipt that names it.
+      expect(await read(WHOLE)).toMatchObject({ outcome: "failed", code: "runner_bridge_offset_splits_character" });
     });
 
     it("control: the handler's own default page stays at 6,000 (upstream's), and workspace_read keeps its 6,000 character pages", async () => {

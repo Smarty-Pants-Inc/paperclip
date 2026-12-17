@@ -10,10 +10,11 @@ import { assertSkillSnapshotPath } from "../skill-snapshot.js";
 import { MAX_SKILL_PACKAGE_PATH_LENGTH, SkillPackageFileTooLarge } from "../skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR } from "../skill-repository-package.js";
 import { emitSkillSearched, emitSkillUsed } from "../skill-telemetry.js";
-import { SKILL_FILE_PAGE_CHARS, fileContinuesInstruction, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { fileContinuesInstruction } from "./skill-file-pages.fork.js";
 
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
-const LOAD_SKILL_PAGE_CHARS = SKILL_FILE_PAGE_CHARS;
+const LOAD_SKILL_PAGE_CHARS = 24_000;
 const SEARCH_DESCRIPTION_MAX_CHARS = 400;
 const MAX_SEARCH_TOKENS = 12;
 const MAX_PG_INT4 = 2_147_483_647;
@@ -151,6 +152,8 @@ function buildRelevanceScoreSql(rawQuery: string, tokens: readonly string[]): SQ
 export async function executeSkillLibraryTool(input: {
   db: Db; companyId: string; tool: string; arguments: unknown; cache: SkillLibraryReadCache;
   assignedSkillKeys?: ReadonlySet<string>;
+  /** Fork: the Runner's authority passes a larger page (skill-file-pages.fork.ts); the default is upstream's. */
+  pageChars?: number;
   authorize: () => Promise<AuthorizationActor>;
 }) {
   const actor = await input.authorize();
@@ -264,14 +267,14 @@ export async function executeSkillLibraryTool(input: {
     const splitsCharacter = (offset: number) => offset > 0 && offset < text.length
       && /[\uD800-\uDBFF]/u.test(text[offset - 1]!) && /[\uDC00-\uDFFF]/u.test(text[offset]!);
     if (args.offset > text.length || splitsCharacter(args.offset)) return fail("runner_skill_invalid_offset", "Use nextOffset from the previous page.");
-    let end = Math.min(args.offset + LOAD_SKILL_PAGE_CHARS, text.length);
+    let end = Math.min(args.offset + (input.pageChars ?? LOAD_SKILL_PAGE_CHARS), text.length);
     if (splitsCharacter(end)) end--;
     return { ...skill, skillId: skill.id, versionId, path: args.path, text: text.slice(args.offset, end),
       sha256: args.offset === 0 && args.fileOffset === 0 ? content.sha256 : null, byteSize: content.byteSize,
       nextOffset: end < text.length ? end : null,
       files: files.slice(args.fileOffset, args.fileOffset + 50), fileCount: files.length,
       nextFileOffset: args.fileOffset + 50 < files.length ? args.fileOffset + 50 : null,
-      instruction: `${end < text.length ? `${fileContinuesInstruction(end)}. ` : ""}Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions.` };
+      instruction: `${end < text.length ? `${fileContinuesInstruction(end, { versionId: true })}. ` : ""}Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions.` };
   });
   await skillAccessService(input.db, await input.authorize()).assertSkill(input.companyId, skill.id);
   if (
