@@ -540,9 +540,9 @@ export async function admitExplicitNativeContinuation(input: {
         // nothing itself (FINISHED_COORDINATOR_PHASES), so only a recovery record that can still advance does; a
         // record whose retries are spent finishes nothing, and parking the Retry behind it would repeat for ever.
         // Another Retry renews it (task-retry), so it is named below like an exhausted one.
-        const finishing = coordinator.phase === "terminal_failure"
+        const finishing = !live.length || (coordinator.phase === "terminal_failure"
           ? live.some(row => systemRecoveryCanAdvance(readSystemRecovery(row.evidence)))
-          : !live.length || !live.every(row => row.recoveryState === "exhausted");
+          : !live.every(row => row.recoveryState === "exhausted"));
         if (finishing)
           return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
         // A save the workspace's Git state refuses cannot succeed again, and a
