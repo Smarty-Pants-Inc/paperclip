@@ -13248,6 +13248,38 @@ describe("native warm session supervision", () => {
     } finally { vi.useRealTimers(); timingSpy.mockRestore(); events.mockRestore(); }
   });
 
+  it.each([
+    { change: "the configured environment", second: { env: { CUSTOM_TOKEN: "second" } }, blockedBy: ["process_key:environment"] },
+    { change: "the idle window", second: { env: { CUSTOM_TOKEN: "first" }, idleTimeoutMs: 30_000 }, blockedBy: ["config_digest:lifecyclePolicy"] },
+  ])("names the term of the reuse test that retired the previous warm Runner in-process: $change", async ({ second: next2, blockedBy }) => {
+    const name = `warm-retire-term-${randomUUID()}`;
+    const current = { ...execution,
+      binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+    } as NativeExecutionInputV1;
+    const first = { close: vi.fn(async () => undefined) };
+    const second = { close: vi.fn(async () => undefined) };
+    const result = { result: { summary: "done" }, terminal: { runTerminalState: "succeeded" },
+      turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    state.execute.mockReset()
+      .mockImplementationOnce(async options => { await options.onSession?.(first); return result; })
+      .mockImplementationOnce(async options => { await options.onSession?.(second); return result; });
+    const events = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent").mockResolvedValue({
+      row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never);
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
+        runnerEnvironment: configuredEnvironmentProjection({ CUSTOM_TOKEN: "first" }) });
+      const nextRun = { ...current, binding: { ...current.binding, runId: `${name}-two` },
+        ...(next2.idleTimeoutMs ? { session: { ...current.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: next2.idleTimeoutMs } } } : {}) } as NativeExecutionInputV1;
+      await executePaperclipNativeSession({ db: leaseDb(nextRun), execution: nextRun, runnerInstanceId: name,
+        runnerEnvironment: configuredEnvironmentProjection(next2.env) });
+      const closed = events.mock.calls.map(([, event]) => event).filter(event => event.eventType === "native.warm_predecessor_closed");
+      expect(closed).toHaveLength(1);
+      expect(closed[0]).toMatchObject({ payload: { road: "configuration_changed", blockedBy } });
+    } finally { events.mockRestore(); await closeIdleWarmNativeSessionsForRestart(); }
+  });
+
   it("names the stretch between the end of task.prepare and the backend, in the new run's controller steps", async () => {
     const name = `warm-pre-backend-${randomUUID()}`;
     const current = { ...execution,
