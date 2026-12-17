@@ -12,6 +12,7 @@ import { hasPendingPauseResume } from "./issue-tree-resume.js";
 import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
 import { continuationDeliveryDue } from "./recovery/continuation-delivery-attempt.js";
 import { nextNativeInterruptionCheckAt } from "./native-interruption-continuation.js";
+import { nextNativeTerminalHoldHandOffAt } from "./native-runtime/native-terminal-hold.js";
 
 export function registerExecutionControlWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -116,15 +117,17 @@ export function executionControlSchedule(db: Db) {
     },
     async disposition() {
       const now = new Date();
-      const [conversation, execution, held, nextCheck, nextInterruptionCheck] = await Promise.all([
+      const [conversation, execution, held, nextCheck, nextInterruptionCheck, nextHandOff] = await Promise.all([
         db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(obsoleteExecutionConversationHold()).limit(1),
         unresolvedExecutionDispositions(db, 1),
         heldExecutionsAwaitingFreshContinuation(db, now, 1),
         nextFreshContinuationCheckAt(db),
         nextNativeInterruptionCheckAt(db),
+        nextNativeTerminalHoldHandOffAt(db),
       ]);
       return conversation.length || execution.length || held.length ? retry()
-        : deadline([nextCheck ? new Date(nextCheck) : null, nextInterruptionCheck ? new Date(nextInterruptionCheck) : null]);
+        : deadline([nextCheck ? new Date(nextCheck) : null, nextInterruptionCheck ? new Date(nextInterruptionCheck) : null,
+          nextHandOff ? new Date(nextHandOff) : null]);
     },
     async localLogin() {
       const rows = await db.select({ at: adapterAuthSessions.expiresAt }).from(adapterAuthSessions).where(and(
