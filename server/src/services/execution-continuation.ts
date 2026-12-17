@@ -152,7 +152,7 @@ const object = (v: unknown): Record<string, unknown> =>
 const string = (v: unknown) =>
   typeof v === "string" && v.length > 0 ? v : null;
 /** A session control run (Compact now, a goal control or a goal heartbeat) submits that control, never the task's opening. */
-const submitsNoTaskOpening = (context: unknown) => {
+export const submitsNoTaskOpening = (context: unknown) => {
   const snapshot = object(context);
   return isContextCompactionRun(snapshot) || !!string(snapshot.goalControlRequestId)?.trim()
     || snapshot.resumeSessionGoalHeartbeat === true;
