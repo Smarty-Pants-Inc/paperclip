@@ -10,7 +10,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
-import { completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
+import { checkRecoveredCompletion, completeRecoveredHeldResult, continuationStoreBinding, LOST_BOX_RECOVERED_RESULT_EVENT, postRecoveredReply, recoveredTerminalFromEventsLog } from "./lost-box-recovered-result.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -124,6 +124,14 @@ describe("a held result completed under the continuation", () => {
     expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, w.keptId))).toEqual([]);
   }, 90_000);
 
+  it("asks the store's refusals in advance: the same four reasons, and nothing for a result that fits", async () => {
+    const w = await world();
+    expect(checkRecoveredCompletion(w.binding, w.proposal, TERMINAL as never)).toBeNull();
+    expect(checkRecoveredCompletion(w.binding, { ...w.proposal, completionClaim: { ...(w.proposal.completionClaim as object), contractRevision: "99" } }, TERMINAL as never)).toBe("native_result_completion_contract_mismatch");
+    expect(checkRecoveredCompletion(w.binding, { ...w.proposal, schema: "nope" }, TERMINAL as never)).toBe("native_result_schema_invalid");
+    expect(checkRecoveredCompletion(w.binding, w.proposal, { ...TERMINAL, reportedWorkDisposition: "needs_review" } as never)).toBe("native_result_terminal_disposition_mismatch");
+    expect(checkRecoveredCompletion(w.binding, w.proposal, { ...TERMINAL, runTerminalState: "failed" } as never)).toBe("native_result_terminal_not_succeeded");
+  }, 60_000);
   it("reads the Runner's recovered terminal from the event log: exactly one, of the owner", () => {
     const dir = mkdtempSync(join(tmpdir(), "recovered-terminal-"));
     try {
