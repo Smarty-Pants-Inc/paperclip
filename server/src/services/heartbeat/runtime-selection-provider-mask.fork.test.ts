@@ -10,7 +10,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues,
+  issueThreadInteractions, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -250,5 +251,35 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
     const outcome = await modelReceives(f.input).then(sent => (sent.includes(pin) ? "sent" : "masked"), (error: Error) => `error:${error.message}`);
     const [after] = await db.select({ profile: heartbeatRuns.runnerProfileJson, result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
     expect({ outcome, receipts: after }).toEqual({ outcome: "error:provider_input_id_holds_registered_value", receipts: before });
+  }, 120_000);
+  // The Pi path: a person's answer goes to the agent by a wake (its delivery recorded fallback_queued / wake_fallback for
+  // that wake's run), and the wake's run takes it as an interaction response. A choice id that holds a registered value
+  // is refused there. The answer must not be lost silently: its delivery fails once and the person is told once.
+  it("(4) an answer refused at the wake's selection fails its wake delivery and tells the person once that it was not sent", async () => {
+    const pin = "K7Q2X9";
+    const f = await fixture({}, [NEW_TO_RUN, pin]);
+    const [interaction] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issue.id, kind: "ask_user_questions",
+      sourceRunId: f.run.id, status: "answered", continuationPolicy: "wake_assignee", createdByAgentId: f.agent.id,
+      resolvedByUserId: "task-owner", resolvedAt: new Date(),
+      payload: { version: 1, questions: [{ id: "which", prompt: "Which one?", selectionMode: "single", required: true, allowOther: false,
+        options: [{ id: `opt-${pin}`, label: "The first" }] }] },
+      result: { version: 1, answers: [{ questionId: "which", optionIds: [`opt-${pin}`] }] } }).returning();
+    // The delivery as the delivery service leaves it once the wake is queued.
+    const [delivery] = await db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issue.id,
+      interactionId: interaction!.id, sourceRunId: f.run.id, targetRunId: f.run.id, correlationId: randomUUID(), payloadSha256: "0".repeat(64),
+      status: "fallback_queued", deliveryMode: "wake_fallback", attemptCount: 1, acknowledgedAt: new Date() }).returning();
+    f.input.task.context.interactionId = interaction!.id;
+    const outcome = await modelReceives(f.input).then(sent => (sent.includes(pin) ? "sent" : "masked"), (error: Error) => `error:${error.message}`);
+    const [after] = await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
+    const notices = (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id)))
+      .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent");
+    // The same refusal again (the wake run retried) adds no second notice.
+    await modelReceives(f.input).catch(() => undefined);
+    const noticesAfterRetry = (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id)))
+      .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent").length;
+    expect({ outcome, delivery: { status: after!.status, code: after!.lastErrorCode, errors: after!.errorCount },
+      notices: notices.length, noticesAfterRetry, tellsWhy: notices[0]?.body.includes("named with one of this task's secret values") ?? false })
+      .toEqual({ outcome: "error:provider_input_id_holds_registered_value",
+        delivery: { status: "failed", code: "provider_input_id_holds_registered_value", errors: 1 }, notices: 1, noticesAfterRetry: 1, tellsWhy: true });
   }, 120_000);
 });
