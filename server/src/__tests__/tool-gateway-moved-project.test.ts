@@ -106,6 +106,33 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   });
 
+  it.each([
+    ["the same default priority, the allow older", { allow: 100, block: 100 }],
+    ["an allow that outranks the block (lower priority number)", { allow: 50, block: 100 }],
+  ])("(2c) a block of the project the task moved INTO refuses before an allow of the admitted project: %s", async (_label, priority) => {
+    const f = await movedTask();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow in the admitted project", policyType: "allow", priority: priority.allow,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.admitted.id] } });
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Block in the moved-to project", policyType: "block", priority: priority.block,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(2d) without the move, the same admitted-project allow still lets the call through (guard)", async () => {
+    const f = await movedTask();
+    await h.db.update(issues).set({ projectId: f.admitted.id }).where(eq(issues.id, f.issue.id));
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow in the admitted project", policyType: "allow",
+      selectors: { toolName: "fixture:read_status", projectIds: [f.admitted.id] } });
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Block in the other project", policyType: "block",
+      selectors: { toolName: "fixture:read_status", projectIds: [f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).resolves.toMatchObject({ toolName: "read_status" });
+  });
+
   it("(3) still refuses a tool the project the task moved OUT OF blocks", async () => {
     const f = await movedTask();
     const gateway = await allowedFixtureTool(f);

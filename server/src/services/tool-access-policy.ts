@@ -2906,13 +2906,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
           [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
       }
-      // Priority orders policies within one project. A block of the project the task moved to refuses before any
-      // grant of the project it was admitted with, whatever the two priorities are: a move tightens, never loosens.
-      const movedBlock = movedMatch.matching.find(({ policy }) => policy.policyType === "block"
+      const movedBlocks = movedMatch.matching.filter(({ policy }) => policy.policyType === "block"
         && !matchingPolicies.some((entry) => entry.policy.id === policy.id));
-      if (movedBlock) {
-        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds,
-          [movedBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+      // A move can only tighten. A matching block of the project the task moved to refuses before ANY grant is read:
+      // priority orders the rules of one project among themselves, so an admitted-project allow of an older age or
+      // a lower priority number must not be read first and win over it (the loop below returns the first match).
+      if (movedBlocks.length > 0) {
+        const [first] = movedBlocks;
+        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
+          effectiveProfileIds, movedBlocks.map(({ policy }) => policy.id), { redactionPlan: redaction.redactionPlan,
+            policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
       }
       // An explicit exclusion in a profile bound to the moved-to project refuses too.
       const movedProfiles = await effectiveProfiles(movedCtx, cache);

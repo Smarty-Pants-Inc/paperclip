@@ -3031,10 +3031,12 @@ export function heartbeatService(
             companyId: agent.companyId,
             permissions: agent.permissions,
           },
-          project: taskProjectContext
-            ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
+          // The trust boundary is authority: it follows the project the run was admitted under, so a move to a project with
+          // a lighter policy cannot loosen it. The project whose workspace the run uses only adds to it (below).
+          project: admittedProjectContext
+            ? { companyId: agent.companyId, executionWorkspacePolicy: admittedProjectContext.executionWorkspacePolicy }
             : null,
-          workspaceSourceProject: workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
+          workspaceSourceProject: workspaceProjectContext && workspaceProjectContext.id !== admittedProjectContext?.id
             ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
             : null,
           issue: issueContext
