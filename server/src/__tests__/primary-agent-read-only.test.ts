@@ -180,6 +180,13 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await status(owner, "PATCH", `/issues/${chatId}`, { visibility: "private" })).toBe(200);
     expect(await status(owner, "GET", `/issues/${chatId}`)).toBe(200);
     expect([403, 404]).toContain(await status(member, "GET", `/issues/${chatId}`));
+    // A write answers as for an unknown issue and never says whose the chat is
+    for (const [method, path, body] of [["PATCH", `/issues/${chatId}`, { title: "Renamed" }], ["DELETE", `/issues/${chatId}`, undefined],
+      ["POST", `/issues/${chatId}/comments`, { body: "Hello", clientRequestId: randomUUID() }]] as const) {
+      const response = await call(member, method, path, body);
+      expect.soft(response.status, `${method} ${path.replace(chatId, ":id")}`).toBe(404);
+      expect.soft(await response.text()).not.toContain("owner person");
+    }
   });
 
   it("(4) leaves an agent that is nobody's primary agent as it is today", async () => {
