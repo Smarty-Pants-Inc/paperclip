@@ -37,6 +37,7 @@ import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
+import { RECOVERY_ORIGIN_KINDS } from "./origins.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 
@@ -268,9 +269,141 @@ export async function listStalledDependencies(db: Db, input: { companyId: string
   return stalls.map(stall => stallContext(stall, childIds.has(stall.issueId) ? "child" : "blocker"));
 }
 
+/** Origin of the recovery task a stall nobody waits on is handed to. */
+export const STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX = "issue_blocker_stalled_owner_chain";
+const RECOVERY_TASK_ORIGIN_KINDS: readonly string[] = Object.values(RECOVERY_ORIGIN_KINDS);
+
+/** Whether any open, agent-assigned issue waits on the stalled one (its parent, or an issue it blocks). */
+async function stallHasAgentWaiter(db: Db, stall: StallRow) {
+  const [waiter] = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, stall.companyId), ne(issues.id, stall.issueId),
+    inArray(issues.status, WAKEABLE_WAITER_STATUSES), isNull(issues.hiddenAt),
+    sql`${issues.assigneeAgentId} is not null`,
+    or(
+      stall.parentId ? eq(issues.id, stall.parentId) : sql`false`,
+      sql`exists (select 1 from ${issueRelations} r where r.company_id = ${stall.companyId}
+            and r.type = 'blocks' and r.issue_id = ${stall.issueId} and r.related_issue_id = ${issues.id})`,
+    ),
+  )).limit(1);
+  return Boolean(waiter);
+}
+
+/**
+ * The agent a stall nobody waits on goes to, in the company's own recovery-owner
+ * order: the stuck assignee's managers (nearest first), then the managers of the
+ * agent that created the task, then the company's top agents. Never the stuck
+ * assignee, never an agent that takes no wakes, and never a person's own chat
+ * assistant (the agent of an open chat owned by a person), so background
+ * recovery does not land in that person's conversation.
+ */
+async function stallOwnerChainAgent(db: Db, stall: StallRow, createdByAgentId: string | null,
+  acceptsWakes: (agentId: string) => Promise<boolean>) {
+  const companyAgents = await db.select({ id: agents.id, reportsTo: agents.reportsTo, createdAt: agents.createdAt })
+    .from(agents).where(eq(agents.companyId, stall.companyId));
+  const byId = new Map(companyAgents.map((agent) => [agent.id, agent]));
+  const personChatAgents = new Set((await db.selectDistinct({ agentId: issues.conversationAgentId }).from(issues).where(and(
+    eq(issues.companyId, stall.companyId), sql`${issues.conversationAgentId} is not null`,
+    sql`${issues.conversationUserId} is not null`, notInArray(issues.status, TERMINAL_ISSUE_STATUSES), isNull(issues.hiddenAt),
+  ))).map((row) => row.agentId));
+  const order: string[] = [];
+  const chainOf = (startAgentId: string | null) => {
+    const seen = new Set<string>();
+    let current = startAgentId ? byId.get(startAgentId) : undefined;
+    while (current?.reportsTo && !seen.has(current.reportsTo)) {
+      seen.add(current.reportsTo);
+      const manager = byId.get(current.reportsTo);
+      if (!manager) break;
+      order.push(manager.id);
+      current = manager;
+    }
+  };
+  chainOf(stall.assigneeAgentId);
+  chainOf(createdByAgentId);
+  for (const root of companyAgents.filter((agent) => !agent.reportsTo)
+    .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id))) {
+    order.push(root.id);
+  }
+  for (const agentId of new Set(order)) {
+    if (agentId === stall.assigneeAgentId || personChatAgents.has(agentId)) continue;
+    if (await acceptsWakes(agentId)) return agentId;
+  }
+  return null;
+}
+
+/**
+ * Hand a spent recovery that nobody waits on to an agent in the owner chain: a recovery
+ * task under the stalled issue, held by that agent and woken by assignment, once
+ * per stall (the task's origin names the recovery action). The agent works its
+ * own task and never takes a turn on the stalled one.
+ */
+async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, stall: StallRow,
+  acceptsWakes: (agentId: string) => Promise<boolean>) {
+  const [stalledIssue] = await db.select({ originKind: issues.originKind, createdByAgentId: issues.createdByAgentId,
+    projectId: issues.projectId, goalId: issues.goalId, billingCode: issues.billingCode }).from(issues)
+    .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
+  if (!stalledIssue || RECOVERY_TASK_ORIGIN_KINDS.includes(stalledIssue.originKind)) return "skipped" as const;
+  if (await stallHasAgentWaiter(db, stall)) return "skipped" as const;
+  const fingerprint = `${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:${stall.actionId}`;
+  const idempotencyKey = `${fingerprint}:wake`;
+  let [task] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId, status: issues.status })
+    .from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.parentId, stall.issueId),
+      eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originFingerprint, fingerprint)))
+    .limit(1);
+  if (!task) {
+    const ownerAgentId = await stallOwnerChainAgent(db, stall, stalledIssue.createdByAgentId, acceptsWakes);
+    if (!ownerAgentId) return "no_owner" as const;
+    const label = stall.identifier ?? stall.issueId;
+    const { issueService } = await import("../issues.js");
+    task = await issueService(db).create(stall.companyId, {
+      title: `Recover stalled task ${label}`,
+      description: [
+        `${label} is blocked: Paperclip's automatic recovery stopped, and no agent waits on it.`,
+        `Recovery: ${stall.kind} — ${stall.cause} (${stall.status}).`,
+        ...(stall.nextAction ? [`Next action: ${stall.nextAction}`] : []),
+        "",
+        `Release it if you can (Retry, or a restore with a board user's Retry grant), or reassign it.`,
+        `If neither is yours to do, raise it to your own manager. Ask a person only for a call that only they can make.`,
+      ].join("\n"),
+      status: "todo",
+      priority: "high",
+      parentId: stall.issueId,
+      parentDepthPolicy: "allow_nested",
+      projectId: stalledIssue.projectId,
+      goalId: stalledIssue.goalId,
+      assigneeAgentId: ownerAgentId,
+      originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
+      originId: stall.issueId,
+      originFingerprint: fingerprint,
+      billingCode: stalledIssue.billingCode,
+    });
+    await logActivity(db, {
+      companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
+      action: "issue.blocker_stalled_owner_chain_task", entityType: "issue", entityId: stall.issueId,
+      agentId: ownerAgentId, issueId: stall.issueId,
+      details: { relation: "owner_chain", recoveryActionId: stall.actionId, recoveryIssueId: task!.id, ownerAgentId },
+    });
+  }
+  if (!task?.assigneeAgentId || TERMINAL_ISSUE_STATUSES.includes(task.status)) return "already" as const;
+  const [delivered] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, stall.companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+    inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES))).limit(1);
+  if (delivered) return "already" as const;
+  const wake = await enqueueWakeup(task.assigneeAgentId, {
+    source: "automation", triggerDetail: "system", reason: "issue_assigned",
+    payload: { issueId: task.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId },
+    idempotencyKey, requestedByActorType: "system", requestedByActorId: "issue-blocker-stall",
+    contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "issue_assigned",
+      source: "issue.blocker_stalled_owner_chain" },
+    allowRunCoalescing: false,
+    issueStateGuard: { statuses: WAKEABLE_WAITER_STATUSES, assigneeAgentId: task.assigneeAgentId },
+  });
+  return wake ? "woken" as const : "deferred" as const;
+}
+
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
   opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
-  const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
+  const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, ownerChain: 0,
+    retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
   let stalled: StallRow[];
@@ -416,6 +549,18 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
       after = waiters.at(-1)!.id;
       // Skipped waiters (agents taking no wakes) never pin later ones: the next pass resumes here.
       if (scanned >= MAX_WAITERS_SCANNED_PER_STALL) { waiterCursors.set(cursorKey, after); retryAt(Date.now()); break; }
+    }
+    // A spent recovery nobody waits on goes up the owner chain (the stalled
+    // issue's own pass only). An open board hold keeps its own path to a person.
+    if (stall.status === "resolved" && (!opts.issueId || stall.issueId === opts.issueId)) {
+      try {
+        const handed = await handStallToOwnerChain(db, enqueueWakeup, stall, acceptsWakes);
+        if (handed === "woken") result.ownerChain += 1;
+        else if (handed === "deferred") { result.deferred += 1; retryAt(Date.now() + REFUSED_WAKE_RETRY_MS); }
+      } catch {
+        // The next sweep retries: the task's origin and the wake's key keep it once per stall.
+        result.failed += 1;
+      }
     }
   }
   return result;
