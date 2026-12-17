@@ -30,6 +30,10 @@ import { stageNativeRunnerWakeAttachments } from "../services/native-runtime/nat
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { documentService } from "../services/documents.js";
+import { documentRevisions } from "@paperclipai/db";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { getIssueContinuationSummaryDocument } from "../services/issue-continuation-summary.js";
+import { forgetRunCopies } from "../services/tool-access/connections/run-copies.js";
 
 // What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
 // newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
@@ -630,6 +634,50 @@ describe("shared AI connection: the whole native session decides, not the task r
       const observed = { before, after: await f.continues(row, daveRuntime, f.dave) };
       console.log("OBS withdrawn-description", JSON.stringify(observed));
       expect(observed).toEqual({ before: true, after: false });
+    }, 60_000);
+
+    /** An earlier run, of a session since reset, saved the task's continuation summary v1; carol's clean turn of S takes it in and saves v2. */
+    async function summaryTakenIn() {
+      let earlier = { id: "", createdAt: new Date() };
+      let tookIn = false;
+      const turn = await carolsCleanTurn(async f => {
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+          issueId: f.shared, contextSnapshot: { issueId: f.shared } }).returning();
+        earlier = { id: run!.id, createdAt: run!.createdAt };
+        await documentService(db).upsertIssueDocument({ issueId: f.shared, key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, format: "markdown",
+          body: "Summary v1: the vendor quote is 40k", createdByRunId: run!.id, createdByAgentId: f.agentId });
+      }, async (f, runId) => {
+        // As task preparation reads it (task-context.ts) and gives it to the continuation as completed work.
+        const summary = await getIssueContinuationSummaryDocument(db, f.shared);
+        const continuation = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.shared, agentId: f.agentId,
+          context: { issueId: f.shared }, runId, summary: summary?.body ?? null, exposeLowTrustRaw: false });
+        tookIn = JSON.stringify(continuation).includes("vendor quote is 40k");
+        await documentService(db).upsertIssueDocument({ issueId: f.shared, key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, format: "markdown",
+          body: "Summary v2: proceeding", baseRevisionId: summary?.latestRevisionId ?? null, createdByRunId: runId, createdByAgentId: f.agentId });
+      });
+      const [v1] = await db.select({ id: documentRevisions.id }).from(documentRevisions).where(eq(documentRevisions.createdByRunId, earlier.id));
+      return { ...turn, earlier, tookIn, v1Id: v1!.id };
+    }
+    const latestSummary = async (issueId: string) => (await getIssueContinuationSummaryDocument(db, issueId))?.body ?? null;
+
+    it("RED: an older summary revision a later clean session took in is blanked by a data deletion of its run; dave does not continue", async () => {
+      const { f, row, daveRuntime, earlier, tookIn, v1Id } = await summaryTakenIn();
+      const before = await f.continues(row, daveRuntime, f.dave);
+      // "Delete data" for an app the earlier run used (content-deletion.ts): its copies go, the v1 revision's text is blanked in place.
+      await db.transaction(async tx => forgetRunCopies(tx as never, f.companyId, { id: earlier.id, changed: false }, { issueId: f.shared, createdAt: earlier.createdAt }));
+      const [v1] = await db.select({ body: documentRevisions.body }).from(documentRevisions).where(eq(documentRevisions.id, v1Id));
+      const observed = { tookIn, before, v1Blanked: v1!.body === "", latest: await latestSummary(f.shared), after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-summary-revision", JSON.stringify(observed));
+      expect(observed).toEqual({ tookIn: true, before: true, v1Blanked: true, latest: "Summary v2: proceeding", after: false });
+    }, 60_000);
+
+    it("RED: an older revision's text changed in place (no new revision), after a later clean session took it in; dave does not continue", async () => {
+      const { f, row, daveRuntime, tookIn, v1Id } = await summaryTakenIn();
+      const before = await f.continues(row, daveRuntime, f.dave);
+      await db.update(documentRevisions).set({ body: "" }).where(eq(documentRevisions.id, v1Id));
+      const observed = { tookIn, before, after: await f.continues(row, daveRuntime, f.dave) };
+      console.log("OBS withdrawn-revision-in-place", JSON.stringify(observed));
+      expect(observed).toEqual({ tookIn: true, before: true, after: false });
     }, 60_000);
 
     // What must still work: an edit that keeps the earlier text (a document's new revision), and the system rewriting its own notice

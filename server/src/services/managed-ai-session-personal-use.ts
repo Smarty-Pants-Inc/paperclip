@@ -385,6 +385,20 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
 }
 
 /**
+ * Record, now, that content of these tasks was withdrawn (task_content_withdrawals), as the database triggers do for a deleted or edited row,
+ * for a withdrawal no trigger sees: a data deletion that removes a run's copies (its results, the handoffs that carried them). A task that no
+ * longer exists is skipped.
+ */
+export async function recordTaskContentWithdrawn(db: Db, input: { companyId: string; issueIds: readonly (string | null)[] }) {
+  const ids = [...new Set(input.issueIds)].filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  if (ids.length === 0 || !isUuidLike(input.companyId)) return;
+  await db.execute(sql`insert into task_content_withdrawals as withdrawn (company_id, issue_id, last_withdrawn_at)
+    select ${issues.companyId}, ${issues.id}, clock_timestamp() from ${issues}
+    where ${issues.companyId} = ${input.companyId} and ${issues.id} in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)})
+    on conflict (company_id, issue_id) do update set last_withdrawn_at = greatest(withdrawn.last_withdrawn_at, excluded.last_withdrawn_at)`);
+}
+
+/**
  * Whether anything was withdrawn from the tasks these runs worked on since the first of them was created: a comment deleted, a person's
  * comment edited, a file removed, the description changed, a document removed from the task, a document's text changed without keeping its
  * earlier revision, or a revision deleted (task_content_withdrawals, written by database triggers in the withdrawing transaction). Such a

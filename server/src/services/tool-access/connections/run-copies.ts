@@ -8,6 +8,7 @@ import {
   nativeRunResults,
   type Db,
 } from "@paperclipai/db";
+import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-use.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { settledRunSql } from "./content-deletion.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
@@ -36,6 +37,10 @@ export async function forgetRunInTrainingExamples(tx: Db, companyId: string, run
 }
 
 export async function forgetRunCopies(tx: Db, companyId: string, run: { id: string; changed: boolean }, row: { issueId: string | null; createdAt: Date }) {
+  // Ours (a shared AI connection): what this removes (the run's results, the summary revisions it wrote, the handoffs that carried them) may
+  // already be in a later conversation on the task, so the task's content counts as withdrawn and that conversation never continues for
+  // another person. A blanked summary revision is also logged by the database trigger, in whichever task it is.
+  let scrubbed = false;
   const results = await tx
     .select({ id: nativeRunResults.id, resultJson: nativeRunResults.resultJson })
     .from(nativeRunResults)
@@ -47,6 +52,7 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
       .set({ resultJson: { ...cleaned, [RUN_CONTENT_DELETED_MARKER]: new Date().toISOString() } })
       .where(eq(nativeRunResults.id, result.id));
     run.changed = true;
+    scrubbed = true;
   }
   const summaries = await tx
     .update(documentRevisions)
@@ -61,6 +67,7 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
     .returning({ id: documentRevisions.id, documentId: documentRevisions.documentId });
   if (summaries.length > 0) {
     run.changed = true;
+    scrubbed = true;
     await tx
       .update(documents)
       .set({ latestBody: "" })
@@ -82,7 +89,11 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
       settledRunSql(sql`${heartbeatRuns.id}`),
     ))
     .returning({ id: heartbeatRuns.id });
-  if (handoffs.length > 0) run.changed = true;
+  if (handoffs.length > 0) {
+    run.changed = true;
+    scrubbed = true;
+  }
+  if (scrubbed) await recordTaskContentWithdrawn(tx, { companyId, issueIds: [row.issueId] });
 }
 
 

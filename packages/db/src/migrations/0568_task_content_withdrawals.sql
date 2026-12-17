@@ -1,4 +1,4 @@
--- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on issue_comments, issue_attachments, issues, issue_documents, documents and document_revisions that only upsert one row of it for a withdrawal (a deleted comment, a person's edited comment, a removed file, a changed description, a document removed from a task, a document's text changed without a new revision, a deleted revision) and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the wait for the CREATE TRIGGER table locks. Every statement is idempotent on replay.
+-- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on issue_comments, issue_attachments, issues, issue_documents, documents and document_revisions that only upsert one row of it for a withdrawal (a deleted comment, a person's edited comment, a removed file, a changed description, a document removed from a task, a document's text changed without a new revision, a revision deleted or its text changed) and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the wait for the CREATE TRIGGER table locks. Every statement is idempotent on replay.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "task_content_withdrawals" (
 	"company_id" uuid NOT NULL,
@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS "task_content_withdrawals" (
 -- row changed (clock_timestamp, not the transaction's start). A conversation that began before it may hold what was
 -- withdrawn, so it never continues for another person. An edit of an agent's or the system's comment is not a
 -- withdrawal; its deletion is. A document edit that adds a revision keeps the earlier text, so only a text change
--- without one counts. A task being deleted is skipped: nothing continues on a deleted task.
+-- without one counts, and any change to a kept revision's text (a data deletion blanks earlier revisions in place).
+-- A task being deleted is skipped: nothing continues on a deleted task.
 CREATE OR REPLACE FUNCTION paperclip_task_content_withdrawn() RETURNS trigger
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 DECLARE
@@ -38,7 +39,7 @@ BEGIN
 			document := OLD.id;
 		END IF;
 	ELSIF TG_TABLE_NAME = 'document_revisions' THEN
-		document := OLD.document_id;
+		IF TG_OP = 'DELETE' OR OLD.body IS DISTINCT FROM NEW.body THEN document := OLD.document_id; END IF;
 	END IF;
 	IF task IS NOT NULL THEN
 		INSERT INTO task_content_withdrawals AS withdrawn (company_id, issue_id, last_withdrawn_at)
@@ -71,5 +72,5 @@ DROP TRIGGER IF EXISTS paperclip_task_content_withdrawn ON documents;--> stateme
 CREATE TRIGGER paperclip_task_content_withdrawn AFTER UPDATE OF latest_body ON documents
 	FOR EACH ROW EXECUTE FUNCTION paperclip_task_content_withdrawn();--> statement-breakpoint
 DROP TRIGGER IF EXISTS paperclip_task_content_withdrawn ON document_revisions;--> statement-breakpoint
-CREATE TRIGGER paperclip_task_content_withdrawn AFTER DELETE ON document_revisions
+CREATE TRIGGER paperclip_task_content_withdrawn AFTER DELETE OR UPDATE OF body ON document_revisions
 	FOR EACH ROW EXECUTE FUNCTION paperclip_task_content_withdrawn();
