@@ -22,6 +22,7 @@ import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
@@ -135,6 +136,7 @@ export interface HeartbeatExecutionConfigurationInput {
     appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
     finalizeAiConnectionBusyDeferral: ReturnType<typeof createHeartbeatRetries>["finalizeAiConnectionBusyDeferral"];
     warmPrepareCache?: WarmTurnPrepareCache;
+    pluginWorkerManager?: PluginWorkerManager;
   };
   // The executor must observe these before a later preparation step can throw.
   onFailureSecretsResolved: (readSecrets: () => string[]) => void;
@@ -425,6 +427,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             responsibleUserId,
             adapterType: agent.adapterType,
             binding: aiBinding,
+            pluginWorkerManager: input.services.pluginWorkerManager,
             config: { ...cached.resolvedConfig },
           }));
           onManagedAiRuntimeAcquired(managedAiRuntime);
@@ -664,6 +667,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
           : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
+        onFilesLeftOut: async message => {
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message,
+            payload: { code: "SKILL_FILES_LEFT_OUT" } });
+        },
         selectVersions: async entries => {
           const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
           const availableKeys = new Set(available.map(entry => entry.key));
@@ -727,6 +734,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         responsibleUserId,
         adapterType: agent.adapterType,
         binding: aiBinding,
+        pluginWorkerManager: input.services.pluginWorkerManager,
         config: { ...resolvedConfig },
       })).then(runtime => {
         onManagedAiRuntimeAcquired(runtime);

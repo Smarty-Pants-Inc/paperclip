@@ -43,6 +43,8 @@ import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { notFound } from "../errors.js";
 import { issueService } from "./issues.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
@@ -2816,6 +2818,12 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        if (params.interaction?.kind === "request_decision_view") {
+          const experimental = await instanceSettingsService(db).getExperimental();
+          if (experimental.enableInteractiveDecisionViews !== true) {
+            throw notFound("Interactive decision views are not enabled");
+          }
+        }
         const interaction = await issueThreadInteractionService(db).create(issue, params.interaction as CreateIssueThreadInteraction, {
           agentId: params.authorAgentId ?? null,
         });

@@ -19,6 +19,8 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
+import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -145,6 +147,7 @@ export const NATIVE_PROVIDER_STATE_INCOMPATIBLE = "native_provider_state_incompa
 /** The provider ended this run's session with a failed terminal. */
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
 const GITHUB_REVIEW_SUPERSEDED = "github_review_superseded";
+const NATIVE_RESTART_RECOVERY_BLOCKED = "native_restart_recovery_blocked";
 /**
  * `runnerProfileJson` key on a run whose result was accepted but whose
  * provider state backup was not saved. Its per-turn sandbox is released after
@@ -373,6 +376,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  "native_continuation_requires_reconciliation",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...WORKSPACE_STORAGE_RETRY_CODES,
 ]);
@@ -381,9 +385,11 @@ const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null;
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null; supersededByFreshContinuation: boolean;
+    processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
     runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
 ): Promise<boolean> {
+  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
@@ -391,6 +397,13 @@ async function isUnstartedInheritedFollowUp(
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
+  // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
+  // mean a turn started.
+  if (run.status === "failed" && checkpoint.terminal == null && run.processPid === null && run.processGroupId === null
+    && run.processStartedAt === null && identity.runId === run.id && checkpoint.cursor === null
+    && run.runnerProfileJson.nativeControllerRecovery == null
+    && await nativeRunNeverOpened(db, { ...input, runId: run.id })) return true;
   return nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true });
 }
 
@@ -536,6 +549,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
+      supersededByFreshContinuation: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
@@ -952,6 +966,7 @@ export function rebindNativeSessionCheckpoint(input: {
     agentId: string;
     nativeSessionId: string | null;
     errorCode?: string | null;
+    supersededByFreshContinuation?: boolean;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1002,6 +1017,8 @@ export function rebindNativeSessionCheckpoint(input: {
     return null;
   }
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
+  if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
+  if (input.previousRun.supersededByFreshContinuation === true) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
