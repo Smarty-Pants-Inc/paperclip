@@ -503,6 +503,32 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       expect((await asWorker({ title: "x" }, await agentKey(worker, owner), await directedRun(worker, owner))).status, "for someone else").toBe(403);
     });
 
+    it("(6f) refuses an agent handing a routine on for a person who may not assign", async () => {
+      // A member who is not a viewer may assign under simple mode's company-wide default (authorization.ts,
+      // allow_simple_company_member); a viewer may not.
+      const worker = await agent(admin);
+      const first = await agent(admin), next = await agent(admin);
+      const routine = await routineFor(member, first);
+      const forMember = await agentKey(worker, member);
+      const memberRun = await directedRun(worker, member);
+      const assigneeOf = () => server.db.select({ id: routines.assigneeAgentId }).from(routines).where(eq(routines.id, routine.id)).then(rows => rows[0]?.id);
+      const setRole = (membershipRole: string) => server.db.update(companyMemberships).set({ membershipRole })
+        .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, member)));
+      await setRole("viewer");
+      try {
+        const handOff = await asAgent(forMember, "PATCH", `/routines/${routine.id}`, { assigneeAgentId: next }, memberRun);
+        const body = await handOff.text();
+        expect(handOff.status, body).toBe(403);
+        expect(JSON.parse(body), "refused as the person it acts for").toMatchObject({ code: "RESPONSIBLE_USER_UNAUTHORIZED" });
+        expect(await assigneeOf(), "the routine is unchanged").toBe(first);
+      } finally {
+        await setRole("member");
+      }
+      // control: the same agent, for the same member as a non-viewer, may hand it on
+      expect((await asAgent(forMember, "PATCH", `/routines/${routine.id}`, { assigneeAgentId: next }, memberRun)).status).toBe(200);
+      expect(await assigneeOf()).toBe(next);
+    });
+
     it("(6c) a manual run started by a member carries that member", async () => {
       const routine = await routineFor(admin, await agent(admin));
       const response = await call(member, "POST", `/routines/${routine.id}/run`, {});
