@@ -366,11 +366,23 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   return reply ? Math.max(activeRun.createdAt.getTime(), reply.createdAt.getTime()) : Infinity;
 }
 
+/** Why a person's later message must wait for this run's next turn instead of joining it: the run is answering a
+ * carried batch, or a message woke it and it has not replied yet. Until that first reply, the run's one reply is
+ * credited to every message it received, so a reply that answered only the later message would leave the first
+ * one unanswered with nothing to show it. A chat's Steer and routed sends honor both; GitHub honors the batch. */
+export async function steeringHoldForRun(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
+  run: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">, wake: Pick<IssueQueueWake, "payload">) {
+  // Parked input has no independent turn. Interaction responses have their own delivery contract.
+  if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return null;
+  if (waitsForCarriedOpening(run, wake)) return "carried_opening" as const;
+  return await chatSteeringBoundary(executor, issue, run) === Infinity ? "first_reply" as const : null;
+}
+
 /**
  * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
  * so a plain Send is not shown as joining it: one the chat fence holds for its own next run, and every entry
- * queued behind it (nothing overtakes a held person message). A person's Steer is still offered except
- * during a carried opening batch, which must finish on its own.
+ * queued behind it (nothing overtakes a held person message). A person's Steer is offered only once the run
+ * has replied, and not during a carried opening batch, which must finish on its own.
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
@@ -389,6 +401,11 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   const separate = waitsForCarriedOpening(run, wake);
   if (separate) queue.steeringDisposition = "unsupported";
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
+  // Before the first reply a person's Steer waits too (steeringHoldForRun), so it is not offered. Marked as the
+  // carried batch is: the chat reads "temporarily unavailable" as a starting agent and then hides Interrupt.
+  if (!separate && boundary === Infinity && !isInteractionWake(wake) && queue.steeringDisposition === "available") {
+    queue.steeringDisposition = "unsupported";
+  }
   if (boundary <= run.createdAt.getTime()) return;
   let held = false;
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
@@ -406,7 +423,8 @@ export async function findAutomaticSteeringHead(
   issue: AutomaticSteeringIssue,
   activeRun: AutomaticSteeringRun,
   includeAnswers: boolean,
-  /** A person's own Steer keeps the line at the run's creation; only automatic delivery waits for the first reply. */
+  /** A person's own Steer keeps the line at the run's creation. Whether it may join before the run's first reply
+   * is checked under the lock (steeringHoldForRun); automatic delivery waits for that reply here. */
   mode: "automatic" | "manual" = "automatic",
 ): Promise<{ queueId: string; commentId: string; answeredByUserId?: string } | null> {
   if (!issue.assigneeAgentId || activeRun.status !== "running" || !runTargetsIssue(activeRun as IssueQueueRun, issue.id)) return null;
@@ -908,6 +926,13 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
                   throw new QueuedCommentMutationError("queued_comment_order_mismatch", "Older steerable input must be delivered first");
                 }
               }
+            }
+            // A person's Steer or routed send waits for the run's first reply too (automatic delivery already waits in
+            // findAutomaticSteeringHead): steered in before it, the run's one reply is credited to both messages.
+            if (issue.conversationAgentId && run?.status === "running" && wake &&
+                await steeringHoldForRun(tx, issue, run, wake) === "first_reply") {
+              throw new QueuedCommentMutationError("steering_temporarily_unavailable",
+                "The agent has not replied yet. This message stays queued for its next turn.");
             }
             // Recheck under the queue lock against edits and later-row delivery.
             if (issue.conversationAgentId && queue.entries.some(({ comment }) => isConversationReset(comment.body))) {

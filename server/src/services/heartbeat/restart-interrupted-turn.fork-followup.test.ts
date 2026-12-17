@@ -6,8 +6,9 @@ import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase,
+  activityLog, agents, agentWakeupRequests, chatActions, chatEndpoints, companies, createDb, environmentLeases, heartbeatRunEvents,
+  heartbeatRuns, issueComments, issues, nativeRunFinalizations, runIdentityContexts, startEmbeddedPostgresTestDatabase, toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { createQueuedCommentQueue } from "../../modules/wake-queue/index.js";
@@ -21,6 +22,8 @@ import { withRemoteRunnerTurnProof } from "../native-runtime/native-session-exec
 import { readRemoteRunnerRecoveryError, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { requestInterruptedNativeTurnRetry } from "./restart-interrupted-turn.js";
+import { steerGitHubInboundWake } from "../chat-channels/github/inbound-steering.js";
+import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { buildPaperclipWakePayload } from "./run-preparation.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -233,4 +236,96 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
       expect(audit).toMatchObject([{ runId: null, details: { commentId: warnings[0].id, sourceRunId: source,
         heldCommentIds: [first], successorRunId: winner.id } }]);
     }
+  });
+
+// A later message must not join a turn whose reply cannot be attributed to it: before a chat turn's first reply the run's
+// one reply is credited to every message it received, and a carried batch's opening answer cannot be attributed once a
+// steer joins it. A reply that answered only the steered message would leave the first one silently unanswered.
+it.each(["chat steer before first reply", "chat steer after first reply", "github during carried opening",
+  "github before first reply"])(
+  "holds a later message the turn cannot attribute: %s", async scenario => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), actor = "local-board";
+    const github = scenario.startsWith("github"), replied = scenario.includes("after first reply");
+    const carried = scenario.includes("carried"), held = scenario === "chat steer before first reply" || carried;
+    const conversationId = randomUUID(), started = new Date(Date.now() - 60_000);
+    await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ companyId, id: agentId, name: "Worker", adapterType: "paperclip_runner", status: "running",
+      adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Example", assigneeAgentId: agentId, responsibleUserId: actor,
+      status: "in_progress", conversationAgentId: github ? null : agentId, conversationState: github ? null : "waiting",
+      conversationUserId: github ? null : actor, conversationSessionGeneration: 0 });
+    const person = { companyId, issueId, authorType: "user", authorUserId: actor } as const;
+    const [first] = await db.insert(issueComments).values({ ...person, body: "Run the long check, then report", createdAt: started })
+      .returning();
+    const [interrupted] = carried ? await db.insert(issueComments).values({ ...person, body: "Check the build first",
+      createdAt: new Date(started.getTime() - 30_000) }).returning() : [];
+    const opening = interrupted ? [interrupted.id, first.id] : [first.id];
+    const [identity] = await db.insert(runIdentityContexts).values({ companyId, runId, revision: 1, responsibleUserId: actor,
+      cause: "run_start", correlationId: randomUUID(), status: "accepted", acceptedAt: started }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, id: runId, issueId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", responsibleUserId: actor, activeIdentityContextId: identity.id,
+      createdAt: started, startedAt: started,
+      contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: first.id, wakeCommentIds: opening,
+        ...(interrupted ? { carriedQuestionCommentIds: [interrupted.id] } : {}),
+        conversationSessionGeneration: 0, ...(github ? { chatConversationId: conversationId } : {}) } }).returning();
+    const [issue] = await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId)).returning();
+    if (replied) await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
+      createdByRunId: run.id, body: "Started the check; it takes a few minutes" });
+    const [later] = await db.insert(issueComments).values({ ...person, body: "Also tell me the version", clientRequestId: randomUUID() })
+      .returning();
+    const steered = () => db.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.runId, run.id),
+      eq(runIdentityContexts.messageId, later.id), eq(runIdentityContexts.cause, "steering")));
+    let wakeId: string;
+    if (github) {
+      const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `github-${randomUUID()}`,
+        name: "GitHub", type: "mcp_http", status: "active" }).returning();
+      const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application.id, name: "GitHub",
+        uid: `github-${randomUUID()}`, connectionKind: "managed", ownership: "customer", transport: "mcp_remote" }).returning();
+      const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection.id, provider: "github",
+        publicId: `example/${companyId.slice(0, 6)}`, assignedAgentId: agentId }).returning();
+      const payload = { agentId, issueId, commentId: later.id, requestedByActorType: "user", requestedByActorId: actor };
+      const [action] = await db.insert(chatActions).values({ companyId, endpointId: endpoint.id, kind: "message",
+        providerActionId: randomUUID(), payload }).returning();
+      const request = createDurableChatWakeupRequest({ id: action.id, companyId, agentId, issueId, commentId: later.id,
+        requestedByActorType: "user", requestedByActorId: actor, requestedAt: action.createdAt, authorize: async () => {} });
+      await db.insert(agentWakeupRequests).values({ id: action.id, companyId, agentId, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "deferred_issue_execution", idempotencyKey: request.idempotencyKey,
+        requestedByActorType: "user", requestedByActorId: actor,
+        payload: withQueuedCommentIdsInWakePayload({ issueId, commentId: later.id }, [later.id]) });
+      const authorize = (async () => ({ issue, conversation: { id: conversationId } })) as unknown as Parameters<typeof steerGitHubInboundWake>[3];
+      // No live runner answers here, so a delivery that gets that far fails; what counts is whether it was attempted.
+      await steerGitHubInboundWake(db, action, request, authorize).catch(() => undefined);
+      wakeId = action.id;
+    } else {
+      await deliverConversationComments(db, issue, heartbeatService(db).wakeup);
+      const user = { actorType: "user", actorId: actor, agentId: null, agentApiKeyId: null, runId: null } as const;
+      const board = await readBoardQueuedComments({ executor: db, issue, activeRun: run, actor: user });
+      expect(board.entries.map(entry => entry.comment.id)).toEqual([later.id]);
+      const steer = createBoardQueuedCommentSteering(db, { requireQueueHead: true });
+      const refusal = await steer({ issue, actor: user, targetRunId: run.id, queueId: board.queueId!, revision: board.revision,
+        commentId: later.id }).then(() => null, (error: { code?: string }) => error);
+      // Without a live runner a delivery that gets past the hold fails too, so tell the hold by its own reason.
+      const reason = "The agent has not replied yet. This message stays queued for its next turn.";
+      if (!held) expect((refusal as { message?: string } | null)?.message).not.toBe(reason);
+      else {
+        expect(refusal).toMatchObject({ code: "steering_temporarily_unavailable", message: reason });
+        // Steer is not offered (with no live runner here the board reads the session as unavailable anyway).
+        expect(board.steeringDisposition).not.toBe("available");
+      }
+      wakeId = board.queueId!;
+    }
+    if (!held) {
+      // An ordinary GitHub review still takes a new message before its first reply (a new commit updates the review).
+      if (github) expect(await steered()).toHaveLength(1);
+      return;
+    }
+    // The board reserves a Steer's identity before it takes the queue lock; GitHub delivery reserves it only to send.
+    if (github) expect(await steered()).toHaveLength(0);
+    const reload = createDb(postgres.connectionString);
+    try {
+      const [saved] = await reload.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect(saved.payload?.githubSteering).toBeUndefined();
+      expect(queuedCommentIdsFromWakePayload(saved.payload)).toEqual([later.id]);
+    } finally { await reload.$client.end(); }
   });

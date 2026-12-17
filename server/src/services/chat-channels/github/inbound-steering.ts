@@ -174,15 +174,25 @@ export async function steerGitHubInboundWake(
       Object.values(entry.reasons).some(count => typeof count === "number" && count > 0))) return null;
     const current = await authorize(tx, action);
     if (!current.issue.executionRunId) return null;
-    const [run] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
+    const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt,
+      status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
       responsibleUserId: heartbeatRuns.responsibleUserId, activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
       nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
       contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
-        'chatConversationId', ${heartbeatRuns.contextSnapshot}->'chatConversationId', 'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId')`,
+        'chatConversationId', ${heartbeatRuns.contextSnapshot}->'chatConversationId', 'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
+        'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+        'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, current.issue.executionRunId),
       eq(heartbeatRuns.companyId, request.companyId), eq(heartbeatRuns.agentId, request.agentId)));
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.activeIdentityContextId ||
         boundRunIssueId(run) !== request.issueId || run.contextSnapshot.chatConversationId !== current.conversation.id) return null;
+    // As on the board, a comment does not join a carried batch: the publisher cannot attribute that batch's opening
+    // answer once a steer joins the turn. It stays queued, and the release drain takes it after this run. An
+    // ordinary review still takes a new message before its first reply (a new commit updates the review).
+    const { steeringHoldForRun } = await import("../../../modules/wake-queue/index.js");
+    if (await steeringHoldForRun(tx, { id: request.issueId, companyId: request.companyId }, run, wake) === "carried_opening") {
+      return null;
+    }
     const [comment] = await tx.select().from(issueComments).where(and(eq(issueComments.id, request.commentId),
       eq(issueComments.companyId, request.companyId), eq(issueComments.issueId, request.issueId), isNull(issueComments.deletedAt)));
     const [origin] = await tx.select({ sourceTrust: issueComments.sourceTrust }).from(issueComments).where(and(
