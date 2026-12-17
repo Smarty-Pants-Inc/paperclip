@@ -22,6 +22,7 @@ import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { nativeSha256 } from "./canonical.js";
 import { recordNativeAttentionAssessment } from "./work-assessments.js";
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor } from "../provider-input-redaction.js";
 import { findSatisfiedConnection } from "../satisfied-connection-intents.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -482,7 +483,19 @@ export async function materializeLegacyQuestionResponseWakeProjection(input: {
     && candidate.response.status === "answered"
   );
   if (!response) return null;
-  const summaryMarkdown = record(response.response.result).summaryMarkdown;
+  // Ours: this copy goes into a direct adapter's prompt after the run's provider input was masked, so it is masked here,
+  // with the same per-run masking (provider-input-redaction.ts), before it becomes markdown: an answer whose question or
+  // choice id holds a registered value is left out, as the continuation leaves it out (withheld-answers.ts), and any other
+  // answer is masked.
+  const mask = await providerInputRedactor(input.db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
+  let masked: typeof response;
+  try {
+    masked = mask(response);
+  } catch (error) {
+    if (error instanceof Error && error.message === PROVIDER_INPUT_ID_HOLDS_VALUE) return null;
+    throw error;
+  }
+  const summaryMarkdown = record(masked.response.result).summaryMarkdown;
   if (typeof summaryMarkdown !== "string" || summaryMarkdown.trim().length === 0) return null;
   return {
     interactionId: response.interactionId,
