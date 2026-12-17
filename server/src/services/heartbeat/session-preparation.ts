@@ -387,18 +387,24 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (resetTaskSession || !taskSession || (digests.saved && digests.saved === digests.current)) {
       return { connectionNoticeReplayed, skillVersionsReplayed };
     }
-    // Built at preparation against the row's last run; right only when that run is the selected source. A session id names a
-    // conversation, not a run: a failed run can follow the selected source and write the row, so anything else is verified again against
-    // the selected source, and with no source named nothing is authorized.
+    // Built at preparation against the row's last run; right as it stands only when that run is the selected source. A session id names a
+    // conversation, not a run: a failed run can follow the selected source and write the row. When the fingerprint differs, the row's
+    // compatibility gate stands (a candidate matched it) but every authorization it built is revalidated against the selected source, which
+    // must prove the same omissions or the same skill changes; on disagreement or missing proof it is dropped (fail closed).
+    if (!digests.savedRunId) return { connectionNoticeReplayed: [], skillVersionsReplayed: [] };
     if (storedFingerprintDiffers && digests.savedRunId === taskSession.lastRunId) return { connectionNoticeReplayed, skillVersionsReplayed };
-    // A fingerprint that differs matched a candidate built for the row's last run: that is no evidence for another source.
-    if (!digests.savedRunId || storedFingerprintDiffers) return { connectionNoticeReplayed: [], skillVersionsReplayed: [] };
-    const sourceOmissions = input.config.connectionInstructionOmissions?.length
+    const sourceOmissions = (storedFingerprintDiffers ? connectionNoticeReplayed.length > 0 : true) && input.config.connectionInstructionOmissions?.length
       ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
         savedRunId: digests.savedRunId }) : [];
-    const sourceSkills = piSession && storedConfig?.version === sessionConfigMetadata.version
+    const sourceSkills = (storedFingerprintDiffers ? skillVersionsReplayed.length > 0 : true)
+      && piSession && storedConfig?.version === sessionConfigMetadata.version
       ? await previousRunSkillVersionChanges(db, agent.companyId, digests.savedRunId, runtimeSkillEntries) : null;
-    return { connectionNoticeReplayed: [...sourceOmissions], skillVersionsReplayed: sourceSkills ?? [] };
+    if (!storedFingerprintDiffers) return { connectionNoticeReplayed: [...sourceOmissions], skillVersionsReplayed: sourceSkills ?? [] };
+    const sameOmissions = connectionNoticeReplayed.length > 0 && sourceOmissions.length === connectionNoticeReplayed.length
+      && connectionNoticeReplayed.every(({ id }) => sourceOmissions.some(source => source.id === id));
+    const sameSkills = skillVersionsReplayed.length > 0 && (sourceSkills?.length ?? 0) === skillVersionsReplayed.length
+      && skillVersionsReplayed.every(({ key, from, to }) => sourceSkills?.some(source => source.key === key && source.from === from && source.to === to));
+    return { connectionNoticeReplayed: sameOmissions ? connectionNoticeReplayed : [], skillVersionsReplayed: sameSkills ? skillVersionsReplayed : [] };
   };
   const taskSessionCredentialCompatible = !managedAiRuntime || (managedAiSession
     ? managedAiSession.compatible
