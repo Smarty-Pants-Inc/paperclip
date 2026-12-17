@@ -11,7 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
-import { advanceLostBoxClaim, claimLostBoxCustody } from "./lost-box-owner.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, readLostBoxClaim } from "./lost-box-owner.js";
 import { nativeSha256 } from "./canonical.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
@@ -425,6 +425,9 @@ describe("the lost-box recovery of a cut turn, driven through the executor on re
       await createRunnerdBackend({ db: db as unknown as Db, execution: c.current as never, runnerInstanceId: RUNNER_INSTANCE, runnerIngressAuthorized: true, runnerExecutionTarget: c.target as never,
         remoteWarmRecovery: { ...recoveryHandedTo(c) }, onLog: async (_s: string, line: string) => { logs.push(line); } } as never).catch(() => undefined);
       expect(logs.join("\n")).toContain("lost_box_preimages_missing");
+      // and it leaves NO claim behind that only this run could settle
+      const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.heartbeatRunId, c.ownerId), eq(environmentLeases.providerLeaseId, BOX)));
+      expect(await readLostBoxClaim(db as never, { companyId: c.companyId, leaseId: lease!.id })).toEqual({ claimedBy: null, state: null });
       expect(c.execute.mock.calls.map(call => (call[0] as { args: string[] }).args[2] ?? "")).not.toContain("paperclip-lost-box-custody");
     }, 120_000);
   });
