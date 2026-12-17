@@ -6814,9 +6814,12 @@ export function agentRoutes(
     if (req.body.debug?.providerTrace === "raw") {
       assertInstanceAdmin(req);
     }
-    // Ours: only a board user asks for a workspace base preparation (heartbeat/workspace-base-preparation.ts).
-    if (req.body.workspaceBasePreparation === true && (req.actor.type !== "board" || req.body.failedRunId)) {
-      res.status(403).json({ error: "Only a board user can ask for a workspace base preparation" });
+    // Ours: only an instance admin or an owner of the agent's company asks for a workspace base preparation
+    // (heartbeat/workspace-base-preparation.ts): its saved version can become the starting folder of the project's new tasks.
+    if (req.body.workspaceBasePreparation === true && (req.actor.type !== "board" || req.body.failedRunId
+      || !(req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true || (req.actor.memberships ?? []).some(membership =>
+        membership.companyId === agent.companyId && membership.status === "active" && membership.membershipRole === "owner")))) {
+      res.status(403).json({ error: "Only an instance admin or an owner of this company can ask for a workspace base preparation" });
       return;
     }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {

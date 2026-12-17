@@ -14,6 +14,11 @@ import { saveRemoteWorkspace } from "../remote-workspaces.js";
  */
 export const WORKSPACE_BASE_PREPARATION_KEY = "workspaceBasePreparation";
 
+/** Whether a run's context is a base preparation's (set by admission only), which no other wake joins. */
+export function isWorkspaceBasePreparationContext(context: unknown) {
+  return typeof context === "object" && context !== null && (context as Record<string, unknown>)[WORKSPACE_BASE_PREPARATION_KEY] === true;
+}
+
 /**
  * Whether a run is a base preparation: its OWN wake was asked for by a user, with the flag, and no other wake is bound to
  * the run. A run that took other wakes too (merged or coalesced into it) runs them as usual: it never ends their work early.
@@ -33,7 +38,8 @@ const OPEN_WAKE_STATUSES = ["queued", "claimed", "deferred_issue_execution", "re
 
 /**
  * A base preparation starts its own run on an idle task: one with no run in progress or queued and no wake waiting for it.
- * Otherwise it would be deferred or merged with other work, so it is refused (409) and the board asks again later.
+ * Otherwise it would be deferred or merged with other work, so it is refused (409) and the board asks again later. Admission
+ * reads it again under the issue lock, which decides between competing admissions.
  */
 export async function assertWorkspaceBasePreparationTaskIdle(db: Db, issueId: string | null) {
   if (!issueId) throw unprocessable("A workspace base preparation needs a task (payload.issueId).");
