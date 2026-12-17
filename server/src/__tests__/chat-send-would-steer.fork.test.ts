@@ -149,6 +149,21 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
   }, 60_000);
 
+  it("an older person's message saved before the reply started still waits (held for the next run): false, and the Send is not steered", async () => {
+    const f = await seed();
+    // A message saved before the run was created, not in its opening, still queued on its comment wake.
+    const [older] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "an older question", createdAt: new Date(Date.now() - 120_000) }).returning();
+    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: f.userId, idempotencyKey: `conversation-comment:${older!.id}`,
+      payload: { issueId: f.issueId, commentId: older!.id, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
+        wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: older!.id, wakeCommentIds: [older!.id] } } });
+    const observed = await readThenSend(f);
+    // Nothing overtakes it: the new message queues behind it (behind_held).
+    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+  }, 60_000);
+
   it("no live reply: false", async () => {
     const f = await seed();
     await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
