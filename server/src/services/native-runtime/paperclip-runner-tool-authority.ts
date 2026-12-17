@@ -1037,7 +1037,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
-    if (GATED_RUNNER_ACTIONS.has(call.tool)) await this.#assertRunnerActionAllowed(call.tool, context.issue, input, descriptor.sideEffectClass);
+    if (GATED_RUNNER_ACTIONS.has(call.tool)) await this.#assertRunnerActionAllowed(call.tool, context.issue, input);
     switch (call.tool) {
       case "list_workflows":
       case "read_workflow":
@@ -1458,9 +1458,12 @@ export class PaperclipRunnerToolAuthority {
    * An outward action asks the tool-access policy before it writes: the run's trust must name the
    * action's class, and no block policy may match the run's agent, project, routine or task.
    */
-  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId">, input: Record<string, unknown>, sideEffectClass: string) {
+  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId">, input: Record<string, unknown>) {
     // A policy condition reads the call's own arguments and its risk, so the decision gets both, as the gateway does.
-    const riskLevel = sideEffectClass === "read" ? "read" : "write";
+    // The risk comes from the operation catalog: a read is read, any other side effect is a write. An action the
+    // catalog does not list has no risk, and the decision then refuses any policy whose conditions need it.
+    const sideEffectClass = CAPABILITY_CANONICAL_OPERATIONS.find((operation) => operation.operationId === tool)?.sideEffectClass;
+    const riskLevel = sideEffectClass === undefined ? null : sideEffectClass === "read" ? "read" : "write";
     const decision = await toolAccessPolicyService(this.db).decideRunnerAction({
       companyId: this.binding.companyId,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },

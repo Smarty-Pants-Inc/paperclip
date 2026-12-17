@@ -15,6 +15,8 @@ import {
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { RUNNER_ACTION_TOOL_CLASSES } from "../services/low-trust-mcp-connections.js";
+import { CAPABILITY_CANONICAL_OPERATIONS } from "../vendor/paperclip-runner/index.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -171,6 +173,14 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await allowed.authority.execute(card("risk-read"))).toMatchObject({ disposition: "applied" });
     } finally {
       await removePolicy(reads.id);
+    }
+  });
+
+  it("every gated action is in the operation catalog, with a write side effect", () => {
+    for (const operationId of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
+      const operation = CAPABILITY_CANONICAL_OPERATIONS.find((candidate) => candidate.operationId === operationId);
+      expect(operation?.sideEffectClass, operationId).toBeDefined();
+      expect(operation?.sideEffectClass, operationId).not.toBe("read");
     }
   });
 
