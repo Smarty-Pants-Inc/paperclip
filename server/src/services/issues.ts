@@ -2004,6 +2004,12 @@ export interface IssueFilters {
   hasPlanDocument?: boolean;
   lowTrustBoundary?: LowTrustBoundary & { companyId: string };
   readCondition?: SQL<boolean>;
+  /**
+   * For an actor whose reads are not company-wide (a low-trust reviewer, for one), the full issue:read
+   * decision over the Blocked view's recovery sources, batched. A source it refuses is neither named,
+   * searched nor counted.
+   */
+  blockedInboxOriginReadable?: (origins: BlockedInboxOriginRow[]) => Promise<Set<string>>;
   q?: string;
   limit?: number;
   offset?: number;
@@ -5677,6 +5683,12 @@ export function blockedInboxReviewWaitIssueIds(
   return [...reached].filter((issueId) => statusById.get(issueId) === "in_review");
 }
 
+/** A Blocked-view recovery source, with the fields an issue:read decision needs. */
+export type BlockedInboxOriginRow = {
+  id: string; companyId: string; projectId: string | null; parentId: string | null;
+  assigneeAgentId: string | null; assigneeUserId: string | null; status: string;
+};
+
 async function listIssueBlockedInboxAttentionMap(
   dbOrTx: any,
   companyId: string,
@@ -5684,17 +5696,22 @@ async function listIssueBlockedInboxAttentionMap(
   readExternalReviewWaits: ExternalReviewWaitReader = createExternalReviewWaitReader(dbOrTx, companyId),
   /** The viewer's issue read condition: a recovery task names its source only to a viewer who may read it. */
   viewerReadCondition?: SQL<boolean>,
+  originReadable?: IssueFilters["blockedInboxOriginReadable"],
 ): Promise<Map<string, IssueBlockedInboxAttention>> {
   const rowIssueIds = [...new Set(issueRows.map((row) => row.id))];
   const result = new Map<string, IssueBlockedInboxAttention>();
   if (rowIssueIds.length === 0) return result;
   const strandedOriginIds = [...new Set(issueRows.flatMap((row) =>
     row.originKind === "stranded_issue_recovery" && row.originId ? [row.originId] : []))];
-  const viewerReadableOrigins = viewerReadCondition && strandedOriginIds.length > 0
-    ? new Set((await dbOrTx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+  let viewerReadableOrigins: Set<string> | null = null;
+  if ((viewerReadCondition || originReadable) && strandedOriginIds.length > 0) {
+    const origins = await dbOrTx.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
+      parentId: issues.parentId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      status: issues.status }).from(issues).where(and(eq(issues.companyId, companyId),
       sql`${issues.id}::text in (${sql.join(strandedOriginIds.map((id) => sql`${id}`), sql`, `)})`,
-      viewerReadCondition)) as Array<{ id: string }>).map((row) => row.id))
-    : null;
+      viewerReadCondition ?? sql`true`)) as BlockedInboxOriginRow[];
+    viewerReadableOrigins = originReadable ? await originReadable(origins) : new Set(origins.map((row) => row.id));
+  }
 
   const [graphIssueRows, graphRelationRows, companyAgentRows] =
     await Promise.all([
@@ -6617,7 +6634,8 @@ async function listBlockedInboxIssues(
     blockedByMapForIssues(dbOrTx, companyId, issueIds),
     listIssueBlockerAttentionMap(dbOrTx, companyId, withRuns),
     listIssueReviewAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
-    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits, filters?.readCondition),
+    listIssueBlockedInboxAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits, filters?.readCondition,
+      filters?.blockedInboxOriginReadable),
     includeLiveDescendantSummary
       ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)
       : Promise.resolve(new Map<string, LiveDescendantCounts>()),
@@ -6743,7 +6761,8 @@ async function countBlockedInboxIssues(
   if (rows.length === 0) return 0;
 
   const blockedInboxAttentionByIssueId =
-    await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows, undefined, filters?.readCondition);
+    await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows, undefined, filters?.readCondition,
+      filters?.blockedInboxOriginReadable);
   const rawSearchInput = filters?.q?.trim() ?? "";
   const rawSearch = rawSearchInput.toLowerCase();
   const commentSearchMatchIssueIds = new Set<string>();
