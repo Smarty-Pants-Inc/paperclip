@@ -116,9 +116,17 @@ these hold:
   own main agent (their primary agent), whose bindings always go to a person;
 - no company admin marked the secret as needing a person.
 
+The target gets exactly the version the proposer's own binding selects: a
+proposer pinned to version 3 passes on version 3, and one on `latest` passes on
+`latest`. When a waiting binding is applied later, every binding the proposer
+then holds of that secret must select the same version, which the target gets;
+if they differ, or the proposer no longer holds the secret, a person decides.
+
 If the target holds no kept conversation, the binding is applied in the same
-request. If it holds some (a saved session on a task that is not done or
-cancelled), applying would start each of them over, so the binding stays
+request. If it holds some (a task session, saved or still being started, on a
+task that is not done or cancelled, or a run of the target that has not
+finished, since a live first turn saves its session only when it ends),
+applying would start each of them over, so the binding stays
 `pending` with `waitsFor: "target_conversations"` and no card, and the policy
 applies it by itself once the target has none left: it checks again when a run
 of the target ends, and every ten minutes while it waits. The response's

@@ -19,7 +19,12 @@ import {
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
-import type { AgentSecretBindingPolicyMode, AgentSecretBindingPolicyView, SecretProvider } from "@paperclipai/shared";
+import type {
+  AgentSecretBindingPolicyMode,
+  AgentSecretBindingPolicyView,
+  SecretProvider,
+  SecretVersionSelector,
+} from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { agentService } from "./agents.js";
@@ -54,7 +59,16 @@ export const AGENT_SECRET_BINDING_POLICY_ACTOR_ID = "agent_secret_binding_policy
  */
 type BindingApprover =
   | { kind: "user"; userId: string }
-  | { kind: "policy"; mode: "automatic"; agentId: string; runId: string; sourceBindingId: string; targetAgentId: string };
+  | {
+      kind: "policy";
+      mode: "automatic";
+      agentId: string;
+      runId: string;
+      sourceBindingId: string;
+      targetAgentId: string;
+      /** The version selector of the proposer's own binding; the target gets exactly that, never more. */
+      versionSelector: SecretVersionSelector;
+    };
 
 async function loadRunContext(db: Db, context: Pick<ProposalRunContext, "companyId" | "heartbeatRunId">) {
   const run = await db.select().from(heartbeatRuns).where(and(
@@ -86,26 +100,42 @@ async function ancestorIds(db: Db, companyId: string, agentId: string, lockForUp
   return result;
 }
 
+/** Run statuses that are not finished: a run in them may start or continue a conversation. */
+const UNFINISHED_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
+
 /**
- * The target's kept conversations: task sessions with a saved session on a
- * task that is not done or cancelled (a session keyed by something other than
- * a task counts too). A binding changes the target's configuration, which the
- * session fingerprint covers, so each of them would start over at the
- * target's next run.
+ * What would start over if the target's configuration changed now. A binding
+ * changes the target's configuration, which the session fingerprint covers,
+ * so each kept conversation would start over at the target's next run:
+ * - task sessions on a task that is not done or cancelled (a session keyed by
+ *   something other than a task counts too), including a stub whose session
+ *   is not saved yet, as a first live turn leaves it before it publishes;
+ * - runs of the target that are not finished, since a live or queued turn may
+ *   save its session only when it ends.
+ * The total is what a waiting binding waits for and what a card counts.
  */
-async function keptConversationCount(db: Db, companyId: string, agentId: string) {
-  return db.select({ value: count() }).from(agentTaskSessions)
-    .leftJoin(issues, and(
-      eq(issues.companyId, agentTaskSessions.companyId),
-      sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
-    ))
-    .where(and(
-      eq(agentTaskSessions.companyId, companyId),
-      eq(agentTaskSessions.agentId, agentId),
-      isNotNull(agentTaskSessions.sessionParamsJson),
-      or(isNull(issues.id), notInArray(issues.status, ["done", "cancelled"])),
-    ))
-    .then((rows) => Number(rows[0]?.value ?? 0));
+async function targetConversationHold(db: Db, companyId: string, agentId: string) {
+  const [sessions, runs] = await Promise.all([
+    db.select({ value: count() }).from(agentTaskSessions)
+      .leftJoin(issues, and(
+        eq(issues.companyId, agentTaskSessions.companyId),
+        sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+      ))
+      .where(and(
+        eq(agentTaskSessions.companyId, companyId),
+        eq(agentTaskSessions.agentId, agentId),
+        or(isNull(issues.id), notInArray(issues.status, ["done", "cancelled"])),
+      ))
+      .then((rows) => Number(rows[0]?.value ?? 0)),
+    db.select({ value: count() }).from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        inArray(heartbeatRuns.status, [...UNFINISHED_RUN_STATUSES]),
+      ))
+      .then((rows) => Number(rows[0]?.value ?? 0)),
+  ]);
+  return { sessions, runs, total: sessions + runs };
 }
 
 /** A binding the policy will apply once its target holds no kept conversation. */
@@ -116,8 +146,8 @@ const WAITING_BINDING_SETTLE_LIMIT = 50;
 
 type PolicyDecision =
   | { kind: "card" }
-  | { kind: "wait"; keptConversations: number; sourceBindingId: string }
-  | { kind: "apply"; sourceBindingId: string };
+  | { kind: "wait"; keptConversations: number; unfinishedRuns: number; sourceBindingId: string; versionSelector: SecretVersionSelector }
+  | { kind: "apply"; sourceBindingId: string; versionSelector: SecretVersionSelector };
 
 /** Whether the agent is a person's own main agent (their primary agent) in this company. */
 async function isPersonsPrimaryAgent(db: Db, companyId: string, agentId: string) {
@@ -129,6 +159,18 @@ async function isPersonsPrimaryAgent(db: Db, companyId: string, agentId: string)
 
 function bindingTargetAllowed(proposerAgentId: string, targetAgentId: string, targetAncestorIds: string[]) {
   return proposerAgentId === targetAgentId || targetAncestorIds.includes(proposerAgentId);
+}
+
+/**
+ * The version selector a binding row stores ("latest" or a version number),
+ * as a secret reference writes it; null for anything else, which the policy
+ * does not pass on.
+ */
+function usableVersionSelector(stored: string): SecretVersionSelector | null {
+  if (stored === "latest") return "latest";
+  if (!/^[1-9][0-9]*$/.test(stored)) return null;
+  const version = Number(stored);
+  return Number.isSafeInteger(version) ? version : null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -241,7 +283,7 @@ export function createSecretProposalsService(db: Db) {
       .where(and(eq(agents.id, proposal.targetId), eq(agents.companyId, proposal.companyId)))
       .then((rows) => rows[0] ?? null);
     if (!target) throw notFound("Target agent not found");
-    const kept = await keptConversationCount(txDb, proposal.companyId, proposal.targetId);
+    const kept = (await targetConversationHold(txDb, proposal.companyId, proposal.targetId)).total;
     const keptNotice = kept > 0
       ? ` ${target.name} has ${kept} kept conversation${kept === 1 ? "" : "s"}; ${kept === 1 ? "it starts" : "each starts"} over at its next run.`
       : "";
@@ -571,7 +613,7 @@ export function createSecretProposalsService(db: Db) {
         }).returning().then((rows) => rows[0]);
         await recordCreated(proposal, txDb, publications);
         if (decision.kind === "apply") {
-          return applyBindingByPolicy(txDb, proposal, decision.sourceBindingId, publications);
+          return applyBindingByPolicy(txDb, proposal, decision, publications);
         }
         if (decision.kind === "wait") {
           await logActivity(txDb, {
@@ -587,6 +629,8 @@ export function createSecretProposalsService(db: Db) {
               issueId: proposal.originIssueId,
               waitsFor: WAITS_FOR_TARGET_CONVERSATIONS,
               keptConversations: decision.keptConversations,
+              unfinishedRuns: decision.unfinishedRuns,
+              versionSelector: decision.versionSelector,
               targetAgentId,
               secretId: resolvedSecretId,
               sourceBindingId: decision.sourceBindingId,
@@ -632,6 +676,8 @@ export function createSecretProposalsService(db: Db) {
     if (company?.mode !== "automatic") return { kind: "card" };
     const sourceBinding = await proposerSourceBinding(txDb, input);
     if (!sourceBinding) return { kind: "card" };
+    const versionSelector = usableVersionSelector(sourceBinding.versionSelector);
+    if (versionSelector === null) return { kind: "card" };
     const marked = await txDb.select({ secretId: companySecretBindingApprovalRequirements.secretId })
       .from(companySecretBindingApprovalRequirements)
       .where(and(
@@ -641,16 +687,28 @@ export function createSecretProposalsService(db: Db) {
       .then((rows) => rows[0] ?? null);
     if (marked) return { kind: "card" };
     if (await isPersonsPrimaryAgent(txDb, input.companyId, input.targetAgentId)) return { kind: "card" };
-    const keptConversations = await keptConversationCount(txDb, input.companyId, input.targetAgentId);
-    if (keptConversations > 0) return { kind: "wait", keptConversations, sourceBindingId: sourceBinding.id };
-    return { kind: "apply", sourceBindingId: sourceBinding.id };
+    const hold = await targetConversationHold(txDb, input.companyId, input.targetAgentId);
+    if (hold.total > 0) {
+      return {
+        kind: "wait",
+        keptConversations: hold.sessions,
+        unfinishedRuns: hold.runs,
+        sourceBindingId: sourceBinding.id,
+        versionSelector,
+      };
+    }
+    return { kind: "apply", sourceBindingId: sourceBinding.id, versionSelector };
   }
 
   /**
-   * The proposer's own agent binding of the secret, held for share. With a
-   * binding id (the one sourceConfigPath named) it must still be that binding;
-   * when a waiting proposal is settled later, any binding of the proposer to
-   * the same secret still shows the proposer holds it.
+   * The proposer's own agent binding of the secret, held for share, with its
+   * version selector. With a binding id (the one sourceConfigPath named) it
+   * must still be that binding. When a waiting proposal is settled later, the
+   * proposer's bindings of the same secret must still show it holds the
+   * secret, and all of them must select the same version: that is the version
+   * the target gets. Bindings that select different versions leave no single
+   * version the proposer is entitled to pass on, so the binding goes to a
+   * person.
    */
   async function proposerSourceBinding(txDb: Db, input: {
     companyId: string;
@@ -660,7 +718,8 @@ export function createSecretProposalsService(db: Db) {
     anyOwnBinding?: boolean;
   }) {
     if (!input.ownSourceBindingId && !input.anyOwnBinding) return null;
-    return txDb.select({ id: companySecretBindings.id }).from(companySecretBindings)
+    const rows = await txDb.select({ id: companySecretBindings.id, versionSelector: companySecretBindings.versionSelector })
+      .from(companySecretBindings)
       .where(and(
         input.ownSourceBindingId ? eq(companySecretBindings.id, input.ownSourceBindingId) : undefined,
         eq(companySecretBindings.companyId, input.companyId),
@@ -669,9 +728,10 @@ export function createSecretProposalsService(db: Db) {
         eq(companySecretBindings.secretId, input.secretId),
       ))
       .orderBy(companySecretBindings.id)
-      .limit(1)
-      .for("share")
-      .then((rows) => rows[0] ?? null);
+      .for("share");
+    if (rows.length === 0) return null;
+    if (new Set(rows.map((row) => row.versionSelector)).size !== 1) return null;
+    return rows[0]!;
   }
 
   /**
@@ -683,7 +743,7 @@ export function createSecretProposalsService(db: Db) {
   async function applyBindingByPolicy(
     txDb: Db,
     proposal: Proposal,
-    sourceBindingId: string,
+    source: { sourceBindingId: string; versionSelector: SecretVersionSelector },
     publications: ActivityPublication[],
   ) {
     assertNotExpired(proposal);
@@ -698,8 +758,9 @@ export function createSecretProposalsService(db: Db) {
       mode: "automatic",
       agentId: proposal.proposedByAgentId,
       runId: proposal.originRunId,
-      sourceBindingId,
+      sourceBindingId: source.sourceBindingId,
       targetAgentId: proposal.targetId,
+      versionSelector: source.versionSelector,
     };
     await applyBindingApproval(txDb, proposal, liveSecret, approver, publications);
     return markApproved(txDb, proposal, {
@@ -776,7 +837,7 @@ export function createSecretProposalsService(db: Db) {
       const published = publications.length;
       try {
         await tx.transaction(async (inner) => {
-          await applyBindingByPolicy(inner as unknown as Db, proposal, decision.sourceBindingId, publications);
+          await applyBindingByPolicy(inner as unknown as Db, proposal, decision, publications);
         });
         return "applied" as const;
       } catch (error) {
@@ -858,7 +919,7 @@ export function createSecretProposalsService(db: Db) {
       originIssue,
       // Plain words for the proposer and the target while the policy holds the binding.
       waitingNote: waiting
-        ? `Pending until ${target?.name ?? "this agent"}'s open conversations end. It then applies by itself, `
+        ? `Pending until ${target?.name ?? "this agent"}'s open conversations and unfinished runs end. It then applies by itself, `
           + "and no conversation starts over. Until then, a run that needs the value can fetch it at run time "
           + "from where it is kept (for example 1Password), inside the script that uses it. "
           + "If they have not ended by expiresAt (14 days after it was raised), it expires like any "
@@ -1015,6 +1076,7 @@ export function createSecretProposalsService(db: Db) {
               targetAgentId: approver.targetAgentId,
               secretId: proposal.secretId,
               sourceBindingId: approver.sourceBindingId,
+              versionSelector: approver.versionSelector,
             }
           : {}),
       },
@@ -1060,7 +1122,13 @@ export function createSecretProposalsService(db: Db) {
           required: true,
           allowMissingOverride: false,
         }
-      : { type: "secret_ref", secretId: secret.id, version: "latest" };
+      : {
+          type: "secret_ref",
+          secretId: secret.id,
+          // A person approves the latest version, as before. The policy passes
+          // on exactly the version the proposer's own binding selects.
+          version: approver.kind === "policy" ? approver.versionSelector : "latest",
+        };
     if (namespace === "env") {
       const env = { ...asRecord(adapterConfig.env) };
       const existing = env[key];

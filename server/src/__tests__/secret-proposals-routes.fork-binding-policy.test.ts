@@ -186,6 +186,16 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     });
     return taskId;
   }
+  /** Pins the lead's own binding of the deploy token to a version, in its configuration and binding row. */
+  async function pinOwnBinding(fixture: Fixture, version: number) {
+    await db.update(agents).set({
+      adapterConfig: { [OWN_SOURCE]: { type: "secret_ref", secretId: fixture.secretId, version } },
+    }).where(eq(agents.id, fixture.leadId));
+    await db.update(companySecretBindings).set({ versionSelector: String(version) }).where(and(
+      eq(companySecretBindings.targetId, fixture.leadId),
+      eq(companySecretBindings.configPath, OWN_SOURCE),
+    ));
+  }
   const agentEnv = async (agentId: string) => {
     const [row] = await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, agentId));
     return (row?.adapterConfig as { env?: Record<string, unknown> }).env ?? {};
@@ -236,22 +246,109 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
       .toEqual([expect.objectContaining({ createdByAgentId: fixture.leadId, createdByUserId: null })]);
   });
 
-  it("applies at once onto the proposer itself under another path", async () => {
+  it("holds a binding onto the proposer itself while its own run is unfinished, and applies it once that run ends", async () => {
     const fixture = await seed();
     const response = await proposeOwn(fixture, { targetAgentId: undefined, configPath: "env.DEPLOY_TOKEN" });
     expect(response.status).toBe(201);
-    expect(response.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic" });
-    const listed = await request(agentApp(fixture)).get("/api/agents/me/secrets");
+    // The proposing run is the proposer's own live turn: applying now could start it over.
+    expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: "target_conversations" });
+    expect(await agentEnv(fixture.leadId)).toEqual({});
+
+    const service = createSecretProposalsService(db);
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ waiting: 1, applied: 0 });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1 });
+
+    // Its next run sees the key.
+    const nextRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: nextRunId, companyId: fixture.companyId, agentId: fixture.leadId, status: "running" });
+    const listed = await request(agentApp(fixture, fixture.leadId, nextRunId)).get("/api/agents/me/secrets");
     expect(listed.status).toBe(200);
     expect(listed.body.secrets).toEqual(expect.arrayContaining([expect.objectContaining({ secretRef: fixture.secretId })]));
     expect(await agentEnv(fixture.leadId)).toEqual({
-      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId }),
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId, version: "latest" }),
     });
     expect(await db.select({ configPath: companySecretBindings.configPath }).from(companySecretBindings).where(and(
       eq(companySecretBindings.targetId, fixture.leadId),
       eq(companySecretBindings.secretId, fixture.secretId),
     ))).toEqual(expect.arrayContaining([{ configPath: OWN_SOURCE }, { configPath: "env.DEPLOY_TOKEN" }]));
     expect(await cards(fixture)).toEqual([]);
+  });
+
+  it("passes on exactly the version the proposer's own binding selects, never the latest", async () => {
+    const fixture = await seed();
+    await pinOwnBinding(fixture, 1);
+    const response = await proposeOwn(fixture);
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({ status: "approved", resolvedByPolicy: "automatic" });
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId, version: 1 }),
+    });
+    expect(await db.select({ versionSelector: companySecretBindings.versionSelector }).from(companySecretBindings).where(and(
+      eq(companySecretBindings.targetId, fixture.reportId),
+      eq(companySecretBindings.secretId, fixture.secretId),
+    ))).toEqual([{ versionSelector: "1" }]);
+    const approved = (await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId)))
+      .find((row) => row.action === "secret.proposal.approved");
+    expect(approved?.details).toMatchObject({ versionSelector: 1 });
+  });
+
+  it("keeps the pinned version when a waiting binding applies later, and gives a person the card when the proposer's versions differ", async () => {
+    const fixture = await seed();
+    await pinOwnBinding(fixture, 1);
+    const firstTask = await keepConversation(fixture, fixture.reportId);
+    const pinned = await proposeOwn(fixture);
+    expect(pinned.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    const service = createSecretProposalsService(db);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, firstTask));
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1 });
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId, version: 1 }),
+    });
+
+    // The proposer now also holds the same secret at "latest" under another path:
+    // no single version it is entitled to pass on, so a person decides.
+    await keepConversation(fixture, fixture.reportId);
+    const waiting = await proposeOwn(fixture, { configPath: "env.DEPLOY_TOKEN_2" });
+    expect(waiting.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    await secretService(db).createBinding({
+      companyId: fixture.companyId, secretId: fixture.secretId, targetType: "agent", targetId: fixture.leadId,
+      configPath: "access.deploy_token_latest",
+    });
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ card: 1, applied: 0 });
+    const [row] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, waiting.body.id));
+    expect(row).toMatchObject({ status: "pending", waitsFor: null });
+    expect(await cards(fixture)).toEqual([expect.objectContaining({ title: "Confirm secret binding" })]);
+    expect(Object.keys(await agentEnv(fixture.reportId))).toEqual(["DEPLOY_TOKEN"]);
+  });
+
+  it("waits for a target's unfinished run or a session that is not saved yet, as a first live turn leaves it", async () => {
+    const fixture = await seed();
+    const service = createSecretProposalsService(db);
+    const targetRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: targetRunId, companyId: fixture.companyId, agentId: fixture.reportId, status: "running" });
+    const duringRun = await proposeOwn(fixture);
+    expect(duringRun.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
+    expect(duringRun.body.waitingNote).toContain("Pending until Writer's open conversations and unfinished runs end");
+
+    // The run ends with only a stub session on an open task (not saved yet): still held.
+    const taskId = randomUUID();
+    await db.insert(issues).values({
+      id: taskId, companyId: fixture.companyId, title: "First turn", identifier: `BF-${taskId.slice(0, 6)}`,
+      status: "in_progress", responsibleUserId: "user-1",
+    });
+    await db.insert(agentTaskSessions).values({
+      companyId: fixture.companyId, agentId: fixture.reportId, adapterType: "codex_local", taskKey: taskId,
+    });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, targetRunId));
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ waiting: 1, applied: 0 });
+    expect(await agentEnv(fixture.reportId)).toEqual({});
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1 });
+    expect(await agentEnv(fixture.reportId)).toEqual({
+      DEPLOY_TOKEN: expect.objectContaining({ type: "secret_ref", secretId: fixture.secretId }),
+    });
   });
 
   it("keeps the person's card for a company secret the proposer does not hold, for a report or for itself", async () => {
@@ -291,7 +388,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
 
     expect(response.status).toBe(201);
     expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: "target_conversations" });
-    expect(response.body.waitingNote).toContain("Pending until Writer's open conversations end");
+    expect(response.body.waitingNote).toContain("Pending until Writer's open conversations and unfinished runs end");
     expect(response.body.waitingNote).toContain("1Password");
     expect(response.body.waitingNote).toContain("it expires like any pending request instead of applying");
     expect(await cards(fixture)).toEqual([]);
@@ -310,6 +407,9 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     expect(await agentEnv(fixture.reportId)).toEqual({});
 
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
+    // Its own run that read the list is unfinished: still held until it ends.
+    expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ waiting: 1, applied: 0 });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, targetRunId));
     expect(await service.settleWaitingBindings(fixture.companyId)).toMatchObject({ applied: 1 });
     const [settled] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, response.body.id));
     expect(settled).toMatchObject({ status: "approved", resolvedByPolicy: "automatic", appliedBindingConfigPath: "env.DEPLOY_TOKEN" });

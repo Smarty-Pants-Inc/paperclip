@@ -8,7 +8,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase } from "./client.js";
-import { applyForkSuiteFixtures } from "./test-database-fork-fixtures.js";
 import {
   createEmbeddedPostgresLogBuffer,
   formatEmbeddedPostgresError,
@@ -699,11 +698,7 @@ export async function startEmbeddedPostgresTestDatabase(
   options?: EmbeddedPostgresTestDatabaseOptions,
 ): Promise<EmbeddedPostgresTestDatabase> {
   const adminUrl = options?.localOnly ? undefined : testPostgresAdminUrl();
-  if (adminUrl) {
-    const started = await startTestPostgresDatabase(adminUrl);
-    await applyForkSuiteFixtures(tempDirPrefix, started.connectionString);
-    return started;
-  }
+  if (adminUrl) return startTestPostgresDatabase(adminUrl);
   const { port, dataDir, instance, mode } = await startEmbeddedPostgresClusterForSuite(tempDirPrefix, options);
   lastStartMode = mode;
 
@@ -714,7 +709,6 @@ export async function startEmbeddedPostgresTestDatabase(
     await quietTestDatabase(adminConnectionStringFor(port), "paperclip");
     const connectionString = databaseConnectionStringFor(port);
     await applyPendingMigrations(connectionString);
-    await applyForkSuiteFixtures(tempDirPrefix, connectionString);
 
     return {
       connectionString,
