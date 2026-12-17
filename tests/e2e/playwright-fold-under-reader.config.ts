@@ -15,8 +15,7 @@ const providerHome = fs.mkdtempSync(path.join(os.tmpdir(), "fold-under-reader-co
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: "fold-under-reader.fork.spec.ts",
-  testIgnore: [],
+  testMatch: "fold-under-reader.journey.ts",
   workers: 1,
   fullyParallel: false,
   timeout: 240_000,
