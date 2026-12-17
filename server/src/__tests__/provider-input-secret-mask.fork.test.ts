@@ -385,4 +385,61 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       prefix: full.startsWith(preview?.body ?? "\u0000"), fullMasked: !full.includes(OUTPUT_ONLY), keepsTheEnd: full.includes("the end of the message") })
       .toEqual({ truncated: true, dangling: false, prefix: true, fullMasked: true, keepsTheEnd: true });
   }, 60_000);
+
+  // (B) A card's question and choice ids are never rewritten, and the task's continuation carries every answered card to
+  // every later run. An id that holds one of the task's values would refuse every later run, whatever the person sends.
+  /** A card the agent asked, answered by the person, whose choice id holds `value`. */
+  async function answeredCard(f: Awaited<ReturnType<typeof task>>, value: string) {
+    const [interaction] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "ask_user_questions", sourceRunId: f.runId, status: "answered", continuationPolicy: "wake_assignee",
+      createdByAgentId: f.agentId, resolvedByUserId: f.userId, resolvedAt: new Date(),
+      payload: { version: 1, questions: [{ id: "which-key", prompt: "Which key?", selectionMode: "single", required: true, allowOther: false,
+        options: [{ id: `key-${value}`, label: "The first" }] }] },
+      result: { version: 1, answers: [{ questionId: "which-key", optionIds: [`key-${value}`] }] } }).returning();
+    return interaction!;
+  }
+  /** A plain message from the person, and the task context of the run it wakes. */
+  async function plainMessage(f: Awaited<ReturnType<typeof task>>) {
+    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId,
+      body: "Use the first one, please." }).returning();
+    return taskContext(f, comment!.id).then(context => ({ started: true, sent: JSON.stringify({
+      continuation: context.prepared.executionContinuation, wake: context.prepared.paperclipWakePayload }) }),
+    (error: Error) => ({ started: false, error: error.message, sent: "" }));
+  }
+  const notices = async (issueId: string) => (await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
+    .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent");
+
+  it("(B) an answered card whose choice id holds a registered value leaves the task running: the run carrying it fails its delivery once and tells the person, and a plain message's run carries an id-free marker, not the ids", async () => {
+    const f = await task();
+    const card = await answeredCard(f, REGISTERED);
+    // The answer's wake delivery, carried by the task's run.
+    const [delivery] = await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId,
+      interactionId: card.id, sourceRunId: f.runId, targetRunId: f.runId, correlationId: randomUUID(), payloadSha256: "0".repeat(64),
+      status: "fallback_queued", deliveryMode: "wake_fallback", attemptCount: 1, acknowledgedAt: new Date() }).returning();
+    const first = await plainMessage(f);
+    const second = await plainMessage(f);
+    const [after] = await ctx.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
+    const told = await notices(f.issueId);
+    expect({ started: [first.started, second.started], error: "error" in first ? first.error : null,
+      ids: [first.sent, second.sent].some(sent => sent.includes(`key-${REGISTERED}`) || sent.includes(REGISTERED)),
+      marker: [first.sent, second.sent].every(sent => sent.includes("An answer was withheld")),
+      delivery: { status: after!.status, code: after!.lastErrorCode }, notices: told.length,
+      tellsWhatToDo: told[0]?.body.includes("Send your answer as a plain message.") ?? false })
+      .toEqual({ started: [true, true], error: null, ids: false, marker: true,
+        delivery: { status: "failed", code: "provider_input_id_holds_registered_value" }, notices: 1, tellsWhatToDo: true });
+  }, 60_000);
+
+  it("(B) an answer already sent, whose choice id holds a value registered afterwards, is left out of later runs with no notice", async () => {
+    const f = await task();
+    const late = "LATEVALUEMNPQRSTLATEVALUE";
+    await answeredCard(f, late);
+    const before = await plainMessage(f);
+    // A value the task's run resolves to after the answer was sent.
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [late]);
+    const after = await plainMessage(f);
+    expect({ before: before.started, beforeHadIds: before.sent.includes(`key-${late}`), after: after.started,
+      error: "error" in after ? after.error : null, afterHasIds: after.sent.includes(`key-${late}`) || after.sent.includes(late),
+      marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
+      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 0 });
+  }, 60_000);
 });
