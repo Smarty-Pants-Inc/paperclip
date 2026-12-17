@@ -64,3 +64,14 @@ export async function maskProviderContext(db: Db, scope: { companyId: string; ru
   const masked = (await providerInputRedactor(db, scope))(fields);
   for (const [key, value] of Object.entries(masked)) context[key] = value;
 }
+
+/**
+ * After the run's environment resolved and its values were registered: mask the provider-bound context again, and the
+ * wake copies the task context returned before that (the completion contract's requirements are built from them,
+ * runtime-selection.ts). Returns the masked copies.
+ */
+export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
+  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
+  await maskProviderContext(db, scope, context);
+  return (await providerInputRedactor(db, scope))(locals);
+}
