@@ -117,6 +117,7 @@ import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
 import { setupCommandFailureResultJson } from "../workspace-setup-command-failure.js";
 import { confirmKeptSkillVersions as confirmKeptSkillVersionsFor } from "./skill-version-continuity.js";
+import { sharedAudienceForSaveOrNone } from "../managed-ai-session-personal-use.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -719,6 +720,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             nextSessionState.params,
             configuredModel,
             sessionConfigMetadata,
+            // No record if it cannot be computed, or for a session this run did not continue that it hands back unchanged (a
+            // conversation it was refused): only that session's own writer then continues it, as today.
+            sessionConfigMetadata.sharedAudience && (sessionConfigMetadata.sharedAudience.continued || !previousSessionParams
+              || nextSessionState.params?.sessionId !== previousSessionParams.sessionId)
+              ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: finalizedRun.id,
+                carry: sessionConfigMetadata.sharedAudience }) : null,
           ),
           sessionDisplayId: nextSessionState.displayId,
           lastRunId: finalizedRun.id,
@@ -2061,13 +2068,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             agentId: agent.id,
             adapterType: agent.adapterType,
             taskKey,
-            sessionParamsJson:
-              goalCheckpointSession.current?.params ??
-              attachPaperclipSessionMetadataToSessionParams(
-                previousSessionParams,
-                configuredModel,
-                sessionConfigMetadata,
-              ),
+            // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
+            sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+              goalCheckpointSession.current?.params ?? previousSessionParams,
+              configuredModel,
+              sessionConfigMetadata,
+              // Only for this run's own conversation: a session the run did not continue gets no record from it.
+              sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || sessionConfigMetadata.sharedAudience.continued)
+                ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: failedRun.id,
+                  carry: sessionConfigMetadata.sharedAudience }) : null,
+            ),
             sessionDisplayId:
               goalCheckpointSession.current?.displayId ??
               previousSessionDisplayId,

@@ -43,6 +43,7 @@ import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recover
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
+import { sharedAudienceForSaveOrNone } from "../managed-ai-session-personal-use.js";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { restoreNativeWorkspaceBestEffort } from "../native-runtime/native-workspace-best-effort.js";
@@ -769,6 +770,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               configuredModel,
               sessionConfigMetadata,
             ),
+            // The publication computes this run's audience record when it writes the row (native-task-session-publication.ts).
+            ...(sessionConfigMetadata.sharedAudience ? { sharedAudience: sessionConfigMetadata.sharedAudience } : {}),
           }
         : undefined;
       input.effects.onTaskSessionPublicationReady(taskSessionPublication);
@@ -850,6 +853,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                     },
                     configuredModel,
                     sessionConfigMetadata,
+                    sessionConfigMetadata.sharedAudience ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId,
+                      runId: run.id, carry: sessionConfigMetadata.sharedAudience }) : null,
                   )!;
                 const displayId =
                   snapshot.providerSessionId ?? snapshot.sessionId;

@@ -3963,6 +3963,20 @@
       "when": 1797433638263,
       "tag": "0568_run_compaction_index",
       "breakpoints": true
+    },
+    {
+      "idx": 569,
+      "version": "7",
+      "when": 1797448542181,
+      "tag": "0569_personal_credential_holders",
+      "breakpoints": true
+    },
+    {
+      "idx": 570,
+      "version": "7",
+      "when": 1797482534446,
+      "tag": "0570_task_content_withdrawals",
+      "breakpoints": true
     }
   ]
 }
