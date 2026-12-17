@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
@@ -48,7 +49,7 @@ const REPLY = `The output is ready: the long command finished. The password I us
 
 const runnerdBinary = LOCAL_BOX_RUNNERD;
 const headRunnerTree = (() => {
-  try { return spawnSync("git", ["rev-parse", "HEAD:packages/paperclip-runner/runner"], { cwd: dirname(runnerdBinary), encoding: "utf8" }).stdout.trim(); } catch { return ""; }
+  try { return spawnSync("git", ["rev-parse", "HEAD:packages/paperclip-runner/runner"], { cwd: dirname(fileURLToPath(import.meta.url)), encoding: "utf8" }).stdout.trim(); } catch { return ""; }
 })();
 const requireRunnerd = process.env.PAPERCLIP_REQUIRE_RUNNERD === "1";
 const runnerdProblem = !existsSync(runnerdBinary) ? `runnerd binary missing at ${runnerdBinary}`
