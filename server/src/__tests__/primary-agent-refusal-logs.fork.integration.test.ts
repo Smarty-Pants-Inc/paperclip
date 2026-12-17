@@ -9,6 +9,8 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
 import { createHttpLogger } from "../middleware/logger.js";
 import { approvalRoutes } from "../routes/approvals.js";
+import { companyRoutes } from "../routes/companies.js";
+import { onboardingSeedRoutes } from "../routes/onboarding-seed.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -90,6 +92,43 @@ describePg("failure logs of refused writes for another person's primary agent", 
     expect(failures).toHaveLength(1);
     expect(failures[0].reqBody).toBe("[REDACTED]");
     expect(failures[0].reqParams).toBeUndefined();
+  });
+
+  it.each([
+    ["a company import the safe route refuses (replace)", () => `/api/companies/${companyId}/imports/apply`, {
+      source: { type: "inline", files: { "COMPANY.md": `---\nname: Acme\n---\n${MARKER}` } },
+      target: { mode: "existing_company", companyId }, collisionStrategy: "replace",
+    }],
+    ["a board import with a body the route rejects", () => `/api/companies/import`, {
+      source: { type: "inline", files: { "COMPANY.md": MARKER } }, target: { mode: "nowhere" },
+    }],
+    ["an onboarding seed with a body the route rejects", () => `/api/companies/${companyId}/onboarding-seed`, {
+      mission: MARKER, firstTask: { title: MARKER }, unexpected: true,
+    }],
+  ] as const)("keeps the mission and task text of %s out of the failure log", async (_label, path, body) => {
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(express.json());
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: member, companyIds: [companyId], source: "session", isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole: "member", status: "active" }] } as typeof req.actor;
+      next();
+    });
+    app.use("/api/companies", companyRoutes(db));
+    app.use("/api", onboardingSeedRoutes(db));
+    app.use(errorHandler);
+
+    const response = await request(app).post(path()).send(body);
+
+    expect(response.status, JSON.stringify(response.body)).toBeGreaterThanOrEqual(400);
+    const output = chunks.join("");
+    expect(output, "the mission and task text").not.toContain(MARKER);
+    const failures = output.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      .filter((entry) => entry.reqBody !== undefined);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].reqBody).toBe("[REDACTED]");
   });
 
   it("keeps the root cause of a server fault on such a route, without its text", async () => {
