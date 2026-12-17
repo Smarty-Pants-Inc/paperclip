@@ -270,6 +270,31 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       .toEqual({ requests: true, newValue: false, keepsTheRest: true });
   }, 60_000);
 
+  it("(b) a valid 4,000-character answer whose mask makes it longer is never sent over the limit: it fails bounded, and the person is told", async () => {
+    const f = await task();
+    // An 8-character value: its mask (***REDACTED***) is 6 characters longer than the value itself.
+    const short = "PQ7XK2ZM";
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, f.runId, short);
+    const q = await answeredQuestion(f, `${"a".repeat(4_000 - short.length)}${short}`);
+    const [hydrated] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, q.interaction.id));
+    await ctx.db.insert(issueQuestionResponseDeliveries).values(questionResponseDeliveryValues(hydrated as never));
+    const service = questionResponseDeliveryService(ctx.db, { heartbeat: { wakeup: vi.fn(async () => null) } as never,
+      resolveNativeQuestion: (candidate) => deliverNativeQuestionResponse(ctx.db, candidate as never) });
+    try {
+      for (let attempt = 0; attempt < 8; attempt += 1) await service.deliver(q.interaction.id);
+    } finally { q.unregister(); }
+    const [delivery] = await ctx.db.select({ status: issueQuestionResponseDeliveries.status, errorCount: issueQuestionResponseDeliveries.errorCount })
+      .from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, q.interaction.id));
+    const told = (await ctx.db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+      .filter(row => row.body.includes("not sent to the agent"));
+    const texts = q.sent.flatMap(payload => Object.values((payload.response as { answers?: Record<string, { text?: string }> } | undefined)?.answers ?? {})
+      .map(answer => answer.text ?? ""));
+    // The provider takes at most 4,000 bytes of answer text: anything sent must fit, or nothing is sent and the person is told.
+    expect({ sent: q.sent.length, overLimit: texts.filter(text => Buffer.byteLength(text, "utf8") > 4_000).length, leaked: texts.some(text => text.includes(short)),
+      status: delivery?.status, errorCount: delivery?.errorCount, told: told.length, saysTooLong: told.some(row => /too long/.test(row.body)) })
+      .toEqual({ sent: 0, overLimit: 0, leaked: false, status: "failed", errorCount: 5, told: 1, saysTooLong: true });
+  }, 60_000);
+
   it("(b) an answer that cannot be masked stops retrying after a bounded number of tries, and the person is told", async () => {
     const f = await task();
     const q = await answeredQuestion(f, `the key is ${OUTPUT_ONLY}`);
