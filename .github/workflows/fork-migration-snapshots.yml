@@ -49,7 +49,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           # 1 reports and passes; 0 refuses. The one switch for both the check and a base without it.
-          REPORT_ONLY: "1"
+          REPORT_ONLY: "0"
         # The check runs from the base, so a pull request cannot change the check that judges it; a base without
         # the check judges nothing and passes only while report-only. It does not touch FETCH_HEAD, which the
         # preservation step below reads.
