@@ -514,7 +514,12 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const listed = await call(member, "GET", `/companies/${companyId}/schedules?target=${memberChat}`);
     const view = ((await listed.json()) as { items: Array<{ id: string; status: string; failureReason?: string | null }> }).items.find(item => item.id === scheduleId);
     expect.soft(view?.status, "the member sees it cancelled").toBe("cancelled");
-    expect.soft(view?.failureReason ?? "", "with a reason they can read").toMatch(/^Not delivered: .*primary agent/);
+    expect.soft(view?.failureReason ?? "", "with a reason they can read").toMatch(/^Not delivered: /);
+    // The company's activity records only that it was not delivered: no chat, no person, no explanation.
+    const [failed] = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.entityId, scheduleId), eq(activityLog.action, "schedule.failed")));
+    expect(failed?.details, "a reason code only").toEqual({ reason: "conversation_write_refused" });
+    expect.soft(view?.failureReason ?? "", "the author's reason names nothing").not.toMatch(/owner|primary agent|person/i);
     // control: the owner's post is delivered
     expect((await row(ownScheduleId)).status).toBe("completed");
     expect(await commentsIn(ownerChat, "The owner's reminder")).toBe(1);

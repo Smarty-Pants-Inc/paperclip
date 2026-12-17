@@ -155,6 +155,10 @@ function serializeInteractionRow(
   };
 }
 
+/** A post refused at delivery: its activity reason code, and the reason its author sees, which names nothing. */
+const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
+const SCHEDULE_CONVERSATION_REFUSED_TEXT = "Not delivered: you can no longer post in that conversation.";
+
 function serializeScheduleRow(
   row: typeof scheduledBoardPosts.$inferSelect,
   cursor?: string,
@@ -1342,8 +1346,9 @@ export async function listSchedules(
         inArray(activityLog.action, ["schedule.failed", "schedule.cancelled"]), inArray(activityLog.entityId, failedIds)))
       .orderBy(asc(activityLog.createdAt));
     for (const failure of failures) {
-      const message = (failure.details as { message?: unknown } | null)?.message;
-      if (typeof message === "string") failureReasons.set(failure.entityId, message);
+      const details = failure.details as { message?: unknown; reason?: unknown } | null;
+      if (details?.reason === SCHEDULE_CONVERSATION_REFUSED) failureReasons.set(failure.entityId, SCHEDULE_CONVERSATION_REFUSED_TEXT);
+      else if (typeof details?.message === "string") failureReasons.set(failure.entityId, details.message);
     }
   }
 
@@ -1630,7 +1635,7 @@ export function createScheduledBoardPostsWorker(
 
             // A person's chat with their primary agent is written only by that person and instance admins. Asked again
             // at delivery, as the person who scheduled the post: a refusal cancels the schedule, records the reason
-            // (schedule.failed, shown as its failureReason), and posts and wakes nothing.
+            // (schedule.failed, shown to its author as a failureReason that names nothing), and posts and wakes nothing.
             const refusal = issue ? await scheduledPostConversationRefusal(tx, row, issue) : null;
             if (refusal) {
               await tx
@@ -1645,7 +1650,9 @@ export function createScheduledBoardPostsWorker(
                 action: "schedule.failed",
                 entityType: "scheduled_board_post",
                 entityId: row.id,
-                details: { target: row.target, issueId: issue!.id, reason: refusal.reason, message: `Not delivered: ${refusal.explanation}` },
+                // Company activity: a reason code only. The target chat, whose it is and the explanation stay out of
+                // it, since every member can read company activity and the chat may be private.
+                details: { reason: SCHEDULE_CONVERSATION_REFUSED },
               });
               continue;
             }
