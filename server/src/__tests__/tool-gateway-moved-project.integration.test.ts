@@ -120,6 +120,22 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     expect(await succeeded()).toHaveLength(0);
   });
 
+  it.each([
+    ["an allow of the admitted project that outranks it", { allow: 50, block: 100 }],
+    ["an older allow at the same priority", { allow: 100, block: 100 }],
+  ])("(2e) a block that matches BOTH the admitted and the moved-to project still refuses before an allow of the admitted project: %s", async (_label, priority) => {
+    const f = await movedTask();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow in the admitted project", policyType: "allow", priority: priority.allow,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.admitted.id] } });
+    // One block that selects both projects: the moved-to project alone would refuse the call.
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Block in either project", policyType: "block", priority: priority.block,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.admitted.id, f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
   it("(2d) without the move, the same admitted-project allow still lets the call through (guard)", async () => {
     const f = await movedTask();
     await h.db.update(issues).set({ projectId: f.admitted.id }).where(eq(issues.id, f.issue.id));

@@ -1,4 +1,5 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { insertHeartbeatRun } from "../admitted-project.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
@@ -3092,8 +3093,7 @@ export function recoveryService(
         })
         .returning()
         .then((rows) => rows[0]!);
-      const scheduledRun = await tx
-        .insert(heartbeatRuns)
+      const scheduledRun = await insertHeartbeatRun(tx)
         .values({
           companyId: input.issue.companyId,
           agentId: input.agentId,
@@ -3691,8 +3691,7 @@ export function recoveryService(
               })
               .returning()
               .then((rows) => rows[0]!);
-            const run = await tx
-              .insert(heartbeatRuns)
+            const run = await insertHeartbeatRun(tx)
               .values({
                 companyId: input.issue.companyId,
                 agentId,
