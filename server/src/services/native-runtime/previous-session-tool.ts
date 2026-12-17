@@ -71,8 +71,10 @@ const UNAVAILABLE = failed("read_previous_session_unavailable",
   "The previous session could not be read right now. Try again later, and use get_task_history for the task's record meanwhile.");
 
 type Entry = { index: number; kind: string; ts: string | null; text: string; truncated?: true; toolName?: string; toolCallId?: string; isError?: boolean };
+/** As the service sends it: a cut entry's text has no marker; cutChars is how many characters were cut after it. */
+type ServiceEntry = Entry & { cutChars?: number };
 type Page = { sessionId: string; total: number; from: number; next: number | null; earlier: number | null;
-  tip: { settled: boolean }; entries: Entry[] };
+  tip: { settled: boolean }; entries: ServiceEntry[] };
 
 function parseArgs(input: unknown): { sessionId?: string; from?: number; limit?: number } | null {
   const value = input ?? {};
@@ -159,8 +161,11 @@ async function maskedResult(db: Db, binding: { companyId: string }, runIds: stri
   const values = [...new Set([...[...byRun.values()].flat(), ...company])].sort((left, right) => right.length - left.length);
   const currentUser = { enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs };
   const mask = (text: string) => redactCurrentUserValue(String(redactEventPayload({ text: redactRegisteredSecretValues(text, values) })?.text ?? ""), currentUser);
+  // Mask, THEN mark the cut: a value cut at the entry's edge is a cut edge only while it ends the text.
+  const cutMarker = (entry: ServiceEntry) => entry.truncated && Number.isSafeInteger(entry.cutChars) && entry.cutChars! > 0
+    ? `…[cut: ${entry.cutChars} more characters]` : entry.truncated ? "…[cut]" : "";
   const entries: Entry[] = page.entries.map(entry => ({
-    index: entry.index, kind: entry.kind, ts: entry.ts ?? null, text: mask(entry.text),
+    index: entry.index, kind: entry.kind, ts: entry.ts ?? null, text: `${mask(entry.text)}${cutMarker(entry)}`,
     ...(entry.truncated ? { truncated: true as const } : {}),
     ...(typeof entry.toolName === "string" ? { toolName: entry.toolName } : {}),
     ...(typeof entry.toolCallId === "string" ? { toolCallId: entry.toolCallId } : {}),
