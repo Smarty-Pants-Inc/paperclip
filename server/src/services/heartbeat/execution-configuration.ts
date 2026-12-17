@@ -5,7 +5,7 @@ import { agentObservabilityService, unavailableAgentObservability, type Resolved
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
-import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, configurationChangedBeforeLaunch,
+import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, assertRuntimeSecretManifestCurrent, configurationChangedBeforeLaunch,
   executionEnvironmentConfigurationFingerprint, runtimeSecretManifestIsCurrent, type PlainLaunchSources } from "./execution-configuration-fence.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, projects, type Db, type agents } from "@paperclipai/db";
@@ -105,6 +105,9 @@ export interface HeartbeatExecutionConfigurationInput {
     pinnedSkillTest?: { key: string; versionId: string } | null;
     /** Restart recovery is reconnecting to this run's live remote Runner. */
     adoptingLiveRunner?: boolean;
+    /** Restart recovery adopts this run's still-running Runner, local or remote (including its Stop).
+     * No new environment reaches a Runner, so the dispatch fence has no consumed manifest to check. */
+    liveRunnerAdoption?: boolean;
   };
   config: {
     sourceWorkspaceConfig: Record<string, unknown>;
@@ -191,7 +194,20 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   // The dispatch fence compares the rows read above with the rows at dispatch, and the secret manifest the run uses.
   const configurationFence = (secretManifest: Parameters<typeof assertExecutionConfigurationCurrent>[2], onChanged?: () => void) =>
     async (transaction: unknown, ownershipIssueId: string | null, lockIssue: () => Promise<void>) => {
-      if (!configurationRows) return lockIssue(); // Recovery owns its saved execution contract.
+      if (!configurationRows) {
+        // Recovery keeps its immutable saved input. Adopting a still-running Runner (or its Stop) consumes
+        // no new environment, so there is nothing to check. Any other recovery launch starts a fresh
+        // Runner with the environment resolved above: check that manifest under these locks too.
+        if (!input.task.liveRunnerAdoption) {
+          try {
+            await assertRuntimeSecretManifestCurrent(transaction as Db, agent.companyId, secretManifest, supersessions);
+          } catch (error) {
+            onChanged?.();
+            throw error;
+          }
+        }
+        return lockIssue();
+      }
       try {
         return await assertExecutionConfigurationCurrent(transaction as Db, configurationRows, secretManifest, supersessions, ownershipIssueId, lockIssue);
       } catch (error) {

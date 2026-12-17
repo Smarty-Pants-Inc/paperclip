@@ -18,3 +18,19 @@ export function adoptsLiveRemoteRunner(input: {
     && claim.leaseOwner === input.leaseOwner
     && input.run.runtimeMode === "native";
 }
+
+/**
+ * True when restart recovery adopts this exact run's still-running Runner,
+ * local or remote, under the claim's own lease owner. Such a dispatch hands no
+ * newly resolved environment to a Runner. Every other recovery claim (a dead
+ * Runner resumed from its checkpoint, an incomplete bootstrap) starts a fresh
+ * Runner and must pass the dispatch fence's consumed-manifest check.
+ */
+export function adoptsLiveRunner(input: Parameters<typeof adoptsLiveRemoteRunner>[0]): boolean {
+  const claim = input.restartRecovery;
+  return adoptsLiveRemoteRunner(input) || (claim?.kind === "reattach_existing_runner"
+    && claim.runId === input.run.id
+    && input.leaseOwner !== undefined
+    && claim.leaseOwner === input.leaseOwner
+    && input.run.runtimeMode === "native");
+}

@@ -128,6 +128,24 @@ export async function runtimeSecretManifestIsCurrent(db: Db, companyId: string, 
   return (await runtimeSecretManifestVerdict(db, companyId, manifest, false)).current;
 }
 
+/** Under the final dispatch locks (SHARE, stable order): the manifest this launch consumed is still current.
+ * Revocation/missing material is a real configuration blocker, not churn; a rotation or binding change
+ * supersedes the preparation. Used by fresh dispatch and by recovery launches that start a new Runner
+ * from their saved input (that input stays immutable; only the newly consumed manifest is checked). */
+export async function assertRuntimeSecretManifestCurrent(tx: Db, companyId: string, manifest: RuntimeSecretManifestEntry[],
+  supersessions: number) {
+  const secrets = await runtimeSecretManifestVerdict(tx, companyId, manifest, true);
+  if (secrets.current) return;
+  if (secrets.reason === "secret_deleted" || secrets.reason === "secret_inactive" || secrets.reason === "version_inactive") {
+    throw new ConfigurationIncompleteFailure(secrets.reason === "secret_deleted" ? "The required secret was removed before launch."
+      : secrets.reason === "secret_inactive" ? "The required secret is no longer active."
+        : "The required secret version is missing or revoked.", {
+      configurationIncomplete: { reason: secrets.reason },
+    });
+  }
+  throw configurationChangedBeforeLaunch(supersessions);
+}
+
 /** Called ONLY inside the dispatch transaction, before issue/run ownership
  * locks: saves own configuration -> issue -> run, rotations secret -> version
  * -> issue -> run. SHARE (not KEY SHARE) conflicts with non-key updates; the
@@ -178,19 +196,7 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
       if (!routine || stableHash(routine.env ?? null) !== snapshot.routineFingerprint) changed();
     }
   }
-  // Old admitted executions bypass this fresh-only guard. Revocation/missing
-  // material is a real configuration blocker, not churn.
-  const secrets = await runtimeSecretManifestVerdict(tx, snapshot.companyId, manifest, true);
-  if (!secrets.current) {
-    if (secrets.reason === "secret_deleted" || secrets.reason === "secret_inactive" || secrets.reason === "version_inactive") {
-      throw new ConfigurationIncompleteFailure(secrets.reason === "secret_deleted" ? "The required secret was removed before launch."
-        : secrets.reason === "secret_inactive" ? "The required secret is no longer active."
-          : "The required secret version is missing or revoked.", {
-        configurationIncomplete: { reason: secrets.reason },
-      });
-    }
-    changed();
-  }
+  await assertRuntimeSecretManifestCurrent(tx, snapshot.companyId, manifest, supersessions);
   if (sources?.issue && ownershipIssueId && sources.issue.id !== ownershipIssueId) changed();
   // Even ordinary recovery may own a coordinator lease: coordinator -> issue.
   await lockIssue();
