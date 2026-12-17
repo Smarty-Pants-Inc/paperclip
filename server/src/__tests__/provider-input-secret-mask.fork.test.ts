@@ -304,6 +304,34 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       .toEqual({ outcome: "error:provider_input_unmaskable", sent: 0, leaked: false });
   }, 60_000);
 
+  it("(1) an id that holds a SHORT registered value (a 6-character PIN) is never sent either, and the saved answer is untouched", async () => {
+    const f = await task();
+    const pin = "K7Q2X9";
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, f.runId, pin);
+    const q = await answeredQuestion(f, "the plain answer", `pin-${pin}`);
+    let outcome: string;
+    try {
+      outcome = await deliverNativeQuestionResponse(ctx.db, q.interaction as never).then(String, (error: Error) => `error:${error.message}`);
+    } finally { q.unregister(); }
+    const [stored] = await ctx.db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, q.interaction.id));
+    expect({ outcome, sent: q.sent.length, leaked: JSON.stringify(q.sent).includes(pin), stored: stored!.result })
+      .toEqual({ outcome: "error:provider_input_unmaskable", sent: 0, leaked: false, stored: q.interaction.result });
+  }, 60_000);
+
+  it("(1) a fixed field name equal to a registered value blocks nothing: only ids and keys that carry data are checked", async () => {
+    const f = await task();
+    // An agent registers values equal to the response's own field names (and a short one).
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, f.runId, "answers");
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, f.runId, "text");
+    const q = await answeredQuestion(f, "the plain answer", "why");
+    try {
+      expect(await deliverNativeQuestionResponse(ctx.db, q.interaction as never)).toBe("queued");
+    } finally { q.unregister(); }
+    const response = q.sent[0]?.response as { answers?: Record<string, unknown> } | undefined;
+    expect(Object.keys(response?.answers ?? {})).toEqual(["why"]);
+  }, 60_000);
+
   it("(2) a value cut by a clipped Pi preview leaves none of its characters, and the preview stays a prefix of the full copy", async () => {
     const f = await task();
     // The 4,000-character preview ends four characters into the value.
