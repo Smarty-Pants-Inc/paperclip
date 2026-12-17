@@ -1651,9 +1651,9 @@ export class PaperclipRunnerToolAuthority {
    * run; the agent's arguments can name only that session (previous-session-tool.ts).
    */
   async #readPreviousSession(input: unknown) {
-    await this.#boundContext({ tool: READ_PREVIOUS_SESSION });
+    const { run } = await this.#boundContext({ tool: READ_PREVIOUS_SESSION });
     if (!this.definitions().some(definition => definition.name === READ_PREVIOUS_SESSION)) throw forbidden("Tool is not available to this run");
-    return callReadPreviousSession(this.db, this.binding, input);
+    return callReadPreviousSession(this.db, this.binding, this.#privacyActor(run), input);
   }
 
   #imageGenerationAdvertised(workMode: string) {

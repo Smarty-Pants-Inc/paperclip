@@ -8,7 +8,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
-import { READ_PREVIOUS_SESSION, previousSessionDefinition } from "./previous-session-tool.js";
+import { READ_PREVIOUS_SESSION, previousSessionDefinition, previousSessionOnTask } from "./previous-session-tool.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -45,7 +45,8 @@ export function renderStartOverLine(startOver: StartOver): string {
   return ["## You started over",
     `You started over at ${startOver.at.toISOString()} because ${startOver.reason}. Your previous session ${startOver.sessionId} on task `
     + `${startOver.task} is kept whole. Before continuing, read the task's record and the end of that session with `
-    + `${READ_PREVIOUS_SESSION} (start from its end, not the whole session), then pick up where it left off.`].join("\n");
+    + `${READ_PREVIOUS_SESSION} (start from its end, not the whole session), then pick up where it left off. If it cannot be read, `
+    + "continue from the task's record."].join("\n");
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */
@@ -247,7 +248,7 @@ export async function buildNativeSessionHandoff(input: {
   // Fitted after every slot above, into the bytes they leave (renderNativeSessionHandoff).
   const earlier: HandoffEntry[] = [];
   recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
-  const startOver = await previousSessionOnTask(db, { ...input, identifier: issue.identifier });
+  const startOver = await startOverFor(db, { ...input, identifier: issue.identifier });
   if (!entries.length) return startOver ? renderStartOverLine(startOver) : null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
@@ -266,22 +267,14 @@ export async function buildNativeSessionHandoff(input: {
 }
 
 /**
- * The agent's previous session on this task, when this fresh session is a start-over: the agent's last earlier run on
- * the task that ended with a Pi session id (session_id_after). None for a brand-new task, when this run keeps that
- * run's native session (nothing started over), or when this server does not offer read_previous_session to the company
- * (the line must not send the agent to a tool it lacks).
+ * The start-over line's session: exactly the one read_previous_session accepts for this run (previousSessionOnTask,
+ * the one rule both use). None when this server does not offer the tool to the company: the line must not send the
+ * agent to a tool it lacks.
  */
-async function previousSessionOnTask(db: Db, input: { companyId: string; issueId: string; agentId: string; before: Date;
+async function startOverFor(db: Db, input: { companyId: string; issueId: string; agentId: string; before: Date;
   runId?: string; startOverReason?: string; identifier: string | null }): Promise<StartOver | undefined> {
   if (!input.runId || !input.startOverReason || !previousSessionDefinition(input.companyId)) return undefined;
-  const [current] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-  const [previous] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, piSession: heartbeatRuns.sessionIdAfter })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-      sql`${heartbeatRuns.id} <> ${input.runId}::uuid`, lte(heartbeatRuns.createdAt, input.before),
-      or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId)),
-      sql`${heartbeatRuns.sessionIdAfter} ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (!previous?.piSession || (current?.nativeSessionId && previous.nativeSessionId === current.nativeSessionId)) return undefined;
-  return { at: input.before, reason: input.startOverReason, sessionId: previous.piSession, task: input.identifier ?? input.issueId };
+  const previous = await previousSessionOnTask(db, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
+    runId: input.runId, before: input.before });
+  return previous ? { at: input.before, reason: input.startOverReason, sessionId: previous.piSession, task: input.identifier ?? input.issueId } : undefined;
 }
