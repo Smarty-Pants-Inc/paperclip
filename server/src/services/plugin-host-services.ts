@@ -3086,6 +3086,10 @@ export function buildHostServices(
           throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
+        // An approval another person's primary agent requested is theirs to decide (a hire request stays the company's).
+        if (existing.type !== "hire_agent") {
+          await assertPluginOriginMayControlAgent(companyId, existing.requestedByAgentId, "agent:wake", params.actorUserId);
+        }
 
         const { approval, applied } = params.action === "approve"
           ? await approvalSvc.approve(params.approvalId, params.actorUserId, params.decisionNote ?? null)

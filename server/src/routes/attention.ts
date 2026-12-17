@@ -34,7 +34,8 @@ import { badRequest, HttpError, notFound } from "../errors.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { cancelApprovalAndNotify } from "./approvals.js";
 import { withdrawIssueThreadInteractionAndNotify } from "./issues.js";
-import { assertMayAnswerDecision, assertMayWriteConversation, gatedIssueById } from "./primary-agent-gates.js";
+import { assertMayAnswerDecision, assertMayResolveApproval, assertMayWriteConversation, gatedIssueById } from "./primary-agent-gates.js";
+import { approvalService } from "../services/approvals.js";
 
 const ATTENTION_FEED_VIEWS: readonly AttentionFeedView[] = ["mine", "unassigned", "company", "archived", "all", "waiting"];
 
@@ -276,6 +277,10 @@ export function attentionRoutes(
           await assertMayAnswerDecision(db, req, card);
         } else if (target.sourceKind === "issue_thread_interaction") {
           await assertMayWriteConversation(db, req, await gatedIssueById(db, target.issueId));
+        } else {
+          const approval = await approvalService(db).getById(sourceId);
+          if (!approval) throw notFound("Card not found");
+          await assertMayResolveApproval(db, req, approval);
         }
         // Who the card was for, read before the withdraw closes it, so that
         // person gets "Withdrawn by @x" (PAP-749 plan §6, Rule 12).

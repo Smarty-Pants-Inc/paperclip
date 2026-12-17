@@ -112,6 +112,19 @@ export async function assertMayAnswerDecision(
   }
 }
 
+/**
+ * Resolving an approval another person's primary agent requested (approve, reject, ask for a revision, withdraw) answers
+ * that agent and wakes it: theirs to decide. A hire request is the company's approval gate and stays as it is.
+ */
+export async function assertMayResolveApproval(
+  db: Db,
+  req: Request,
+  approval: { companyId: string; type: string; requestedByAgentId: string | null },
+) {
+  if (approval.type === "hire_agent" || primaryAgentRuleAlwaysAllows(req.actor)) return;
+  await assertMayControlPrimaryAgent(db, req, { companyId: approval.companyId, agentId: approval.requestedByAgentId }, "agent:wake");
+}
+
 /** POSTs under /issues/:id that only read, and the reader's own read and inbox state. */
 const READ_OR_OWN_STATE_PATHS = /^\/(read|inbox-archive|file-resources\/availability|tree-control\/preview)\/?$/i;
 

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, approvals, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, decisions, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -442,6 +442,42 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       if (previousSecret === undefined) delete process.env.PAPERCLIP_DECISION_SIGNING_SECRET;
       else process.env.PAPERCLIP_DECISION_SIGNING_SECRET = previousSecret;
     }
+  });
+
+  it("(2k) refuses a non-owner resolving an approval it requested, also through a plugin; hire requests stay the company's", async () => {
+    const agentId = await mainAgent(owner);
+    const request = async (type = "request_board_approval") => (await server.db.insert(approvals).values({ companyId, type,
+      requestedByAgentId: agentId, status: "pending", payload: { title: "May I send the update?" } }).returning())[0]!;
+    const statusOf = (id: string) => server.db.select({ status: approvals.status }).from(approvals).where(eq(approvals.id, id)).then(rows => rows[0]?.status);
+    // Each attempt on its own pending request, so each shows what it did before the rule.
+    const attempts: Array<[string, string, unknown]> = [
+      ["approve", "approve", {}], ["reject", "reject", {}], ["ask for a revision", "request-revision", { decisionNote: "Change it" }], ["withdraw", "cancel", {}],
+    ];
+    const untouched: string[] = [];
+    for (const [label, path, body] of attempts) {
+      const pending = await request();
+      expect.soft(await status(member, "POST", `/approvals/${pending.id}/${path}`, body), label).toBe(403);
+      untouched.push(pending.id);
+    }
+    const card = await request();
+    expect.soft(await status(member, "POST", `/companies/${companyId}/attention/approval/${card.id}/close`, { mode: "withdraw" }),
+      "withdraw its card").toBe(403);
+    untouched.push(card.id);
+    const viaPlugin = await request();
+    const services = buildHostServices(server.db, "read-only-test", "read-only-test",
+      { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+    try {
+      await expect.soft(services.approvals.decide({ companyId, approvalId: viaPlugin.id, action: "approve", actorUserId: member }),
+        "a plugin deciding it as the member").rejects.toMatchObject({ status: 403 });
+    } finally { services.dispose(); }
+    untouched.push(viaPlugin.id);
+    for (const id of untouched) expect.soft(await statusOf(id), "still pending").toBe("pending");
+    const pending = await request();
+    // A hire request is the company's approval gate: the rule does not refuse it.
+    const hire = await request("hire_agent");
+    const hireResponse = await call(member, "POST", `/approvals/${hire.id}/reject`, {});
+    expect((await hireResponse.json() as { details?: { reason?: string } }).details?.reason, "hire request").not.toBe("deny_primary_agent_owner");
+    expect(await status(owner, "POST", `/approvals/${pending.id}/approve`, {}), "control: the owner approves").toBe(200);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
