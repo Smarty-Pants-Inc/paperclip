@@ -29,10 +29,14 @@ export type DeletedSnapshotProofRow = {
 };
 
 function hasValidSnapshotReuseInputs(companyId: string, reference: RemoteWorkspaceRunReference, snapshot: Snapshot): boolean {
+  // Ours: a version adopted from a base names the base's object, in the base's place (sealedAs).
+  const sealed = snapshot.metadata?.sealedAs as { workspaceId?: unknown; id?: unknown } | undefined;
+  const owner = sealed === undefined ? `${reference.workspaceId}/${snapshot.id}`
+    : typeof sealed?.workspaceId === "string" && typeof sealed.id === "string" ? `${sealed.workspaceId}/${sealed.id}` : null;
   return Boolean(
     reference.state === "saved" && reference.snapshotId === snapshot.id && snapshot.companyId === companyId
     && snapshot.executionWorkspaceId === reference.workspaceId && ["committed", "superseded"].includes(snapshot.status)
-    && snapshot.objectKey?.startsWith(`${companyId}/workspace-snapshots/${reference.workspaceId}/${snapshot.id}/`)
+    && owner && snapshot.objectKey?.startsWith(`${companyId}/workspace-snapshots/${owner}/`)
     && snapshot.key && snapshot.sha256 && snapshot.manifestDigest && snapshot.byteSize,
   );
 }

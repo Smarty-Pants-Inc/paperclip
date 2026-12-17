@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { markRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY } from "./remote-workspace-base.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
@@ -1368,6 +1369,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await retireRemovedPluginWorkspaceDependents(db, projectId, workspaceId);
       }
       const updated = await db.transaction(async (tx) => {
+        // Ours: a base named for this source is checked and marked here, in the write's transaction (remote-workspace-base.ts).
+        const nextBase = (patch.metadata as Record<string, unknown> | null | undefined)?.[REMOTE_WORKSPACE_BASE_KEY];
+        if (patch.metadata !== undefined && nextBase !== undefined && nextBase !== null
+          && nextBase !== (existing.metadata as Record<string, unknown> | null | undefined)?.[REMOTE_WORKSPACE_BASE_KEY]) {
+          await markRemoteWorkspaceBase(tx as unknown as Db, { companyId: existing.companyId, projectWorkspaceId: workspaceId,
+            snapshotId: typeof nextBase === "string" ? nextBase : "" });
+        }
         if (data.isPrimary === true) {
           await tx
             .update(projectWorkspaces)
