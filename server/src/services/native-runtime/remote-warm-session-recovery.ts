@@ -12,7 +12,8 @@ import {
   WARM_OWNER_RECHECK_MS,
 } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
-import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { logger } from "../../middleware/logger.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
 
@@ -60,18 +61,29 @@ export async function waitForWarmPredecessorOfSameRunRetry(input: {
 }): Promise<void> {
   if (!input.leaseOwner || input.restartRecovery) return;
   const { binding } = input.execution;
-  const [coordinator] = await input.db.select({ recoveryHistory: nativeRunFinalizations.recoveryHistory })
-    .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
-      eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
-  const claim = Array.isArray(coordinator?.recoveryHistory) ? coordinator.recoveryHistory.at(-1) as Record<string, unknown> | undefined : undefined;
-  const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
-  if (claim?.disposition !== SAME_RUN_RESUME_DISPOSITION) return;
-  if (!evidence.waitingForOwner && !(evidence.recoveryMode === "bootstrap_retry" && evidence.providerSessionEstablished === false)) return;
-  const [run] = await input.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
-    eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
-  if (!run) return;
-  const checkpoint = run.runnerProfileJson?.sessionCheckpoint as Record<string, unknown> | undefined;
-  const owner = await predecessorWarmOwner(input.db, run, checkpoint?.providerSessionId, input.now ?? new Date());
+  let owner: Awaited<ReturnType<typeof predecessorWarmOwner>> = null;
+  try {
+    const [coordinator] = await input.db.select({ recoveryHistory: nativeRunFinalizations.recoveryHistory,
+      controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
+      leaseOwner: nativeRunFinalizations.leaseOwner })
+      .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
+        eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
+    // Only this attempt's own claim counts, read past any later entry of another writer.
+    const claim = coordinator?.leaseOwner === input.leaseOwner ? currentSameRunResumeClaim(coordinator) : null;
+    const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
+    if (!claim) return;
+    if (!evidence.waitingForOwner && !(evidence.recoveryMode === "bootstrap_retry" && evidence.providerSessionEstablished === false)) return;
+    const [run] = await input.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+      eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
+    if (!run) return;
+    const checkpoint = run.runnerProfileJson?.sessionCheckpoint as Record<string, unknown> | undefined;
+    owner = await predecessorWarmOwner(input.db, run, checkpoint?.providerSessionId, input.now ?? new Date());
+  } catch (error) {
+    // A failed read decides nothing: the attempt goes on to the session's own owner checks, which wait on a live
+    // owner as well, instead of stranding the run on its claim.
+    logger.warn({ err: error, runId: binding.runId }, "could not read a same-run retry's warm predecessor; continuing to the session's owner checks");
+    return;
+  }
   if (!owner?.controllerBootId) return;
   throw new NativeControllerRecoveryWaitingError(owner.retryAt, { runId: owner.runId, controllerBootId: owner.controllerBootId });
 }
