@@ -138,6 +138,15 @@ export async function createLocalSandboxPiBox(input: {
   const certificate = await localIngressCertificate();
   let listenPort: number | null = null;
   const sockets = new Set<Socket>();
+  // What a provider's ingress proxy can do to the WebSocket upgrade it forwards (switched on by setIngressFault, for connections after it): ask for another path
+  // than the Runner listens on, add a query string, or add a sec-websocket-extensions header. The Runner's listener refuses each with 400.
+  let ingressFault: "other_path" | "query" | "extensions" | null = null;
+  const faultedRequestHead = (head: string): string => {
+    if (ingressFault === "other_path") return head.replace(/^GET \S+/, `GET /api/runner/v1/connect/${randomUUID()}`);
+    if (ingressFault === "query") return head.replace(/^GET (\S+)/, "GET $1?probe=1");
+    if (ingressFault === "extensions") return head.replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+    return head;
+  };
   const ingress = tls.createServer({ key: certificate.key, cert: certificate.cert }, socket => {
     if (listenPort === null) { socket.destroy(); return; }
     const upstream = createConnection({ host: "127.0.0.1", port: listenPort });
@@ -146,7 +155,15 @@ export async function createLocalSandboxPiBox(input: {
       connection.on("close", () => sockets.delete(connection));
       connection.on("error", () => { socket.destroy(); upstream.destroy(); });
     }
-    socket.pipe(upstream).pipe(socket);
+    upstream.pipe(socket);
+    if (ingressFault === null) { socket.pipe(upstream); return; }
+    // The first bytes are the upgrade request: rewrite its head, forward the rest untouched.
+    socket.once("data", (chunk: Buffer) => {
+      const text = chunk.toString("latin1"), end = text.indexOf("\r\n\r\n");
+      if (end < 0) upstream.write(chunk);
+      else { upstream.write(Buffer.from(faultedRequestHead(text.slice(0, end + 4)), "latin1")); upstream.write(chunk.subarray(end + 4)); }
+      socket.pipe(upstream);
+    });
   });
   await new Promise<void>(done => ingress.listen(0, "127.0.0.1", done));
   const ingressAddress = ingress.address();
@@ -285,6 +302,8 @@ export async function createLocalSandboxPiBox(input: {
     },
     /** The box runs again (a new lease of the same box). */
     restore() { stopped = false; },
+    /** From now on the box's ingress forwards each new upgrade request altered as a faulty provider proxy would (null: as sent). */
+    setIngressFault(fault: "other_path" | "query" | "extensions" | null) { ingressFault = fault; },
     get stopped() { return stopped; },
     async close() {
       stopped = true;
