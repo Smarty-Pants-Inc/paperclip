@@ -159,7 +159,7 @@ describe("the opening of a kept native session's next turn", () => {
   // What a run delivered is what its submitted opening carried WHOLE (its receipt), not everything its snapshot held:
   // a comment the bootstrap history clipped is still owed.
   async function keptSessionRuns(issue: Awaited<ReturnType<typeof task>>, posts: Array<{ body: string; atMinute: number }[]>,
-    compactionTurns: number[] = []) {
+    controlTurns: Record<number, Record<string, unknown>> = {}, options: { sessionEvents?: boolean } = {}) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const start = Date.now() - 6 * 60 * 60_000;
     let previousRunId: string | null = null;
@@ -175,9 +175,10 @@ describe("the opening of a kept native session's next turn", () => {
       }
       postedIds.push(ids);
       const turnRunId = randomUUID(), createdAt = new Date(start + (posts[turn]!.at(-1)!.atMinute + 1) * 60_000);
-      // A "Compact now" run resumes the session only to compact it: its posts arrive between runs, not as its wake.
-      const context: Record<string, unknown> = compactionTurns.includes(turn)
-        ? { issueId: issue.id, wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }
+      // A session control run (Compact now, a goal control or heartbeat) resumes the session only for that control: its
+      // posts arrive between runs, not as its wake.
+      const context: Record<string, unknown> = controlTurns[turn]
+        ? { issueId: issue.id, ...controlTurns[turn] }
         : { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [ids.at(-1)!] };
       let readState: unknown = null;
       const envelope = await buildExecutionContinuation({ db, companyId, issueId: issue.id, agentId, context,
@@ -205,8 +206,11 @@ describe("the opening of a kept native session's next turn", () => {
         contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState },
         runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId }, nativeExecutionInput: built,
           nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } });
-      await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, index) =>
-        ({ companyId, agentId, runId: turnRunId, seq: index + 1, eventType })));
+      // Codex records the provider session each run resumed (session.resumed); Pi records none.
+      await db.insert(heartbeatRunEvents).values([
+        ...(options.sessionEvents ? [{ eventType: "session.resumed", payload: { prpEvent: { payload: { providerSessionId } } } }] : []),
+        { eventType: "turn.started" }, { eventType: "turn.accepted" },
+      ].map((event, index) => ({ companyId, agentId, runId: turnRunId, seq: index + 1, ...event })));
       previousRunId = turnRunId;
     }
     return { deltas, postedIds, compactOpenings };
@@ -238,19 +242,25 @@ describe("the opening of a kept native session's next turn", () => {
     expect(deltas[0]).toContain(postedIds[1]![0]);
   }, 120_000);
 
-  // A "Compact now" run between two task runs submits only the compaction to the session, never the task's comments,
-  // though its opening was built (and its receipt recorded) before dispatch and its compaction turn is accepted. A
-  // comment posted before it, that no task turn carried, is still owed to the next task run.
-  it("keeps a comment posted before a compaction run in the next task run's delta", async () => {
-    const issue = await task();
-    const { deltas, postedIds } = await keptSessionRuns(issue, [
-      [{ body: "First instruction", atMinute: 0 }],
-      [{ body: "Short decision note", atMinute: 10 }],
-      [{ body: "Bridge post after compaction", atMinute: 20 }],
-    ], [1]);
-    const [decisionNote] = postedIds[1]!;
-    expect(deltas[1]).toContain(decisionNote);
-    expect(deltas[1]).toContain(postedIds[2]![0]);
-    expect(deltas[1]).not.toContain(postedIds[0]![0]);
-  }, 60_000);
+  // A session control run between two task runs (Compact now, a goal control, a goal heartbeat) submits only the
+  // control, never the task's comments, though its opening was built (and its receipt recorded) before dispatch and
+  // its turn is accepted, whichever witness proves its session. A comment posted before it, that no task turn carried,
+  // is still owed to the next task run.
+  it.each([
+    ["Compact now", { wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }],
+    ["a goal control", { wakeReason: "goal_control", goalControlRequestId: randomUUID() }],
+    ["a goal heartbeat", { wakeReason: "goal_control", resumeSessionGoalHeartbeat: true, skipIssueComment: true }],
+  ].flatMap(([label, control]) => [false, true].map(sessionEvents => [label, sessionEvents, control] as const)))(
+    "keeps a comment posted before %s in the next task run's delta (session events: %s)", async (_label, sessionEvents, control) => {
+      const issue = await task();
+      const { deltas, postedIds } = await keptSessionRuns(issue, [
+        [{ body: "First instruction", atMinute: 0 }],
+        [{ body: "Short decision note", atMinute: 10 }],
+        [{ body: "Bridge post after the control", atMinute: 20 }],
+      ], { 1: control as Record<string, unknown> }, { sessionEvents });
+      const [decisionNote] = postedIds[1]!;
+      expect(deltas[1]).toContain(decisionNote);
+      expect(deltas[1]).toContain(postedIds[2]![0]);
+      expect(deltas[1]).not.toContain(postedIds[0]![0]);
+    }, 60_000);
 });
