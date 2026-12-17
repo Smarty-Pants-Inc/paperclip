@@ -434,33 +434,48 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
 }
 
 /**
- * Ours: an answer that went to the agent by a wake (wake_fallback) is read and masked again by that wake's run, at its
- * runtime selection. When the run refuses it there (a question or choice id that holds a registered value, or values that
- * cannot be read), the answer was never sent. Every wake-fallback delivery that targets that run is then failed, bounded
- * as a failed native delivery is, and the person is told once that the answer was not sent. Returns how many it failed.
+ * Ours: an answer that went to the agent by a wake is read and masked again by the run that wake starts, in its preparation
+ * (the task's continuation and the wake payload) or at its runtime selection. When that run refuses it (a question or
+ * choice id that holds a registered value, or values that cannot be read), the answer was never sent. Every answer that
+ * run carried is then failed, bounded as a failed native delivery is, and the person is told once that it was not sent:
+ * - a wake-fallback delivery that names the run;
+ * - one whose wake was deferred while a turn held the task, so it named no run, and whose wake the run took when it was
+ *   promoted (that wake's idempotency key is the interaction's, question-response:ID). It is bound to the run here;
+ * - one coalesced into the run, while it was queued.
+ * Returns how many it failed.
  */
-export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; issueId: string; runId: string; errorCode: string;
+export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; runId: string; errorCode: string;
   /** Only the answers to these cards (a continuation that left them out, withheld-answers.ts); otherwise all it carried. */
   interactionIds?: string[] }) {
   const publications: ActivityPublication[] = [];
   const at = new Date();
+  const d = issueQuestionResponseDeliveries;
+  const carriedByRun = or(
+    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), or(eq(d.targetRunId, input.runId),
+      and(isNull(d.targetRunId), sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${d.companyId}
+        and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${d.interactionId}::text
+        and ${agentWakeupRequests.runId} = ${input.runId})`))),
+    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), eq(d.targetRunId, input.runId)));
+  const cards = input.interactionIds ? inArray(d.interactionId, input.interactionIds) : undefined;
   const failed = await db.transaction(async (tx) => {
+    const candidates = await tx.select({ id: d.id, issueId: d.issueId }).from(d)
+      .where(and(eq(d.companyId, input.companyId), carriedByRun, cards));
+    if (candidates.length === 0) return 0;
     // The notice writes a comment, which locks the issue: take it first, as recordTerminal does.
-    await tx.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
-    const rows = await tx.update(issueQuestionResponseDeliveries).set({ status: "failed", lastErrorCode: input.errorCode,
-      acknowledgedAt: null, errorCount: sql`${issueQuestionResponseDeliveries.errorCount} + 1`, updatedAt: at })
-      .where(and(eq(issueQuestionResponseDeliveries.companyId, input.companyId), eq(issueQuestionResponseDeliveries.issueId, input.issueId),
-        eq(issueQuestionResponseDeliveries.targetRunId, input.runId), eq(issueQuestionResponseDeliveries.status, "fallback_queued"),
-        eq(issueQuestionResponseDeliveries.deliveryMode, "wake_fallback"),
-        input.interactionIds ? inArray(issueQuestionResponseDeliveries.interactionId, input.interactionIds) : undefined))
+    for (const issueId of [...new Set(candidates.map(row => row.issueId))].sort()) {
+      await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId))).for("update");
+    }
+    const rows = await tx.update(d).set({ status: "failed", targetRunId: input.runId, lastErrorCode: input.errorCode,
+      acknowledgedAt: null, errorCount: sql`${d.errorCount} + 1`, updatedAt: at })
+      .where(and(eq(d.companyId, input.companyId), inArray(d.id, candidates.map(row => row.id)), carriedByRun, cards))
       .returning();
     for (const row of rows) {
       await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "question-response-delivery",
-        runId: input.runId, action: "issue.question_response_delivery_failed", entityType: "issue", entityId: input.issueId,
+        runId: input.runId, action: "issue.question_response_delivery_failed", entityType: "issue", entityId: row.issueId,
         details: { deliveryId: row.id, interactionId: row.interactionId, targetRunId: input.runId, deliveryStatus: "failed",
-          deliveryMode: "wake_fallback", errorCode: input.errorCode } });
-      await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
+          deliveryMode: row.deliveryMode, errorCode: input.errorCode } }, publications);
+      await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: row.issueId,
         interactionId: row.interactionId, reason: input.errorCode }, publications);
     }
     return rows.length;

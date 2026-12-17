@@ -37,7 +37,7 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
   const humanResponses = continuation.humanResponses?.filter(sendable);
   const interactionOutcomes = continuation.interactionOutcomes.filter(sendable);
   if (left === 0) return continuation;
-  await failRefusedWakeAnswers(db, { companyId: scope.companyId, issueId: scope.issueId, runId: scope.runId,
+  await failRefusedWakeAnswers(db, { companyId: scope.companyId, runId: scope.runId,
     errorCode: PROVIDER_INPUT_ID_HOLDS_VALUE, interactionIds: [...withheld] });
   return { ...continuation, ...(humanResponses ? { humanResponses } : {}), interactionOutcomes,
     withheldAnswers: { count: withheld.size, note: WITHHELD_ANSWER_NOTE } };
