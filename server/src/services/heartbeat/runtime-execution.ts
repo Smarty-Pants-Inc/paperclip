@@ -1,4 +1,5 @@
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
+import { admittedProjectOf } from "../admitted-project.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
@@ -964,12 +965,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (runtimeTools && runtimeToolDelivery === "invocation_context") {
         adapterContext.paperclipRuntimeTools = runtimeTools;
       }
+      const admittedProject = admittedProjectOf(context);
+      const managedGatewayProjectId = admittedProject === undefined ? issueRef?.projectId ?? null : admittedProject;
       const managedMcpConfig = await measureRunPhase("execution.mcp_handoff", () => createManagedMcpRunConfig({
         db,
         agent,
         runId: run.id,
         config: runtimeConfig,
-        projectId: issueRef?.projectId ?? null,
+        // The managed gateways follow the project the run was admitted under, not the task's live project.
+        projectId: managedGatewayProjectId,
         issueId: issueRef?.id ?? null,
       }));
       if (managedMcpConfig) {

@@ -276,7 +276,8 @@ import {
 } from "./remote-url-credentials.js";
 import {
   createToolAccessDecisionCache,
-  runContextSnapshotString,
+  runAdmittedNoProjectSql,
+  runAdmittedProjectIdSql,
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
@@ -2474,7 +2475,8 @@ export function createToolGatewayService(
         agentId: heartbeatRuns.agentId,
         status: heartbeatRuns.status,
         issueId: boundRunIssueIdSql(),
-        projectId: runContextSnapshotString("projectId"),
+        projectId: runAdmittedProjectIdSql(),
+        admittedNoProject: runAdmittedNoProjectSql(),
       })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, input.runId))
@@ -2504,7 +2506,9 @@ export function createToolGatewayService(
       (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
       (input.projectId &&
         snapshotProjectId &&
-        input.projectId !== snapshotProjectId)
+        input.projectId !== snapshotProjectId) ||
+      // A run admitted under no project names no project.
+      (input.projectId && run.admittedNoProject)
     ) {
       throw new ToolGatewayHttpError(
         403,
@@ -2528,13 +2532,28 @@ export function createToolGatewayService(
         );
       }
       if (projectId && projectId !== issue.projectId) {
-        throw new ToolGatewayHttpError(
-          403,
-          "Project context does not match issue context",
-          "run_context_mismatch",
+        // The task this run was admitted on moved to another project while the run was live. The product lets a
+        // live run finish on its admitted context and applies the move at the next admission, so the run keeps
+        // the project it was admitted with for context and grants. A move can only tighten: the tool-access
+        // policy also applies the blocks of the project the task is in now (tool-access-policy.ts). Only the
+        // run's own saved project on its own saved issue qualifies; a project the caller supplied that differs
+        // from the saved one was refused above, and a caller-supplied project with no saved one still is.
+        const movedAfterAdmission = snapshotProjectId !== null && projectId === snapshotProjectId
+          && snapshotIssueId !== null && issueId === snapshotIssueId;
+        if (!movedAfterAdmission) {
+          throw new ToolGatewayHttpError(
+            403,
+            "Project context does not match issue context",
+            "run_context_mismatch",
+          );
+        }
+        logger.info(
+          { runId: input.runId, issueId, admittedProjectId: snapshotProjectId, currentProjectId: issue.projectId },
+          "task moved project after admission",
         );
       }
-      projectId = projectId ?? issue.projectId;
+      // A run admitted under no project stays in no project (the project its task has now only adds restrictions).
+      if (!run.admittedNoProject) projectId = projectId ?? issue.projectId;
     }
     if (projectId) {
       const [project] = await db

@@ -54,6 +54,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { ADMITTED_PROJECT_ID_KEY } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -83,6 +84,11 @@ export type ToolAccessContext = {
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
+  /**
+   * The task's current project when it moved after its run was admitted. The run keeps its admitted project for
+   * context and grants, but a block in the moved-to project refuses as well: a move can tighten, never loosen.
+   */
+  movedToProjectId?: string | null;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -159,6 +165,21 @@ export function runContextSnapshotString(key: "issueId" | "projectId" | "routine
   const field = sql.raw(`'${key}'`);
   return sql<string | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${field}) = 'string'
     then ${heartbeatRuns.contextSnapshot} ->> ${field} end`;
+}
+
+/** The run's admitted project (admitted-project.ts) in SQL: the saved admission key, else the saved project of an older run. */
+export function runAdmittedProjectIdSql() {
+  const key = sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`);
+  // A saved admission key decides, even when it is null (admitted under no project); only a run without the key falls back.
+  return sql<string | null>`case
+    when (${heartbeatRuns.contextSnapshot} -> ${key}) is null then ${runContextSnapshotString("projectId")}
+    when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${key}) = 'string' then ${heartbeatRuns.contextSnapshot} ->> ${key}
+    else null end`;
+}
+
+/** True when the run was admitted under NO project (the admission key is saved as null), as opposed to a run with no key. */
+export function runAdmittedNoProjectSql() {
+  return sql<boolean>`coalesce((${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)}) = 'null'::jsonb, false)`;
 }
 
 /**
@@ -1155,6 +1176,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    // The project and issue the run saved at admission, when the task has since moved to another project.
+    let movedAfterAdmission: { issueId: string; admittedProjectId: string } | null = null;
+    let movedToProjectId: string | null = null;
+    let admittedNoProject = false;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       const [run] = await cachedRead(cache, `run:${runId}`, async () =>
@@ -1163,7 +1188,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             companyId: heartbeatRuns.companyId,
             agentId: heartbeatRuns.agentId,
             issueId: boundRunIssueIdSql(),
-            projectId: runContextSnapshotString("projectId"),
+            projectId: runAdmittedProjectIdSql(),
+            admittedNoProject: runAdmittedNoProjectSql(),
             routineId: runContextSnapshotString("routineId"),
           })
           .from(heartbeatRuns)
@@ -1177,11 +1203,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
         || (projectId && runProjectId && projectId !== runProjectId)
+        || (projectId && run.admittedNoProject)
         || (routineId && runRoutineId && routineId !== runRoutineId)) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the stored heartbeat context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       issueId = runIssueId ?? issueId;
       projectId = runProjectId ?? projectId;
+      if (runIssueId && run.admittedNoProject && !runProjectId) {
+        // Admitted under no project: the task's project now is a move INTO that project. Its blocks apply; its grants do not.
+        const savedIssueId = runIssueId;
+        const [savedIssue] = await cachedRead(cache, `run-saved-issue:${savedIssueId}`, async () =>
+          db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
+        admittedNoProject = true;
+        if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId) movedToProjectId = savedIssue.projectId;
+      }
+      if (runIssueId && runProjectId) {
+        const savedIssueId = runIssueId;
+        const [savedIssue] = await cachedRead(cache, `run-saved-issue:${savedIssueId}`, async () =>
+          db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
+        if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId !== runProjectId) {
+          movedAfterAdmission = { issueId: savedIssueId, admittedProjectId: runProjectId };
+          movedToProjectId = savedIssue.projectId;
+        }
+      }
       routineId = runRoutineId ?? routineId;
     }
 
@@ -1192,10 +1236,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      if (projectId && projectId !== issue.projectId) {
+      // A task moved after its run was admitted: the run keeps the project it was admitted with (the moved-to
+      // project's blocks still apply, see movedToProjectId). Only the run's own saved issue and project qualify.
+      const keptAdmittedProject = movedAfterAdmission !== null && movedAfterAdmission.issueId === contextIssueId
+        && movedAfterAdmission.admittedProjectId === projectId;
+      if (projectId && projectId !== issue.projectId && !keptAdmittedProject) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      projectId = projectId ?? issue.projectId;
+      // A run admitted under no project stays in no project; the project its task has now only adds restrictions.
+      if (!admittedNoProject) projectId = projectId ?? issue.projectId;
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -1324,6 +1373,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         heartbeatRunId,
         issueId,
         projectId,
+        ...(movedToProjectId ? { movedToProjectId } : {}),
         routineId,
         gatewayId,
         applicationId,
@@ -1732,7 +1782,44 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    const matchingPolicies = policyMatch.matching;
+    let matchingPolicies = policyMatch.matching;
+    if (ctx.movedToProjectId) {
+      // A block of the project the task moved to refuses as well: the blocks of either project apply.
+      const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
+      const movedMatch = matchEnabledToolPolicies(enabledPolicies, movedCtx);
+      if ("unsupportedConditions" in movedMatch) {
+        return decision("deny", "deny_policy_block",
+          "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
+          [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
+      // The union of both projects' blocks counts: those the moved-to project selects, those the admitted project selects
+      // and those that select both. The task is in the moved-to project now and was admitted under the other, and the
+      // blocks of either would refuse the call on their own. Only the audit ids are deduplicated.
+      const movedBlocks = [...matchingPolicies, ...movedMatch.matching].filter(({ policy }) => policy.policyType === "block");
+      // A move can only tighten. A matching block of either project refuses before ANY grant is read: priority orders
+      // the rules of one project among themselves, so an allow of an older age or a lower priority number must not be
+      // read first and win over it (the loop below returns the first match).
+      if (movedBlocks.length > 0) {
+        const [first] = movedBlocks;
+        // A fixed text: a policy's own description is a hidden note that must not reach the model.
+        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.",
+          effectiveProfileIds, [...new Set(movedBlocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
+            policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
+      }
+      // A required approval of the project the task moved to is asked before any grant (an allow of the admitted project, or a
+      // global one, must not turn it off): its policies go first, in the moved-to project's own order.
+      const movedApprovals = movedMatch.matching.filter(({ policy }) => policy.policyType === "require_approval");
+      if (movedApprovals.length > 0) {
+        matchingPolicies = [...movedApprovals, ...matchingPolicies.filter(({ policy }) => !movedApprovals.some(entry => entry.policy.id === policy.id))];
+      }
+      // An explicit exclusion in a profile bound to the moved-to project refuses too.
+      const movedProfiles = await effectiveProfiles(movedCtx, cache);
+      const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));
+      if (excluded) {
+        return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
+          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
     for (const { policy, conditionEvaluation } of matchingPolicies) {
       const policyExplanation = {

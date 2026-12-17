@@ -13,7 +13,7 @@ type JsonRecord = Record<string, unknown>;
 
 export const LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH = 12;
 
-export type TrustPresetPolicySource = "agent" | "project" | "workspace_source_project" | "issue" | "run";
+export type TrustPresetPolicySource = "agent" | "project" | "admitted_project" | "workspace_source_project" | "issue" | "run";
 
 export type ResolveCoreTrustPresetInput = {
   companyId: string;
@@ -22,6 +22,14 @@ export type ResolveCoreTrustPresetInput = {
     permissions?: unknown;
   } | null;
   project?: {
+    companyId?: string | null;
+    executionWorkspacePolicy?: unknown;
+  } | null;
+  /**
+   * The project the run was admitted under, when it is not `project` (the task moved to another project afterwards).
+   * Every project the run has belonged to applies on its own: a move can tighten the boundary, never drop one.
+   */
+  admittedProject?: {
     companyId?: string | null;
     executionWorkspacePolicy?: unknown;
   } | null;
@@ -232,6 +240,18 @@ function intersectSets(left: string[] | undefined, right: string[] | undefined):
   return normalizedLeft.filter((value) => rightSet.has(value));
 }
 
+/**
+ * The secret-binding and tool-class lists of a low-trust boundary are default-deny: a boundary that omits one grants
+ * nothing from it (run-preparation and the tool-class checks read it as []). (The agent list keeps its own rule.) Two
+ * boundaries are therefore intersected on what each one EFFECTIVELY allows, never on the optional field: a list one
+ * boundary names and the other omits comes out empty, not as the one that was named. The scope lists (projects, issues)
+ * are different: omitting one leaves that dimension to the other boundary.
+ */
+function intersectEffective(left: string[] | undefined, right: string[] | undefined): string[] | undefined {
+  if (left === undefined && right === undefined) return undefined;
+  return intersectSets(left ?? [], right ?? []);
+}
+
 function mergeBoundary(
   current: (LowTrustBoundary & { companyId: string }) | null,
   next: LowTrustBoundary,
@@ -263,10 +283,41 @@ function mergeBoundary(
     projectIds: intersectSets(base.projectIds, next.projectIds),
     rootIssueId: base.rootIssueId ?? next.rootIssueId,
     issueIds: intersectSets(base.issueIds, next.issueIds),
+    // The first boundary is adopted as it is; each further one narrows what the earlier ones allow.
     allowedAgentIds: intersectSets(base.allowedAgentIds, next.allowedAgentIds),
-    allowedSecretBindingIds: intersectSets(base.allowedSecretBindingIds, next.allowedSecretBindingIds),
-    allowedToolClasses: intersectSets(base.allowedToolClasses, next.allowedToolClasses),
+    allowedSecretBindingIds: current === null ? normalizeSet(next.allowedSecretBindingIds) : intersectEffective(base.allowedSecretBindingIds, next.allowedSecretBindingIds),
+    allowedToolClasses: current === null ? normalizeSet(next.allowedToolClasses) : intersectEffective(base.allowedToolClasses, next.allowedToolClasses),
     outputPromotionTarget: next.outputPromotionTarget ?? base.outputPromotionTarget,
+  };
+}
+
+/**
+ * The boundary of a run that has belonged to two projects: what BOTH sides allow, never what either adds. Every list is
+ * intersected with an omitted list as the empty one (no list inherits from the other side), so the result allows nothing
+ * a side did not. Scope is the root issue's tree, the named issues and the named projects; two sides with the same root
+ * keep it and intersect the rest, and sides whose scopes cannot be compared (different roots, or a root on one side only)
+ * are refused, as conflicting boundaries are.
+ */
+function combineBoundariesStrictly(
+  left: (LowTrustBoundary & { companyId: string }) | null,
+  right: (LowTrustBoundary & { companyId: string }) | null,
+  sourcePresets: Partial<Record<TrustPresetPolicySource, TrustPreset>>,
+): (LowTrustBoundary & { companyId: string }) | TrustPresetResolution | null {
+  if (!left || !right) return left ?? right;
+  if (left.rootIssueId !== right.rootIssueId) {
+    return deny("conflicting_low_trust_boundary", "admitted_project",
+      "Low-trust boundary scopes of the projects the task has belonged to do not overlap.", sourcePresets);
+  }
+  const strict = (a: string[] | undefined, b: string[] | undefined) =>
+    a === undefined && b === undefined ? undefined : intersectSets(a ?? [], b ?? []);
+  return {
+    ...left,
+    projectIds: strict(left.projectIds, right.projectIds),
+    issueIds: strict(left.issueIds, right.issueIds),
+    allowedAgentIds: strict(left.allowedAgentIds, right.allowedAgentIds),
+    allowedSecretBindingIds: strict(left.allowedSecretBindingIds, right.allowedSecretBindingIds),
+    allowedToolClasses: strict(left.allowedToolClasses, right.allowedToolClasses),
+    outputPromotionTarget: right.outputPromotionTarget ?? left.outputPromotionTarget,
   };
 }
 
@@ -290,6 +341,11 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   if ("kind" in project) return project;
   sources.push(project);
 
+  const admittedPolicy = asRecord(input.admittedProject?.executionWorkspacePolicy);
+  const admittedProject = parseSource("admitted_project", input.admittedProject?.companyId, admittedPolicy,
+    admittedPolicy?.authorizationPolicy, sourcePresets);
+  if ("kind" in admittedProject) return admittedProject;
+
   const workspaceSourcePolicy = asRecord(input.workspaceSourceProject?.executionWorkspacePolicy);
   const workspaceSource = parseSource("workspace_source_project", input.workspaceSourceProject?.companyId,
     workspaceSourcePolicy, workspaceSourcePolicy?.authorizationPolicy, sourcePresets);
@@ -306,7 +362,10 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   if ("kind" in run) return run;
   sources.push(run);
 
-  for (const source of sources) {
+  // The run's boundary is the AND of two sides: the project the task is in now (with its workspace source) and the project
+  // it was admitted under. Each side resolves its own sources as a single boundary does; the sides never inherit from each other.
+  const admittedSide = input.admittedProject ? [...sources.filter(source => source.source !== "project" && source.source !== "workspace_source_project"), admittedProject] : null;
+  for (const source of [...sources, ...(admittedSide ?? [])]) {
     if (source.companyId && source.companyId !== input.companyId) {
       return deny(
         "cross_company_boundary",
@@ -317,7 +376,7 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
     }
   }
 
-  const effectivePreset = sources.some((source) => source.impliesLowTrust)
+  const effectivePreset = [...sources, ...(admittedSide ?? [])].some((source) => source.impliesLowTrust)
     ? LOW_TRUST_REVIEW_PRESET
     : DEFAULT_TRUST_PRESET;
 
@@ -330,13 +389,27 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
     };
   }
 
-  let boundary: (LowTrustBoundary & { companyId: string }) | null = null;
-  for (const source of sources) {
-    if (!source.boundary) continue;
-    const merged = mergeBoundary(boundary, source.boundary, input.companyId, source.source, sourcePresets);
-    if (isTrustPresetResolution(merged)) return merged;
-    boundary = merged;
-  }
+  const mergeSide = (side: ParsedPolicySource[]): (LowTrustBoundary & { companyId: string }) | null | TrustPresetResolution => {
+    let merged: (LowTrustBoundary & { companyId: string }) | null = null;
+    for (const source of side) {
+      if (!source.boundary) continue;
+      const next = mergeBoundary(merged, source.boundary, input.companyId, source.source, sourcePresets);
+      if (isTrustPresetResolution(next)) return next;
+      merged = next;
+    }
+    return merged;
+  };
+  let boundary: (LowTrustBoundary & { companyId: string }) | null;
+  const live = mergeSide(sources);
+  if (live && isTrustPresetResolution(live)) return live;
+  if (admittedSide) {
+    const admitted = mergeSide(admittedSide);
+    if (admitted && isTrustPresetResolution(admitted)) return admitted;
+    const both = combineBoundariesStrictly(live as (LowTrustBoundary & { companyId: string }) | null,
+      admitted as (LowTrustBoundary & { companyId: string }) | null, sourcePresets);
+    if (both && isTrustPresetResolution(both)) return both;
+    boundary = both as (LowTrustBoundary & { companyId: string }) | null;
+  } else boundary = live as (LowTrustBoundary & { companyId: string }) | null;
 
   if (!boundary || !hasBoundaryScope(boundary)) {
     return deny(
