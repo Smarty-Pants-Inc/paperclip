@@ -48,6 +48,8 @@ import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import { toolAccessService } from "../tool-access.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
+import { catalogRiskLevels, connectionAllowedForTrust, loadRunTrust, toolAllowedForTrust } from "../low-trust-mcp-connections.js";
+import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { rehydratePreservedRuntimeSkill } from "./runtime-skill-preservation.js";
 
 const MAX_ASSET_FILES = 10_000;
@@ -535,7 +537,8 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
   }));
 }
 
-export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
+/** `trust` is the run's resolution when the caller already holds it; otherwise it is read from the run's rows. */
+export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string; trust?: TrustPresetResolution }) {
   const [effective, githubBotConnectionIds] = await Promise.all([
     toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
     // App access is optional runtime context. Keep usable assignments pinned, but
@@ -580,8 +583,12 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
       : Promise.resolve([]),
   ]);
   const spekoConnectionIds = new Set(spekoTools.map(tool => tool.connectionId));
-  const availableConnectionIds = new Set(resolvedInstalledConnections.filter((connection) =>
-    permitted.has(connection.id)
+  // A run whose trust resolves low-trust carries only the connections its boundary names a class for.
+  // Keep this rule equal to resolveRuntimeMcpAssignment in heartbeat/run-preparation.ts.
+  const trust = input.trust ?? await loadRunTrust(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId });
+  const availableConnections = resolvedInstalledConnections.filter((connection) =>
+    connectionAllowedForTrust(trust, connection, githubBotConnectionIds)
+    && permitted.has(connection.id)
     && connection.status === "active"
     && connection.enabled
     && (Boolean(runIdentity?.activeIdentityContextId) && (connection.config?.sourceTemplateKey === "github" || connection.transportConfig?.sourceTemplateKey === "github")
@@ -590,13 +597,17 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
       || !isToolConnectionAttentionHealth(connection.healthStatus))
     // Keep this transport list equal to buildPaperclipRuntimeMcpServers.
     && (["mcp_remote", "local_stdio", "plugin"].includes(connection.transport) || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id))
-  ).map((connection) => connection.id));
+  );
+  const availableConnectionIds = new Set(availableConnections.map((connection) => connection.id));
+  const availableConnectionsById = new Map(availableConnections.map((connection) => [connection.id, connection]));
+  const availableTools = effective.allowedTools.filter((tool) => availableConnectionIds.has(tool.connectionId));
+  const riskLevels = await catalogRiskLevels(input.db, trust, input.agent.companyId, availableTools.map((tool) => tool.id));
   const assignment = {
     version: 1,
     agentId: input.agent.id,
     connections: [...availableConnectionIds].sort(),
-    tools: effective.allowedTools
-      .filter((tool) => availableConnectionIds.has(tool.connectionId))
+    tools: availableTools
+      .filter((tool) => toolAllowedForTrust(trust, availableConnectionsById.get(tool.connectionId)!, githubBotConnectionIds, { riskLevel: riskLevels.get(tool.id) }))
       .map((tool) => tool.id)
       .sort(),
   };
@@ -604,13 +615,13 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
   return { assignmentSetId: `sha256:${assignmentDigest}`, digest: assignmentDigest, bindingId: assignment.connections.length ? `native-mcp:${input.runId}` : null };
 }
 
-export async function buildNativeRuntimeContext(input: { db: Db; agent: RuntimeAgent; runId: string; runtimeConfig: Record<string, unknown>; runtimeSkillEntries: PaperclipSkillEntry[]; instructionWorkingCopy?: { rootPath: string; entryPath: string; kind?: "agent_files" } }): Promise<NativeRuntimeContextSnapshot> {
+export async function buildNativeRuntimeContext(input: { db: Db; agent: RuntimeAgent; runId: string; trust?: TrustPresetResolution; runtimeConfig: Record<string, unknown>; runtimeSkillEntries: PaperclipSkillEntry[]; instructionWorkingCopy?: { rootPath: string; entryPath: string; kind?: "agent_files" } }): Promise<NativeRuntimeContextSnapshot> {
   const preconfigured = input.runtimeConfig.homeMode === "preconfigured";
   const emptyMcpDigest = sha256("preconfigured");
   const [instructions, skills, mcp] = await Promise.all([
     measureRunPhase("runtime_context.instructions", () => materializeInstructionBundle(input.db, input.agent, input.instructionWorkingCopy?.kind === "agent_files")),
     measureRunPhase("runtime_context.skills", () => preconfigured ? [] : materializeSelectedSkills(input.runtimeConfig, input.runtimeSkillEntries, input.agent.adapterType === "paperclip_runner")),
-    measureRunPhase("runtime_context.mcp", () => preconfigured ? { assignmentSetId: `sha256:${emptyMcpDigest}`, digest: emptyMcpDigest, bindingId: null } : resolveNativeRuntimeMcpSnapshot({ db: input.db, agent: input.agent, runId: input.runId })),
+    measureRunPhase("runtime_context.mcp", () => preconfigured ? { assignmentSetId: `sha256:${emptyMcpDigest}`, digest: emptyMcpDigest, bindingId: null } : resolveNativeRuntimeMcpSnapshot({ db: input.db, agent: input.agent, runId: input.runId, trust: input.trust })),
   ]);
   const snapshot = {
     prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },

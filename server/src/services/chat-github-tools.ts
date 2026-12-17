@@ -446,7 +446,7 @@ export async function githubBotToolsForSession(
 
 /** Only a run on the endpoint's bound task may realize its channel tools. */
 export async function githubBotConnectionIdsForRun(
-  db: Db,
+  db: Pick<Db, "select">,
   companyId: string,
   agentId: string,
   runId: string,

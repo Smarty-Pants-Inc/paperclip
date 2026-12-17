@@ -145,6 +145,21 @@ runtime boundary:
   exact human-directed task described above
 - secret references must use binding ids explicitly allowed by the boundary
 - inline sensitive environment values such as API keys and tokens are rejected
+- a company connection is carried only if the boundary's `allowedToolClasses`
+  names its class; every other connection is left out of the run, the tool
+  gateway refuses a call to it, and the run's wake notice names it. A trusted
+  run of the same agent keeps every connection. A run whose policy cannot be
+  resolved carries none. The classes (`server/src/services/low-trust-mcp-connections.ts`):
+  - `github.pr.read`: the GitHub bot's channel connection, on a task the bot is bound to;
+  - `mail.read`: a Gmail connection of the `gmail.read` connector profile, any
+    connection whose `config.lowTrustToolClass` declares `mail.read` (a
+    declaration its owner sets; Core names no deployment's connection), and the
+    AgentMail connector tools `agentmail_inboxes` and `agentmail_read_thread`.
+    Under a declared or profile class only the connection's `read`-risk tools are
+    carried; send, write and destructive tools stay out;
+  - no other connection or connector tool has a class (AgentMail send and
+    delivery, Slack, Speko and Browser Use included). `git.read` and `tests.local`
+    describe workspace operations, not connections.
 - workspace runtime-service mutations are denied unless the boundary explicitly
   grants the `runtime.manage` tool class
 - company-wide `runtime:manage` stays denied, but the assignee may use

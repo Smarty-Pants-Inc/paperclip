@@ -35,7 +35,7 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
-import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
+import { applyConnectorSkills, connectorsLeftOutForTrust, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
@@ -51,7 +51,7 @@ import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
 import {
-  ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
+  ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, connectionsLeftOutForTrust, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
 } from "./run-preparation.js";
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
@@ -728,12 +728,15 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             // Tell the run about a permitted connection the left-out rule drops for its health (optional: a failed read leaves the
             // notice out). The two reads are independent, so they run together, each in its own span; both settle before an error.
             const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id }, gateway = hasAssignedMcpGateway(db);
-            const [leftOutForHealth, snapshot] = await Promise.allSettled([preconfiguredHome || !gateway ? [] : time("configuration_connection_health",
+            const [leftOutForHealth, leftOutForTrust, snapshot] = await Promise.allSettled([preconfiguredHome || !gateway ? [] : time("configuration_connection_health",
               () => connectionsLeftOutForHealth({ db, agent, runId: run.id })).catch((error) => {
                 logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
+                return []; }), preconfiguredHome || !gateway ? [] : time("configuration_connection_trust",
+              () => Promise.all([connectionsLeftOutForTrust({ db, agent, runId: run.id }), connectorsLeftOutForTrust(db, binding)]).then(([connections, connectors]) => [...connections, ...connectors])).catch((error) => {
+                logger.warn({ err: error, runId: run.id }, "Connections left out for the run's trust could not be read; the run continues without the notice");
                 return []; }), gateway ? time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding)) : resolveAssignedConnectionInstructionsForRun(db, binding)]);
             if (snapshot.status === "rejected") throw snapshot.reason;
-            return { snapshot: snapshot.value, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
+            return { snapshot: snapshot.value, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [], leftOutForTrust: leftOutForTrust.status === "fulfilled" ? leftOutForTrust.value : [] };
           })),
           agentIdentityPreparation,
           mcpSkillsPreparation,
@@ -911,6 +914,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
+    leftOutForTrust: preparedInstructions.value.leftOutForTrust,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = preparedAgentIdentity.value;

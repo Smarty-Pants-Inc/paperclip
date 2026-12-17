@@ -12,6 +12,7 @@ import { CONFIGURED_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index
 import { ASSIGNED_MCP_SERVER_NAME } from "../mcp-tool-names.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
+import { catalogRiskLevels, connectionAllowedForTrust, connectionToolClass, loadRunTrust, toolAllowedForTrust } from "../low-trust-mcp-connections.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
@@ -995,6 +996,11 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
     // digest in native-runtime/runtime-context.ts.
     (connection.transport === "mcp_remote" ||
       connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id));
+  // A run whose trust resolves low-trust carries only the connections its boundary names a class for.
+  // Keep this rule equal to resolveNativeRuntimeMcpSnapshot in native-runtime/runtime-context.ts.
+  const trust = await loadRunTrust(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId });
+  const allowedByTrust = (connection: (typeof resolvedInstalledConnections)[number]) =>
+    connectionAllowedForTrust(trust, connection, githubBotConnectionIds);
   const keptThroughAttention = (connection: (typeof resolvedInstalledConnections)[number]) =>
     (Boolean(runIdentity?.activeIdentityContextId) &&
       (connection.config?.sourceTemplateKey === "github" ||
@@ -1006,22 +1012,40 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
     connection.transport === "plugin";
   const assignedConnections = resolvedInstalledConnections.filter(
     (connection) =>
-      deliverable(connection) &&
+      deliverable(connection) && allowedByTrust(connection) &&
       (keptThroughAttention(connection) || !isToolConnectionAttentionHealth(connection.healthStatus)),
   );
+  // Permitted, installed and deliverable, but left out of this run because its trust does not name the connection's class.
+  const leftOutForTrust = resolvedInstalledConnections
+    .filter((connection) => deliverable(connection) && !allowedByTrust(connection))
+    .map(({ id, name }) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
   // Permitted, installed and deliverable, but left out of this run for its health.
   const leftOutForHealth = resolvedInstalledConnections
     .filter((connection) =>
-      deliverable(connection) && !keptThroughAttention(connection) && isToolConnectionAttentionHealth(connection.healthStatus))
+      deliverable(connection) && allowedByTrust(connection) && !keptThroughAttention(connection) && isToolConnectionAttentionHealth(connection.healthStatus))
     .map(({ id, name, healthStatus, healthMessage }) => ({ id, name, healthStatus, healthMessage: healthMessage ?? null }))
     .sort((a, b) => a.name.localeCompare(b.name));
   const assignedConnectionIds = new Set(
     assignedConnections.map((connection) => connection.id),
   );
+  const assignedConnectionsById = new Map(assignedConnections.map((connection) => [connection.id, connection]));
+  const riskLevels = await catalogRiskLevels(input.db, trust, input.agent.companyId,
+    effective.allowedTools.filter((tool) => assignedConnectionIds.has(tool.connectionId)).map((tool) => tool.id));
   const assignedTools = effective.allowedTools.filter((tool) =>
-    assignedConnectionIds.has(tool.connectionId),
+    assignedConnectionIds.has(tool.connectionId)
+    && toolAllowedForTrust(trust, assignedConnectionsById.get(tool.connectionId)!, githubBotConnectionIds, { riskLevel: riskLevels.get(tool.id) }),
   );
-  return { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth };
+  // A connection whose class reaches only its read tools is never granted whole: the profile names its tools.
+  const wholeConnectionIds = new Set(assignedConnections
+    .filter((connection) => trust.kind === "standard" || connectionToolClass(connection, githubBotConnectionIds)?.readToolsOnly === false)
+    .map((connection) => connection.id));
+  return { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, wholeConnectionIds, leftOutForHealth, leftOutForTrust };
+}
+
+/** Connections permitted to this run but left out of its tools because its low-trust boundary does not name them (the run's notice). */
+export async function connectionsLeftOutForTrust(input: { db: Db; agent: RuntimeMcpAgent; runId: string }) {
+  return (await resolveRuntimeMcpAssignment(input)).leftOutForTrust;
 }
 
 /** Connections permitted to this run but left out of its tools for their health (the run's notice). */
@@ -1035,7 +1059,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   runId: string;
   expectedAssignmentDigest?: string | null;
 }): Promise<AdapterRuntimeMcpServer[]> {
-  const { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, leftOutForHealth } =
+  const { access, effective, permittedNotInstalledConnections, assignedConnections, assignedTools, wholeConnectionIds, leftOutForHealth } =
     await resolveRuntimeMcpAssignment(input);
   const service = createToolGatewayService(input.db);
   if (assignedConnections.length === 0 || leftOutForHealth.length) {
@@ -1092,7 +1116,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     );
     const entries = [
       ...assignedConnections
-        .filter((connection) => fullConnectionIds.has(connection.id))
+        .filter((connection) => fullConnectionIds.has(connection.id) && wholeConnectionIds.has(connection.id))
         .map((connection) => ({
           selectorType: "connection" as const,
           effect: "include" as const,
@@ -1100,7 +1124,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
           connectionId: connection.id,
         })),
       ...assignedTools
-        .filter((tool) => !fullConnectionIds.has(tool.connectionId))
+        .filter((tool) => !(fullConnectionIds.has(tool.connectionId) && wholeConnectionIds.has(tool.connectionId)))
         .map((tool) => ({
           selectorType: "catalog_entry" as const,
           effect: "include" as const,
