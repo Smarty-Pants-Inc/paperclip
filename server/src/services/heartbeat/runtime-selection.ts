@@ -100,6 +100,7 @@ import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } fro
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
+import { sendableInteractionResponses } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -759,7 +760,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
     } else {
       const interactionId = readNonEmptyString(context.interactionId);
-      const interactionResponses = maskForProvider(context[
+      // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
+      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, context[
         EXTERNAL_CHAT_QUESTION_RESPONSE_KEY
       ]
         ? await measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
@@ -790,7 +792,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               : interactionId
                 ? [interactionId]
                 : [],
-          })));
+          })), { companyId: agent.companyId, runId: run.id });
       const runnerAdapterConfig = parseObject(agent.adapterConfig);
       const managedProfile =
         nativeRuntimeResolution.profile.backend ===
