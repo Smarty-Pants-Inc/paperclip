@@ -37,7 +37,7 @@ import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
 import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
-import { composeConnectionInstructions } from "./connection-instructions.js";
+import { composeConnectionInstructions, type ConnectionInstructionOmission } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import {
@@ -12663,7 +12663,14 @@ export function createToolGatewayService(
     },
 
     /** Standing instructions keep discovery policy and require the run's grant. */
-    async resolveConnectionInstructionsForRun(binding: { companyId: string; agentId: string; runId: string }) {
+    /**
+     * The run's standing connection instructions. A connection whose guidance the run's identity cannot use is not in
+     * them (they identify the session): it is added to `unavailable`, for the turn's notice.
+     */
+    async resolveConnectionInstructionsForRun(
+      binding: { companyId: string; agentId: string; runId: string },
+      unavailable?: ConnectionInstructionOmission[],
+    ) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
@@ -12687,7 +12694,6 @@ export function createToolGatewayService(
         (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
       ));
       const sources: Parameters<typeof composeConnectionInstructions>[0] = [];
-      const omissions: Array<{ id: string; name: string; reason: string }> = [];
       for (const connection of candidates) {
         if (!visible.has(connection.id)) continue;
         try {
@@ -12701,7 +12707,7 @@ export function createToolGatewayService(
           if (error instanceof ToolGatewayHttpError && error.reasonCode === "github_identity_unavailable") {
             logger.warn({ ...binding, connectionId: connection.id, reasonCode: error.reasonCode },
               "Connection instructions omitted for unavailable GitHub identity");
-            omissions.push({
+            unavailable?.push({
               id: connection.id,
               name: connection.name,
               reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity.",
@@ -12709,7 +12715,7 @@ export function createToolGatewayService(
           }
         }
       }
-      return composeConnectionInstructions(sources, omissions);
+      return composeConnectionInstructions(sources);
     },
 
     /**

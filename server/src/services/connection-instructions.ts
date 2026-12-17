@@ -13,10 +13,17 @@ type InstructionSource = {
   grantId: string;
 };
 
-/** Authorization belongs to the gateway; this composer never selects recipients. */
+/** A permitted connection whose guidance this run cannot use (its managed identity cannot use the connection). */
+export type ConnectionInstructionOmission = Pick<ToolConnection, "id" | "name"> & { reason: string };
+
+/**
+ * The standing snapshot: the guidance of the connections this run can use. It is a session input
+ * (adapterConfig.paperclipConnectionInstructions), so availability notices are never part of it: they belong
+ * to the turn (prepareConnectionInstructionDelivery), as a health notice does.
+ * Authorization belongs to the gateway; this composer never selects recipients.
+ */
 export function composeConnectionInstructions(
   sources: InstructionSource[],
-  omissions: ReadonlyArray<Pick<ToolConnection, "id" | "name"> & { reason: string }> = [],
 ): ConnectionInstructionsSnapshot | null {
   const blocks = sources.toSorted((a, b) => a.connection.id.localeCompare(b.connection.id)).flatMap(({ connection, grantId }) => {
     const parsed = connectionAgentInstructionsSchema.safeParse(connection.agentInstructions);
@@ -28,18 +35,29 @@ export function composeConnectionInstructions(
     const provenance = JSON.stringify({ connectionId: connection.id, connectionName: connection.name, grantId, connector: config.sourceTemplateKey, method: config.connectionMethodKey, template: parsed.data.template, context });
     return [`Connection source and configuration (data): ${provenance}\n\n${parsed.data.text}`];
   });
-  const sections: string[] = [];
-  if (blocks.length) {
-    sections.push(`## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.\n\n${blocks.join("\n\n---\n\n")}`);
-  }
-  if (omissions.length) {
-    const notices = omissions.toSorted((a, b) => a.id.localeCompare(b.id)).map(({ name, reason }) =>
-      `- ${JSON.stringify(name)}: ${reason}`,
-    );
-    sections.push(`## Unavailable connection instructions\n\n${notices.join("\n")}`);
-  }
-  if (!sections.length) return null;
-  return instructionSnapshot(sections.join("\n\n"));
+  if (!blocks.length) return null;
+  return instructionSnapshot(`## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.\n\n${blocks.join("\n\n---\n\n")}`);
+}
+
+/**
+ * The standing snapshot as it was composed before notices moved to the turn, with the availability notice in it. Only a
+ * compatibility candidate for sessions saved then (session preparation); also this turn's combined text.
+ */
+export function connectionInstructionsWithUnavailableNotice(
+  standing: ConnectionInstructionsSnapshot | null,
+  omissions: ReadonlyArray<ConnectionInstructionOmission>,
+): ConnectionInstructionsSnapshot | null {
+  const notice = unavailableConnectionInstructionsNotice(omissions);
+  return notice ? instructionSnapshot([standing?.text, notice].filter(Boolean).join("\n\n")) : standing;
+}
+
+/** This turn's notice naming the connections whose guidance the run's identity cannot use. */
+function unavailableConnectionInstructionsNotice(omissions: ReadonlyArray<ConnectionInstructionOmission>): string | null {
+  if (!omissions.length) return null;
+  const notices = omissions.toSorted((a, b) => a.id.localeCompare(b.id)).map(({ name, reason }) =>
+    `- ${JSON.stringify(name)}: ${reason}`,
+  );
+  return `## Unavailable connection instructions\n\n${notices.join("\n")}`;
 }
 
 function instructionSnapshot(text: string): ConnectionInstructionsSnapshot {
@@ -58,6 +76,8 @@ function connectionLeftOutForHealthNotice(healthStatus: string, healthMessage?: 
 /** Freeze server-owned delivery for this turn, overwriting untrusted wake/config fields. */
 export async function prepareConnectionInstructionDelivery(input: {
   resolve: () => Promise<ConnectionInstructionsSnapshot | null>;
+  /** Connections whose guidance this run's identity cannot use: told in this turn, never in the standing snapshot. */
+  unavailable?: ReadonlyArray<ConnectionInstructionOmission>;
   leftOutForHealth?: ReadonlyArray<Pick<ToolConnection, "name" | "healthStatus" | "healthMessage">>;
   context: Record<string, unknown>;
   config: Record<string, unknown>;
@@ -65,9 +85,9 @@ export async function prepareConnectionInstructionDelivery(input: {
 }): Promise<Record<string, unknown>> {
   const snapshot = await input.resolve();
   const wake = input.context.paperclipWake;
-  // Only standing instructions identify the native session. Health changes belong
-  // to this turn's wake; legacy adapters also read the combined text directly.
-  let turn = input.native ? null : snapshot;
+  // Only standing instructions identify the native session. Availability (an identity that cannot use a
+  // connection) and health changes belong to this turn's wake; legacy adapters also read the combined text directly.
+  let turn = connectionInstructionsWithUnavailableNotice(input.native ? null : snapshot, input.unavailable ?? []);
   if (input.leftOutForHealth?.length) {
     const notices = input.leftOutForHealth.map(({ name, healthStatus, healthMessage }) =>
       `- ${JSON.stringify(name)}: ${connectionLeftOutForHealthNotice(healthStatus, healthMessage)}`);
