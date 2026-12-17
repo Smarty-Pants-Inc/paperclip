@@ -258,16 +258,25 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     const claims = sweeps.flat();
     expect(claims).toHaveLength(1);
     expect(((await readOwner()).failureDetail as Record<string, unknown> | null)?.restartOnlyRouting).toBeUndefined();
+    // A busy agent directory defers that attempt before its owner check. The deferral stays with the same-run
+    // dispatcher: when due it is claimed again, not routed to restart recovery (which leaves it alone).
+    expect(await deferNativeRunForBusyAgentDirectory(db, { companyId, runId, leaseOwner: claims[0]!.leaseOwner,
+      retryAt: new Date(Date.now() + 30_000), maxDeferrals: 5 })).toBe("deferred");
+    const busy = await readOwner();
+    expect(busy.failureDetail).toMatchObject({ recoveryMode: "same_session_resume", providerSessionEstablished: false, fromSameRunClaim: true });
+    const [reclaim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-busy", runIds: [runId],
+      now: new Date(busy.nextAttemptAt!.getTime() + 1) });
+    expect(reclaim, "the busy attempt's retry, claimed again").toBeDefined();
     // Its attempt waits on the live owner before anything else, and the wait is recorded with whom it waits on.
     const attemptWait = (leaseOwner: string) => waitForWarmPredecessorOfSameRunRetry({ db, execution, leaseOwner });
-    const waiting = await attemptWait(claims[0]!.leaseOwner).then(() => null, (error: unknown) => error);
+    const waiting = await attemptWait(reclaim!.leaseOwner).then(() => null, (error: unknown) => error);
     expect(waiting).toBeInstanceOf(NativeControllerRecoveryWaitingError);
     expect((waiting as NativeControllerRecoveryWaitingError).owner).toEqual(waitedOn);
     // A failed read decides nothing and strands nothing on the claim: the attempt goes on to the session's own owner checks.
     const failingDb = new Proxy(db, { get: (target, key) => key === "select"
       ? () => { throw new Error("Connection terminated unexpectedly"); } : Reflect.get(target, key) }) as typeof db;
-    await expect(waitForWarmPredecessorOfSameRunRetry({ db: failingDb, execution, leaseOwner: claims[0]!.leaseOwner })).resolves.toBeUndefined();
-    await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: claims[0]!.leaseOwner,
+    await expect(waitForWarmPredecessorOfSameRunRetry({ db: failingDb, execution, leaseOwner: reclaim!.leaseOwner })).resolves.toBeUndefined();
+    await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: reclaim!.leaseOwner,
       retryAt: (waiting as NativeControllerRecoveryWaitingError).retryAt, waitingForOwner: waitedOn });
     const recorded = await readOwner();
     const since = Date.parse(String(((recorded.failureDetail as Record<string, unknown>).waitingForOwner as Record<string, unknown>).since));
@@ -347,9 +356,27 @@ describe("a same-run retry whose preparation fails before provider work", () => 
           evidence: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false, waitingForOwner } },
         { disposition: "awaiting_evidence", reason: "controller_alive", at: new Date().toISOString(), controllerBootId: randomUUID() },
       ] }).where(eq(nativeRunFinalizations.runId, runId));
+    // The run carries its predecessor's provider session, as a warm follow-up does.
+    const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...current!.runnerProfileJson,
+      sessionCheckpoint: { providerSessionId: "provider-session-a" } } }).where(eq(heartbeatRuns.id, runId));
     const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
     return { companyId, runId, leaseOwner, waitingForOwner, readOwner, bound: Date.parse(waitingForOwner.since) + WARM_OWNER_HANDOVER_TIMEOUT_MS };
   }
+
+  // A claim that waited on no named owner carries nothing back: the run's own checkpoint keeps deciding its mode.
+  it("keeps the run's own recovery mode when a busy agent directory defers a claim that waited on no owner", async () => {
+    const { companyId, runId, leaseOwner, readOwner } = await claimedAfterOwnerWait(60_000);
+    const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    const history = owner!.recoveryHistory as Array<Record<string, unknown>>;
+    await db.update(nativeRunFinalizations).set({ recoveryHistory: [{ ...history[0], evidence: { recoveryMode: "bootstrap_retry",
+      providerSessionEstablished: false } }, history[1]] }).where(eq(nativeRunFinalizations.runId, runId));
+    expect(await deferNativeRunForBusyAgentDirectory(db, { companyId, runId, leaseOwner, retryAt: new Date(Date.now() + 30_000),
+      maxDeferrals: 5 })).toBe("deferred");
+    const deferred = await readOwner();
+    expect(deferred.failureDetail).toMatchObject({ recoveryMode: "same_session_resume", providerSessionEstablished: false, fromSameRunClaim: true });
+    expect((deferred.failureDetail as Record<string, unknown>).waitingForOwner).toBeUndefined();
+  }, 60_000);
 
   it("keeps the claim's owner wait and clock when a preparation fails after restart recovery appended its entry", async () => {
     const { companyId, runId, leaseOwner, waitingForOwner, readOwner, bound } = await claimedAfterOwnerWait(WARM_OWNER_HANDOVER_TIMEOUT_MS - 2_000);
