@@ -9,10 +9,10 @@ import { resolveLocalRuntimeApiUrl, runtimeApiInternals } from "../runtime-api.j
 import { closeHttpListenerForShutdown } from "../shutdown.js";
 import { executeRunnerApi, type RunnerApiIo } from "../services/native-runtime/runner-api-client.js";
 import { markNativeExecutionLeaseReleased, setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
-import { setLiveRunDurableOwnership } from "../http/live-run-call-admission.js";
+import { liveRunCallLastBoundary, setLiveRunDurableOwnership } from "../http/live-run-call-admission.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { legacyControllerLeaseHeldByThisController } from "../services/legacy-controller-lease.js";
-import { markRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
+import { admittedRunCallsSettled, markRunHandedOffForShutdown } from "../services/heartbeat/shutdown-handoff.js";
 import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals } from "../realtime/runner-prp-ws.js";
 import type { DurablePrpControlPlane } from "@paperclipai/paperclip-runner";
 import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -323,4 +323,66 @@ describe("the local runtime API through a controller's drain", () => {
       await database.cleanup();
     }
   }, 60_000);
+
+  // Middleware can await between admission and the route handler. A run handed to the next server meanwhile is not
+  // served by this controller: the last boundary before the handler refuses its call.
+  it("refuses an admitted call whose run is handed over while middleware awaits before its handler", async () => {
+    const app = express();
+    let release!: () => void;
+    let entered!: () => void;
+    const awaitingMiddleware = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    app.use(async (_req, _res, next) => { entered(); await gate; next(); });
+    app.use(liveRunCallLastBoundary);
+    const served = vi.fn();
+    app.get("/api/companies/:companyId/projects", (_req, res) => { served(); res.json([]); });
+    const runId = "run-handed-over-in-middleware";
+    const { apiUrl, close } = await drainingServer(app);
+    try {
+      setNativeExecutionActive(runId, true);
+      const status = call(apiUrl, { authorization: `Bearer ${runToken(runId)}` });
+      await awaitingMiddleware;
+      markRunHandedOffForShutdown(runId);
+      release();
+      expect(await status).toBe(503);
+      expect(served).not.toHaveBeenCalled();
+      // A run still owned is served through the same boundary.
+      setNativeExecutionActive("run-still-owned", true);
+      expect(await call(apiUrl, { authorization: `Bearer ${runToken("run-still-owned")}` })).toBe(200);
+    } finally {
+      setNativeExecutionActive(runId, false);
+      setNativeExecutionActive("run-still-owned", false);
+      release();
+      await close();
+    }
+  }, 30_000);
+
+  // Handing a run over releases its lease only after the run's admitted calls have finished (bounded), so the next
+  // controller never takes the run while this one still serves one of its calls.
+  it("lets a hand-over wait for the run's admitted calls before it releases the run", async () => {
+    const app = express();
+    let release!: () => void;
+    let entered!: () => void;
+    const inHandler = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    app.post("/api/issues/:issueId/comments", async (_req, res) => { entered(); await gate; res.status(201).json({ id: "comment-a" }); });
+    const { apiUrl, close } = await drainingServer(app);
+    const runId = "run-handed-over-while-writing";
+    try {
+      setNativeExecutionActive(runId, true);
+      const posted = fetch(`${apiUrl}/api/issues/issue-a/comments`, { method: "POST",
+        headers: { authorization: `Bearer ${runToken(runId)}`, "content-type": "application/json" }, body: "{}" })
+        .then(response => response.status);
+      await inHandler;
+      expect(await admittedRunCallsSettled([runId], 100)).toBe(false);
+      const settled = admittedRunCallsSettled([runId], 10_000);
+      release();
+      expect(await posted).toBe(201);
+      expect(await settled).toBe(true);
+    } finally {
+      setNativeExecutionActive(runId, false);
+      release();
+      await close();
+    }
+  }, 30_000);
 });
