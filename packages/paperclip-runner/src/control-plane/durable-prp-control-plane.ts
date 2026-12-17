@@ -465,10 +465,17 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
+/** Work the event window costs per inbound event, counted so a test can hold it flat as the window grows. */
+export const durablePrpWorkCounters = { eventIndexBuilds: 0, evictionScanSteps: 0 };
+
 function evictionCandidate(state: StoredCoreState): number {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
+  durablePrpWorkCounters.evictionScanSteps += state.committedEvents.length;
   for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  return state.committedEvents.findIndex(event => {
+    durablePrpWorkCounters.evictionScanSteps += 1;
+    return latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state);
+  });
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -2617,6 +2624,7 @@ class DurableCoreStore {
     const events = this.#state.committedEvents;
     if (this.#committedEventsById === null || this.#committedEventsIndexedRef !== events) {
       const map = new Map<string, DurableRecoveryCommittedEvent>();
+      durablePrpWorkCounters.eventIndexBuilds += 1;
       for (let i = 0; i < events.length; i += 1) {
         const entry = events[i]!;
         map.set(entry.sourceEventId, entry);
