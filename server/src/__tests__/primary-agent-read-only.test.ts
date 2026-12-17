@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -359,6 +359,52 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await server.db.select({ id: issueApprovals.approvalId }).from(issueApprovals).where(eq(issueApprovals.issueId, chatId)), "no approval linked").toHaveLength(0);
     expect(await status(owner, "POST", `/companies/${companyId}/approvals`, approval), "control: the owner").toBe(201);
     expect(await status(member, "POST", `/companies/${companyId}/approvals`, { ...approval, issueIds: [] }), "control: the member's unlinked approval").toBe(201);
+  });
+
+  it("(2i) refuses plugin writes to the owner's chat, or wakes or work for its agent, as another member; the owner's may", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const helper = await agent(admin);
+    const runFor = async (userId: string) => {
+      const id = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id, companyId, agentId: helper, status: "running", responsibleUserId: userId,
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} });
+      return id;
+    };
+    const services = buildHostServices(server.db, "read-only-test", "read-only-test",
+      { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+    const commentCount = () => server.db.select({ id: issueComments.id }).from(issueComments)
+      .where(eq(issueComments.issueId, chatId)).then(rows => rows.length);
+    try {
+      const asRun = <T>(runId: string, act: () => Promise<T>) => withPluginInteractionOrigin({ companyId, agentId: helper, runId }, act);
+      const memberRun = await runFor(member);
+      const [question] = await server.db.insert(issueThreadInteractions).values({ companyId, issueId: chatId,
+        kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Proceed?" } }).returning();
+      const comments = await commentCount();
+      const wakes = await wakeRequests(agentId);
+      const refused: Array<[string, () => Promise<unknown>]> = [
+        ["comment as the member", () => services.issues.createComment({ companyId, issueId: chatId, body: "As someone else", actorUserId: member })],
+        ["rename as the member", () => services.issues.update({ companyId, issueId: chatId, patch: { title: "Renamed by someone else", actorUserId: member } })],
+        ["answer its question as the member", () => services.issues.respondInteraction({ companyId, issueId: chatId, interactionId: question!.id, action: "accept", actorUserId: member })],
+        ["comment from the member's run", () => asRun(memberRun, () => services.issues.createComment({ companyId, issueId: chatId, body: "From a run" }))],
+        ["rename from the member's run", () => asRun(memberRun, () => services.issues.update({ companyId, issueId: chatId, patch: { title: "Renamed from a run" } }))],
+        ["add a blocker from the member's run", () => asRun(memberRun, () => services.issues.addBlockers({ companyId, issueId: chatId, blockerIssueIds: [] }))],
+        ["ask a question from the member's run", () => asRun(memberRun, () => services.issues.createInteraction({ companyId, issueId: chatId,
+          interaction: { kind: "request_confirmation", payload: { version: 1, prompt: "Really?" } } as never }))],
+        ["write a document from the member's run", () => asRun(memberRun, () => services.issueDocuments.upsert({ companyId, issueId: chatId, key: "notes", body: "From a run" }))],
+        ["wake its agent from the member's run", () => asRun(memberRun, () => services.issues.requestWakeup({ companyId, issueId: chatId }))],
+        ["give it a task from the member's run", () => asRun(memberRun, () => services.issues.create({ companyId, title: "For the owner's agent", assigneeAgentId: agentId }))],
+      ];
+      for (const [label, write] of refused) await expect.soft(write(), label).rejects.toMatchObject({ status: 403 });
+      expect(await commentCount(), "no message in the owner's chat").toBe(comments);
+      expect(await wakeRequests(agentId), "no wake request").toBe(wakes);
+      expect((await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id)))[0]?.status).toBe("pending");
+      // controls: the owner, the owner's run, and a plugin acting on its own
+      await services.issues.createComment({ companyId, issueId: chatId, body: "As the owner", actorUserId: owner });
+      await services.issues.createComment({ companyId, issueId: chatId, body: "From the plugin" });
+      expect(await commentCount()).toBe(comments + 2);
+      await asRun(await runFor(owner), () => services.issueDocuments.upsert({ companyId, issueId: chatId, key: "notes", body: "From the owner's run" }));
+    } finally { services.dispose(); }
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {

@@ -1043,22 +1043,53 @@ export function buildHostServices(
   const ensurePluginAvailableForCompany = async (_companyId: string) => {};
 
   /**
-   * A plugin call made from an agent's run acts for that run's person: on another person's primary agent it is
-   * refused unless that person is its owner or an instance admin. A plugin acting on its own, with no run behind
-   * the call, keeps today's behaviour, as an agent under its own grants does.
+   * A plugin call made from an agent's run acts for that run's person, and one naming a person (actorUserId)
+   * acts as that person: on another person's primary agent it is refused unless that person is its owner or an
+   * instance admin. A plugin acting on its own, with neither, keeps today's behaviour, as an agent under its own
+   * grants does.
    */
-  const assertPluginOriginMayControlAgent = async (companyId: string, agentId: string, action: "agent_config:update" | "agent:wake") => {
+  const pluginCallActors = async (companyId: string, actorUserId?: string | null): Promise<AuthorizationActor[]> => {
+    const actors: AuthorizationActor[] = [];
+    // A write the plugin makes as a named person (actorUserId) is decided as that person's.
+    if (actorUserId) actors.push({ type: "board", userId: actorUserId, companyIds: [companyId], source: "session" });
     const origin = currentPluginInteractionOrigin();
-    if (!origin?.agentId) return;
-    const person = origin.runId
-      ? await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.id, origin.runId), eq(heartbeatRuns.companyId, companyId))).then((rows) => rows[0]?.userId ?? null)
-      : null;
-    const denial = await authorization.decidePrimaryAgentControl({
-      actor: { type: "agent", agentId: origin.agentId, companyId, runId: origin.runId ?? null, onBehalfOfUserId: person },
-      action, companyId, agentId,
-    });
-    if (denial) throw new HttpError(403, denial.explanation, { reason: denial.reason });
+    if (origin?.agentId) {
+      const person = origin.runId
+        ? await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, origin.runId), eq(heartbeatRuns.companyId, companyId))).then((rows) => rows[0]?.userId ?? null)
+        : null;
+      actors.push({ type: "agent", agentId: origin.agentId, companyId, runId: origin.runId ?? null, onBehalfOfUserId: person });
+    }
+    return actors;
+  };
+  const assertPluginOriginMayControlAgent = async (
+    companyId: string,
+    agentId: string | null | undefined,
+    action: "agent_config:update" | "agent:wake" | "tasks:assign",
+    actorUserId?: string | null,
+  ) => {
+    if (!agentId) return;
+    for (const actor of await pluginCallActors(companyId, actorUserId)) {
+      const denial = await authorization.decidePrimaryAgentControl({ actor, action, companyId, agentId });
+      if (denial) throw new HttpError(403, denial.explanation, { reason: denial.reason });
+    }
+  };
+  /**
+   * A person's conversation with their primary agent is written only by that person and instance admins, also
+   * through a plugin: by the person the plugin writes as, or the person the calling run acts for. A plugin
+   * writing on its own, with neither, keeps today's behaviour.
+   */
+  const assertPluginMayWriteConversation = async (
+    issue: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
+    actorUserId?: string | null,
+  ) => {
+    if (!issue.conversationAgentId) return;
+    for (const actor of await pluginCallActors(issue.companyId, actorUserId)) {
+      const denial = await authorization.decidePrimaryConversationWrite(actor, issue)
+        ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
+          companyId: issue.companyId, agentId: issue.conversationAgentId });
+      if (denial) throw new HttpError(403, denial.explanation, { reason: denial.reason });
+    }
   };
 
   const getLocalFolderDeclaration = (folderKey: string) =>
@@ -2228,6 +2259,7 @@ export function buildHostServices(
           }
         }
         await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
+        await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           originKind: normalizedOriginKind,
@@ -2270,7 +2302,11 @@ export function buildHostServices(
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
+        await assertPluginMayWriteConversation(existing, actorUserId);
         const assigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
+        if (assigneeAgentId !== existing.assigneeAgentId && typeof assigneeAgentId === "string") {
+          await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
+        }
         if (patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId) {
           // Omission carries the saved override to a new assignee; an explicit clear does not.
           const overrides = patch.assigneeAdapterOverrides !== undefined
@@ -2314,6 +2350,8 @@ export function buildHostServices(
       async setBlockedBy(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        const issue = await issues.getById(params.issueId);
+        if (inCompany(issue, companyId)) await assertPluginMayWriteConversation(issue, params.actorUserId);
         // The echoed relation summary can name a private blocker target, so
         // redact unreadable edges before returning it to a non-member plugin.
         return pluginRedactRelationSummary(companyId, await setBlockedByWithActivity({
@@ -2329,7 +2367,7 @@ export function buildHostServices(
       async addBlockers(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        await assertPluginMayWriteConversation(requireInCompany("Issue", await issues.getById(params.issueId), companyId), params.actorUserId);
         const previous = await issues.getRelationSummaries(params.issueId);
         const nextBlockedByIssueIds = [
           ...new Set([
@@ -2350,7 +2388,7 @@ export function buildHostServices(
       async removeBlockers(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        await assertPluginMayWriteConversation(requireInCompany("Issue", await issues.getById(params.issueId), companyId), params.actorUserId);
         const previous = await issues.getRelationSummaries(params.issueId);
         const removals = new Set(params.blockerIssueIds);
         const nextBlockedByIssueIds = previous.blockedBy
@@ -2507,6 +2545,7 @@ export function buildHostServices(
         if (!issue.assigneeAgentId) {
           throw new Error("Issue has no assigned agent to wake");
         }
+        await assertPluginOriginMayControlAgent(companyId, issue.assigneeAgentId, "agent:wake", params.actorUserId);
         if (["backlog", "done", "cancelled"].includes(issue.status)) {
           throw new Error(`Issue is not wakeable in status: ${issue.status}`);
         }
@@ -2575,6 +2614,7 @@ export function buildHostServices(
           if (!issue.assigneeAgentId) {
             throw new Error("Issue has no assigned agent to wake");
           }
+          await assertPluginOriginMayControlAgent(companyId, issue.assigneeAgentId, "agent:wake", params.actorUserId);
           if (["backlog", "done", "cancelled"].includes(issue.status)) {
             throw new Error(`Issue is not wakeable in status: ${issue.status}`);
           }
@@ -2742,6 +2782,7 @@ export function buildHostServices(
         if (params.actorUserId) {
           await requireActiveHumanMember(companyId, params.actorUserId);
         }
+        await assertPluginMayWriteConversation(issue, params.actorUserId);
         const comment = (await issues.addComment(
           params.issueId,
           params.body,
@@ -2834,6 +2875,7 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        await assertPluginMayWriteConversation(issue);
         const interaction = await issueThreadInteractionService(db).create(issue, params.interaction as CreateIssueThreadInteraction, {
           agentId: params.authorAgentId ?? null,
         });
@@ -2875,6 +2917,7 @@ export function buildHostServices(
           throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
+        await assertPluginMayWriteConversation(issue, params.actorUserId);
 
         const current = await interactions.getById(params.interactionId);
         if (!current || current.issueId !== issue.id || current.companyId !== companyId) {
@@ -3112,6 +3155,7 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        await assertPluginMayWriteConversation(issue);
         const result = await documents.upsertIssueDocument({
           issueId: params.issueId,
           key: params.key,
@@ -3138,6 +3182,7 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
+        await assertPluginMayWriteConversation(issue);
         await documents.deleteIssueDocument(params.issueId, params.key);
         await logPluginActivity({
           companyId,
