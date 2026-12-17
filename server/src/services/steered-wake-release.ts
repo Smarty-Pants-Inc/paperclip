@@ -106,12 +106,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
           : typeof record(wake.payload).commentId === "string" ? [record(wake.payload).commentId as string] : [])
         : [];
       const wanted = [...new Set([...existing, ...ids])];
-      // Rebuilt from the messages that still exist, in creation order: a message the person deleted meanwhile is never put back.
+      // Rebuilt from the messages that still exist: a deleted one (a pending id the wake kept after its message was discarded) is never put back; the released ones are live (read above).
       const saved = await tx.select({ id: issueComments.id }).from(issueComments)
-        .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, wanted), isNull(issueComments.deletedAt)))
-        .orderBy(issueComments.createdAt, issueComments.id);
+        .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
       const ordered = saved.map(row => row.id);
-      if (ordered.length === 0) continue;
       await tx.update(agentWakeupRequests).set({
         status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
         payload: withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, ordered),
