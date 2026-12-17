@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -275,15 +275,42 @@ suite("a native run's terminal hold while the system can still recover it", () =
     await stop(run.runId);
     expect(await openHolds(run.issueId), "the result was not final yet").toHaveLength(1);
 
-    // The finalizer then commits the result and its status decision.
-    await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.runId));
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await openHolds(run.issueId), "the finalizer still decides").toHaveLength(1);
+
+    // The finalizer then commits the result's status decision, and lets go of the run once its effects are delivered.
+    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: "native-finalizer:delivering" })
+      .where(eq(nativeRunFinalizations.runId, run.runId));
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await openHolds(run.issueId), "the finalizer still delivers its effects").toHaveLength(1);
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null }).where(eq(nativeRunFinalizations.runId, run.runId));
     await settleUnrecoverableExecutions(db, new Date());
 
     expect(await openHolds(run.issueId)).toEqual([]);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, run.issueId));
     expect(hold).toMatchObject({ status: "resolved", outcome: "false_positive" });
+    expect(await db.select({ action: activityLog.action }).from(activityLog).where(and(eq(activityLog.entityId, run.issueId),
+      sql`${activityLog.details}->>'reason' = 'native_result_committed'`)).orderBy(activityLog.action))
+      .toEqual([{ action: "issue.execution_recovery_settled" }, { action: "issue.updated" }]);
     const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
     expect(task?.status).toBe("todo");
     expect(await inboxItemsAbout(companyId, run.issueId)).toEqual([]);
+  }, 60_000);
+
+  it("settles the hold but keeps a block that the run's own decision gave a person", async () => {
+    const { companyId, workerId } = await company();
+    const run = await runningRun(companyId, workerId);
+    await commitResult(companyId, run.issueId, run.runId, "workspace_finalizing");
+    // The run's failed continuation was its last one: its decision hands the task to a person.
+    await db.update(issues).set({ status: "blocked", unblockDescriptor: { owner: "board", action: "Retry the task" } })
+      .where(eq(issues.id, run.issueId));
+    await stop(run.runId);
+    await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.runId));
+
+    await settleUnrecoverableExecutions(db, new Date());
+
+    expect(await openHolds(run.issueId)).toEqual([]);
+    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, run.issueId));
+    expect(task?.status).toBe("blocked");
   }, 60_000);
 });
