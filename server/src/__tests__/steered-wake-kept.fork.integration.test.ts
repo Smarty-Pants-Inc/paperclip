@@ -10,6 +10,7 @@ import { steeredInputDeliveryRecords } from "../services/queued-comment-delivery
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerSteeredWakeReleaseWork, steeredWakeReleaseWork, PRESENTATION_GRACE_MS } from "../services/steered-wake-release-work.js";
 import { recordSteeredWakeReleaseFailure } from "../services/steered-wake-release.js";
+import { steeredReplyCoversSql } from "../services/steered-reply-coverage.js";
 import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
@@ -39,14 +40,14 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
-  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "late_save_early_write" | "progress_note" | "failure_notice" | "none"; waiting?: boolean; second?: boolean; noEntryEvent?: boolean }) {
+  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "late_save_early_write" | "progress_note" | "failure_notice" | "none"; waiting?: boolean; second?: boolean; noEntryEvent?: boolean; task?: boolean }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
     const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
     await db.insert(companies).values({ id: companyId, name: "Steered", issuePrefix: companyId.slice(0, 8) });
     await db.insert(agents).values({ id: agentId, companyId, name: "Coordinator", status: "running", adapterType: "process" });
-    const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
-      conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: input.task ? "Task" : "Chat", status: "in_progress", assigneeAgentId: agentId,
+      ...(input.task ? {} : { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }) }).returning();
     const alphaId = randomUUID(), kiwiId = randomUUID();
     await db.insert(issueComments).values({ id: alphaId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "ALPHA", createdAt: at(-30) });
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "KIWI", createdAt: at(30), updatedAt: at(30) });
@@ -370,6 +371,26 @@ const support = await getEmbeddedPostgresTestSupport();
       commentId: saved!.id, ...(shape.final ? { sourceEventId: `${f.runId}:${shape.final.seq}` } : {}), ...shape.decision } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
   }
 
+  // A person's Stop owns every message its run had already taken (it stays in the thread, as the Stop's product rule says, and is not run again):
+  // a confirmed Pi Stop can end the run succeeded with its 'Stopped.' final, and the release must not revive the message the Stop cut off.
+  it("a Stop after the message entered the turn: the message is not revived, whether the Stop's run ended succeeded or cancelled", async () => {
+    for (const status of ["succeeded", "cancelled"] as const) {
+      const f = await ended({ status, reply: "none" });
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ personStop: { requestedAt: f.at(70).toISOString(), userId: f.userId } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+      await withReply(f, { body: "Stopped.", savedAt: 90, final: { seq: 5, turnId: "turn-1", itemSuffix: "stopped", at: 72 }, decision: { chosenSource: "final_agent_message" } });
+      await f.end();
+      expect(owners(await f.deliveries()), `${status}: the Stop owns the message`).toBe(0);
+    }
+  }, 60_000);
+
+  // Restoring a steered message's wake is for a bound chat only. An ordinary task's run can answer its input without a prose final (an accepted
+  // semantic summary), and a restored wake there would deliver answered input again.
+  it("an ordinary task's run: an acknowledged message is not given its wake back", async () => {
+    const f = await ended({ status: "failed", reply: "none", task: true });
+    await f.end();
+    expect(owners(await f.deliveries())).toBe(0);
+  }, 60_000);
+
   it("a message the Stop handed back to the stopper's input box is not reopened by the release (a real personStop)", async () => {
     const f = await ended({ status: "cancelled", reply: "none" });
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ personStop: { requestedAt: f.at(50).toISOString(), userId: f.userId } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
@@ -390,9 +411,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
-  it("a pure Stop marker final does not answer the message (the run's Stop wrote it), even attributed to a final after the entry", async () => {
+  it("a pure Stop marker final does not answer the message, even attributed to a final after the entry (with no Stop record to own the message)", async () => {
     const f = await ended({ status: "cancelled", reply: "none" });
-    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"personStop":{"requestedAt":"2026-01-01T00:00:00Z"}}'::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
     await withReply(f, { body: "Stopped.", savedAt: 90, final: { seq: 5, turnId: "turn-1", itemSuffix: "stopped", at: 62 }, decision: { chosenSource: "final_agent_message" } });
     await f.end();
     expect(owners(await f.deliveries())).toBe(1);
@@ -587,11 +607,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await listed.deliveries()), "the final names the message").toBe(0);
   }, 60_000);
 
-  it("partial prose cut short by a person's Stop, ending in the marker under the original item, does not answer the message", async () => {
+  it("partial prose cut short by a person's Stop, ending in the marker under the original item, does not answer the message: the Stop owns it", async () => {
     const f = await ended({ status: "cancelled", reply: "none" });
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"personStop":{"requestedAt":"2026-01-01T00:00:00Z"}}'::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
     await withReply(f, { body: "I had started to look at the logs and\n\nStopped.", savedAt: 90, final: { seq: 3, turnId: "turn-1", itemSuffix: "final", at: 62 }, decision: { chosenSource: "final_agent_message" } });
+    const [covered] = (await db.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${f.companyId}::uuid`, issueId: sql`${f.issueId}::uuid`, runId: sql`${f.runId}::uuid`,
+      agentId: sql`${f.agentId}::uuid`, commentId: sql`${f.kiwiId}::text`, ackAt: sql`${f.at(60).toISOString()}::timestamptz` })} as covered`)) as unknown as Array<{ covered: boolean }>;
+    expect(covered?.covered, "the cut prose is not an answer").toBe(false);
     await f.end();
-    expect(owners(await f.deliveries())).toBe(1);
+    expect(owners(await f.deliveries()), "the Stop owns the message: not revived").toBe(0);
   }, 60_000);
 });
