@@ -49,6 +49,7 @@ const CORPUS: Array<[string, unknown]> = [
   ["functions and symbols", { f: () => 1, s: Symbol("x"), a: [() => 1, Symbol("y")] }],
   ["objects JSON would call toJSON on", { when: new Date(0), map: new Map([[1, 2]]), set: new Set([1]), re: /x/ }],
   ["null prototype", Object.assign(Object.create(null), { b: 1, a: Object.assign(Object.create(null), { d: 1, c: 2 }) })],
+  ["own __proto__ key, long key, repeated keys across calls", JSON.parse(`{"__proto__":{"b":1,"a":2},"${"k".repeat(100)}":1,"constructor":2,"toString":3}`)],
   ["sparse array", [1, , 3]],
   ["typed array", { bytes: new Uint8Array([3, 2, 1]) }],
   ["deep", (() => { let value: unknown = { leaf: "x" }; for (let level = 0; level < 40; level += 1) value = { level, inner: value, other: [level] }; return value; })()],
@@ -101,6 +102,9 @@ describe("native canonical JSON digest cost", () => {
   it("sorts only the objects whose keys are out of order", () => {
     const event = { b: 1, a: 2, inner: { x: 1, y: 2 }, list: [{ q: 1, p: 2 }, { p: 1, q: 2 }] };
     const { calls } = arrayWork(() => nativeSha256(event));
-    expect(calls).toEqual({ map: 0, filter: 0, sort: 3, join: 0 });
+    // Two objects are out of order ({b,a} and {q,p}); each is sorted once. The other three are written as they are.
+    expect(calls).toEqual({ map: 0, filter: 0, sort: 2, join: 0 });
+    // An object with an undefined value is the only one that is filtered.
+    expect(arrayWork(() => nativeSha256({ a: 1, b: undefined, c: 2 })).calls).toEqual({ map: 0, filter: 1, sort: 1, join: 0 });
   });
 });
