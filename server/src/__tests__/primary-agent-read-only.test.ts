@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRuns, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -422,5 +422,104 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await (await choose(admin, shared)).status, "an instance admin picks any agent").toBe(200);
     expect(await (await choose(admin, second)).status, "and changes their own").toBe(200);
     expect(await primaryOf(admin)).toBe(second);
+  });
+  // Keep-alive coverage, not RED-first cases: upstream's mocked routines-routes cases below cannot reach a
+  // database, which the primary agent rule reads. Each repeats that case's behaviour on the real app and
+  // database, with an agent that is nobody's primary agent, so the rule lets it through.
+  describe("routine routes on a real database (upstream routines-routes cases)", () => {
+    /** An agent API key acting for `userId`; agent keys always act for a person. */
+    async function agentKey(agentId: string, userId: string) {
+      const token = `pcp_${randomUUID()}`;
+      await server.db.insert(agentApiKeys).values({ companyId, agentId, name: "Routine route test", responsibleUserId: userId,
+        scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(token).digest("hex") });
+      return token;
+    }
+    const asAgent = (token: string, method: string, path: string, body?: unknown, runId?: string) => fetch(`${server.apiUrl}/api${path}`, {
+      method, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(runId ? { "X-Paperclip-Run-Id": runId } : {}) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    /** A run of `agentId` on a task `userId` made: a run that person directed. */
+    async function directedRun(agentId: string, userId: string) {
+      const task = await call(userId, "POST", `/companies/${companyId}/issues`, { title: "Asked by the person" });
+      const issueId = ((await task.json()) as { id: string }).id;
+      const id = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "running", responsibleUserId: userId,
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
+      return id;
+    }
+    async function routineFor(userId: string, assigneeAgentId: string, extra: Record<string, unknown> = {}) {
+      const response = await call(userId, "POST", `/companies/${companyId}/routines`, { title: `Routine ${randomUUID().slice(0, 6)}`, assigneeAgentId, ...extra });
+      expect(response.status, await response.clone().text()).toBe(201);
+      return (await response.json()) as { id: string; latestRevisionId: string; responsibleUserId: string | null };
+    }
+    const runRow = (runId: string) => server.db.select().from(routineRuns).where(eq(routineRuns.id, runId)).then(rows => rows[0]);
+
+    it("(6a) a member granted tasks:assign changes a routine's responsibility", async () => {
+      const routine = await routineFor(admin, await agent(admin));
+      const detail = await call(member, "GET", `/routines/${routine.id}`);
+      expect(((await detail.json()) as { canChangeResponsibleUser: boolean }).canChangeResponsibleUser).toBe(true);
+      const response = await call(member, "PATCH", `/routines/${routine.id}`, { responsibleUserId: member, baseRevisionId: routine.latestRevisionId });
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).not.toHaveProperty("previousResponsibleUserId");
+      expect((await server.db.select({ responsibleUserId: routines.responsibleUserId }).from(routines).where(eq(routines.id, routine.id)))[0]?.responsibleUserId).toBe(member);
+      const [updated] = await server.db.select().from(activityLog)
+        .where(and(eq(activityLog.entityId, routine.id), eq(activityLog.action, "routine.updated")));
+      expect(updated?.details).toMatchObject({ responsibleUserId: member, previousResponsibleUserId: routine.responsibleUserId });
+    });
+
+    it("(6b) an agent changes a routine the person it works for is responsible for", async () => {
+      const worker = await agent(admin);
+      const routine = await routineFor(member, await agent(admin));
+      expect(routine.responsibleUserId).toBe(member);
+      const forMember = await agentKey(worker, member);
+      const memberRun = await directedRun(worker, member);
+      const asWorker = (body: unknown, token = forMember, runId = memberRun) => asAgent(token, "PATCH", `/routines/${routine.id}`, body, runId);
+      const titled = await asWorker({ title: "Weekly digest" });
+      expect(titled.status, await titled.clone().text()).toBe(200);
+      const [updated] = await server.db.select().from(activityLog)
+        .where(and(eq(activityLog.entityId, routine.id), eq(activityLog.action, "routine.updated")));
+      expect(updated?.details).toMatchObject({ onBehalfOfUserId: member });
+      // Handing it to another agent is an assignment the person must be allowed to make; this member may.
+      // (Upstream also shows the refusal for a person without tasks:assign; here a member's role keeps that right.)
+      const next = await agent(admin);
+      expect((await asWorker({ assigneeAgentId: next })).status, "hand-off by a person who may assign").toBe(200);
+      // An agent working for someone else may not.
+      expect((await asWorker({ title: "x" }, await agentKey(worker, owner), await directedRun(worker, owner))).status, "for someone else").toBe(403);
+    });
+
+    it("(6c) a manual run started by a member carries that member", async () => {
+      const routine = await routineFor(admin, await agent(admin));
+      const response = await call(member, "POST", `/routines/${routine.id}/run`, {});
+      expect(response.status, await response.clone().text()).toBe(202);
+      const run = (await response.json()) as { id: string; source: string };
+      expect(run.source).toBe("manual");
+      expect((await runRow(run.id))?.responsibleUserId).toBe(member);
+      const [triggered] = await server.db.select().from(activityLog)
+        .where(and(eq(activityLog.entityId, run.id), eq(activityLog.action, "routine.run_triggered")));
+      expect(triggered).toMatchObject({ actorType: "user", actorId: member, agentId: null });
+    });
+
+    it("(6d) records an agent-started run as manual whatever source the agent sends, and keeps a person's source", async () => {
+      const worker = await agent(admin);
+      const routine = await routineFor(admin, worker);
+      const byAgent = await asAgent(await agentKey(worker, member), "POST", `/routines/${routine.id}/run`, { source: "api" });
+      expect(byAgent.status, await byAgent.clone().text()).toBe(202);
+      const agentRun = (await byAgent.json()) as { id: string };
+      expect((await runRow(agentRun.id))?.source).toBe("manual");
+      const byMember = await call(member, "POST", `/routines/${routine.id}/run`, { source: "api" });
+      expect(byMember.status, await byMember.clone().text()).toBe(202);
+      expect((await runRow(((await byMember.json()) as { id: string }).id))?.source).toBe("api");
+    });
+
+    it("(6e) a member granted tasks:assign creates a routine", async () => {
+      const [project] = await server.db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
+      const assigneeAgentId = await agent(admin);
+      const response = await call(member, "POST", `/companies/${companyId}/routines`, { projectId: project!.id, title: "Daily routine", assigneeAgentId });
+      expect(response.status, await response.clone().text()).toBe(201);
+      const created = (await response.json()) as { id: string };
+      expect((await server.db.select().from(routines).where(eq(routines.id, created.id)))[0]).toMatchObject({
+        companyId, projectId: project!.id, title: "Daily routine", assigneeAgentId, createdByUserId: member,
+      });
+    });
   });
 });
