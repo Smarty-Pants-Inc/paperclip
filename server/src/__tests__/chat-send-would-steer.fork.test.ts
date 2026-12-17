@@ -8,9 +8,10 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
-import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
 
 // The live reply's provider session is not run here: its steering state and steer call are the stand-in the explicit
 // Steer suite uses. Everything else (the route, the queue, the holds) is the product's, on real Postgres.
@@ -42,6 +43,9 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
       invocationSource: "on_demand", createdAt: new Date(Date.now() - 60_000), startedAt: new Date(Date.now() - 60_000),
       contextSnapshot: { issueId, taskId: issueId, ...input.context } });
     await ctx.db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    // The reply's runner announced its turn (a steer names the turn it goes into).
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId, runId, agentId: agent!.id, seq: 1, eventType: "turn.started",
+      payload: { prpEvent: { turnId: "reply-turn" } } });
     return { companyId, userId, actor, agentId: agent!.id, issueId, runId, app: routeApp(ctx.db, actor, issueRoutes) };
   }
   type Chat = Awaited<ReturnType<typeof seed>>;
@@ -54,11 +58,12 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
       .send({ body: "and one more thing", clientRequestId, chatDelivery: { mode: "steer", runId: f.runId } });
     const [saved] = await ctx.db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
       eq(issueComments.clientRequestId, clientRequestId)));
-    const [issue] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
-    const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    const head = await findAutomaticSteeringHead(ctx.db, issue!, run!, false);
-    return { readStatus: read.status, sendWouldSteer: read.body?.sendWouldSteer, sendStatus: sent.status,
-      steered: Boolean(saved) && head?.commentId === saved!.id };
+    // The Send's own steering attempt (the route starts it after the commit), run to its end, and once more.
+    await reconsiderQueuedCommentSteering(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId });
+    await steerCommittedQueuedComment(ctx.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId }).catch(() => undefined);
+    const steered = Boolean(saved) && steer.mock.calls.some(([input]) => String((input as { message?: unknown }).message ?? "")
+      .includes("and one more thing"));
+    return { readStatus: read.status, sendWouldSteer: read.body?.sendWouldSteer, sendStatus: sent.status, steered };
   }
 
   it("a live reply that can take a steer: true, and the Send is steered", async () => {
@@ -121,6 +126,27 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     steeringState.mockResolvedValue({ disposition: "unsupported", activeTurnId: null });
     const read = await request(f.app).get(`/api/issues/${f.issueId}/queued-comments`);
     expect({ status: read.status, sendWouldSteer: read.body?.sendWouldSteer }).toEqual({ status: 200, sendWouldSteer: false });
+  }, 60_000);
+
+  it("a person's Stop of the reply is in progress: false, and the Send is not steered", async () => {
+    const f = await seed();
+    await ctx.db.update(heartbeatRuns).set({ resultJson: { personStop: { requestedAt: new Date().toISOString(), userId: f.userId } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+  }, 60_000);
+
+  it("the steer countdown is on (a person's message waits for its countdown): false, and the Send is not steered now", async () => {
+    const f = await seed();
+    await instanceSettingsService(ctx.db).updateExperimental({ enableQueuedMessageSteerCountdown: true });
+    try {
+      expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+    } finally { await instanceSettingsService(ctx.db).updateExperimental({ enableQueuedMessageSteerCountdown: false }); }
+  }, 60_000);
+
+  it("the live session cannot take a steer at the moment (temporarily unavailable): false, and the Send is not steered now", async () => {
+    const f = await seed();
+    steeringState.mockResolvedValue({ disposition: "temporarily_unavailable", activeTurnId: null });
+    expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
   }, 60_000);
 
   it("no live reply: false", async () => {
