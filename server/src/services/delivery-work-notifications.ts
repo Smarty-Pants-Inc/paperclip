@@ -35,6 +35,8 @@ export const DELIVERY_QUEUES = {
   scheduledRetryDispatch: "scheduled-retry-dispatch",
   queuedRunDispatch: "queued-run-dispatch",
   runStartHandover: "run-start-handover",
+  /** A run waits on a warm session another controller holds: that controller hands it over now. */
+  nativeWarmOwnerHandover: "native-warm-owner-handover",
   reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",
