@@ -168,6 +168,31 @@ describe("a held result completed under the continuation", () => {
     }, 90_000);
   });
 
+  it("takes the task row for update BEFORE the run row (coordinator -> task -> run), so a concurrent holder of the task cannot deadlock with the reply it writes in the result's transaction", async () => {
+    const w = await world();
+    let xHasTask!: () => void, releaseX!: () => void;
+    const taskHeld = new Promise<void>(resolve => { xHasTask = resolve; }), gate = new Promise<void>(resolve => { releaseX = resolve; });
+    // X: another writer of the task, as any run's result insert is: it holds the task row (a key share, compatible with the result's own), then asks to update it.
+    const x = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, w.issueId)).for("key share");
+      xHasTask();
+      await gate;
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, w.issueId)).for("update");
+    });
+    await taskHeld;
+    const completing = completeRecoveredHeldResult(db as never, { binding: w.binding, ownerRunId: w.ownerId, custodyDirectory: "d", proposal: w.proposal, proposalSha256: "p", terminal: TERMINAL as never, replySha256: "r", replyText: "Done." });
+    // The completing transaction is now waiting on a lock X holds; only then does X ask to update the task.
+    await vi.waitFor(async () => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ n: number }>;
+      expect(rows[0]!.n).toBeGreaterThan(0);
+    }, { timeout: 20_000, interval: 50 });
+    releaseX();
+    const [settledX, settledCompleting] = await Promise.allSettled([x, completing]);
+    expect(settledX.status, "the other writer was not chosen as a deadlock victim").toBe("fulfilled");
+    expect(settledCompleting.status).toBe("fulfilled");
+    expect(await completing).toMatchObject({ ok: true, disposition: "committed" });
+  }, 90_000);
+
   describe("the held result answers exactly the owner's inputs", () => {
     it("binds when the continuation carries exactly the inputs the cut run had and the same contract", async () => {
       const a = randomUUID();

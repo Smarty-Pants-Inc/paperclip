@@ -953,9 +953,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const fenceOwner = recovery?.owner ?? localOwner;
       const owner = fenceOwner ? await lockNativeRunnerCheckpointOwner(tx, fenceOwner) : null;
       // Result insertion checks the task FK. Keep its parent lock before run.
+      // (ours) A caller whose in-transaction work writes to the task (a comment) takes the stronger lock HERE, in the coordinator -> task -> run order, instead of upgrading it later under the run lock.
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, this.#binding.issueId), eq(issues.companyId, this.#binding.companyId)))
-        .for("key share");
+        .for(options?.inResultTransaction ? "update" : "key share");
       const run = await tx.select().from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, this.#binding.runId)).for("update").limit(1)
         .then((rows) => rows[0] ?? null);
