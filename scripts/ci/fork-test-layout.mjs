@@ -44,11 +44,16 @@ export const E2E_DIRS = ["tests/e2e/", "tests/perf/"];
 export const INTEGRATION_FILE = /\.integration\.test\.[cm]?[jt]sx?$/;
 
 // Cargo builds each file directly in a crate's own tests/ directory (beside its Cargo.toml) as a separate crate
-// that sees only the public API: Cargo's integration tests. A tests/ directory under src/ is a unit module.
+// that sees only the public API: Cargo's integration tests. Files in subdirectories of that tests/ directory
+// (tests/common/mod.rs) are their shared support modules, so they count with them. A tests/ directory under
+// src/ is a unit module.
 function isCargoIntegrationTest(path, ref) {
-  if (!/(^|\/)tests\/[^/]+\.rs$/.test(path)) return false;
-  const crate = path.slice(0, path.lastIndexOf("tests/"));
-  return gitOk("cat-file", "-e", `${ref}:${posix.join(crate, "Cargo.toml")}`);
+  const parts = path.split("/");
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (parts[i] !== "tests") continue;
+    if (gitOk("cat-file", "-e", `${ref}:${posix.join(...parts.slice(0, i), "Cargo.toml")}`)) return true;
+  }
+  return false;
 }
 
 export function classify(path, ref = head) {
@@ -90,7 +95,8 @@ for (const path of added) {
 // A case is counted in the file as a whole, before and after each of the pull request's own (non-upstream,
 // non-merge) commits, so a renamed case or a moved one nets zero.
 const CASE_LINE = {
-  js: /^\s*(?:it|test)(?:\.(?:only|skip|todo|concurrent|sequential|fails))*(?:\.each)?\s*[(`]/,
+  // it(, it.only(, it.skipIf(c)(, it.each(...)( and it.each`...`(; and (c ? it : it.skip)(.
+  js: /^\s*(?:(?:it|test)(?:\.(?:only|skip|todo|concurrent|sequential|fails))*(?:\.(?:skipIf|runIf)\(.*?\))?(?:\.each)?\s*[(`]|\(\s*[^()]*\?\s*(?:it|test)\b[^()]*:\s*(?:it|test)\b[^()]*\)\s*\()/,
   rs: /^\s*#\[(?:[\w:]+::)?test\b/,
   py: /^\s*(?:async\s+)?def\s+test_/,
 };
@@ -108,17 +114,21 @@ function countCases(ref, path) {
 const modified = git("diff", "--diff-filter=M", "--name-only", "-z", mergeBase, head)
   .split("\0")
   .filter((path) => path && isTestFile(path) && classify(path) === "unit-shaped");
-let newCases = 0;
+// Counted per commit across all these files, so a case moved from one existing file to another nets zero.
+const perFile = new Map();
+const perCommit = new Map();
 for (const path of modified) {
   const commits = git("log", "--no-merges", "--format=%H", `${mergeBase}..${head}`, "--", path).trim().split("\n").filter(Boolean)
     .filter((commit) => !(upstreamRef && gitOk("merge-base", "--is-ancestor", commit, upstreamRef)));
-  let count = 0;
-  for (const commit of commits) count += countCases(commit, path) - countCases(`${commit}^`, path);
-  if (count > 0) {
-    newCases += count;
-    lines.push(`CASES +${count}\t${path}`);
+  for (const commit of commits) {
+    const delta = countCases(commit, path) - countCases(`${commit}^`, path);
+    perFile.set(path, (perFile.get(path) ?? 0) + delta);
+    perCommit.set(commit, (perCommit.get(commit) ?? 0) + delta);
   }
 }
+let newCases = 0;
+for (const delta of perCommit.values()) newCases += Math.max(0, delta);
+for (const [path, count] of perFile) if (count !== 0) lines.push(`CASES ${count > 0 ? "+" : ""}${count}\t${path}`);
 
 for (const line of lines) console.log(line);
 console.log(`RESULT added_test_files=${added.length} refused=${refused} new_cases_in_existing_unit_files=${newCases}${reportOnly ? " (report-only)" : ""}`);
