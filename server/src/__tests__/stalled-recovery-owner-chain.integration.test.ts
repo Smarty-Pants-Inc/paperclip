@@ -362,4 +362,41 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const after = await ownerView();
     expect(after?.blockedInboxAttention).toEqual(before?.blockedInboxAttention);
   }, 60_000);
+
+  it("never lets another person find a private source by searching the Blocked view", async () => {
+    const OTHER = "owner-chain-searching-person";
+    await db.insert(authUsers).values({ id: OTHER, name: "Searcher", email: "searcher@owner-chain.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    const { companyId, ids } = await company(["lead"]);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: OTHER,
+      status: "active", membershipRole: "member" });
+    const app = (actor: Record<string, unknown>) => {
+      const instance = express();
+      instance.use(express.json());
+      instance.use((req, _res, next) => { (req as any).actor = actor; next(); });
+      instance.use("/api", issueRoutes(db, {} as never));
+      instance.use(errorHandler);
+      return instance;
+    };
+    const person = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
+    const other = { type: "board", source: "session", userId: OTHER, companyIds: [companyId], isInstanceAdmin: false };
+    const sourceId = randomUUID();
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, title: "Quarterly zebra review" });
+    await sweep(companyId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(task, "handed while the task was ordinary").toBeTruthy();
+    // The person then makes the stalled task private.
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON })
+      .where(eq(issues.id, sourceId));
+
+    const search = async (actor: Record<string, unknown>, word: string) => {
+      const list = await request(app(actor)).get(`/api/companies/${companyId}/issues?attention=blocked&q=${word}`);
+      const count = await request(app(actor)).get(`/api/companies/${companyId}/issues/count?attention=blocked&q=${word}`);
+      expect([list.status, count.status]).toEqual([200, 200]);
+      return { ids: (list.body as Array<{ id: string }>).map((row) => row.id), count: count.body.count as number };
+    };
+    expect(await search(other, "zebra"), "a word only the private title holds finds nothing")
+      .toEqual({ ids: [], count: 0 });
+    expect((await search(person, "zebra")).ids, "the task's person still finds it").toContain(task!.id);
+  }, 60_000);
 });
