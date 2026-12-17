@@ -31,29 +31,46 @@ async function settleUnknownApiReceipt(db: Db, input: { companyId: string; issue
   return human ? "superseded" : "fenced";
 }
 
+/**
+ * Key in a failed tool invocation's resultSummary: the HTTP status the call failed with, as the provider (or
+ * Paperclip's own service behind the tool) returned it. A client error other than a timeout (408), too early
+ * (425) or a rate limit (429), the gateway's own retryable set (tool-gateway.ts isApprovalPreparationRejection),
+ * is a definitive refusal: nothing applied.
+ */
+export const TOOL_ERROR_STATUS_KEY = "errorStatus";
+
+/** GitHub chat tools with their own exact publication receipt (comment, update_comment, submit_review)
+ * or a repeatable preflight (begin_review): never fenced here. */
+const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review", "begin_review"];
+
 /** Generic upstream tools have no common authoritative result-query protocol.
- * Preserve their uncertain mutation fence across recovery. Exact publication
- * protocols can reconcile through their existing owner instead. No transcript
- * assertion or new call/idempotency key clears an old uncertain operation. */
+ * Preserve their uncertain mutation fence across recovery, in the runs this run
+ * continues. Exact publication protocols can reconcile through their existing
+ * owner instead. No transcript assertion or new call/idempotency key clears an
+ * old uncertain operation; a call the provider refused outright was not one. */
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   companyId: string; issueId: string; runId: string; connectionId: string;
-  toolName: string; risk: string;
+  toolName: string; risk: string; providerType?: string | null; upstreamToolName?: string | null;
 }): Promise<string | null> {
   if (input.risk === "read") return null;
-  const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
-    issueId: input.issueId, sourceRunIds: [input.runId] });
-  if (!ancestry.some(source => source.id !== input.runId)) return null;
+  if (input.providerType === "paperclip_github_chat"
+    && UNFENCED_GITHUB_CHAT_TOOLS.includes(input.upstreamToolName ?? "")) return null;
+  const linked = (await recoveryRunAncestry({ db, companyId: input.companyId,
+    issueId: input.issueId, sourceRunIds: [input.runId] }))
+    .map(source => source.id).filter(id => id !== input.runId);
+  if (!linked.length) return null;
   const [prior] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId),
       eq(heartbeatRuns.companyId, input.companyId)))
     .where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.issueId, input.issueId),
       eq(toolInvocations.connectionId, input.connectionId), eq(toolInvocations.toolName, input.toolName),
-      ne(toolInvocations.runId, input.runId),
+      inArray(toolInvocations.runId, linked),
       sql`${toolInvocations.riskLevel} is distinct from 'read'`,
       inArray(toolInvocations.status, ["executing", "failed", "timed_out"]),
       sql`${toolInvocations.startedAt} is not null`,
-      sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
-        where id = ${input.runId} and company_id = ${input.companyId})`,
+      sql`not (${toolInvocations.status} = 'failed' and coalesce(
+        ${toolInvocations.resultSummary}->>${TOOL_ERROR_STATUS_KEY} ~ '^4[0-9][0-9]$'
+        and ${toolInvocations.resultSummary}->>${TOOL_ERROR_STATUS_KEY} not in ('408', '425', '429'), false))`,
     )).limit(1);
   return prior?.id ?? null;
 }

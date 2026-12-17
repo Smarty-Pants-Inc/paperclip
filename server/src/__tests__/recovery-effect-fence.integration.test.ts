@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues, toolApplications, toolConnections, toolInvocations } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { agents, companies, connectionGrants, createDb, heartbeatRuns, issues, toolApplications, toolCatalogEntries,
+  toolConnections, toolInvocations, toolProfileBindings, toolProfiles } from "@paperclipai/db";
+import { createToolGatewayService } from "../services/tool-gateway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { unresolvedRecoveryToolInvocation } from "../services/recovery-effect-receipts.js";
 
@@ -49,14 +52,14 @@ suite("the recovery fence on a repeated tool call", () => {
     const call = async (runId: string, toolName: string, status: string, refusedStatus?: number) => {
       const [row] = await db.insert(toolInvocations).values({ companyId, issueId, runId, agentId,
         connectionId: connection!.id, toolName, riskLevel: "write", status, startedAt: new Date(),
-        ...(refusedStatus ? { resultSummary: { summary: "The provider refused the call.", refusedStatus } as never } : {}),
+        ...(refusedStatus ? { resultSummary: { summary: "The provider refused the call.", errorStatus: refusedStatus } as never } : {}),
       }).returning();
       return row!.id;
     };
     const fenced = (runId: string, toolName: string, tool: { providerType?: string; upstreamToolName?: string } = {}) =>
       unresolvedRecoveryToolInvocation(db, { companyId, issueId, runId, connectionId: connection!.id, toolName,
         risk: "write", ...tool });
-    return { run, call, fenced };
+    return { companyId, agentId, issueId, application: application!, connection: connection!, run, call, fenced };
   }
 
   it("lets a successor run begin a review after an earlier run's begin was refused as superseded", async () => {
@@ -69,10 +72,10 @@ suite("the recovery fence on a repeated tool call", () => {
       { providerType: "paperclip_github_chat", upstreamToolName: "begin_review" })).toBeNull();
   }, 60_000);
 
-  it("does not fence a new run with a tool an unrelated earlier run had refused outright", async () => {
+  it("does not fence a new run with a call of a run it does not continue", async () => {
     const { run, call, fenced } = await task();
-    const refused = await run("failed");
-    await call(refused, "aws:run_script", "failed", 403);
+    const unrelated = await run("failed");
+    await call(unrelated, "aws:run_script", "failed");
     // The new run continues a different earlier run, not the one with the refused call.
     const other = await run("failed");
     const next = await run("running", other);
@@ -85,7 +88,7 @@ suite("the recovery fence on a repeated tool call", () => {
     await call(source, "aws:run_script", "failed", 422);
     const retry = await run("running", source);
     expect(await fenced(retry, "aws:run_script"), "a definitive refusal applied nothing").toBeNull();
-    for (const status of [408, 429]) {
+    for (const status of [408, 425, 429]) {
       const again = await run("failed");
       const id = await call(again, `aws:retryable_${status}`, "failed", status);
       expect(await fenced(await run("running", again), `aws:retryable_${status}`), `HTTP ${status} may be retried`).toBe(id);
@@ -99,5 +102,36 @@ suite("the recovery fence on a repeated tool call", () => {
       const id = await call(source, `aws:unknown_${status}`, status);
       expect(await fenced(await run("running", source), `aws:unknown_${status}`), status).toBe(id);
     }
+  }, 60_000);
+
+  it("records a call the gateway refused outright, so a retry of its run is not fenced", async () => {
+    const { companyId, agentId, issueId, application, connection, run, fenced } = await task();
+    // The connection points at a link-local address: the gateway refuses the call before any request leaves.
+    await db.update(toolConnections).set({ config: { url: "http://169.254.169.254/mcp" },
+      transportConfig: { url: "http://169.254.169.254/mcp" } }).where(eq(toolConnections.id, connection.id));
+    await db.insert(connectionGrants).values({ companyId, connectionId: connection.id, kind: "organization",
+      credentialSecretRefs: [], status: "active", isDefault: true });
+    await db.insert(toolCatalogEntries).values({ companyId, applicationId: application.id, connectionId: connection.id,
+      entryKind: "tool", name: `kv_set-${randomUUID()}`, toolName: "kv_set", title: "KV Set", description: "Call kv_set",
+      inputSchema: { type: "object", properties: { key: { type: "string" } }, additionalProperties: false },
+      annotations: { readOnlyHint: false }, riskLevel: "write", isReadOnly: false, isWrite: true, isDestructive: false,
+      status: "active", versionHash: randomUUID() });
+    const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: `all-${randomUUID()}`,
+      name: "All tools", defaultAction: "allow" }).returning();
+    await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agentId });
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "fence-test-secret" });
+    const source = await run("running");
+    const session = await gateway.createSession({ companyId, agentId, runId: source });
+    const tool = (await gateway.listToolsForSession(session.token)).find((entry) => entry.connectionId === connection.id)!;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch should not be called"));
+    try {
+      await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: { key: "a" } }))
+        .rejects.toMatchObject({ status: 422 });
+    } finally { fetchSpy.mockRestore(); }
+    const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.runId, source));
+    expect(row, "the refused call is recorded").toMatchObject({ status: "failed" });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, source));
+    expect(await fenced(await run("running", source), tool.name), "its retry may make the call").toBeNull();
+    expect(issueId).toBeTruthy();
   }, 60_000);
 });
