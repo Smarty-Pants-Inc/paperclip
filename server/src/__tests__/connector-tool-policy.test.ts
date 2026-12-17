@@ -327,7 +327,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: "new_write_tool",
     });
   });
 
@@ -431,7 +431,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: "new_write_tool",
     });
   });
 });
