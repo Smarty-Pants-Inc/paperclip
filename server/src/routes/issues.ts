@@ -1,3 +1,4 @@
+import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -3933,6 +3934,13 @@ export function issueRoutes(
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    // Ours: the steered text is masked like every other live-provider copy of a person's input (provider-input-redaction.ts).
+    prepareText: async ({ companyId, issueId, text }) => {
+      const [current] = await db.select({ executionRunId: issueRows.executionRunId }).from(issueRows)
+        .where(and(eq(issueRows.id, issueId), eq(issueRows.companyId, companyId)));
+      const masked = (await providerInputRedactor(db, { companyId, issueId, runId: current?.executionRunId ?? null }))(text);
+      return typeof masked === "string" ? masked : null;
+    },
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",
