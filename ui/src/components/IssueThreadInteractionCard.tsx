@@ -254,17 +254,16 @@ function sameAsk(a: string | null | undefined, b: string | null | undefined): bo
   return left.length > 0 && left === key(b);
 }
 
-const ASK_STOPWORDS = new Set("a an the or and to of on in is it as yes no your our this that be may should we you".split(" "));
-
 function askWords(text: string): Set<string> {
   return new Set(text.replace(/^\s*(?:decision|question|q)\s*:\s*/i, "").toLowerCase().replace(/['’]/g, "")
-    .split(/[^\p{L}\p{N}]+/u).filter(word => word && !ASK_STOPWORDS.has(word)));
+    .split(/[^\p{L}\p{N}]+/u).filter(Boolean));
 }
 
 /**
  * Whether a card's title adds nothing to its one question, so the question can head the card alone: the same ask, or
- * every content word of the title is in the question. The title is drawn nowhere else on the card, so a title with
- * any word of its own ("Deploy to production" over "Should we deploy?") keeps heading the card.
+ * every word of the title is in the question. No word is ignored: a short title such as "May", "IT" or "Plan A" may
+ * be the very thing decided. The title is drawn nowhere else on the card, so a title with any word of its own
+ * ("Deploy to production" over "Should we deploy?") keeps heading the card.
  */
 function titleRestatesAsk(title: string, prompt: string): boolean {
   if (sameAsk(title, prompt)) return true;
