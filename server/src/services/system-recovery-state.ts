@@ -116,6 +116,22 @@ export function reserveSystemRecoveryAttempt(state: SystemRecoveryState, now = D
     attempts: state.attempts + 1, retriesUsed: state.retriesUsed + (state.attempts > 0 ? 1 : 0), nextAttemptAt: null };
 }
 
+/**
+ * A record the sweep will never move again: its retries are used up, or its window has closed, while it still reads
+ * scheduled or awaiting_evidence. reserveSystemRecoveryAttempt refuses it, and workspace-recovery exhausts it only once
+ * the window closes, so until then nothing finishes it. A running record is not spent: its owner reconciles it.
+ */
+export function systemRecoverySpent(state: SystemRecoveryState, now = Date.now()): boolean {
+  if (state.state === "exhausted" || state.state === "complete" || state.state === "running") return false;
+  return (state.deadlineAt !== null && now >= state.deadlineAt)
+    || (state.attempts > 0 && state.retriesUsed >= SYSTEM_RECOVERY_MAX_RETRIES);
+}
+
+/** Something can still finish this record by waiting: it is neither done, exhausted nor spent. */
+export function systemRecoveryCanAdvance(state: SystemRecoveryState | null | undefined, now = Date.now()): boolean {
+  return Boolean(state) && state!.state !== "exhausted" && state!.state !== "complete" && !systemRecoverySpent(state!, now);
+}
+
 /** The caller persists this timestamp. A restart must not recalculate jitter. */
 export function failSystemRecovery(
   state: SystemRecoveryState, failure: SystemRecoveryFailure,

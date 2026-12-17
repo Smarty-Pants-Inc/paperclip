@@ -13,7 +13,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
-import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
+import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable, systemRecoverySpent } from "./system-recovery-state.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { notifyChatActionWork } from "./chat-work-notifications.js";
 import { authorizationService } from "./authorization.js";
@@ -647,7 +647,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
         }
         // Active repair keeps its attempt and cooldown. An exhausted generation
         // gets a new budget only because this click is a new durable intent.
-        const next = previous.state === "exhausted"
+        // A record whose retries are spent (or window closed) is as finished as an exhausted one: the sweep never
+        // moves it again, so a Retry that only advanced its backoff would park behind it for ever.
+        const renewed = previous.state === "exhausted" || systemRecoverySpent(previous);
+        const next = renewed
           ? { ...createSystemRecovery(previous.sourceRunId, id), revision: previous.revision + 1,
             preservationOperationIds: previous.preservationOperationIds,
             providerCooldownAt: previous.providerCooldownAt, nextAttemptAt: previous.providerCooldownAt }
@@ -655,7 +658,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
             // Retry may advance our backoff, never a provider's cooldown and
             // never an operation whose physical owner is still running.
             nextAttemptAt: Math.max(Date.now(), previous.providerCooldownAt ?? 0) };
-        if (previous.state === "exhausted") renewedSources.add(previous.sourceRunId);
+        if (renewed) renewedSources.add(previous.sourceRunId);
         if (next.generationId !== previous.generationId) await persistActivity(db, {
           companyId: issue.companyId, actorType: "system", actorId: "task-retry", entityType: "issue", entityId: issue.id,
           action: "issue.recovery_generation_replaced", runId: latest.id,
