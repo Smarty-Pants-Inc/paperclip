@@ -108,6 +108,8 @@ import {
   resolveHumanInviteRole,
 } from "../services/company-member-roles.js";
 import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
+import { actorMayConferInboxRead } from "../services/inbox-read-grant-authority.js";
+import { assertInboxReadGrantScopes, INBOX_READ_PERMISSION, mentionsInboxReadGrant } from "../services/inbox-read-grant-scope.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -3229,6 +3231,12 @@ export function accessRoutes(
         }
       }
     }
+    // Fork: reading other people's inboxes is conferred by a person who manages permissions, never by an
+    // agent holding users:invite or by a person who only invites.
+    if (mentionsInboxReadGrant(input.defaultsPayload) &&
+        !(await actorMayConferInboxRead(db, input.req.actor, input.companyId))) {
+      throw forbidden("Board access required: only a person who manages permissions can put inbox:read in an invite");
+    }
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
@@ -4401,6 +4409,20 @@ export function accessRoutes(
         );
       } else {
         assertLegacyAgentInviteAdapterType(existing.adapterType);
+        // Fork: settle the invite's inbox:read entries before the hire is written. A stale or malformed
+        // scope is refused cleanly (422): no agent, no membership, the request stays pending, and a
+        // retry gets the same answer instead of hiring again. An approver who cannot confer it
+        // (an agent, or a person without permission management) gets the hire without it.
+        const inviteHasInboxRead = mentionsInboxReadGrant(invite.defaultsPayload);
+        const approverMayConferInboxRead = !inviteHasInboxRead || await actorMayConferInboxRead(db, req.actor, companyId);
+        const grantsForJoin = (agentId: string) => {
+          const all = agentJoinGrantsFromDefaults(invite.defaultsPayload as Record<string, unknown> | null, agentId);
+          return approverMayConferInboxRead ? all : all.filter((grant) => grant.permissionKey !== INBOX_READ_PERMISSION);
+        };
+        const droppedInboxRead = !approverMayConferInboxRead
+          && agentJoinGrantsFromDefaults(invite.defaultsPayload as Record<string, unknown> | null, requestId)
+            .some((grant) => grant.permissionKey === INBOX_READ_PERMISSION);
+        await assertInboxReadGrantScopes(db, companyId, grantsForJoin(requestId));
         const existingAgents = await agents.list(companyId);
         const managerId = resolveJoinRequestAgentManagerId(existingAgents);
         if (!managerId) {
@@ -4446,10 +4468,7 @@ export function accessRoutes(
           "member",
           "active"
         );
-        const grants = agentJoinGrantsFromDefaults(
-          invite.defaultsPayload as Record<string, unknown> | null,
-          created.id,
-        );
+        const grants = grantsForJoin(created.id);
         await access.setPrincipalGrants(
           companyId,
           "agent",
@@ -4457,6 +4476,17 @@ export function accessRoutes(
           grants,
           req.actor.userId ?? null
         );
+        if (droppedInboxRead) {
+          await logActivity(db, {
+            companyId,
+            actorType: req.actor.type === "agent" ? "agent" : "user",
+            actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
+            action: "invite.inbox_read_grant_dropped",
+            entityType: "agent",
+            entityId: created.id,
+            details: { reason: "approver_cannot_confer_inbox_read", inviteId: invite.id, joinRequestId: requestId },
+          });
+        }
       }
 
       const approved = await writeJoinRequestChange(db, tx => tx
