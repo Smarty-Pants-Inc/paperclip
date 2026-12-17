@@ -13768,15 +13768,13 @@ describe("native warm session supervision", () => {
     } finally { vi.useRealTimers(); timingSpy.mockRestore(); events.mockRestore(); }
   });
 
-  it("names the stretch between the end of task.prepare and the backend, and what a slow predecessor close waits on", async () => {
+  it("names the stretch between the end of task.prepare and the backend, in the new run's controller steps", async () => {
     const name = `warm-pre-backend-${randomUUID()}`;
     const current = { ...execution,
       binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
       session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
     } as NativeExecutionInputV1;
-    // The previous turn's warm checkpoint is still being written when the next run retires its Runner.
-    const checkpointWarm = vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(true), 120)));
-    const copy = { runId: current.binding.runId, root: `/tmp/${name}/home`, checkpointWarm, collectStopped: vi.fn(async () => undefined), hasChanges: vi.fn(async () => false) };
+    // The predecessor's Runner takes a while to close, after task.prepare has ended.
     const first = { close: vi.fn(async () => new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 80))) };
     const second = { close: vi.fn(async () => undefined) };
     const result = { result: { summary: "done" }, terminal: { runTerminalState: "succeeded" },
@@ -13788,7 +13786,6 @@ describe("native warm session supervision", () => {
     const events: AdapterRuntimeEvent[] = [];
     try {
       await executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name,
-        instructionWorkingCopy: copy,
         runnerEnvironment: configuredEnvironmentProjection({ CUSTOM_TOKEN: "first" }) });
       const next = { ...current, binding: { ...current.binding, runId: `${name}-two` } };
       await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: name,
@@ -13798,7 +13795,6 @@ describe("native warm session supervision", () => {
     } finally { await closeIdleWarmNativeSessionsForRestart(); }
     const spans = events.map(event => event.payload?.span).filter((span): span is string => typeof span === "string");
     expect(spans).toContain("native.controller.warm_predecessor_close");
-    expect(spans).toContain("native.controller.warm_predecessor_checkpoint_wait");
     expect(spans).toContain("native.controller.pre_backend");
   });
 
