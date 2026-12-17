@@ -1,18 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 
-// The provider boundary only: no database holds a live provider session, so a steer is observed where it is SENT, and the provider acknowledges it. Everything else (the queue, the wake, the run's
-// receipts, the drain) is the real code on a real database, with cross-process work ON (the split controller, the primary deployment).
-const sent = vi.hoisted(() => [] as string[]);
-const hooks = vi.hoisted(() => ({ afterSend: null as null | (() => Promise<void>) }));
-vi.mock("../services/native-runtime/native-session-executor.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>();
-  return { ...actual, steerNativeSession: vi.fn(async (input: { message: string }) => { sent.push(input.message); await hooks.afterSend?.(); return { turnId: "turn-1" }; }) };
-});
+// Real code on a real database, with cross-process work ON (the split controller, the primary deployment), and NO mock. A database holds no live provider session, so a steer is never SENT here: where a message
+// is delivered, it is delivered the way the product re-drives a delivery it already made: the provider's own acknowledgement of the message is on the run's event log (a recorded receipt), and the real
+// delivery step returns it without asking the provider again. A message with no such record is refused by the real steering step (no provider session is attached), which is the refusal the drain skips past.
 process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
 const { steerCommittedQueuedComment } = await import("../modules/wake-queue/index.js");
 const { currentControllerBootId } = await import("../services/controller-process-identity.js");
@@ -29,7 +24,6 @@ const support = await getEmbeddedPostgresTestSupport();
     db = createDb(temporary.connectionString);
   }, 120_000);
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
-  beforeEach(() => { sent.length = 0; hooks.afterSend = null; });
 
   /** A chat run live in its turn; two messages saved while it works, both in the ONE deferred wake the product merges them into; the FIRST has an earlier dispatch's reservation on it. */
   async function seedMessages(input: { separateWakes?: boolean; preCreationFirst?: boolean; reserveFirst?: boolean } = {}) {
@@ -84,6 +78,11 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
 
+  /** The provider's own record that it took this message into the live turn (what the runner's acknowledgement event leaves on the run). */
+  const providerTook = async (f: { scope: { companyId: string; agentId: string }; runId: string }, messageId: string, seq: number) => {
+    await db.insert(heartbeatRunEvents).values({ companyId: f.scope.companyId, runId: f.runId, agentId: f.scope.agentId, seq, eventType: "item.completed",
+      sourceEventId: `ack-${messageId}`, payload: { prpEvent: { turnId: "turn-1", itemId: `item:steer:${messageId}`, payload: { kind: "steering_acknowledgement" } } } });
+  };
   const drain = async (scope: { companyId: string; issueId: string; agentId: string }, afterOutcome?: () => Promise<void>) => {
     const refused = new Set<string>();
     const outcomes: string[] = [];
@@ -104,23 +103,19 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it.each([["one merged wake", false], ["two wakes", true]])("a message behind one the turn cannot take is still sent into it (%s)", async (_shape, separateWakes) => {
     const f = await seedMessages({ separateWakes });
+    await providerTook(f, f.second, 2);
     const outcomes = await drain(f.scope);
     expect(outcomes[0]).toBe("refused");
     expect(outcomes).toContain("sent");
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain("SECOND");
-    expect(sent[0]).not.toContain("FIRST");
     expect(await acknowledged(f.runId, f.second)).toBe("acknowledged");
     expect(await acknowledged(f.runId, f.first)).toBeUndefined();
   }, 60_000);
 
   it.each([["one merged wake", false], ["two wakes", true]])("a message saved during the live turn is steered even when an earlier one, saved before the turn existed, waits for its own turn (%s)", async (_shape, separateWakes) => {
     const f = await seedMessages({ separateWakes, preCreationFirst: true, reserveFirst: false });
+    await providerTook(f, f.second, 2);
     const outcomes = await drain(f.scope);
     expect(outcomes).toEqual(["sent", "none"]);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain("SECOND");
-    expect(sent[0]).not.toContain("FIRST");
     expect(await acknowledged(f.runId, f.second)).toBe("acknowledged");
     // The earlier message is not lost: it is still queued, for its own turn.
     expect(await acknowledged(f.runId, f.first)).toBeUndefined();
@@ -129,19 +124,27 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   // A failure AFTER the provider took the message ends the pass: the message may have been delivered, and the drain must not go on to steer more into a turn whose state it no longer knows.
+  // The run ends between the delivery and its receipt: the database ends the run in the same write that records the send (a trigger, in this test database only).
   it("a failure after the message was sent ends the pass (nothing more is sent behind it)", async () => {
     const f = await seedMessages({ separateWakes: true, reserveFirst: false, preCreationFirst: false });
-    // The provider takes the first message; the run ends before its receipt is written.
-    hooks.afterSend = async () => { await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId)); hooks.afterSend = null; };
-    const outcomes = await drain(f.scope, async () => { await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId)); });
-    expect(outcomes).toEqual(["threw:queued_comment_stale_target"]);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain("FIRST");
+    await providerTook(f, f.first, 2);
+    await providerTook(f, f.second, 3);
+    await db.execute(sql`create or replace function steer_test_end_run() returns trigger as $$ begin
+      if new.status = 'running' and new.result_json ? 'automaticSteeringSends' then new.status := 'failed'; end if; return new; end $$ language plpgsql`);
+    await db.execute(sql`create trigger steer_test_end_run before update on heartbeat_runs for each row execute function steer_test_end_run()`);
+    try {
+      const outcomes = await drain(f.scope, async () => { await db.execute(sql`drop trigger if exists steer_test_end_run on heartbeat_runs`);
+        await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId)); });
+      expect(outcomes).toEqual(["threw:queued_comment_stale_target"]);
+      // Neither message got a receipt: the first was delivered but its receipt failed, the second was never tried.
+      expect(await acknowledged(f.runId, f.second)).toBeUndefined();
+    } finally { await db.execute(sql`drop trigger if exists steer_test_end_run on heartbeat_runs`); }
   }, 60_000);
 
   // The message steered out of a merged wake leaves its older neighbour in it. If the turn is cut before a reply, the steered message goes back into that wake, in order, for the next run.
   it("a merged wake's steered message goes back into the wake when the turn is cut before a reply", async () => {
     const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
+    await providerTook(f, f.second, 2);
     expect(await drain(f.scope)).toEqual(["sent", "none"]);
     const wakeIds = async () => {
       const [wake] = await db.select({ payload: agentWakeupRequests.payload, status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.scope.companyId));
