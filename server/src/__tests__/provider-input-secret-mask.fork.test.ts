@@ -429,7 +429,7 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
         delivery: { status: "failed", code: "provider_input_id_holds_registered_value" }, notices: 1, tellsWhatToDo: true });
   }, 60_000);
 
-  it("(B) an answer already sent, whose choice id holds a value registered afterwards, is left out of later runs with no notice", async () => {
+  it("(B) an answer already sent, whose choice id holds a value registered afterwards, is left out of later runs, and the person is told once", async () => {
     const f = await task();
     const late = "LATEVALUEMNPQRSTLATEVALUE";
     await answeredCard(f, late);
@@ -440,7 +440,7 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect({ before: before.started, beforeHadIds: before.sent.includes(`key-${late}`), after: after.started,
       error: "error" in after ? after.error : null, afterHasIds: after.sent.includes(`key-${late}`) || after.sent.includes(late),
       marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
-      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 0 });
+      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 1 });
   }, 60_000);
 
   // (A) Answers a run carries without naming it on their delivery: one whose wake was deferred while a turn held the task
@@ -495,5 +495,33 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect({ status: [one.status, many.status], raw: sent.includes(REGISTERED) || sent.includes(OUTPUT_ONLY),
       refused: seen.map(ids => ids.includes(refused.id) || ids.includes(outputOnly.id)), safe: seen.map(ids => ids.includes(safe.id)) })
       .toEqual({ status: [200, 200], raw: false, refused: [false, false], safe: [true, true] });
+  }, 60_000);
+
+  it("(B) an answer coalesced into another queued run, then left out by this run, still tells the person once", async () => {
+    const f = await task();
+    const card = await answeredCard(f, REGISTERED);
+    const queuedRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: queuedRunId, companyId: f.companyId, agentId: f.agentId, status: "queued",
+      invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId } });
+    await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId, interactionId: card.id,
+      sourceRunId: f.runId, targetRunId: queuedRunId, correlationId: randomUUID(), payloadSha256: "0".repeat(64), attemptCount: 1,
+      acknowledgedAt: new Date(), status: "delivered", deliveryMode: "coalesced" });
+    const run = await plainMessage(f);
+    expect({ started: run.started, marker: run.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
+      .toEqual({ started: true, marker: true, notices: 1 });
+  }, 60_000);
+
+  it("(B) an agent reading the task's queue never reads back a queued card's id that holds a registered value", async () => {
+    const f = await task();
+    // A value only the run's environment resolved to (its output registry), in the card's choice id.
+    const card = await answeredCard(f, OUTPUT_ONLY);
+    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      reason: "issue_commented", status: "deferred_issue_execution",
+      payload: { issueId: f.issueId, mutation: "interaction", interactionId: card.id, interactionStatus: "answered" } });
+    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
+    const board = await request(f.app).get(`/api/issues/${f.issueId}/queued-comments`);
+    const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/queued-comments`);
+    expect({ boardSeesTheCard: JSON.stringify(board.body).includes(card.id), status: res.status, raw: JSON.stringify(res.body).includes(OUTPUT_ONLY) })
+      .toEqual({ boardSeesTheCard: true, status: 200, raw: false });
   }, 60_000);
 });
