@@ -43,8 +43,6 @@ interface Props {
   mobile?: boolean;
   /** The phone row uses a single two-line model/level trigger. */
   triggerLayout?: "inline" | "stacked";
-  /** A reply is running. Not read since the one "Applies from your next message." line covers it; kept for callers. */
-  replyRunning?: boolean;
   triggerRef?: Ref<HTMLButtonElement>;
   /** Storybook can supply a fixed catalog; the app loads it for the selected harness. */
   modelOptionsOverride?: readonly (AdapterModel & { detail?: string })[];
@@ -107,7 +105,7 @@ function AnimatedBody({ children }: { children: ReactNode }) {
 export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
-  triggerLayout = "inline", replyRunning = false,
+  triggerLayout = "inline",
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "", steerUnavailable = false, showDeliveryDefault = false,
 }: Props) {
   const [open, setOpen] = useState(initialOpen);

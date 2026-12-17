@@ -108,9 +108,10 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
     choice === "interrupt" ? !INTERRUPT_DEFAULT_ENABLED : choice === "steer" && steerUnavailable && value !== "steer";
   const ids = useId();
   // One quiet line, only when something is off: a refused save, a reply that can't take a steer, a held-back default.
+  // A held-back Interrupt sends as Steer, so a reply that can't take a steer makes its messages wait too.
   const note = problem ? problem.text
-    : heldBack ? "Not available yet, so messages steer in."
-      : steerUnavailable && value === "steer" ? "Messages wait: this reply can't take a steer." : null;
+    : steerUnavailable && (value === "steer" || heldBack) ? "Messages wait: this reply can't take a steer."
+      : heldBack ? "Not available yet, so messages steer in." : null;
   // A row like Model's: the choice's meaning, its scope and the per-message override live in the menu, not on the popover.
   return <div data-testid="agent-chat-delivery-setting">
     <DropdownMenu open={menuOpen} onOpenChange={next => setMenuOpen(next && !locked)}>

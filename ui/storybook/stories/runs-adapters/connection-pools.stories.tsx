@@ -9,9 +9,8 @@ import { IssueMonitorBanner, IssueMonitorComposerStrip } from "@/components/Issu
 import { ComposerRunSettingsPicker } from "@/components/task-chat/ComposerRunSettingsPicker";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { RunRetryDetails } from "@/components/RunRetryDetails";
-import { ToolDisplayContext } from "@/components/task-chat/expansion-state";
 import { queryKeys } from "@/lib/queryKeys";
-import { storybookAgents, storybookAuthSession, storybookIssues } from "../../fixtures/paperclipData";
+import { storybookAgents, storybookIssues } from "../../fixtures/paperclipData";
 
 const companyId = "company-storybook", agentId = "agent-codex";
 const poolId = "10000000-0000-4000-8000-000000000001";
@@ -28,21 +27,7 @@ const accounts: AiConnectionList = { currentUserId: "user-board", canManageConne
 })) };
 const models = [{ id: "gpt-6.1-sol", label: "GPT-6.1 Sol · Codex" }, { id: "claude-sonnet-5", label: "Claude Sonnet 5 · Claude ACP" }];
 const agent: Agent = { ...storybookAgents.find(a => a.id === agentId)!, adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol" }, runtimeConfig: { aiConnection: { mode: "router", connectionId: poolId } } };
-type Scenario = "overview" | "selector" | "legacy" | "adoption" | "unavailable" | "read-only" | "models" | "effort" | "mobile" | "claude-model" | "quota" | "checking" | "run-codex" | "run-claude" | "fallback" | "retry" | "agent-chat" | "agent-chat-mobile";
-
-/** Agent Chat's run settings while a reply runs: the same picker with the agent's delivery default and tool display. */
-function AgentChatSettings({ mobile }: { mobile: boolean }) {
-  const [settings, setSettings] = useState<ComposerRunSettings | null>({ model: "gpt-6.1-sol", effort: "high", fast: false });
-  const [full, setFull] = useState(false);
-  return <ToolDisplayContext.Provider value={{ full, setFull }}>
-    <div className="flex min-h-160 items-end justify-end rounded-xl border bg-card p-4">
-      <ComposerRunSettingsPicker companyId={companyId} assigneeValue={`agent:${agentId}`} currentAssigneeValue={`agent:${agentId}`}
-        options={[{ id: `agent:${agentId}`, label: agent.name }]} agents={new Map([[agentId, agent]])} allowAssigneeChange={false}
-        settings={settings} onSettingsChange={setSettings} onAssigneeChange={() => undefined}
-        modelOptionsOverride={models} mobile={mobile} initialOpen replyRunning showDeliveryDefault />
-    </div>
-  </ToolDisplayContext.Provider>;
-}
+type Scenario = "overview" | "selector" | "legacy" | "adoption" | "unavailable" | "read-only" | "models" | "effort" | "mobile" | "claude-model" | "quota" | "checking" | "run-codex" | "run-claude" | "fallback" | "retry";
 
 function PoolComposer({ scenario }: { scenario: Scenario }) {
   const [settings, setSettings] = useState<ComposerRunSettings>({ model: scenario === "claude-model" ? "claude-sonnet-5" : "gpt-6.1-sol", effort: null, fast: false });
@@ -75,7 +60,6 @@ function PoolSurfaces({ scenario = "overview" }: { scenario?: Scenario }) {
     const query = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     query.setQueryData(["ai-connections", companyId, agentId], { ...accounts, pools: scenario === "unavailable" ? [] : accounts.pools });
     query.setQueryData(queryKeys.instance.settings, {});
-    query.setQueryData(queryKeys.auth.session, storybookAuthSession);
     return query;
   });
   const [binding, setBinding] = useState<AiRuntimeConnectionBinding | undefined>(scenario === "adoption" ? undefined : { mode: "router", connectionId: poolId });
@@ -85,7 +69,6 @@ function PoolSurfaces({ scenario = "overview" }: { scenario?: Scenario }) {
     {(overview || ["selector", "legacy", "adoption", "unavailable", "read-only"].includes(scenario)) && <section className="space-y-2"><h2 className="text-sm font-semibold">Agent connection</h2><AiConnectionField companyId={companyId} agentId={agentId} agentName={agent.name}
       adapterType={scenario === "legacy" ? "claude_local" : "codex_local"} routerAdapterType={scenario === "legacy" ? "claude_local" : "paperclip_runner"}
       value={binding} onChange={setBinding} legacy={scenario === "adoption"} readOnly={scenario === "read-only"} /></section>}
-    {(scenario === "agent-chat" || scenario === "agent-chat-mobile") && <section className="space-y-2"><h2 className="text-sm font-semibold">Agent Chat run settings</h2><AgentChatSettings mobile={scenario === "agent-chat-mobile"} /></section>}
     {(overview || ["models", "effort", "mobile", "claude-model"].includes(scenario)) && <section className="space-y-2"><h2 className="text-sm font-semibold">Composer model and effort</h2><PoolComposer scenario={scenario} /></section>}
     {(overview || scenario === "quota" || scenario === "checking") && <section><h2 className="text-sm font-semibold">Usage recovery</h2><PoolWait checking={scenario === "checking"} /></section>}
     {(overview || ["run-codex", "run-claude", "fallback", "retry"].includes(scenario)) && <section className="space-y-2"><h2 className="text-sm font-semibold">Run account and runtime</h2><PoolRun scenario={scenario === "overview" ? "fallback" : scenario} /></section>}
@@ -113,8 +96,6 @@ export const ComposerModelsFromBothProviders: Story = { args: { scenario: "model
 export const ComposerCodexEffort: Story = { args: { scenario: "effort" } };
 export const ComposerClaudeModelOnly: Story = { args: { scenario: "claude-model" } };
 export const MobileComposer: Story = { args: { scenario: "mobile" } };
-export const ComposerAgentChatSettings: Story = { args: { scenario: "agent-chat" } };
-export const MobileComposerAgentChatSettings: Story = { args: { scenario: "agent-chat-mobile" } };
 export const PoolExhaustedBannerAndStrip: Story = { args: { scenario: "quota" } };
 export const UsageRecheckInProgress: Story = { args: { scenario: "checking" } };
 export const PinnedCodexRun: Story = { args: { scenario: "run-codex" } };
