@@ -356,6 +356,25 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
       eq(principalPermissionGrants.principalId, hired!.id), eq(principalPermissionGrants.permissionKey, "tasks:assign")))).length).toBe(1);
   });
 
+  it("a duplicate key in stored invite defaults is refused naming only a known permission, never the stored text", async () => {
+    const f = await seed();
+    await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
+    const approve = (joinId: string) => request(accessApp(boardActor2(f, f.userId, "owner")))
+      .post(`/api/companies/${f.companyId}/join-requests/${joinId}/approve`).send({});
+
+    const odd = await pendingAgentJoin(f, [{ permissionKey: "zz<b>evil</b> [click](https://x.test)", scope: null }, { permissionKey: "zz<b>evil</b> [click](https://x.test)", scope: null }]);
+    const unknown = await approve(odd.join.id);
+    expect(unknown.status).toBe(422);
+    expect(JSON.stringify(unknown.body)).not.toContain("evil");
+    expect(JSON.stringify(unknown.body)).not.toContain("x.test");
+
+    const known = await pendingAgentJoin(f, [{ permissionKey: "tasks:assign", scope: null }, { permissionKey: "tasks:assign", scope: null }]);
+    const named = await approve(known.join.id);
+    expect(named.status).toBe(422);
+    expect(JSON.stringify(named.body)).toContain("tasks:assign");
+    expect(await joinedAgents(f)).toEqual([]);
+  });
+
   it("two approvers pressing Approve at once hire one agent, and the request keeps that agent's link", async () => {
     const f = await seed();
     await addAgent(f.companyId, { role: "ceo", name: "Company CEO" });
