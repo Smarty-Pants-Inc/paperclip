@@ -261,6 +261,38 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
     expect(await entries()).toMatchObject({ update_issue_status: { status: "active", reason: null } });
   });
 
+  // The same race, but the racing refresh also changes the reviewed tool's metadata: the ordinary rule of the template then decides, as it does for
+  // any changed entry (held for review where the template quarantines new entries, active where it does not).
+  it.each([
+    { quarantineNewEntries: false, expected: { status: "active", reason: null } },
+    { quarantineNewEntries: true, expected: { status: "quarantined", reason: "pending_review" } },
+  ])("a review that commits during a refresh that also changes the tool follows the ordinary rule (quarantineNewEntries $quarantineNewEntries)", async ({ quarantineNewEntries, expected }) => {
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    await db.update(toolConnections).set({ config: { ...connection!.config, quarantineNewEntries } }).where(eq(toolConnections.id, connectionId));
+    await serviceWithTools([read("get_issue")]).refreshCatalog(connectionId);
+    await serviceWithTools([read("get_issue"), write("update_issue_status")]).refreshCatalog(connectionId);
+    const [held] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "update_issue_status")));
+    expect(held).toMatchObject({ status: "quarantined", quarantineReason: "new_write_tool" });
+    const racing = serviceWithTools([read("get_issue"), { ...write("update_issue_status"), description: "Changes a record, described differently" }]);
+
+    let refresh: Promise<unknown> | null = null;
+    await db.transaction(async tx => {
+      await tx.select({ id: toolApplications.id }).from(toolApplications).where(eq(toolApplications.id, connection!.applicationId)).for("update");
+      await tx.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.id, connectionId)).for("update");
+      refresh = racing.refreshCatalog(connectionId);
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const waiting = await tx.execute(sql`select count(*)::int as n from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()`);
+        if (Number((waiting as unknown as Array<{ n: number }>)[0]?.n ?? 0) > 0) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      await tx.update(toolCatalogEntries).set({ status: "active", quarantineReason: null, quarantinedAt: null, reviewedAt: new Date(), reviewedByUserId: "board" })
+        .where(eq(toolCatalogEntries.id, held!.id));
+    });
+    await refresh;
+
+    expect(await entries()).toMatchObject({ update_issue_status: expected });
+  });
+
   it("control: a connection whose template quarantines new entries still quarantines a new read tool, as before", async () => {
     await serviceWithTools([read("get_issue")]).refreshCatalog(connectionId);
     await db.update(toolConnections).set({ config: { url: "https://mcp.example.test/mcp", quarantineNewEntries: true } }).where(eq(toolConnections.id, connectionId));
