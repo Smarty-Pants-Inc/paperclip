@@ -700,23 +700,38 @@ export async function applyRunnerGoalPrpEvent(
   ].includes(event.eventType)) return null;
   const payload = asRecord(event.payload) ?? {};
   const changed = await db.transaction(async (tx) => {
-    const [issue] = await tx.select().from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
+    // Only what this projection reads of the task and the chat run: every turn event of every run comes here.
+    const [issue] = await tx.select({
+      conversationAgentId: issues.conversationAgentId,
+      conversationSessionGeneration: issues.conversationSessionGeneration,
+      executionRunId: issues.executionRunId,
+      assigneeAgentId: issues.assigneeAgentId,
+      status: issues.status,
+    }).from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
     if (issue?.conversationAgentId) {
-      const [run] = event.sourceRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)) : [];
-      if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
+      const [run] = event.sourceRunId ? await tx.select({
+        status: heartbeatRuns.status,
+        conversationSessionGeneration: sql<unknown>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
+      }).from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)) : [];
+      if (run?.status === "cancelled" || run?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
     }
-    await tx.insert(agentTaskSessions).values({
-      companyId: binding.companyId,
-      agentId: binding.agentId,
-      adapterType: binding.adapterType,
-      taskKey: binding.issueId,
-    }).onConflictDoNothing();
-    const [session] = await tx.select().from(agentTaskSessions).where(and(
+    const sessionScope = and(
       eq(agentTaskSessions.companyId, binding.companyId),
       eq(agentTaskSessions.agentId, binding.agentId),
       eq(agentTaskSessions.adapterType, binding.adapterType),
       eq(agentTaskSessions.taskKey, binding.issueId),
-    )).limit(1).for("update");
+    );
+    // A task has its session from its first turn on: lock it, and create it only when it is missing.
+    let [session] = await tx.select().from(agentTaskSessions).where(sessionScope).limit(1).for("update");
+    if (!session) {
+      await tx.insert(agentTaskSessions).values({
+        companyId: binding.companyId,
+        agentId: binding.agentId,
+        adapterType: binding.adapterType,
+        taskKey: binding.issueId,
+      }).onConflictDoNothing();
+      [session] = await tx.select().from(agentTaskSessions).where(sessionScope).limit(1).for("update");
+    }
     // runnerInstanceId is deliberately stable while a durable provider
     // session is resumed, but each PRP run owns a fresh source sequence. Use
     // the run as the sequence epoch so seq=1 in a successor heartbeat is not
