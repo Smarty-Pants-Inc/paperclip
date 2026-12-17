@@ -2500,9 +2500,13 @@ export function createToolGatewayService(
 
     const snapshotIssueId = stringValue(run.issueId);
     const snapshotProjectId = stringValue(run.projectId);
+    // A run bound to a task takes its project from that task as it is now (checked
+    // against the issue below): the snapshot project is only where the task was when
+    // the run started, and the task may have moved since. A run with no task keeps it.
     if (
       (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
-      (input.projectId &&
+      (!snapshotIssueId &&
+        input.projectId &&
         snapshotProjectId &&
         input.projectId !== snapshotProjectId)
     ) {
@@ -2513,7 +2517,9 @@ export function createToolGatewayService(
       );
     }
     const issueId = snapshotIssueId ?? input.issueId ?? null;
-    let projectId = snapshotProjectId ?? input.projectId ?? null;
+    let projectId = snapshotIssueId
+      ? input.projectId ?? null
+      : snapshotProjectId ?? input.projectId ?? null;
     if (issueId) {
       const [issue] = await db
         .select({ companyId: issues.companyId, projectId: issues.projectId })
@@ -10088,6 +10094,20 @@ export function createToolGatewayService(
     bearerToken: string;
     reasonCode: string;
     clientMetadata: ReturnType<typeof safeClientMetadata>;
+    /**
+     * Set when the token's run was loaded in the gateway's company before the
+     * refusal. The refusal is then audited on the run and its task, and may
+     * carry its own error instead of the generic 401.
+     */
+    runRejection?: {
+      agentId: string;
+      runId: string;
+      issueId: string | null;
+      tokenId: string;
+      reasonText: string;
+      details?: Record<string, unknown>;
+      error?: ToolGatewayHttpError;
+    };
   }): Promise<never> {
     const token = input.bearerToken.trim();
     const tokenId = namedGatewayTokenId(token);
@@ -10181,6 +10201,47 @@ export function createToolGatewayService(
           ),
         },
       );
+    }
+    const rejection = input.runRejection;
+    if (rejection) {
+      // Not throttled here: the throttled path above wrote its own row, and the
+      // limiter bounds how many of these a token can write.
+      await writeAudit({
+        session: {
+          id: `gateway:${gateway.id}`,
+          token: "",
+          companyId: gateway.companyId,
+          agentId: rejection.agentId,
+          runId: rejection.runId,
+          issueId: rejection.issueId,
+          projectId: gateway.projectId,
+          gatewayId: gateway.id,
+          gatewayPublicId: gateway.gatewayPublicId,
+          gatewayName: gateway.name,
+          gatewayTokenId: rejection.tokenId,
+          actorType: "agent",
+          actorId: rejection.agentId,
+          createdAt: new Date(),
+          expiresAt: new Date(),
+        },
+        companyId: gateway.companyId,
+        agentId: rejection.agentId,
+        runId: rejection.runId,
+        issueId: rejection.issueId,
+        action: "tool_gateway.session_rejected",
+        details: {
+          decision: "deny",
+          reasonCode: rejection.error?.reasonCode ?? input.reasonCode,
+          reasonText: rejection.reasonText,
+          gatewayId: gateway.id,
+          gatewayPublicId: gateway.gatewayPublicId,
+          tokenPrefix: tokenPrefixFromNamedBearer(token),
+          gatewayProjectId: gateway.projectId,
+          ...rejection.details,
+          ...input.clientMetadata,
+        },
+      });
+      if (rejection.error) throw rejection.error;
     }
     throw new ToolGatewayHttpError(
       401,
@@ -10321,6 +10382,10 @@ export function createToolGatewayService(
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           responsibleUserId: heartbeatRuns.responsibleUserId,
+          // The run's task and start project, for the refusal's audit row and for
+          // naming a task that moved out of the gateway's project.
+          issueId: boundRunIssueIdSql(),
+          projectId: runContextSnapshotString("projectId"),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, tokenRunId))
@@ -10334,6 +10399,21 @@ export function createToolGatewayService(
           clientMetadata,
         });
       }
+      // The run is known and in the gateway's company: from here a refusal is
+      // audited on the run and on its task.
+      const runRejection = (
+        reasonText: string,
+        details: Record<string, unknown> = {},
+        error?: ToolGatewayHttpError,
+      ) => ({
+        agentId: run.agentId,
+        runId: tokenRunId,
+        issueId: run.issueId && uuidPattern.test(run.issueId) ? run.issueId : null,
+        tokenId: row.token.id,
+        reasonText,
+        details: { snapshotProjectId: run.projectId ?? null, ...details },
+        error,
+      });
       if (!ACTIVE_GATEWAY_RUN_STATUSES.has(run.status)) {
         return recordNamedGatewayAuthFailure({
           gatewayId: input.gatewayId,
@@ -10341,6 +10421,7 @@ export function createToolGatewayService(
           bearerToken,
           reasonCode: "gateway_token_run_inactive",
           clientMetadata,
+          runRejection: runRejection("The run behind this gateway token is no longer active."),
         });
       }
       if (agentId && agentId !== run.agentId) {
@@ -10350,6 +10431,7 @@ export function createToolGatewayService(
           bearerToken,
           reasonCode: "gateway_token_run_context_invalid",
           clientMetadata,
+          runRejection: runRejection("The run behind this gateway token belongs to another agent than the gateway."),
         });
       }
       try {
@@ -10365,13 +10447,50 @@ export function createToolGatewayService(
         responsibleUserId = run.responsibleUserId;
         issueId = runContext.issueId;
         projectId = runContext.projectId;
-      } catch {
+      } catch (error) {
+        // The run's task may have moved to another project since the run began.
+        // That is the cause when the gateway's project is not the task's current
+        // project and the run's own project is not either. Name it.
+        let moved: ToolGatewayHttpError | null = null;
+        let currentProjectId: string | null | undefined;
+        if (
+          error instanceof ToolGatewayHttpError &&
+          error.reasonCode === "run_context_mismatch" &&
+          run.issueId &&
+          uuidPattern.test(run.issueId) &&
+          row.gateway.projectId &&
+          (!row.gateway.issueId || row.gateway.issueId === run.issueId)
+        ) {
+          const [task] = await db
+            .select({ projectId: issues.projectId })
+            .from(issues)
+            .where(and(eq(issues.id, run.issueId), eq(issues.companyId, row.gateway.companyId)))
+            .limit(1);
+          if (task) {
+            currentProjectId = task.projectId;
+            if (
+              row.gateway.projectId !== task.projectId &&
+              (stringValue(run.projectId) ?? null) !== task.projectId
+            ) {
+              moved = new ToolGatewayHttpError(
+                403,
+                `Run ${tokenRunId}: its task ${run.issueId} moved from project ${stringValue(run.projectId) ?? "none"} to project ${task.projectId ?? "none"} after the run started; this gateway is bound to project ${row.gateway.projectId}.`,
+                "gateway_run_task_moved",
+              );
+            }
+          }
+        }
         return recordNamedGatewayAuthFailure({
           gatewayId: input.gatewayId,
           gatewayPublicId: input.gatewayPublicId,
           bearerToken,
           reasonCode: "gateway_token_run_context_invalid",
           clientMetadata,
+          runRejection: runRejection(
+            moved?.message ?? "The run's context does not match this gateway.",
+            currentProjectId === undefined ? {} : { currentProjectId },
+            moved ?? undefined,
+          ),
         });
       }
     }

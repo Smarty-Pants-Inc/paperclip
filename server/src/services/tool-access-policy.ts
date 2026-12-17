@@ -83,6 +83,13 @@ export type ToolAccessContext = {
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
+  /**
+   * The project the run started in (the project in its context snapshot), when the
+   * call comes from a run. `projectId` is the task's project as it is now, which
+   * differs after the task moves. Block, require_approval and rate_limit policies
+   * match either one.
+   */
+  runStartProjectId?: string | null;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -711,6 +718,9 @@ export function indexEnabledToolPolicies(
   );
 }
 
+/** The restricting policy types that also match through the project a run started in. */
+const RUN_START_PROJECT_POLICY_TYPES: ReadonlySet<string> = new Set(["block", "require_approval", "rate_limit"]);
+
 export type EnabledToolPolicyMatch =
   | { unsupportedConditions: { policy: typeof toolPolicies.$inferSelect; issues: Array<{ path: string; message: string }> } }
   | { matching: Array<{ policy: typeof toolPolicies.$inferSelect; conditionEvaluation: PolicyConditionEvaluation }> };
@@ -724,7 +734,28 @@ export function matchEnabledToolPolicies(
   index: PolicySelectorIndex<EnabledToolPolicy>,
   ctx: ToolAccessContext,
 ): EnabledToolPolicyMatch {
-  const selected = index.candidates(ctx).filter((entry) => entry.selector.matches(ctx));
+  // A policy that restricts (block, require_approval, rate_limit) and is scoped to the
+  // project a run started in keeps applying after the run's task moves to another
+  // project or out of every project: it is also matched against the run's start
+  // project (and its conditions evaluated with it). A rate limit's bucket does not
+  // depend on the project (see rateBucket), so a limit matched this way counts in the
+  // bucket it counted in at the start. allow and trust_rule permit, so they stay on the
+  // task's current project only: a run must not keep a permission its task left.
+  const startCtx = ctx.runStartProjectId && ctx.runStartProjectId !== ctx.projectId
+    ? { ...ctx, projectId: ctx.runStartProjectId }
+    : null;
+  const evaluatedWith = new Map<EnabledToolPolicy, ToolAccessContext>();
+  const selected = index.candidates(ctx).filter((entry) => {
+    if (entry.selector.matches(ctx)) {
+      evaluatedWith.set(entry, ctx);
+      return true;
+    }
+    if (startCtx && RUN_START_PROJECT_POLICY_TYPES.has(entry.policy.policyType) && entry.selector.matches(startCtx)) {
+      evaluatedWith.set(entry, startCtx);
+      return true;
+    }
+    return false;
+  });
   for (const entry of selected) {
     if (!entry.conditions) continue;
     entry.conditionsCheck ??= toolPolicyConditionsSchema.safeParse(entry.conditions);
@@ -738,8 +769,9 @@ export function matchEnabledToolPolicies(
     }
   }
   const matching = [];
-  for (const { policy, conditions } of selected) {
-    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx);
+  for (const entry of selected) {
+    const { policy, conditions } = entry;
+    const conditionEvaluation = evaluatePolicyConditions(conditions, evaluatedWith.get(entry) ?? ctx);
     if (conditionEvaluation.matched) matching.push({ policy, conditionEvaluation });
   }
   return { matching };
@@ -1139,6 +1171,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let issueId = input.runContext?.issueId ?? null;
     let projectId = input.runContext?.projectId ?? null;
     let routineId = input.runContext?.routineId ?? null;
+    let runStartProjectId: string | null = null;
     const gatewayId = input.runContext?.gatewayId ?? null;
 
     if (input.actor.actorType === "agent") {
@@ -1175,13 +1208,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const runIssueId = nonBlankString(run.issueId);
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
+      // A run bound to a task takes its project from that task as it is now (the issue
+      // check below): the run's snapshot project is only where the task was when the run
+      // started. A run with no task keeps its snapshot project.
       if ((issueId && runIssueId && issueId !== runIssueId)
-        || (projectId && runProjectId && projectId !== runProjectId)
+        || (!runIssueId && projectId && runProjectId && projectId !== runProjectId)
         || (routineId && runRoutineId && routineId !== runRoutineId)) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the stored heartbeat context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       issueId = runIssueId ?? issueId;
-      projectId = runProjectId ?? projectId;
+      runStartProjectId = runProjectId;
+      if (!runIssueId) projectId = runProjectId ?? projectId;
       routineId = runRoutineId ?? routineId;
     }
 
@@ -1324,6 +1361,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         heartbeatRunId,
         issueId,
         projectId,
+        runStartProjectId,
         routineId,
         gatewayId,
         applicationId,
