@@ -13434,13 +13434,13 @@ async function executePaperclipNativeSessionAttempt(
   // recorded first; the dead-Runner path below then resumes as after a reboot.
   // Staging rebuilds the input from the claim, so this is applied again after it.
   let retiredRunnerExitProven = false;
-  const leaveRetiredRunner = async () => {
+  const leaveRetiredRunner = async (forStop = cleanupOnly) => {
     const claim = input.restartRecovery;
     if (claim?.kind !== "reattach_remote_runner" || !claim.retiredRunner) return;
     const retired = claim.retiredRunner;
     if (!retiredRunnerExitProven) await completeRetiredRemoteRunnerStop(input, claim, retired);
     retiredRunnerExitProven = true;
-    if (cleanupOnly) {
+    if (forStop) {
       // A person's Stop is the reason for this cleanup. The recorded exit is its effect:
       // settle that Stop under this claim, then the usual cancellation finishes the run.
       await cancelNativeSession(input.execution.binding.runId, "Recovered durable native run cancellation", { db: input.db,
@@ -14325,8 +14325,10 @@ async function executePaperclipNativeSessionAttempt(
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) {
       input = await prepareAfterClaim();
-      await leaveRetiredRunner();
-      if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget) && !cleanupOnly) {
+      // A claimed Stop is attach-only: it never turns into a replacement Runner launch.
+      await leaveRetiredRunner(cleanupOnly || claimedStopCleanup);
+      if (input.restartRecovery?.kind === "reattach_remote_runner" && sandboxProcessRestartKey(input.runnerExecutionTarget)
+        && !cleanupOnly && !claimedStopCleanup) {
         await input.admitReplacementRunnerLaunch?.();
         input = { ...input, restartRecovery: { ...input.restartRecovery, kind: "resume_dead_runner" } };
       }
@@ -24171,11 +24173,19 @@ async function createRunnerdBackendWithinSessionClaim(
               signalVerifiedRecoveryProcess(localRecoveryProcess, signal),
           }
         : undefined;
+  // A Stop is attach-only: it is delivered to the run's live Runner, never to a replacement. A Runner
+  // that proved gone (or must be replaced) gets no new process, environment or box for a Stop: the
+  // pending Stop is kept, under this claim, for the run's cancellation cleanup.
+  if (input.recoveryPurpose === "stop_cleanup" && !adoptedProcess) {
+    await input.onLog?.("stdout", "[paperclip-runner] This run's Runner is no longer running, so the Stop starts "
+      + "no new Runner. The Stop is kept for the run's cleanup.\n");
+    throw new NativeCancellationPendingRecoveryError();
+  }
   if ((input.restartRecovery?.kind === "reattach_remote_runner" || settledWarmRelaunch
       || (exitedIdlePredecessor && requiresRemoteProviderPack)) && !adoptedProcess) {
     // The claimed Runner proved gone after the gate: this relaunch consumes the environment
-    // resolved for the dispatch, so it passes the guarded admission first (a Stop launches nothing new).
-    if (input.restartRecovery?.kind === "reattach_remote_runner" && input.recoveryPurpose !== "stop_cleanup") {
+    // resolved for the dispatch, so it passes the guarded admission first.
+    if (input.restartRecovery?.kind === "reattach_remote_runner") {
       await input.admitReplacementRunnerLaunch?.();
     }
     // Bind the relaunch to the pack this session was admitted with (the saved
@@ -24927,9 +24937,11 @@ async function createRunnerdBackendWithinSessionClaim(
         throw new Error("native_runner_replacement_requires_fresh_launch");
       }
       let verifiedStagedStop: Awaited<ReturnType<typeof stopRemoteRunnerForReplacement>> | null = null;
+      // A Stop is attach-only: it never replaces the Runner it adopted. Refuse before anything is stopped.
+      if (input.recoveryPurpose === "stop_cleanup") throw new NativeCancellationPendingRecoveryError();
       // A fresh bootstrap below replaces the adopted Runner with the newly resolved environment.
       // Admit it before anything is stopped, so a refusal changes nothing.
-      if (reattachClaim && input.recoveryPurpose !== "stop_cleanup") await input.admitReplacementRunnerLaunch?.();
+      if (reattachClaim) await input.admitReplacementRunnerLaunch?.();
       if (reattachClaim) {
         verifiedStagedStop = await stopRemoteRunnerForReplacement({
           execution: input.execution,
