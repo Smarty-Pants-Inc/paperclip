@@ -527,4 +527,16 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect((run!.contextSnapshot as Record<string, unknown>).agentDirectoryBusyDeferrals).toBeUndefined();
   }, 60_000);
+
+  // Where the deferral limit and the hand-over bound are reached together, the bound decides: the run ends with the
+  // named hand-over timeout (session kept), not an unnamed refusal of a further deferral.
+  it("ends the run at the bound, not at the deferral limit, when a busy agent directory reaches both", async () => {
+    const { companyId, runId, leaseOwner, readOwner } = await claimedAfterOwnerWait(WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...(run!.contextSnapshot as Record<string, unknown>), agentDirectoryBusyDeferrals: 30 } })
+      .where(eq(heartbeatRuns.id, runId));
+    await expect(deferNativeRunForBusyAgentDirectory(db, { companyId, runId, leaseOwner, retryAt: new Date(Date.now() + 30_000),
+      maxDeferrals: 30 })).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+    expect(await readOwner()).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout" });
+  }, 60_000);
 });
