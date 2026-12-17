@@ -112,4 +112,22 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     await expect(db.insert(userCompanyPreferences).values({ companyId: c, userId: "owner-o", primaryAgentId: agent.id })).rejects.toThrow();
     expect(await db.select().from(userCompanyPreferences).where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, "owner-o")))).toHaveLength(1);
   });
+
+  it("sets a primary on hire only for a signed-in person, never for a board key", async () => {
+    const c = await company(["key-k", "session-s"]);
+    await person("key-k", "Key Holder"); await person("session-s", "Sam Session");
+    await db.insert(principalPermissionGrants).values(["key-k", "session-s"].map(principalId => ({
+      companyId: c, principalType: "user", principalId, permissionKey: "agents:create" })));
+    const create = (identity: Express.Request["actor"], name: string) =>
+      request(app(identity)).post(`/api/companies/${c}/agents`).send({ name, adapterType: "process", role: "general" });
+    const primaryOf = async (userId: string) => (await db.select().from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, userId))))[0]?.primaryAgentId ?? null;
+    const keyed = await create(actor(c, "key-k", { source: "board_key" }), "Made by key");
+    expect(keyed.status, JSON.stringify(keyed.body)).toBe(201);
+    expect(await primaryOf("key-k")).toBeNull();
+    // The control: a signed-in person's hire still becomes their primary.
+    const signedIn = await create(actor(c, "session-s"), "Made by person");
+    expect(signedIn.status, JSON.stringify(signedIn.body)).toBe(201);
+    expect(await primaryOf("session-s")).toBe(signedIn.body.id);
+  });
 });

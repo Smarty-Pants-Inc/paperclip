@@ -1934,6 +1934,15 @@ export function agentRoutes(
     if (await isSomeonesPrimaryAgent(db, existing.companyId, existing.id)) throw forbidden("This Smarty's name is fixed.");
   }
 
+  /**
+   * A hire sets its creator's primary only when a person made it in a signed-in browser: a session, the cloud
+   * tenant's header sign-in, or the single local board. A board API key, an OAuth tool grant, an agent or any
+   * system path does not make the key's owner an agent owner.
+   */
+  function hiredByPerson(req: Request) {
+    return req.actor.type === "board" && (["session", "cloud_tenant", "local_implicit"] as const).some(source => source === req.actor.source);
+  }
+
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
@@ -5144,6 +5153,7 @@ export function agentRoutes(
         {
           ...(setupAgentId ? { setupAgentId } : {}),
           createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
+          automaticPrimary: hiredByPerson(req),
           createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
           interactionTexts: [JSON.stringify(req.body)],
           ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
@@ -5459,6 +5469,7 @@ export function agentRoutes(
       {
         ...(setupId ? { setupOnly: true } : {}),
         createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
+        automaticPrimary: hiredByPerson(req),
         createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
         interactionTexts: [JSON.stringify(req.body)],
         ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
