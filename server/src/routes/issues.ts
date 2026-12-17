@@ -9249,7 +9249,7 @@ export function issueRoutes(
     req: Request,
     res: Response,
     companyId: string,
-    viewAs?: { userId: string; actor: Request["actor"] },
+    viewAs?: { userId: string; actor: Request["actor"]; onRead?: (body: { issues: unknown[] }) => Promise<void> },
   ) {
     const startedAt = Date.now();
     const timing = createInboxMineTiming();
@@ -9338,6 +9338,8 @@ export function issueRoutes(
       return;
     }
     const serializedBody = JSON.stringify(coordinated.response.body);
+    // Fork: the read is on the record before the person's inbox leaves the server.
+    if (viewAs?.onRead && coordinated.response.kind === "inbox") await viewAs.onRead(coordinated.response.body as { issues: unknown[] });
     logIssueListRequest({ req, res, companyId, requestKey, startedAt, cacheStatus: coordinated.cacheStatus,
       bodyBytes: Buffer.byteLength(serializedBody, "utf8"), etagOutcome: "none", identicalInFlightCount: coordinated.identicalInFlightCount });
     res.type("application/json").send(serializedBody);
@@ -9399,7 +9401,24 @@ export function issueRoutes(
       memberships: [{ companyId, membershipRole: membership?.membershipRole ?? null, status: "active" }],
       isInstanceAdmin: await readInstanceAdmin(db, targetUserId),
     };
-    await handleInboxMineSnapshot(req, res, companyId, { userId: targetUserId, actor: viewer });
+    const reader = getActorInfo(req);
+    await handleInboxMineSnapshot(req, res, companyId, {
+      userId: targetUserId,
+      actor: viewer,
+      // Whose inbox, read by which agent in which run: no item contents, only how many items.
+      onRead: (body) => logActivity(db, {
+        companyId,
+        actorType: "agent",
+        actorId: reader.actorId,
+        agentId: reader.agentId,
+        runId: reader.runId,
+        agentApiKeyId: reader.agentApiKeyId,
+        action: "inbox.read_by_agent",
+        entityType: "user",
+        entityId: targetUserId,
+        details: { itemCount: body.issues.length },
+      }).then(() => undefined),
+    });
   });
 
   router.get("/companies/:companyId/issues", async (req, res) => {

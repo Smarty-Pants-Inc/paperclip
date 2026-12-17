@@ -11,8 +11,10 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
+import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   authUsers,
   companies,
@@ -251,6 +253,37 @@ describeEmbeddedPostgres("agents read every person's inbox, read only (fork)", (
       .send({ permissionKey: "inbox:read", enabled: false });
     expect(revoked.status, revoked.text).toBe(200);
     expect((await request(reader).get(`/api/agents/me/inboxes/${f.userId}`)).status).toBe(403);
+  });
+
+  it("a read writes exactly one audit row: whose inbox, by which agent, how many items, and no contents", async () => {
+    const f = await seedCompany();
+    const rows = () => ctx.db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId), eq(activityLog.action, "inbox.read_by_agent")));
+    expect(await rows()).toEqual([]);
+
+    const res = await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(200);
+
+    const logged = await rows();
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({
+      actorType: "agent", actorId: f.reader.id, agentId: f.reader.id, entityType: "user", entityId: f.userId,
+      details: { itemCount: res.body.issues.length },
+    });
+    expect(res.body.issues.length).toBe(3);
+    expect(JSON.stringify(logged[0])).not.toContain("P first");
+
+    await request(appFor(agentActor(f, f.reader.id))).get(`/api/agents/me/inboxes/${f.otherUserId}`).expect(200);
+    expect(await rows()).toHaveLength(2);
+  });
+
+  it("a refused read writes no audit row", async () => {
+    const f = await seedCompany();
+    const other = await addReader(f.companyId, {}, false);
+
+    await request(appFor(agentActor(f, other.id))).get(`/api/agents/me/inboxes/${f.userId}`).expect(403);
+
+    expect(await ctx.db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId), eq(activityLog.action, "inbox.read_by_agent")))).toEqual([]);
   });
 
   it("the response carries nothing from another person's private task", async () => {
