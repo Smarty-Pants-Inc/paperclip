@@ -10,6 +10,11 @@ export const HOST_CALL_REFUSAL_REASONS = [
    * the repository. A person must authorize or reconnect it; waiting does not help.
    */
   "git_authorization_required",
+  /**
+   * The call would act on another person's primary agent, or write in their conversation with it, for a person who
+   * is not its owner or an instance admin. Only that person or an instance admin can; retrying does not help.
+   */
+  "primary_agent_owner",
 ] as const;
 export type PluginHostCallRefusalReason = typeof HOST_CALL_REFUSAL_REASONS[number];
 
@@ -45,4 +50,13 @@ export function readHostCallRefusalReason(error: unknown): PluginHostCallRefusal
     }
   }
   return null;
+}
+
+/**
+ * Worker side: the JSON-RPC error data for an action or data handler that failed because Core refused one of its
+ * host calls, so the host can answer the person's request with the refusal rather than a worker fault.
+ */
+export function hostCallRefusalDataFromWorkerError(error: unknown): { schema: string; reason: PluginHostCallRefusalReason } | undefined {
+  const reason = readHostCallRefusalReason(error);
+  return reason ? { schema: SCHEMA, reason } : undefined;
 }

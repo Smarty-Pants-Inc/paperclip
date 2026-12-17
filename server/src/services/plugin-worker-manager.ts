@@ -2966,7 +2966,10 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      const refusal = hostCallRefusalErrorData(err)?.reason;
+      // A policy refusal is not a host fault, and its wording names whose agent or conversation it concerned.
+      if (refusal === "primary_agent_owner") log.warn({ method, refusal }, "host call refused");
+      else log.error({ method, err: errorMessage }, "host handler error");
       try {
         sendMessage(
           createErrorResponse(
