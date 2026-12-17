@@ -56,6 +56,8 @@ interface Props {
   initialAssigneeSearch?: string;
   /** The live reply cannot take a steer: the agent's Steer default is shown as waiting instead. */
   steerUnavailable?: boolean;
+  /** Agent Chat only: the agent's default for a message sent while it works. A task chat never interrupts this way. */
+  showDeliveryDefault?: boolean;
 }
 
 const HARNESS_LABELS: Record<string, string> = {
@@ -106,7 +108,7 @@ export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   triggerLayout = "inline", replyRunning = false,
-  initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "", steerUnavailable = false,
+  initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "", steerUnavailable = false, showDeliveryDefault = false,
 }: Props) {
   const [open, setOpen] = useState(initialOpen);
   const [requestedView, setView] = useState<"settings" | "agents" | "models">(initialView);
@@ -411,7 +413,7 @@ export function ComposerRunSettingsPicker({
         <option value="inline">Inline</option><option value="folded">Folded</option>
       </select>
     </label> : null}
-    {agent?.adapterType === "paperclip_runner" ? <AgentChatDeliverySetting agent={agent} companyId={companyId} steerUnavailable={steerUnavailable} /> : null}
+    {showDeliveryDefault && agent?.adapterType === "paperclip_runner" ? <AgentChatDeliverySetting agent={agent} companyId={companyId} steerUnavailable={steerUnavailable} /> : null}
     {toolDisplay ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">
       <span className="flex-1 text-muted-foreground">Tool display</span>
       <select aria-label="Tool display" value={toolDisplay.full ? "full" : "condensed"}
