@@ -240,6 +240,17 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
   await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
 }
 
+/** A card after the company's governance and the card kind's own rules: exactly what `createPrepared` stores. */
+export type PreparedInteraction = {
+  data: CreateIssueThreadInteraction;
+  normalizedData: CreateIssueThreadInteraction;
+  policy: ReturnType<typeof resolveInteractionPolicy>;
+  usedDeprecatedResolverPolicyAlias: boolean;
+  defaultAddresseeUserId: string | null;
+  /** The quality-review items bound to this card, as bound to the task's execution policy. */
+  qualityItems: Array<{ qualityReview?: { key: string } | undefined }>;
+};
+
 type CreateInteractionOptions = {
   /** Keep independently owned pending cards actionable. Internal runtime bridges use this. */
   supersedePendingSiblingInteractions?: boolean;
@@ -3653,6 +3664,627 @@ export function issueThreadInteractionService(
     return rejected;
   }
 
+    /**
+     * The card exactly as `createPrepared` will store it: validated, with the schema defaults, the
+     * company's resolver governance, the git-authorization and quality-review overrides and the chat
+     * addressee applied. A caller that must decide on the card (a policy) prepares first and then writes
+     * this object, so the decision and the write see the same values.
+     */
+  const prepareInteraction = async (
+      issue: { id: string; companyId: string },
+      input: CreateIssueThreadInteractionInput,
+      actor: InteractionActor,
+    ): Promise<PreparedInteraction> => {
+      const data = prepareCreateInteractionInput(input);
+      if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
+        if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
+          throw unprocessable("Project GitHub authorization requires its own human consent card");
+        await projectGitAuthorizationService(db).assertRequestAllowed(issue.companyId, issue.id,
+          data.payload.projectGitAuthorization.projectId, actor);
+        data.resolverPolicy = "human_only";
+        data.continuationPolicy = "wake_assignee_on_accept";
+        data.payload.supersedeOnUserComment = false;
+      }
+      const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
+        ? [data.payload] : data.kind === "request_item_verdicts"
+          ? data.payload.items.filter(item => item.qualityReview) : [];
+      if (qualityItems.length) {
+        if (data.addresseeAgentId) throw unprocessable("Required quality review must be addressed to a human");
+        const [owner] = await db.select({ executionPolicy: issues.executionPolicy }).from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+        for (const item of qualityItems) item.qualityReview = bindQualityReview(requiredQualityReview(owner?.executionPolicy), item.qualityReview!, item.target, issue.id);
+        data.resolverPolicy = "human_only";
+        data.continuationPolicy = "wake_assignee";
+        if (data.kind === "request_confirmation" || data.kind === "request_item_verdicts") data.payload.supersedeOnUserComment = false;
+      }
+      // Chat ownership is server-owned and immutable. Ordinary human questions
+      // must not depend on a model copying an opaque user identity correctly.
+      let defaultAddresseeUserId: string | null = null;
+      if (data.kind === "ask_user_questions" && !data.addresseeAgentId) {
+        const [conversation] = await db
+          .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+        if (conversation?.agentId && conversation.userId) {
+          defaultAddresseeUserId = conversation.userId;
+          if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
+            throw unprocessable("Chat questions must address the conversation owner; omit addresseeUserId", {
+              code: "interaction_chat_addressee_mismatch",
+            });
+          }
+          data.addresseeUserId = defaultAddresseeUserId;
+        }
+      }
+      const usedDeprecatedResolverPolicyAlias =
+        data.resolverPolicy === "board_or_agents" ||
+        data.resolverPolicy === "board_only";
+      const governance = await db
+        .select({
+          interactionResolverGovernance:
+            companies.interactionResolverGovernance,
+        })
+        .from(companies)
+        .where(eq(companies.id, issue.companyId))
+        .then((rows) => rows[0]?.interactionResolverGovernance ?? {});
+      const policy = resolveInteractionPolicy({
+        kind: data.kind,
+        requested: data.resolverPolicy,
+        governance,
+        hasToolAction:
+          data.kind === "request_confirmation" &&
+          data.payload.toolAction !== undefined,
+        hasSecretProposal:
+          data.kind === "request_confirmation" &&
+          data.payload.secretProposal !== undefined,
+      });
+      const normalizedData = {
+        ...data,
+        resolverPolicy: policy.requestedResolverPolicy,
+      };
+      return { data, normalizedData, policy, usedDeprecatedResolverPolicyAlias, defaultAddresseeUserId, qualityItems };
+    };
+
+  const createPrepared = async (
+      issue: { id: string; companyId: string },
+      prepared: PreparedInteraction,
+      actor: InteractionActor,
+      options: CreateInteractionOptions = {},
+    ) => {
+      const { data, normalizedData, policy, usedDeprecatedResolverPolicyAlias, defaultAddresseeUserId, qualityItems } = prepared;
+
+      if (normalizedData.addresseeAgentId && normalizedData.addresseeUserId) {
+        throw unprocessable(
+          "An issue-thread interaction cannot address both an agent and a user",
+        );
+      }
+
+      if (normalizedData.addresseeAgentId) {
+        if (normalizedData.addresseeAgentId === actor.agentId) {
+          throw unprocessable(
+            "Agents cannot address issue-thread interactions to themselves",
+          );
+        }
+        if (
+          normalizedData.kind === "request_confirmation" &&
+          normalizedData.payload.toolAction !== undefined
+        ) {
+          throw unprocessable(
+            "Tool-action confirmations cannot be addressed to agents",
+          );
+        }
+        if (
+          normalizedData.kind === "request_confirmation" &&
+          normalizedData.payload.secretProposal !== undefined
+        ) {
+          throw unprocessable(
+            "Secret-proposal confirmations cannot be addressed to agents",
+          );
+        }
+        const addressee = await db
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            name: agents.name,
+            reportsTo: agents.reportsTo,
+            status: agents.status,
+          })
+          .from(agents)
+          .where(eq(agents.id, normalizedData.addresseeAgentId))
+          .then((rows) => rows[0] ?? null);
+        if (!addressee || addressee.companyId !== issue.companyId) {
+          throw unprocessable(
+            "addresseeAgentId must belong to the same company",
+          );
+        }
+        const invokability = await evaluateAgentInvokabilityFromDb(
+          db,
+          addressee,
+        );
+        if (!invokability.invokable) {
+          throw unprocessable(
+            "addresseeAgentId must reference an invokable agent",
+            {
+              reason: invokability.reason,
+              ...invokability.details,
+            },
+          );
+        }
+      }
+
+      if (normalizedData.idempotencyKey) {
+        const existing = await getIdempotentInteraction({
+          issueId: issue.id,
+          companyId: issue.companyId,
+          idempotencyKey: normalizedData.idempotencyKey,
+        });
+        if (existing) {
+          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+            if (!options.replayAcceptedInteractionIds?.includes(existing.id)) {
+              throw conflict(
+                "Interaction idempotency key already exists for a different request",
+                { idempotencyKey: normalizedData.idempotencyKey },
+              );
+            }
+          } else if (!options.requireAcceptedReplay) {
+            const interaction = hydrateInteraction(existing);
+            await enqueueIssueInteractionChatPublications(db, interaction);
+            return interaction;
+          }
+        }
+      }
+
+      if (data.sourceCommentId) {
+        const sourceComment = await db
+          .select({
+            companyId: issueComments.companyId,
+            issueId: issueComments.issueId,
+          })
+          .from(issueComments)
+          .where(eq(issueComments.id, data.sourceCommentId))
+          .then((rows) => rows[0] ?? null);
+        if (
+          !sourceComment ||
+          sourceComment.companyId !== issue.companyId ||
+          sourceComment.issueId !== issue.id
+        ) {
+          throw unprocessable(
+            "sourceCommentId must belong to the same issue and company",
+          );
+        }
+      }
+
+      let originCommentIds: string[] = data.sourceCommentId ? [data.sourceCommentId] : [];
+      let sourceIdentityContextId: string | null = null;
+      let sourceRunContext: Record<string, unknown> | null = null;
+      let sourceRunResult: Record<string, unknown> | null = null;
+      let sourceRunCreatedAt: Date | null = null;
+      if (data.sourceRunId) {
+        const sourceRun = await db
+          .select({
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+            resultJson: heartbeatRuns.resultJson,
+            companyId: heartbeatRuns.companyId,
+            agentId: heartbeatRuns.agentId,
+            nativeIssueId: heartbeatRuns.nativeIssueId,
+            createdAt: heartbeatRuns.createdAt,
+            activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+          })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, data.sourceRunId))
+          .then((rows) => rows[0] ?? null);
+        if (!sourceRun || sourceRun.companyId !== issue.companyId) {
+          throw unprocessable("sourceRunId must belong to the same company");
+        }
+        if (data.kind === "ask_user_questions") {
+          if (actor.agentId && sourceRun.agentId !== actor.agentId) {
+            throw unprocessable("sourceRunId must belong to the creating agent");
+          }
+          const snapshot = sourceRun.contextSnapshot ?? {};
+          const boundIssueIds = [
+            sourceRun.nativeIssueId,
+            snapshot.issueId,
+            snapshot.taskId,
+          ].filter((value): value is string => typeof value === "string" && value.length > 0);
+          if (boundIssueIds.some((boundIssueId) => boundIssueId !== issue.id)) {
+            throw unprocessable("sourceRunId must belong to the same issue");
+          }
+        }
+        sourceRunContext = sourceRun.contextSnapshot;
+        sourceRunResult = sourceRun.resultJson;
+        sourceRunCreatedAt = sourceRun.createdAt;
+        originCommentIds = [...new Set([...originCommentIds, ...await currentContinuationOrigins(db, issue.companyId, issue.id, sourceRun.contextSnapshot)])];
+        sourceIdentityContextId = actor.identityContextId ?? sourceRun.activeIdentityContextId;
+        if (sourceIdentityContextId) {
+          const [origin] = await db.select({id: runIdentityContexts.id}).from(runIdentityContexts).where(and(
+            eq(runIdentityContexts.id, sourceIdentityContextId), eq(runIdentityContexts.companyId, issue.companyId),
+            eq(runIdentityContexts.runId, data.sourceRunId), eq(runIdentityContexts.status, "accepted"),
+          ));
+          if (!origin) throw unprocessable("Interaction execution identity is unavailable");
+        }
+      }
+
+      const requiresCurrentTarget =
+        data.kind === "request_confirmation" ||
+        data.kind === "request_checkbox_confirmation" ||
+        data.kind === "request_item_verdicts";
+
+      let created: IssueThreadInteractionRow;
+      let superseded: IssueThreadInteractionRow[] = [];
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      const postCommitIssueActions: IssuePostCommitAction[] = [];
+      try {
+        // A terminal issue must not regain pending actionable cards. FOR UPDATE
+        // on the issue row serializes this insert both against terminal status
+        // transitions and against concurrent confirmations on the same issue.
+        // Idempotent reuse above stays allowed so retries of a pre-close
+        // create keep returning the (by now expired) original.
+        const result = await db.transaction(async (tx) => {
+          await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(data)]);
+          await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
+            operation: "mention", issueId: issue.id, texts: [JSON.stringify(normalizedData)], lock: true });
+          const configurationTarget = normalizedData.kind === "request_confirmation" || normalizedData.kind === "request_checkbox_confirmation"
+            ? normalizedData.payload.target : null;
+          const configurationAgentId = configurationTarget?.type === "custom"
+            ? agentConfigurationChangeTargetId(configurationTarget.key) : null;
+          if (configurationAgentId) await assertAgentInteraction(tx, {
+            companyId: issue.companyId, actorAgentId: actor.agentId, operation: "configure",
+            targetAgentId: configurationAgentId, lock: true,
+          });
+          if (normalizedData.addresseeAgentId || normalizedData.addresseeUserId) {
+            await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
+              operation: "assign", targetAgentId: normalizedData.addresseeAgentId,
+              assigneeUserId: normalizedData.addresseeUserId, lock: true });
+          }
+          const [issueRow] = await tx
+            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.id, issue.id),
+                eq(issues.companyId, issue.companyId),
+              ),
+            )
+            .for("update");
+          // Recheck after taking the shared issue lock: a concurrent request
+          // may have registered this retry key while we waited. Key identity is
+          // proven by this lookup; request equivalence also checks actor/payload.
+          if (normalizedData.idempotencyKey) {
+            const existing = await getIdempotentInteraction({ ...issue, issueId: issue.id, idempotencyKey: normalizedData.idempotencyKey }, tx as unknown as Db);
+            if (existing) {
+              const acceptedReplay = await isEquivalentAcceptedReplay(tx as unknown as Db, existing, normalizedData, actor,
+                options.replayAcceptedInteractionIds, defaultAddresseeUserId);
+              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) && !acceptedReplay) {
+                throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
+              }
+              if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
+              await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(existing));
+              return { row: existing, supersededRows: [], reused: true };
+            }
+          }
+          if (options.requireAcceptedReplay) {
+            throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
+          }
+          if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
+            throw conflict("Cannot create an interaction on a closed issue");
+          }
+          if (data.addresseeUserId) {
+            await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
+          }
+          if (
+            data.kind === "ask_user_questions" &&
+            data.sourceRunId &&
+            sourceRunContext &&
+            sourceRunCreatedAt
+          ) {
+            const delivered = deliveredContinuationCommentIds(sourceRunContext);
+            if (delivered.known) {
+              // The snapshot predates input delivered into a held conversation.
+              // Only durable receipts from this source run count, never queued input.
+              const result = parseObject(sourceRunResult);
+              for (const [id, receipt] of Object.entries(parseObject(result.queuedSteeringAcknowledgements))) {
+                if (parseObject(receipt).status === "acknowledged") delivered.ids.add(id);
+              }
+              const firstTurn = readFirstTurnQueuedInputReceipt({ id: data.sourceRunId, contextSnapshot: sourceRunContext });
+              for (const id of firstTurn?.commentIds ?? []) delivered.ids.add(id);
+              const continued = parseObject(result.continuedSessionInput);
+              if (continued.runId === data.sourceRunId && Array.isArray(continued.commentIds)) {
+                for (const id of continued.commentIds) {
+                  if (typeof id === "string" && id.length > 0) delivered.ids.add(id);
+                }
+              }
+              const newerHumanComments = await tx
+                .select({ id: issueComments.id })
+                .from(issueComments)
+                .where(
+                  and(
+                    eq(issueComments.companyId, issue.companyId),
+                    eq(issueComments.issueId, issue.id),
+                    eq(issueComments.authorType, "user"),
+                    isNotNull(issueComments.authorUserId),
+                    ne(issueComments.authorUserId, "board-concierge"),
+                    isNull(issueComments.createdByRunId),
+              eq(issueComments.origin, "comment"),
+                    isNull(issueComments.deletedAt),
+                    gte(issueComments.createdAt, sourceRunCreatedAt),
+                  ),
+                );
+              const undelivered = newerHumanComments.filter(
+                (comment) => !delivered.ids.has(comment.id),
+              );
+              if (undelivered.length > 0) {
+                throw conflict(
+                  "New user comments arrived after this run's context; continue after queued comments are delivered",
+                  {
+                    reason: "newer_comment_not_delivered",
+                    commentIds: undelivered.map((comment) => comment.id),
+                  },
+                );
+              }
+            }
+          }
+          // Validate the plan/document confirmation target inside the same
+          // transaction (locking the document row) so the latest-revision check
+          // is atomic with the insert below. A concurrent revision publish can no
+          // longer slip between the check and the insert to leave a confirmation
+          // pointing at a stale revision.
+          if (requiresCurrentTarget) {
+            await assertRequestConfirmationTargetIsCurrent(tx, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              target: data.payload.target ?? null,
+              lockForUpdate: true,
+            });
+          }
+          for (const item of qualityItems) {
+            const binding = bindQualityReview(requiredQualityReview(issueRow.executionPolicy), item.qualityReview!, item.target, issue.id);
+            if (binding.requirementHash !== item.qualityReview!.requirementHash) throw conflict("Quality review requirements changed; read the task again");
+            await assertRequestConfirmationTargetIsCurrent(tx, { companyId: issue.companyId, issueId: issue.id, target: item.target, lockForUpdate: true });
+          }
+          if (qualityItems.length) {
+            const keys = qualityItems.map(item => item.qualityReview!.key);
+            // The issue lock serializes creates across agents and reviewers.
+            // Ten is also the schema limit on required deliverables: bounding
+            // task-wide cards bounds every reviewer's queue, even after a human
+            // changes the requirement while older cards are still pending.
+            const pendingQuality = await tx.select().from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
+              eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.status, "pending"),
+              inArray(issueThreadInteractions.kind, ["request_confirmation", "request_item_verdicts"]),
+              sql`(jsonb_path_exists(${issueThreadInteractions.payload}, '$.qualityReview ? (@ != null)') OR
+                jsonb_path_exists(${issueThreadInteractions.payload}, '$.items[*].qualityReview ? (@ != null)'))`,
+            )).limit(11);
+            for (const pending of pendingQuality) {
+              const interaction = hydrateInteraction(pending);
+              const existingKeys = interaction.kind === "request_confirmation" ? [interaction.payload.qualityReview?.key]
+                : interaction.kind === "request_item_verdicts" ? interaction.payload.items.filter(item => !interaction.result?.items.some(result => result.id === item.id)).map(item => item.qualityReview?.key) : [];
+              if (!existingKeys.some(key => key && keys.includes(key))) continue;
+              if (isEquivalentCreateRequest(pending, { ...normalizedData, idempotencyKey: pending.idempotencyKey ?? undefined }, actor, defaultAddresseeUserId)) {
+                if (normalizedData.idempotencyKey) {
+                  const aliases = await tx.select({ id: issueThreadInteractionIdempotencyKeys.id }).from(issueThreadInteractionIdempotencyKeys)
+                    .where(eq(issueThreadInteractionIdempotencyKeys.interactionId, pending.id)).limit(100);
+                  if (aliases.length >= 100) throw conflict("This review has reached its retry-key limit; use its existing idempotency key", { code: "quality_review_retry_key_limit", interactionId: pending.id });
+                  await tx.insert(issueThreadInteractionIdempotencyKeys).values({ companyId: issue.companyId, issueId: issue.id,
+                    interactionId: pending.id, idempotencyKey: normalizedData.idempotencyKey });
+                }
+                await enqueueIssueInteractionChatPublications(tx as unknown as Db, interaction);
+                return { row: pending, supersededRows: [], reused: true };
+              }
+              throw conflict("A quality review for this output is already pending; resolve or cancel it before requesting another", {
+                code: "quality_review_already_pending", interactionId: pending.id,
+              });
+            }
+            if (pendingQuality.length >= 10) throw conflict("This task already has ten pending quality reviews; resolve or cancel an existing review first", {
+              code: "quality_review_pending_limit",
+            });
+          }
+          // An unverified phone caller has no authenticated human identity.
+          // Their clarifications use the ordinary task-comment/follow-up queue;
+          // a protected native question would otherwise wait indefinitely.
+          if (data.kind === "ask_user_questions" && !actor.userId) {
+            const [guest] = await tx.select({id: chatVoiceSessions.id}).from(chatVoiceSessions)
+              .where(and(eq(chatVoiceSessions.companyId, issue.companyId), eq(chatVoiceSessions.issueId, issue.id),
+                eq(chatVoiceSessions.callerAuthority, "guest_intake"))).limit(1);
+            if (guest) throw unprocessable("Ask this unverified caller a clarification in a task comment; submit_request will deliver their spoken follow-up. Protected human-input questions require authenticated access.", {code: "voice_guest_use_task_comment"});
+          }
+          if (data.kind === "ask_user_questions" || data.kind === "request_confirmation") {
+            await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
+          } else {
+            await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
+          }
+          if (data.kind === "request_confirmation") await notifyMergeConfirmationWork(tx, { companyId: issue.companyId, issueId: issue.id });
+          const [row] = await tx
+            .insert(issueThreadInteractions)
+            .values({
+              companyId: issue.companyId,
+              issueId: issue.id,
+              kind: data.kind,
+              status: "pending",
+              continuationPolicy: data.continuationPolicy,
+              requestedResolverPolicy: policy.requestedResolverPolicy,
+              effectiveResolverPolicy: policy.effectiveResolverPolicy,
+              resolverPolicyProvenance: policy.resolverPolicyProvenance,
+              effectiveResolverPolicySource:
+                policy.effectiveResolverPolicySource,
+              idempotencyKey: data.idempotencyKey ?? null,
+              originCommentIds,
+              sourceCommentId: data.sourceCommentId ?? null,
+              sourceRunId: data.sourceRunId ?? null,
+              sourceIdentityContextId,
+              title: data.title ?? null,
+              summary: data.summary ?? null,
+              createdByAgentId: actor.agentId ?? null,
+              addresseeAgentId: data.addresseeAgentId ?? null,
+              addresseeUserId: data.addresseeUserId ?? null,
+              createdByUserId: actor.userId ?? null,
+              payload: data.payload,
+            })
+            .returning();
+
+          await options.afterInsertInTransaction?.(tx as unknown as Db, row);
+          if (row.addresseeAgentId || row.addresseeUserId) {
+            const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+            await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
+              assigneeAgentId: row.addresseeAgentId, assigneeUserId: row.addresseeUserId,
+            }, null, { agentId: actor.agentId, userId: actor.userId });
+          }
+
+          // An agent replacing its own still-pending card supersedes the older
+          // one so the thread never accumulates stale sibling cards. This covers
+          // request_confirmation drafts and ordinary task questions. Agent Chat
+          // questions remain answerable in history even when another is asked.
+          // Scoped to the same agent + issue + kind; other actors are untouched.
+          const canSupersedeSiblingCards =
+            options.supersedePendingSiblingInteractions !== false &&
+            ((data.kind === "request_confirmation" &&
+              data.payload.toolAction === undefined &&
+              data.payload.secretProposal === undefined &&
+              data.payload.projectGitAuthorization === undefined &&
+              data.payload.qualityReview === undefined) ||
+              (data.kind === "ask_user_questions" && (!issueRow.conversationAgentId || !issueRow.conversationUserId)));
+          if (!actor.agentId || !canSupersedeSiblingCards) {
+            // The user's chat with this agent already mirrors the agent's
+            // pending onboarding-task questions. A question the agent asks in
+            // that chat means onboarding moved there, so the onboarding task's
+            // pending questions are replaced instead of showing two answerable
+            // interview cards. Other direct-task questions are untouched.
+            // Not gated on supersedePendingSiblingInteractions: that flag keeps
+            // same-issue provider requests side by side, while this is a
+            // cross-issue move that native provider questions must also make.
+            const movedOnboardingRows =
+              data.kind === "ask_user_questions" &&
+              actor.agentId &&
+              issueRow.conversationAgentId === actor.agentId &&
+              issueRow.conversationUserId
+                ? await supersedeOnboardingTaskQuestionsMovedToChat(tx as unknown as Db, {
+                    companyId: issue.companyId,
+                    agentId: actor.agentId,
+                    conversationUserId: issueRow.conversationUserId,
+                    replacementInteractionId: row.id,
+                    actor,
+                    conversationIssue: { id: issue.id, identifier: issueRow.identifier },
+                    postCommitActivityPublications,
+                    postCommitIssueActions,
+                  })
+                : [];
+            await enqueueIssueInteractionChatPublications(
+              tx as unknown as Db,
+              hydrateInteraction(row),
+            );
+            return { row, supersededRows: movedOnboardingRows };
+          }
+
+          const now = new Date();
+          const supersededResult =
+            data.kind === "ask_user_questions"
+              ? buildSupersededByNewerInteractionResult(row.id)
+              : buildSupersededByNewerRequestResult(row.id);
+          const siblingCondition = and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.kind, data.kind),
+            eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+            eq(issueThreadInteractions.status, "pending"),
+            ne(issueThreadInteractions.id, row.id),
+            options.supersedePendingSiblingIdempotencyKeys === undefined ? undefined
+              : options.supersedePendingSiblingIdempotencyKeys.length === 0 ? sql`false`
+              : inArray(issueThreadInteractions.idempotencyKey, [...options.supersedePendingSiblingIdempotencyKeys]),
+            sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
+            sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
+              and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
+          );
+          if (data.kind === "request_confirmation") {
+            // The issue lock above excludes concurrent interaction creation.
+            const siblings = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(siblingCondition);
+            await notifyToolProjectionForInteractions(tx, issue.companyId, siblings.map(sibling => sibling.id));
+          }
+          const supersededRows = await tx
+            .update(issueThreadInteractions)
+            .set({
+              status: "expired",
+              result: supersededResult,
+              resolvedByAgentId: actor.agentId,
+              resolvedByUserId: actor.userId ?? null,
+              resolvedAt: now,
+              updatedAt: now,
+            })
+            .where(siblingCondition)
+            .returning();
+          for (const supersededRow of supersededRows) {
+            await resolveLinkedToolActionRequests(tx, supersededRow, {
+              status: "expired",
+              fromStatuses: ["pending", "approved"],
+              actor,
+              now,
+            });
+          }
+          await cancelPendingIssueInteractionChatPublications(
+            tx as unknown as Db,
+            {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              interactionIds: supersededRows.map((candidate) => candidate.id),
+            },
+          );
+          for (const supersededRow of supersededRows) {
+            await enqueueTerminalIssueInteractionChatPublications(
+              tx as unknown as Db,
+              hydrateInteraction(supersededRow),
+            );
+          }
+          await enqueueIssueInteractionChatPublications(
+            tx as unknown as Db,
+            hydrateInteraction(row),
+          );
+          return { row, supersededRows };
+        });
+        if ("reused" in result && result.reused) return hydrateInteraction(result.row);
+        created = result.row;
+        superseded = result.supersededRows;
+      } catch (error) {
+        if (
+          !normalizedData.idempotencyKey ||
+          !isUniqueViolation(error, ISSUE_THREAD_INTERACTION_IDEMPOTENCY_CONSTRAINT)
+        ) {
+          throw error;
+        }
+        const existing = await getIdempotentInteraction({
+          issueId: issue.id,
+          companyId: issue.companyId,
+          idempotencyKey: normalizedData.idempotencyKey,
+        });
+        if (!existing) throw error;
+        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+          throw conflict(
+            "Interaction idempotency key already exists for a different request",
+            {
+              idempotencyKey: normalizedData.idempotencyKey,
+            },
+          );
+        }
+        const interaction = hydrateInteraction(existing);
+        await enqueueIssueInteractionChatPublications(db, interaction);
+        return interaction;
+      }
+
+      for (const publication of postCommitActivityPublications) publishActivity(publication);
+      await executeIssuePostCommitActions(db, postCommitIssueActions);
+      await touchIssue(db, issue.id, issue.companyId);
+      if (superseded.length > 0) {
+        await emitResolvedInteractionsTelemetry(
+          db,
+          superseded.map(hydrateInteraction),
+        );
+      }
+      const interaction = hydrateInteraction(created);
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
+        interactionKind: interaction.kind,
+        usedDeprecatedResolverPolicyAlias,
+      });
+      return interaction;
+    };
+
   return {
     getForIssue,
     createConnectionIntent: async (
@@ -5456,611 +6088,16 @@ export function issueThreadInteractionService(
       return { expired: expired.length };
     },
 
+    prepare: prepareInteraction,
+
     create: async (
       issue: { id: string; companyId: string },
       input: CreateIssueThreadInteractionInput,
       actor: InteractionActor,
       options: CreateInteractionOptions = {},
-    ) => {
-      const data = prepareCreateInteractionInput(input);
-      if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
-        if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
-          throw unprocessable("Project GitHub authorization requires its own human consent card");
-        await projectGitAuthorizationService(db).assertRequestAllowed(issue.companyId, issue.id,
-          data.payload.projectGitAuthorization.projectId, actor);
-        data.resolverPolicy = "human_only";
-        data.continuationPolicy = "wake_assignee_on_accept";
-        data.payload.supersedeOnUserComment = false;
-      }
-      const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
-        ? [data.payload] : data.kind === "request_item_verdicts"
-          ? data.payload.items.filter(item => item.qualityReview) : [];
-      if (qualityItems.length) {
-        if (data.addresseeAgentId) throw unprocessable("Required quality review must be addressed to a human");
-        const [owner] = await db.select({ executionPolicy: issues.executionPolicy }).from(issues)
-          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-        for (const item of qualityItems) item.qualityReview = bindQualityReview(requiredQualityReview(owner?.executionPolicy), item.qualityReview!, item.target, issue.id);
-        data.resolverPolicy = "human_only";
-        data.continuationPolicy = "wake_assignee";
-        if (data.kind === "request_confirmation" || data.kind === "request_item_verdicts") data.payload.supersedeOnUserComment = false;
-      }
-      // Chat ownership is server-owned and immutable. Ordinary human questions
-      // must not depend on a model copying an opaque user identity correctly.
-      let defaultAddresseeUserId: string | null = null;
-      if (data.kind === "ask_user_questions" && !data.addresseeAgentId) {
-        const [conversation] = await db
-          .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
-          .from(issues)
-          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-        if (conversation?.agentId && conversation.userId) {
-          defaultAddresseeUserId = conversation.userId;
-          if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
-            throw unprocessable("Chat questions must address the conversation owner; omit addresseeUserId", {
-              code: "interaction_chat_addressee_mismatch",
-            });
-          }
-          data.addresseeUserId = defaultAddresseeUserId;
-        }
-      }
-      const usedDeprecatedResolverPolicyAlias =
-        data.resolverPolicy === "board_or_agents" ||
-        data.resolverPolicy === "board_only";
-      const governance = await db
-        .select({
-          interactionResolverGovernance:
-            companies.interactionResolverGovernance,
-        })
-        .from(companies)
-        .where(eq(companies.id, issue.companyId))
-        .then((rows) => rows[0]?.interactionResolverGovernance ?? {});
-      const policy = resolveInteractionPolicy({
-        kind: data.kind,
-        requested: data.resolverPolicy,
-        governance,
-        hasToolAction:
-          data.kind === "request_confirmation" &&
-          data.payload.toolAction !== undefined,
-        hasSecretProposal:
-          data.kind === "request_confirmation" &&
-          data.payload.secretProposal !== undefined,
-      });
-      const normalizedData = {
-        ...data,
-        resolverPolicy: policy.requestedResolverPolicy,
-      };
+    ) => createPrepared(issue, await prepareInteraction(issue, input, actor), actor, options),
 
-      if (normalizedData.addresseeAgentId && normalizedData.addresseeUserId) {
-        throw unprocessable(
-          "An issue-thread interaction cannot address both an agent and a user",
-        );
-      }
-
-      if (normalizedData.addresseeAgentId) {
-        if (normalizedData.addresseeAgentId === actor.agentId) {
-          throw unprocessable(
-            "Agents cannot address issue-thread interactions to themselves",
-          );
-        }
-        if (
-          normalizedData.kind === "request_confirmation" &&
-          normalizedData.payload.toolAction !== undefined
-        ) {
-          throw unprocessable(
-            "Tool-action confirmations cannot be addressed to agents",
-          );
-        }
-        if (
-          normalizedData.kind === "request_confirmation" &&
-          normalizedData.payload.secretProposal !== undefined
-        ) {
-          throw unprocessable(
-            "Secret-proposal confirmations cannot be addressed to agents",
-          );
-        }
-        const addressee = await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.id, normalizedData.addresseeAgentId))
-          .then((rows) => rows[0] ?? null);
-        if (!addressee || addressee.companyId !== issue.companyId) {
-          throw unprocessable(
-            "addresseeAgentId must belong to the same company",
-          );
-        }
-        const invokability = await evaluateAgentInvokabilityFromDb(
-          db,
-          addressee,
-        );
-        if (!invokability.invokable) {
-          throw unprocessable(
-            "addresseeAgentId must reference an invokable agent",
-            {
-              reason: invokability.reason,
-              ...invokability.details,
-            },
-          );
-        }
-      }
-
-      if (normalizedData.idempotencyKey) {
-        const existing = await getIdempotentInteraction({
-          issueId: issue.id,
-          companyId: issue.companyId,
-          idempotencyKey: normalizedData.idempotencyKey,
-        });
-        if (existing) {
-          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
-            if (!options.replayAcceptedInteractionIds?.includes(existing.id)) {
-              throw conflict(
-                "Interaction idempotency key already exists for a different request",
-                { idempotencyKey: normalizedData.idempotencyKey },
-              );
-            }
-          } else if (!options.requireAcceptedReplay) {
-            const interaction = hydrateInteraction(existing);
-            await enqueueIssueInteractionChatPublications(db, interaction);
-            return interaction;
-          }
-        }
-      }
-
-      if (data.sourceCommentId) {
-        const sourceComment = await db
-          .select({
-            companyId: issueComments.companyId,
-            issueId: issueComments.issueId,
-          })
-          .from(issueComments)
-          .where(eq(issueComments.id, data.sourceCommentId))
-          .then((rows) => rows[0] ?? null);
-        if (
-          !sourceComment ||
-          sourceComment.companyId !== issue.companyId ||
-          sourceComment.issueId !== issue.id
-        ) {
-          throw unprocessable(
-            "sourceCommentId must belong to the same issue and company",
-          );
-        }
-      }
-
-      let originCommentIds: string[] = data.sourceCommentId ? [data.sourceCommentId] : [];
-      let sourceIdentityContextId: string | null = null;
-      let sourceRunContext: Record<string, unknown> | null = null;
-      let sourceRunResult: Record<string, unknown> | null = null;
-      let sourceRunCreatedAt: Date | null = null;
-      if (data.sourceRunId) {
-        const sourceRun = await db
-          .select({
-            contextSnapshot: heartbeatRuns.contextSnapshot,
-            resultJson: heartbeatRuns.resultJson,
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            nativeIssueId: heartbeatRuns.nativeIssueId,
-            createdAt: heartbeatRuns.createdAt,
-            activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
-          })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, data.sourceRunId))
-          .then((rows) => rows[0] ?? null);
-        if (!sourceRun || sourceRun.companyId !== issue.companyId) {
-          throw unprocessable("sourceRunId must belong to the same company");
-        }
-        if (data.kind === "ask_user_questions") {
-          if (actor.agentId && sourceRun.agentId !== actor.agentId) {
-            throw unprocessable("sourceRunId must belong to the creating agent");
-          }
-          const snapshot = sourceRun.contextSnapshot ?? {};
-          const boundIssueIds = [
-            sourceRun.nativeIssueId,
-            snapshot.issueId,
-            snapshot.taskId,
-          ].filter((value): value is string => typeof value === "string" && value.length > 0);
-          if (boundIssueIds.some((boundIssueId) => boundIssueId !== issue.id)) {
-            throw unprocessable("sourceRunId must belong to the same issue");
-          }
-        }
-        sourceRunContext = sourceRun.contextSnapshot;
-        sourceRunResult = sourceRun.resultJson;
-        sourceRunCreatedAt = sourceRun.createdAt;
-        originCommentIds = [...new Set([...originCommentIds, ...await currentContinuationOrigins(db, issue.companyId, issue.id, sourceRun.contextSnapshot)])];
-        sourceIdentityContextId = actor.identityContextId ?? sourceRun.activeIdentityContextId;
-        if (sourceIdentityContextId) {
-          const [origin] = await db.select({id: runIdentityContexts.id}).from(runIdentityContexts).where(and(
-            eq(runIdentityContexts.id, sourceIdentityContextId), eq(runIdentityContexts.companyId, issue.companyId),
-            eq(runIdentityContexts.runId, data.sourceRunId), eq(runIdentityContexts.status, "accepted"),
-          ));
-          if (!origin) throw unprocessable("Interaction execution identity is unavailable");
-        }
-      }
-
-      const requiresCurrentTarget =
-        data.kind === "request_confirmation" ||
-        data.kind === "request_checkbox_confirmation" ||
-        data.kind === "request_item_verdicts";
-
-      let created: IssueThreadInteractionRow;
-      let superseded: IssueThreadInteractionRow[] = [];
-      const postCommitActivityPublications: ActivityPublication[] = [];
-      const postCommitIssueActions: IssuePostCommitAction[] = [];
-      try {
-        // A terminal issue must not regain pending actionable cards. FOR UPDATE
-        // on the issue row serializes this insert both against terminal status
-        // transitions and against concurrent confirmations on the same issue.
-        // Idempotent reuse above stays allowed so retries of a pre-close
-        // create keep returning the (by now expired) original.
-        const result = await db.transaction(async (tx) => {
-          await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
-          await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
-            operation: "mention", issueId: issue.id, texts: [JSON.stringify(normalizedData)], lock: true });
-          const configurationTarget = normalizedData.kind === "request_confirmation" || normalizedData.kind === "request_checkbox_confirmation"
-            ? normalizedData.payload.target : null;
-          const configurationAgentId = configurationTarget?.type === "custom"
-            ? agentConfigurationChangeTargetId(configurationTarget.key) : null;
-          if (configurationAgentId) await assertAgentInteraction(tx, {
-            companyId: issue.companyId, actorAgentId: actor.agentId, operation: "configure",
-            targetAgentId: configurationAgentId, lock: true,
-          });
-          if (normalizedData.addresseeAgentId || normalizedData.addresseeUserId) {
-            await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
-              operation: "assign", targetAgentId: normalizedData.addresseeAgentId,
-              assigneeUserId: normalizedData.addresseeUserId, lock: true });
-          }
-          const [issueRow] = await tx
-            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
-            .from(issues)
-            .where(
-              and(
-                eq(issues.id, issue.id),
-                eq(issues.companyId, issue.companyId),
-              ),
-            )
-            .for("update");
-          // Recheck after taking the shared issue lock: a concurrent request
-          // may have registered this retry key while we waited. Key identity is
-          // proven by this lookup; request equivalence also checks actor/payload.
-          if (normalizedData.idempotencyKey) {
-            const existing = await getIdempotentInteraction({ ...issue, issueId: issue.id, idempotencyKey: normalizedData.idempotencyKey }, tx as unknown as Db);
-            if (existing) {
-              const acceptedReplay = await isEquivalentAcceptedReplay(tx as unknown as Db, existing, normalizedData, actor,
-                options.replayAcceptedInteractionIds, defaultAddresseeUserId);
-              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) && !acceptedReplay) {
-                throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
-              }
-              if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
-              await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(existing));
-              return { row: existing, supersededRows: [], reused: true };
-            }
-          }
-          if (options.requireAcceptedReplay) {
-            throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
-          }
-          if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
-            throw conflict("Cannot create an interaction on a closed issue");
-          }
-          if (data.addresseeUserId) {
-            await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
-          }
-          if (
-            data.kind === "ask_user_questions" &&
-            data.sourceRunId &&
-            sourceRunContext &&
-            sourceRunCreatedAt
-          ) {
-            const delivered = deliveredContinuationCommentIds(sourceRunContext);
-            if (delivered.known) {
-              // The snapshot predates input delivered into a held conversation.
-              // Only durable receipts from this source run count, never queued input.
-              const result = parseObject(sourceRunResult);
-              for (const [id, receipt] of Object.entries(parseObject(result.queuedSteeringAcknowledgements))) {
-                if (parseObject(receipt).status === "acknowledged") delivered.ids.add(id);
-              }
-              const firstTurn = readFirstTurnQueuedInputReceipt({ id: data.sourceRunId, contextSnapshot: sourceRunContext });
-              for (const id of firstTurn?.commentIds ?? []) delivered.ids.add(id);
-              const continued = parseObject(result.continuedSessionInput);
-              if (continued.runId === data.sourceRunId && Array.isArray(continued.commentIds)) {
-                for (const id of continued.commentIds) {
-                  if (typeof id === "string" && id.length > 0) delivered.ids.add(id);
-                }
-              }
-              const newerHumanComments = await tx
-                .select({ id: issueComments.id })
-                .from(issueComments)
-                .where(
-                  and(
-                    eq(issueComments.companyId, issue.companyId),
-                    eq(issueComments.issueId, issue.id),
-                    eq(issueComments.authorType, "user"),
-                    isNotNull(issueComments.authorUserId),
-                    ne(issueComments.authorUserId, "board-concierge"),
-                    isNull(issueComments.createdByRunId),
-              eq(issueComments.origin, "comment"),
-                    isNull(issueComments.deletedAt),
-                    gte(issueComments.createdAt, sourceRunCreatedAt),
-                  ),
-                );
-              const undelivered = newerHumanComments.filter(
-                (comment) => !delivered.ids.has(comment.id),
-              );
-              if (undelivered.length > 0) {
-                throw conflict(
-                  "New user comments arrived after this run's context; continue after queued comments are delivered",
-                  {
-                    reason: "newer_comment_not_delivered",
-                    commentIds: undelivered.map((comment) => comment.id),
-                  },
-                );
-              }
-            }
-          }
-          // Validate the plan/document confirmation target inside the same
-          // transaction (locking the document row) so the latest-revision check
-          // is atomic with the insert below. A concurrent revision publish can no
-          // longer slip between the check and the insert to leave a confirmation
-          // pointing at a stale revision.
-          if (requiresCurrentTarget) {
-            await assertRequestConfirmationTargetIsCurrent(tx, {
-              companyId: issue.companyId,
-              issueId: issue.id,
-              target: data.payload.target ?? null,
-              lockForUpdate: true,
-            });
-          }
-          for (const item of qualityItems) {
-            const binding = bindQualityReview(requiredQualityReview(issueRow.executionPolicy), item.qualityReview!, item.target, issue.id);
-            if (binding.requirementHash !== item.qualityReview!.requirementHash) throw conflict("Quality review requirements changed; read the task again");
-            await assertRequestConfirmationTargetIsCurrent(tx, { companyId: issue.companyId, issueId: issue.id, target: item.target, lockForUpdate: true });
-          }
-          if (qualityItems.length) {
-            const keys = qualityItems.map(item => item.qualityReview!.key);
-            // The issue lock serializes creates across agents and reviewers.
-            // Ten is also the schema limit on required deliverables: bounding
-            // task-wide cards bounds every reviewer's queue, even after a human
-            // changes the requirement while older cards are still pending.
-            const pendingQuality = await tx.select().from(issueThreadInteractions).where(and(
-              eq(issueThreadInteractions.companyId, issue.companyId),
-              eq(issueThreadInteractions.issueId, issue.id),
-              eq(issueThreadInteractions.status, "pending"),
-              inArray(issueThreadInteractions.kind, ["request_confirmation", "request_item_verdicts"]),
-              sql`(jsonb_path_exists(${issueThreadInteractions.payload}, '$.qualityReview ? (@ != null)') OR
-                jsonb_path_exists(${issueThreadInteractions.payload}, '$.items[*].qualityReview ? (@ != null)'))`,
-            )).limit(11);
-            for (const pending of pendingQuality) {
-              const interaction = hydrateInteraction(pending);
-              const existingKeys = interaction.kind === "request_confirmation" ? [interaction.payload.qualityReview?.key]
-                : interaction.kind === "request_item_verdicts" ? interaction.payload.items.filter(item => !interaction.result?.items.some(result => result.id === item.id)).map(item => item.qualityReview?.key) : [];
-              if (!existingKeys.some(key => key && keys.includes(key))) continue;
-              if (isEquivalentCreateRequest(pending, { ...normalizedData, idempotencyKey: pending.idempotencyKey ?? undefined }, actor, defaultAddresseeUserId)) {
-                if (normalizedData.idempotencyKey) {
-                  const aliases = await tx.select({ id: issueThreadInteractionIdempotencyKeys.id }).from(issueThreadInteractionIdempotencyKeys)
-                    .where(eq(issueThreadInteractionIdempotencyKeys.interactionId, pending.id)).limit(100);
-                  if (aliases.length >= 100) throw conflict("This review has reached its retry-key limit; use its existing idempotency key", { code: "quality_review_retry_key_limit", interactionId: pending.id });
-                  await tx.insert(issueThreadInteractionIdempotencyKeys).values({ companyId: issue.companyId, issueId: issue.id,
-                    interactionId: pending.id, idempotencyKey: normalizedData.idempotencyKey });
-                }
-                await enqueueIssueInteractionChatPublications(tx as unknown as Db, interaction);
-                return { row: pending, supersededRows: [], reused: true };
-              }
-              throw conflict("A quality review for this output is already pending; resolve or cancel it before requesting another", {
-                code: "quality_review_already_pending", interactionId: pending.id,
-              });
-            }
-            if (pendingQuality.length >= 10) throw conflict("This task already has ten pending quality reviews; resolve or cancel an existing review first", {
-              code: "quality_review_pending_limit",
-            });
-          }
-          // An unverified phone caller has no authenticated human identity.
-          // Their clarifications use the ordinary task-comment/follow-up queue;
-          // a protected native question would otherwise wait indefinitely.
-          if (data.kind === "ask_user_questions" && !actor.userId) {
-            const [guest] = await tx.select({id: chatVoiceSessions.id}).from(chatVoiceSessions)
-              .where(and(eq(chatVoiceSessions.companyId, issue.companyId), eq(chatVoiceSessions.issueId, issue.id),
-                eq(chatVoiceSessions.callerAuthority, "guest_intake"))).limit(1);
-            if (guest) throw unprocessable("Ask this unverified caller a clarification in a task comment; submit_request will deliver their spoken follow-up. Protected human-input questions require authenticated access.", {code: "voice_guest_use_task_comment"});
-          }
-          if (data.kind === "ask_user_questions" || data.kind === "request_confirmation") {
-            await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
-          } else {
-            await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
-          }
-          if (data.kind === "request_confirmation") await notifyMergeConfirmationWork(tx, { companyId: issue.companyId, issueId: issue.id });
-          const [row] = await tx
-            .insert(issueThreadInteractions)
-            .values({
-              companyId: issue.companyId,
-              issueId: issue.id,
-              kind: data.kind,
-              status: "pending",
-              continuationPolicy: data.continuationPolicy,
-              requestedResolverPolicy: policy.requestedResolverPolicy,
-              effectiveResolverPolicy: policy.effectiveResolverPolicy,
-              resolverPolicyProvenance: policy.resolverPolicyProvenance,
-              effectiveResolverPolicySource:
-                policy.effectiveResolverPolicySource,
-              idempotencyKey: data.idempotencyKey ?? null,
-              originCommentIds,
-              sourceCommentId: data.sourceCommentId ?? null,
-              sourceRunId: data.sourceRunId ?? null,
-              sourceIdentityContextId,
-              title: data.title ?? null,
-              summary: data.summary ?? null,
-              createdByAgentId: actor.agentId ?? null,
-              addresseeAgentId: data.addresseeAgentId ?? null,
-              addresseeUserId: data.addresseeUserId ?? null,
-              createdByUserId: actor.userId ?? null,
-              payload: data.payload,
-            })
-            .returning();
-
-          await options.afterInsertInTransaction?.(tx as unknown as Db, row);
-          if (row.addresseeAgentId || row.addresseeUserId) {
-            const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-            await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
-              assigneeAgentId: row.addresseeAgentId, assigneeUserId: row.addresseeUserId,
-            }, null, { agentId: actor.agentId, userId: actor.userId });
-          }
-
-          // An agent replacing its own still-pending card supersedes the older
-          // one so the thread never accumulates stale sibling cards. This covers
-          // request_confirmation drafts and ordinary task questions. Agent Chat
-          // questions remain answerable in history even when another is asked.
-          // Scoped to the same agent + issue + kind; other actors are untouched.
-          const canSupersedeSiblingCards =
-            options.supersedePendingSiblingInteractions !== false &&
-            ((data.kind === "request_confirmation" &&
-              data.payload.toolAction === undefined &&
-              data.payload.secretProposal === undefined &&
-              data.payload.projectGitAuthorization === undefined &&
-              data.payload.qualityReview === undefined) ||
-              (data.kind === "ask_user_questions" && (!issueRow.conversationAgentId || !issueRow.conversationUserId)));
-          if (!actor.agentId || !canSupersedeSiblingCards) {
-            // The user's chat with this agent already mirrors the agent's
-            // pending onboarding-task questions. A question the agent asks in
-            // that chat means onboarding moved there, so the onboarding task's
-            // pending questions are replaced instead of showing two answerable
-            // interview cards. Other direct-task questions are untouched.
-            // Not gated on supersedePendingSiblingInteractions: that flag keeps
-            // same-issue provider requests side by side, while this is a
-            // cross-issue move that native provider questions must also make.
-            const movedOnboardingRows =
-              data.kind === "ask_user_questions" &&
-              actor.agentId &&
-              issueRow.conversationAgentId === actor.agentId &&
-              issueRow.conversationUserId
-                ? await supersedeOnboardingTaskQuestionsMovedToChat(tx as unknown as Db, {
-                    companyId: issue.companyId,
-                    agentId: actor.agentId,
-                    conversationUserId: issueRow.conversationUserId,
-                    replacementInteractionId: row.id,
-                    actor,
-                    conversationIssue: { id: issue.id, identifier: issueRow.identifier },
-                    postCommitActivityPublications,
-                    postCommitIssueActions,
-                  })
-                : [];
-            await enqueueIssueInteractionChatPublications(
-              tx as unknown as Db,
-              hydrateInteraction(row),
-            );
-            return { row, supersededRows: movedOnboardingRows };
-          }
-
-          const now = new Date();
-          const supersededResult =
-            data.kind === "ask_user_questions"
-              ? buildSupersededByNewerInteractionResult(row.id)
-              : buildSupersededByNewerRequestResult(row.id);
-          const siblingCondition = and(
-            eq(issueThreadInteractions.companyId, issue.companyId),
-            eq(issueThreadInteractions.issueId, issue.id),
-            eq(issueThreadInteractions.kind, data.kind),
-            eq(issueThreadInteractions.createdByAgentId, actor.agentId),
-            eq(issueThreadInteractions.status, "pending"),
-            ne(issueThreadInteractions.id, row.id),
-            options.supersedePendingSiblingIdempotencyKeys === undefined ? undefined
-              : options.supersedePendingSiblingIdempotencyKeys.length === 0 ? sql`false`
-              : inArray(issueThreadInteractions.idempotencyKey, [...options.supersedePendingSiblingIdempotencyKeys]),
-            sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
-            sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
-              and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
-          );
-          if (data.kind === "request_confirmation") {
-            // The issue lock above excludes concurrent interaction creation.
-            const siblings = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(siblingCondition);
-            await notifyToolProjectionForInteractions(tx, issue.companyId, siblings.map(sibling => sibling.id));
-          }
-          const supersededRows = await tx
-            .update(issueThreadInteractions)
-            .set({
-              status: "expired",
-              result: supersededResult,
-              resolvedByAgentId: actor.agentId,
-              resolvedByUserId: actor.userId ?? null,
-              resolvedAt: now,
-              updatedAt: now,
-            })
-            .where(siblingCondition)
-            .returning();
-          for (const supersededRow of supersededRows) {
-            await resolveLinkedToolActionRequests(tx, supersededRow, {
-              status: "expired",
-              fromStatuses: ["pending", "approved"],
-              actor,
-              now,
-            });
-          }
-          await cancelPendingIssueInteractionChatPublications(
-            tx as unknown as Db,
-            {
-              companyId: issue.companyId,
-              issueId: issue.id,
-              interactionIds: supersededRows.map((candidate) => candidate.id),
-            },
-          );
-          for (const supersededRow of supersededRows) {
-            await enqueueTerminalIssueInteractionChatPublications(
-              tx as unknown as Db,
-              hydrateInteraction(supersededRow),
-            );
-          }
-          await enqueueIssueInteractionChatPublications(
-            tx as unknown as Db,
-            hydrateInteraction(row),
-          );
-          return { row, supersededRows };
-        });
-        if ("reused" in result && result.reused) return hydrateInteraction(result.row);
-        created = result.row;
-        superseded = result.supersededRows;
-      } catch (error) {
-        if (
-          !normalizedData.idempotencyKey ||
-          !isUniqueViolation(error, ISSUE_THREAD_INTERACTION_IDEMPOTENCY_CONSTRAINT)
-        ) {
-          throw error;
-        }
-        const existing = await getIdempotentInteraction({
-          issueId: issue.id,
-          companyId: issue.companyId,
-          idempotencyKey: normalizedData.idempotencyKey,
-        });
-        if (!existing) throw error;
-        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
-          throw conflict(
-            "Interaction idempotency key already exists for a different request",
-            {
-              idempotencyKey: normalizedData.idempotencyKey,
-            },
-          );
-        }
-        const interaction = hydrateInteraction(existing);
-        await enqueueIssueInteractionChatPublications(db, interaction);
-        return interaction;
-      }
-
-      for (const publication of postCommitActivityPublications) publishActivity(publication);
-      await executeIssuePostCommitActions(db, postCommitIssueActions);
-      await touchIssue(db, issue.id, issue.companyId);
-      if (superseded.length > 0) {
-        await emitResolvedInteractionsTelemetry(
-          db,
-          superseded.map(hydrateInteraction),
-        );
-      }
-      const interaction = hydrateInteraction(created);
-      await emitInteractionCreatedTelemetry(db, {
-        issue,
-        interactionKind: interaction.kind,
-        usedDeprecatedResolverPolicyAlias,
-      });
-      return interaction;
-    },
+    createPrepared,
 
     acceptInteraction: async (
       issue: {

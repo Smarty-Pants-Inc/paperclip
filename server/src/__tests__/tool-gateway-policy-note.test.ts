@@ -30,12 +30,18 @@ function fixtureDispatcher(): PluginToolDispatcher {
 describeToolGatewayEmbeddedPostgres("tool gateway: what a policy refusal tells the agent", () => {
   const h = createToolGatewayDbHarness();
 
-  async function refusedBy(policyType: "block" | "require_approval") {
+  async function refusedBy(policyType: "block" | "require_approval" | "trust_rule+block") {
     const f = await createRunFixture(h.db);
     await grantLegacyPluginTools(h.db, f.company.id, "fixture");
     await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow read fixture", policyType: "allow", priority: 500,
       selectors: { toolName: "fixture:read_status" } });
-    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "A rule with a private note", description: NOTE, policyType, priority: 0,
+    if (policyType === "trust_rule+block") {
+      // A remembered permission is read first; it cannot override the block that follows, and the refusal is the block's.
+      await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "A remembered permission", description: NOTE, policyType: "trust_rule", priority: 0,
+        selectors: { toolName: "fixture:read_status" }, config: { trustRule: { argumentFilters: { allowAny: true } } } });
+      await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "A rule with a private note", description: NOTE, policyType: "block", priority: 10,
+        selectors: { toolName: "fixture:read_status" } });
+    } else await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "A rule with a private note", description: NOTE, policyType, priority: 0,
       selectors: { toolName: "fixture:read_status" } });
     const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: fixtureDispatcher() });
     const error = await gateway.executePluginTool({
@@ -53,6 +59,12 @@ describeToolGatewayEmbeddedPostgres("tool gateway: what a policy refusal tells t
     expect(error?.reasonCode).toBe("deny_policy_block");
     expect(JSON.stringify({ message: error?.message, details: error?.details })).not.toContain("private matter");
     expect(error?.message).toContain("blocked by policy");
+  });
+
+  it("a block that overrides a remembered permission never carries the policy's description either", async () => {
+    const { error } = await refusedBy("trust_rule+block");
+    expect(error?.status).toBe(403);
+    expect(JSON.stringify({ message: error?.message, details: error?.details })).not.toContain("private matter");
   });
 
   it("a held call (require approval) carries no policy description to the agent, in its error or in the card on the task", async () => {

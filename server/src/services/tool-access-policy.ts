@@ -461,6 +461,8 @@ function trustRuleConfig(policy: typeof toolPolicies.$inferSelect) {
 export type RunnerActionDecisionOptions = {
   /** The call's input is one the action will refuse: conditions on it are not evaluated. */
   argumentsInvalid?: boolean;
+  /** The call's final values are not known yet: conditions are not evaluated, and the caller decides again once they are. */
+  conditionsDeferred?: boolean;
   /** Whether a dotted argument path names something the action has. */
   knownArgumentPath?: (path: string) => boolean;
 };
@@ -2717,7 +2719,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ): ToolAccessDecision {
     // Input the action will refuse cannot run, so a condition on it has nothing to decide. The run's trust has been
     // applied, a block without conditions still refuses, and the action reports its own input error.
-    if (options.argumentsInvalid) {
+    if (options.argumentsInvalid || options.conditionsDeferred) {
       const plain = enabledPolicies.candidates(ctx).find((entry) =>
         entry.selector.matches(ctx) && !entry.conditions && entry.policy.policyType === "block");
       return plain ? runnerActionBlocked(plain.policy.id, redaction)
@@ -2726,7 +2728,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // A condition reads the call's arguments and its risk. Without them it cannot be evaluated, and it is
     // never evaluated on a placeholder: a selected policy with conditions refuses the call, with that reason.
     if (input.request.arguments === undefined || !input.request.riskLevel) {
-      const unevaluable = enabledPolicies.candidates(ctx).find((entry) => entry.selector.matches(ctx) && entry.conditions);
+      const unevaluable = enabledPolicies.candidates(ctx).find((entry) =>
+        entry.policy.policyType === "block" && entry.selector.matches(ctx) && entry.conditions);
       if (unevaluable) {
         return decision("deny", "deny_policy_block",
           "This action is denied because a matching policy has conditions that cannot be evaluated without the call's arguments and risk level.",
@@ -2736,7 +2739,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // A condition on a path the action never has would silently never match. It cannot be evaluated, so it refuses.
     if (options.knownArgumentPath) {
       const unknownPath = enabledPolicies.candidates(ctx).find((entry) =>
-        entry.selector.matches(ctx) && conditionArgumentPaths(entry.conditions).some((path) => !options.knownArgumentPath!(path)));
+        entry.policy.policyType === "block" && entry.selector.matches(ctx) && conditionArgumentPaths(entry.conditions).some((path) => !options.knownArgumentPath!(path)));
       if (unknownPath) {
         return decision("deny", "deny_policy_block",
           "This action is denied because a matching policy has a condition on an argument this action does not have, so it cannot be evaluated.",
@@ -2924,7 +2927,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           );
         }
         if (policy.policyType === "block") {
-          return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "rate_limit") {
           if (!rateLimitRule(policy)) {
@@ -2958,7 +2961,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           const rule = trustRuleConfig(policy);
           if (!rule || !trustRuleIsActive(policy)) continue;
           if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
-          if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          if (explicitBlock) return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
           if (trustRuleNeedsReview(policy, ctx)) {
             return requireApproval(
@@ -2973,7 +2976,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
-          return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return decision("allow", "allow_trust_rule", "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "require_approval") {
           const source = policy.config?.source;
@@ -2993,15 +2996,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           }
           if (blockedByConnectionInstall) {
             if (explicitBlock) {
-              return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+              return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
             }
             return decision("deny", "deny_connection_not_installed",
               "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
           }
           if (policy.config?.source === "connection_intent" && explicitBlock) {
-            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+            return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
-          return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return requireApproval(ctx, "requires_approval_policy", "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
