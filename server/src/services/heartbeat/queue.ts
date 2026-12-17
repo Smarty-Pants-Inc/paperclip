@@ -1,4 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -2147,6 +2148,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 run, claimedAt, claimValues,
                 agentNameKey: normalizeAgentNameKey(agent.name),
               });
+              // Ours: a run's first claim by this release stamps that its reads are counted from the start.
+              if (reviewClaim && !run.startedAt) await stampReadTrackedRun(reviewTx as unknown as Db, { companyId: run.companyId, runId: run.id });
               if (localDispatch && reviewClaim) await confirmSharedAdmission(reviewTx);
               confirmRunAdmissionStillOpen(reviewClaim, run.agentId);
               return reviewClaim;
@@ -2170,6 +2173,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
+            // Ours: a run's first claim by this release stamps that its reads are counted from the start.
+            if (claimedRun && !lockedRun.startedAt) await stampReadTrackedRun(claimTx as unknown as Db, { companyId: run.companyId, runId: run.id });
             await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
             if (localDispatch && claimedRun) await confirmSharedAdmission(claimTx);
             confirmRunAdmissionStillOpen(claimedRun, run.agentId);

@@ -1,6 +1,6 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
-  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
+  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
   toolConnectionAppSyncs, toolConnections,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -10,12 +10,13 @@ import { managedAiSessionIdentityCompatible } from "./ai-connection-session.js";
  * Session-params key. A conversation on an organization AI grant (the company's own account) may continue for another
  * person only on this record, written when the task session row is saved: the people its runs were for (Steers
  * included), whether its whole history is known, and whether any of its runs read through its person's own permissions.
- * Version 2 records (before reads were counted) are not evidence: such a conversation continues only for its writer.
+ * Earlier versions (before reads, prompt inputs and the whole session were counted) are not evidence: such a conversation
+ * continues only for its writer.
  */
 export const SHARED_AUDIENCE_KEY = "paperclipSharedAudience";
 
 export interface SharedAudienceRecord {
-  version: 3;
+  version: 4;
   /** The run whose save wrote it; a record naming another run than the session's last one is not evidence. */
   runId: string;
   /** Everyone the conversation's runs were for, carried forward from the conversation each run continued. */
@@ -41,10 +42,10 @@ export function readSharedAudience(params: unknown, lastRunId: string | null | u
   const value = params && typeof params === "object" ? (params as Record<string, unknown>)[SHARED_AUDIENCE_KEY] : null;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  if (record.version !== 3 || typeof record.runId !== "string" || !lastRunId || record.runId !== lastRunId) return null;
+  if (record.version !== 4 || typeof record.runId !== "string" || !lastRunId || record.runId !== lastRunId) return null;
   if (!Array.isArray(record.persons) || !record.persons.every(person => typeof person === "string" && person.length > 0)) return null;
   if (typeof record.historyKnown !== "boolean" || typeof record.personScopedReads !== "boolean") return null;
-  return { version: 3, runId: record.runId, persons: [...record.persons] as string[], historyKnown: record.historyKnown,
+  return { version: 4, runId: record.runId, persons: [...record.persons] as string[], historyKnown: record.historyKnown,
     personScopedReads: record.personScopedReads };
 }
 
@@ -145,6 +146,109 @@ export async function recordPreparedPersonScopedContext(db: Db, input: {
   if (projectSkill) await recordPersonScopedRead(db, { companyId: input.companyId, runId: input.runId, source: "preparation:project_skill" });
 }
 
+/** The version of read counting a run's first claim stamps (person_read_tracked_runs). */
+export const READ_TRACKING_VERSION = 1;
+
+/**
+ * Stamp, in the claim's transaction, that this release claimed the run before it ever started: every read it makes and
+ * every prompt it is given are counted from the start. A run started before the upgrade, or claimed by an earlier build,
+ * has no stamp.
+ */
+export async function stampReadTrackedRun(db: Db, input: { companyId: string; runId: string }): Promise<void> {
+  await db.insert(personReadTrackedRuns).values({ companyId: input.companyId, runId: input.runId, trackingVersion: READ_TRACKING_VERSION })
+    .onConflictDoNothing();
+}
+
+/**
+ * The fields of a run's wake (buildPaperclipWakePayload, and the fields heartbeat adds to it) that carry only the run's
+ * own task, or the server's and the agent's own settings, for any person who runs it. Every other field with content
+ * (another task's summary or result, a plug-in's or a connected app's output, and any field added later) marks the run
+ * before its prompt is built. The PR body lists each field, its source and why.
+ */
+export const TASK_OWN_WAKE_FIELDS = new Set([
+  "reason", "addressedInteraction", "nativeStatusRetry", "attachmentOmissions", "externalChatProvider",
+  "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "dispositionRepair",
+  "livenessContinuation", "interactionKind", "interactionStatus", "interactionId", "sourceRunId",
+  "externalChatQuestionResponse", "externalInteractionContinuation", "checkboxSelection", "checkedOutByHarness",
+  "externalChatExecutionBound", "simplifiedEnglishInteractions", "dependencyBlockedInteraction", "treeHoldInteraction",
+  "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
+  "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
+  "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
+  "questionResponse",
+]);
+
+const hasContent = (value: unknown): boolean => value !== null && value !== undefined && value !== false && value !== ""
+  && !(Array.isArray(value) && value.length === 0)
+  && !(typeof value === "object" && !Array.isArray(value) && Object.keys(value as object).length === 0);
+
+/**
+ * What in a run's prompt is not its own task's: the wake fields outside TASK_OWN_WAKE_FIELDS that carry content; a child
+ * task's review outcome carried in the execution continuation (read as the task's responsible person); the project
+ * repositories the run was prepared with (authorized as the run's person); and any other input the caller names (a
+ * native review's request). Empty when the prompt is the task's own.
+ */
+export function promptSourcesBeyondTask(input: { wake: unknown; projectRepositoryPaths?: readonly string[]; otherSources?: readonly string[] }): string[] {
+  const wake = input.wake && typeof input.wake === "object" && !Array.isArray(input.wake) ? input.wake as Record<string, unknown> : {};
+  const sources: string[] = [];
+  for (const [key, value] of Object.entries(wake)) {
+    if (!hasContent(value)) continue;
+    if (key === "executionContinuation") {
+      const outcomes = (value as Record<string, unknown>).interactionOutcomes;
+      if (Array.isArray(outcomes) && outcomes.some(outcome => outcome && typeof outcome === "object" && hasContent(
+        ((outcome as Record<string, unknown>).result as Record<string, unknown> | undefined)?.childTaskId))) sources.push(key);
+      continue;
+    }
+    if (!TASK_OWN_WAKE_FIELDS.has(key)) sources.push(key);
+  }
+  if ((input.projectRepositoryPaths ?? []).length > 0) sources.push("projectRepositories");
+  sources.push(...(input.otherSources ?? []));
+  return sources;
+}
+
+/** Mark the run, before its prompt is built, when the prompt carries anything that is not its own task's. */
+export async function recordPromptSourcesBeyondTask(db: Db, input: {
+  companyId: string; runId: string; wake: unknown; projectRepositoryPaths?: readonly string[]; otherSources?: readonly string[];
+}): Promise<string[]> {
+  const sources = promptSourcesBeyondTask(input);
+  if (sources.length > 0) await recordPersonScopedRead(db, { companyId: input.companyId, runId: input.runId, source: `prompt:${sources[0]}` });
+  return sources;
+}
+
+/**
+ * The conversation a native session holds is written by every run that ran it: all runs with its native session id,
+ * stopped and unpublished ones included (native resume selects the newest checkpoint by that id, whichever run wrote
+ * it). It may continue for another person only if each of those runs was stamped at its first claim, none of them read
+ * through its person's own permissions or was given another task's content, and the people they were for (Steers
+ * included) are returned for the holder check.
+ */
+export async function nativeSessionLineage(db: Db, input: { companyId: string; agentId: string; nativeSessionId: string })
+  : Promise<{ clean: boolean; runIds: Set<string>; persons: string[] }> {
+  const runs = await db.select({ id: heartbeatRuns.id, responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
+  const runIds = new Set(runs.map(run => run.id));
+  if (runs.length === 0) return { clean: false, runIds, persons: [] };
+  const [untracked] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeSessionId, input.nativeSessionId),
+    sql`not exists (select 1 from ${personReadTrackedRuns} where ${personReadTrackedRuns.companyId} = ${heartbeatRuns.companyId}
+      and ${personReadTrackedRuns.runId} = ${heartbeatRuns.id} and ${personReadTrackedRuns.trackingVersion} >= ${READ_TRACKING_VERSION})`,
+  )).limit(1);
+  const [marked] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeSessionId, input.nativeSessionId),
+    sql`exists (select 1 from ${personScopedReads} where ${personScopedReads.companyId} = ${heartbeatRuns.companyId}
+      and ${personScopedReads.runId} = ${heartbeatRuns.id})`,
+  )).limit(1);
+  const contexts = await db.selectDistinct({ userId: runIdentityContexts.responsibleUserId }).from(runIdentityContexts)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId), eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
+    .where(and(eq(runIdentityContexts.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
+  const persons = [...new Set([...runs.map(run => run.responsibleUserId), ...contexts.map(context => context.userId)]
+    .filter((person): person is string => typeof person === "string" && person.length > 0))];
+  return { clean: !untracked && !marked, runIds, persons };
+}
+
 /** Everyone a run was for: its responsible user and every identity context (a Steer adds one). */
 async function runPersons(db: Db, companyId: string, runId: string) {
   const [run] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
@@ -174,7 +278,7 @@ export async function sharedAudienceForSave(db: Db, input: { companyId: string; 
   const previous = input.carry.continued ? input.carry.previous : null;
   const historyKnown = persons !== null && !(input.carry.continued && previous === null) && (previous?.historyKnown ?? true);
   const personScopedReadsSoFar = (previous?.personScopedReads ?? false) || await runReadForItsPerson(db, input.companyId, input.runId);
-  return { version: 3, runId: input.runId, persons: [...new Set([...(previous?.persons ?? []), ...(persons ?? [])])], historyKnown,
+  return { version: 4, runId: input.runId, persons: [...new Set([...(previous?.persons ?? []), ...(persons ?? [])])], historyKnown,
     personScopedReads: personScopedReadsSoFar };
 }
 
@@ -228,9 +332,10 @@ export function readsAreCounted(adapterType: string): boolean {
  *   before, whatever any record says. The record only ever ADDS a continuation for another person.
  * - Another person, on an organization grant (the company's own account), through the task session row only (never an
  *   explicitly chosen resume source): the same grant, credential and epoch; the row's own record with its whole
- *   history known; no run of it ever read through its person's own permissions (counted only for the Runner); and
- *   neither anyone it was for nor this person ever held a personal credential in the company; and never on a portable
- *   plug-in task.
+ *   history known; the native session it resumes clean in every run that ever ran it (nativeSessionLineage: stamped
+ *   from its first claim, no read through its person's own permissions, no other task's content in its prompt; counted
+ *   only for the Runner), the row's last run among them; and neither anyone it was for nor this person ever held a
+ *   personal credential in the company; and never on a portable plug-in task.
  */
 export async function managedAiTaskSessionCompatible(db: Db, input: {
   companyId: string;
@@ -247,6 +352,9 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
    * adapter reads Paperclip and other sources its own way, so its conversation continues only for its writer.
    */
   readsCounted: boolean;
+  /** The agent and the native session the row resumes (its session id), whose every run is checked. */
+  agentId?: string;
+  nativeSessionId?: string | null;
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
@@ -260,7 +368,10 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   if (!record || !record.historyKnown || record.personScopedReads !== false || record.persons.length === 0) {
     return { compatible: false, sharedGrantMigration: false };
   }
-  const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...record.persons, input.responsibleUserId]);
+  if (!input.agentId || !input.nativeSessionId || !isUuidLike(input.nativeSessionId)) return { compatible: false, sharedGrantMigration: false };
+  const lineage = await nativeSessionLineage(db, { companyId: input.companyId, agentId: input.agentId, nativeSessionId: input.nativeSessionId });
+  if (!lineage.clean || !input.lastRunId || !lineage.runIds.has(input.lastRunId)) return { compatible: false, sharedGrantMigration: false };
+  const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...record.persons, ...lineage.persons, input.responsibleUserId]);
   const allowed = held.size === 0;
   return { compatible: allowed, sharedGrantMigration: allowed };
 }

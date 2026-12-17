@@ -14,6 +14,7 @@ import {
   managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave,
 } from "../services/managed-ai-session-personal-use.js";
 import { secretService } from "../services/secrets.js";
+import { trackedNativeSession } from "./helpers/tracked-native-session.js";
 import { managedAiSessionFingerprintConfig as adapterSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 
 // Real Postgres and the real managed AI runtime, account service, secret service, session save and session decision.
@@ -48,7 +49,8 @@ afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) 
  */
 async function continues(saved: Saved, runtime: Runtime, responsibleUserId: string | null) {
   return (await managedAiTaskSessionCompatible(db, { companyId, responsibleUserId, sessionParams: saved.params,
-    lastRunId: saved.lastRunId, managedAiRuntime: runtime, portableTask: false, readsCounted: true })).compatible;
+    lastRunId: saved.lastRunId, managedAiRuntime: runtime, portableTask: false, readsCounted: true,
+    ...(saved.lastRunId ? await trackedNativeSession(db, saved.lastRunId) : {}) })).compatible;
 }
 
 /**

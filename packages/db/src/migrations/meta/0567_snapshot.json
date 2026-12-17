@@ -52173,6 +52173,66 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.person_read_tracked_runs": {
+      "name": "person_read_tracked_runs",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "tracking_version": {
+          "name": "tracking_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "claimed_at": {
+          "name": "claimed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "person_read_tracked_runs_company_id_companies_id_fk": {
+          "name": "person_read_tracked_runs_company_id_companies_id_fk",
+          "tableFrom": "person_read_tracked_runs",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "person_read_tracked_runs_pk": {
+          "name": "person_read_tracked_runs_pk",
+          "columns": [
+            "company_id",
+            "run_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.person_scoped_reads": {
       "name": "person_scoped_reads",
       "schema": "",

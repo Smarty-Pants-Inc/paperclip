@@ -120,6 +120,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
     portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
     readsCounted: readsAreCounted(agent.adapterType),
+    // Every run that ran the session this row resumes is checked, not only the row's record (nativeSessionLineage).
+    agentId: agent.id, nativeSessionId: readNonEmptyString(taskSessionDecodedParams?.sessionId),
   }) : null;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const willForceFreshForToolRefresh = (() => {

@@ -11,6 +11,7 @@ import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import { managedAiTaskSessionCompatible, sharedAudienceForSave } from "../services/managed-ai-session-personal-use.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { trackedNativeSession } from "./helpers/tracked-native-session.js";
 import { PaperclipRunnerSemanticAuthority } from "../services/native-runtime/runner-semantic-authority.js";
 
 // Another person's private task must not reach the next writer through a continued conversation on the company's own AI
@@ -84,6 +85,7 @@ async function savedBy(companyId: string, runId: string, runtime: Runtime) {
 async function continues(companyId: string, saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, person: string) {
   return (await managedAiTaskSessionCompatible(db, { companyId, responsibleUserId: person, sessionParams: saved, lastRunId,
     managedAiRuntime: runtime, explicitResume: null, portableTask: false, readsCounted: true,
+    ...await trackedNativeSession(db, lastRunId),
   } as Parameters<typeof managedAiTaskSessionCompatible>[1])).compatible;
 }
 

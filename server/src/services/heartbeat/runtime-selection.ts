@@ -1,4 +1,5 @@
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { recordPromptSourcesBeyondTask } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
@@ -986,6 +987,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           codexCliVersion: codexCliVersion!,
         });
       }
+      // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
+      // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt
+      // is built, so its conversation never continues for another person (managed-ai-session-personal-use.ts).
+      await recordPromptSourcesBeyondTask(db, { companyId: agent.companyId, runId: run.id, wake: context.paperclipWake,
+        projectRepositoryPaths, otherSources: nativeReviewRequest ? ["nativeReview"] : [] });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),

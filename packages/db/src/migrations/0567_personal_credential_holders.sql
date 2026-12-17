@@ -1,4 +1,4 @@
--- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on company_secrets, connection_grants and connection_grant_members that only insert into it for a user-scope secret, a user-kind grant or a person in a grant's audience and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the wait for the CREATE TRIGGER table locks, which are then held through the backfill. A second new table, person_scoped_reads, is written only by this release (the Runner's reads and its run preparation). Every statement is idempotent on replay.
+-- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on company_secrets, connection_grants and connection_grant_members that only insert into it for a user-scope secret, a user-kind grant or a person in a grant's audience and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the wait for the CREATE TRIGGER table locks, which are then held through the backfill. Two more new tables, person_scoped_reads and person_read_tracked_runs, are written only by this release (the Runner's reads, its run preparation and its first claim of a run). Every statement is idempotent on replay.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "personal_credential_holders" (
 	"company_id" uuid NOT NULL,
@@ -80,4 +80,16 @@ CREATE TABLE IF NOT EXISTS "person_scoped_reads" (
 	"first_read_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "person_scoped_reads_pk" PRIMARY KEY("company_id","run_id"),
 	CONSTRAINT "person_scoped_reads_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action
+);
+--> statement-breakpoint
+-- The runs whose reads were counted from their first claim: written by this release when it claims a run that never
+-- started before. A run claimed by an earlier build, or started before the upgrade, has no row, so a conversation it
+-- wrote never continues for another person. It goes only with its company.
+CREATE TABLE IF NOT EXISTS "person_read_tracked_runs" (
+	"company_id" uuid NOT NULL,
+	"run_id" uuid NOT NULL,
+	"tracking_version" integer NOT NULL,
+	"claimed_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "person_read_tracked_runs_pk" PRIMARY KEY("company_id","run_id"),
+	CONSTRAINT "person_read_tracked_runs_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action
 );

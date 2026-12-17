@@ -1,0 +1,187 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { eq } from "drizzle-orm";
+import { createDb, agents, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { issueService } from "../services/issues.js";
+import { managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave } from "../services/managed-ai-session-personal-use.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+
+// What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
+// newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
+// (getWakeableParentAfterChildCompletion), the real wake builder (buildPaperclipWakePayload), the real tool authority's
+// search_tasks, the real session save and decision; PARTIAL: no provider or Runner process runs. At d8826058 each RED
+// below lets dave continue a conversation that holds carol's private task X, or that nothing proves was counted.
+
+let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+let db: ReturnType<typeof createDb>;
+let home: string;
+type Runtime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
+const runtimes: Runtime[] = [];
+type PersonalUse = Record<string, ((...args: never[]) => Promise<unknown>) | undefined>;
+// This release's own steps, read from the module so that the build before (which has none) still runs each case.
+const personalUse = async () => await import("../services/managed-ai-session-personal-use.js") as unknown as PersonalUse;
+
+beforeAll(async () => {
+  home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-shared-grant-lineage-")));
+  vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "shared-grant-lineage");
+  database = await startEmbeddedPostgresTestDatabase("paperclip-shared-grant-lineage-");
+  db = createDb(database.connectionString);
+}, 90_000);
+afterAll(async () => {
+  for (const runtime of runtimes) await runtime.cleanup();
+  await database?.cleanup();
+  vi.unstubAllEnvs();
+  if (home) await rm(home, { recursive: true, force: true });
+});
+
+/** A company where no one holds a personal credential, its Runner agent, the company's own AI key and a shared task S. */
+async function company() {
+  const companyId = randomUUID(), agentId = randomUUID(), shared = randomUUID();
+  const carol = `carol-${companyId.slice(0, 8)}`, dave = `dave-${companyId.slice(0, 8)}`;
+  await db.insert(companies).values({ id: companyId, name: "Session lineage", issuePrefix: `L${companyId.slice(0, 6)}` });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Lyra", adapterType: "paperclip_runner",
+    adapterConfig: { provider: "codex" }, status: "active" });
+  await db.insert(authUsers).values([carol, dave].map(id =>
+    ({ id, name: id, email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+  await db.insert(companyMemberships).values([carol, dave].map(principalId =>
+    ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "operator" })));
+  await db.insert(issues).values({ id: shared, companyId, title: "Shared task S", status: "in_progress", workMode: "standard",
+    assigneeAgentId: agentId });
+  const connection = await aiConnectionService(db).save(companyId, carol, { provider: "anthropic", method: "api_key", ownership: "shared",
+    name: "Company key", apiKey: "fixture-lineage", agentIds: [], allAgents: true }, "fixture-lineage");
+  const runtime = async (responsibleUserId: string) => {
+    const prepared = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId, adapterType: "claude_local",
+      binding: { provider: "anthropic", method: "api_key", mode: "shared", ...connection } as never, config: {} });
+    runtimes.push(prepared);
+    return prepared;
+  };
+  const session = randomUUID();
+  /**
+   * A native run of S for `person` on the native session, as this release claims it (stamped) unless `untracked`
+   * (claimed before the upgrade or by an earlier build). It is S's execution run while it runs.
+   */
+  const runOfS = async (person: string, options: { untracked?: boolean; context?: Record<string, unknown> } = {}) => {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", runtimeMode: "native",
+      invocationSource: "on_demand", responsibleUserId: person, nativeIssueId: shared, issueId: shared, nativeSessionId: session,
+      contextSnapshot: { issueId: shared, ...(options.context ?? {}) } }).returning();
+    if (!options.untracked) await (await personalUse()).stampReadTrackedRun?.(db as never, { companyId, runId: run!.id } as never);
+    await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, shared));
+    return run!;
+  };
+  const tools = (runId: string) => new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: shared, runId });
+  const finish = (runId: string, status: "succeeded" | "cancelled") =>
+    db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+  /** The task session row as a run's save writes it, carrying the conversation it continued (if any). */
+  const saved = async (runId: string, runtime: Runtime, continued?: { params: Record<string, unknown>; lastRunId: string }) => ({
+    lastRunId: runId,
+    params: attachPaperclipSessionMetadataToSessionParams({ sessionId: session }, null,
+      { aiCredentialIdentity: runtime.sessionIdentity } as never,
+      await sharedAudienceForSave(db, { companyId, runId, carry: continued
+        ? { continued: true, previous: readSharedAudience(continued.params, continued.lastRunId) }
+        : { continued: false, previous: null } })) as Record<string, unknown>,
+  });
+  /** The session decision as session-preparation.ts makes it for a Runner run on its host, over the row's session. */
+  const continues = async (row: { params: Record<string, unknown>; lastRunId: string }, runtime: Runtime, person: string) =>
+    (await managedAiTaskSessionCompatible(db, { companyId, responsibleUserId: person, sessionParams: row.params,
+      lastRunId: row.lastRunId, managedAiRuntime: runtime, explicitResume: null, portableTask: false, readsCounted: true,
+      agentId, nativeSessionId: session } as Parameters<typeof managedAiTaskSessionCompatible>[1])).compatible;
+  /** carol's private task X, which dave cannot read. */
+  const privateTask = async (marker: string, extra: Record<string, unknown> = {}) => {
+    const id = randomUUID();
+    await db.insert(issues).values({ id, companyId, title: `Carol's offer letter ${marker}`, description: `Salary note ${marker}`,
+      status: "todo", visibility: "private", privacyRootIssueId: id, responsibleUserId: carol, assigneeAgentId: agentId, ...extra });
+    return id;
+  };
+  return { companyId, agentId, shared, carol, dave, session, runtime, runOfS, tools, finish, saved, continues, privateTask };
+}
+
+describe("shared AI connection: the whole native session decides, not the task row", () => {
+  it("RED: a private child's completion summary in carol's wake (no read tool) marks the run; dave is refused", async () => {
+    const f = await company();
+    const marker = `child-marker-${randomUUID().slice(0, 8)}`;
+    // carol's private child X of S completes with its result in its last comment.
+    const child = await f.privateTask(marker, { parentId: f.shared, status: "done" });
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: child, authorType: "user", authorUserId: f.carol,
+      body: `Result: ${marker}` });
+    const parent = await issueService(db).getWakeableParentAfterChildCompletion(f.shared);
+    const context = { issueId: f.shared, taskId: f.shared, wakeReason: "issue_children_completed",
+      childIssueSummaries: parent?.childIssueSummaries ?? [], childIssueSummaryTruncated: parent?.childIssueSummaryTruncated === true };
+    const carolsRun = await f.runOfS(f.carol, { context });
+    // The wake as the run's prompt is built from it, then (this release) the run is marked before the prompt is built.
+    const wake = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.agentId, runId: carolsRun.id, contextSnapshot: context });
+    await (await personalUse()).recordPromptSourcesBeyondTask?.(db as never, { companyId: f.companyId, runId: carolsRun.id, wake } as never);
+    await f.finish(carolsRun.id, "succeeded");
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const row = await f.saved(carolsRun.id, c);
+    const observed = { wakeCarriesChild: JSON.stringify(wake).includes(marker),
+      daveContinues: await f.continues(row, d, f.dave), carolContinues: await f.continues(row, c, f.carol) };
+    console.log("OBS child-wake", JSON.stringify(observed));
+    expect(observed).toEqual({ wakeCarriesChild: true, daveContinues: false, carolContinues: true });
+  }, 60_000);
+
+  it("RED: carol's clean turn, then a turn that finds X and is stopped before publishing; dave is refused, directly and after another clean turn", async () => {
+    const f = await company();
+    const marker = `stopped-marker-${randomUUID().slice(0, 8)}`;
+    await f.privateTask(marker);
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const clean = await f.runOfS(f.carol);
+    await f.finish(clean.id, "succeeded");
+    const published = await f.saved(clean.id, c);
+    // carol's next turn continues the session, finds X, and she presses Stop: its checkpoint is newer, its row never published.
+    const stopped = await f.runOfS(f.carol);
+    const found = await f.tools(stopped.id).execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: marker } }) as
+      { tasks: Array<{ title?: string }> };
+    await f.finish(stopped.id, "cancelled");
+    const direct = await f.continues(published, d, f.dave);
+    // Another clean carol turn continues the session and publishes, carrying the clean record forward.
+    const later = await f.runOfS(f.carol);
+    await f.finish(later.id, "succeeded");
+    const republished = await f.saved(later.id, c, published);
+    const observed = { stoppedFoundX: found.tasks.some(task => task.title?.includes(marker)), daveDirect: direct,
+      daveAfterCleanTurn: await f.continues(republished, d, f.dave), carolContinues: await f.continues(republished, c, f.carol) };
+    console.log("OBS stopped-lineage", JSON.stringify(observed));
+    expect(observed).toEqual({ stoppedFoundX: true, daveDirect: false, daveAfterCleanTurn: false, carolContinues: true });
+  }, 60_000);
+
+  it("RED: a run of the session that this release did not claim from its start (before the upgrade) is not proof; dave is refused", async () => {
+    const f = await company();
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const beforeUpgrade = await f.runOfS(f.carol, { untracked: true });
+    await f.finish(beforeUpgrade.id, "succeeded");
+    const row = await f.saved(beforeUpgrade.id, c);
+    const observed = { daveContinues: await f.continues(row, d, f.dave), carolContinues: await f.continues(row, c, f.carol) };
+    console.log("OBS cutover", JSON.stringify(observed));
+    expect(observed).toEqual({ daveContinues: false, carolContinues: true });
+  }, 60_000);
+
+  // What must still work: a session every run of which this release claimed, with only the task's own wake (its comments)
+  // and no read through a person's permissions, still continues for dave, across several of carol's turns.
+  it("a clean session of tracked runs with only the task's own wake still continues for dave", async () => {
+    const f = await company();
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.shared, authorType: "user",
+      authorUserId: f.carol, body: "Please draft the release notes." }).returning();
+    const context = { issueId: f.shared, taskId: f.shared, wakeReason: "issue_commented", wakeCommentId: comment!.id,
+      wakeCommentIds: [comment!.id] };
+    const first = await f.runOfS(f.carol, { context });
+    const wake = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.agentId, runId: first.id, contextSnapshot: context });
+    const sources = await (await personalUse()).recordPromptSourcesBeyondTask?.(db as never, { companyId: f.companyId, runId: first.id, wake } as never);
+    await f.finish(first.id, "succeeded");
+    const row1 = await f.saved(first.id, c);
+    const second = await f.runOfS(f.carol);
+    await f.finish(second.id, "succeeded");
+    const row2 = await f.saved(second.id, c, row1);
+    const observed = { sources: sources ?? [], daveContinues: await f.continues(row2, d, f.dave) };
+    console.log("OBS clean-lineage", JSON.stringify(observed));
+    expect(observed).toEqual({ sources: [], daveContinues: true });
+  }, 60_000);
+});
