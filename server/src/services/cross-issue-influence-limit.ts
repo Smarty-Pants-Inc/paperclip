@@ -83,7 +83,10 @@ export function evaluateCrossIssueInfluenceLimit(input: {
  * Atomically observes one cross-issue influence attempt for a heartbeat run.
  *
  * Locking the run row serializes concurrent attempts from the same run. The
- * observation is intentionally recorded before the route mutation: once the
+ * lock is FOR NO KEY UPDATE: it still excludes the run's other observers, but
+ * not the FOR KEY SHARE that every insert referencing the run holds, so a
+ * caller already holding company or issue locks does not deadlock with them.
+ * The observation is intentionally recorded before the route mutation: once the
  * rollout reaches enforcement, failures cannot be used to race or probe past
  * the fail-closed backstop.
  */
@@ -119,7 +122,7 @@ export async function observeCrossIssueInfluence(
         eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, input.agentId),
       ))
-      .for("update")
+      .for("no key update")
       .then((rows) => rows[0] ?? null);
     if (
       !run ||
