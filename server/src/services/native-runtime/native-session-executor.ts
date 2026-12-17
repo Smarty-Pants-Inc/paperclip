@@ -992,7 +992,7 @@ async function collectWarmNativeInstructions(entry: WarmNativeSession, preserveI
 }
 
 /** The run's controller step timer, handed to a predecessor's retirement so its two long steps get names in the new run's log. */
-type PredecessorStepTimer = <T>(phase: "warm_predecessor_close" | "warm_predecessor_instruction_collection", work: () => Promise<T>) => Promise<T>;
+type PredecessorStepTimer = <T>(phase: "warm_predecessor_close" | "warm_predecessor_instruction_collection" | "warm_predecessor_checkpoint_wait", work: () => Promise<T>) => Promise<T>;
 
 async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, origin: WarmNativeCloseOrigin, options?: {
   preserveInstructionsForRunId?: string;
@@ -1007,7 +1007,9 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   // Revoke before awaiting process retirement/checkpoint IO.
   const stopping = entry.githubAccess?.stop();
   try {
-    if (entry.checkpointInFlight) await entry.checkpointInFlight;
+    // The previous turn's warm checkpoint of the agent files has no deadline here: name the wait.
+    const checkpoint = entry.checkpointInFlight;
+    if (checkpoint) await (options?.time ? options.time("warm_predecessor_checkpoint_wait", async () => { await checkpoint; }) : checkpoint);
     const diagnostics = nativeSessionDiagnostics(entry.session);
     const close = () => entry.session.close({ reason });
     const closeSession = () => diagnostics ? diagnostics.observeClose(origin, reason, close) : close();
@@ -1122,6 +1124,8 @@ async function retireWarmPredecessor(
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
+    /** Called once when the retirement waited on a busy agent directory: how often it polled, how long, and how it ended. */
+    onDirectoryWait?: (wait: { attempts: number; waitedMs: number; outcome: "released" | "timed_out" }) => void;
   },
 ): Promise<WarmRetirementOutcome> {
   // A retirement the controller times is named by its caller. The others, such as the one taken while the next run
@@ -1135,6 +1139,8 @@ async function retireWarmPredecessorSteps(
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
+    /** Called once when the retirement waited on a busy agent directory: polls, time waited, and how it ended. */
+    onDirectoryWait?: (wait: { attempts: number; waitedMs: number; outcome: "released" | "timed_out" }) => void;
   },
 ): Promise<WarmRetirementOutcome> {
   // Chaos cell SR1U: a sandbox owner whose stop stays unconfirmed even when
@@ -1151,19 +1157,28 @@ async function retireWarmPredecessorSteps(
     throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId,
       new Error("warm Runner stop unconfirmed (injected test fault)"));
   }
-  const { otherSandboxTarget, ...closeOptions } = options ?? {};
+  const { otherSandboxTarget, onDirectoryWait, ...closeOptions } = options ?? {};
   const closeArg = Object.keys(closeOptions).length > 0 ? closeOptions : undefined;
-  const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
+  const directoryWaitStartedAtMs = Date.now();
+  const directoryWaitDeadline = directoryWaitStartedAtMs + warmRetirementDirectoryWait.timeoutMs;
+  let directoryPolls = 0;
+  const reportDirectoryWait = (outcome: "released" | "timed_out") => {
+    if (directoryPolls > 0) try { onDirectoryWait?.({ attempts: directoryPolls, waitedMs: Date.now() - directoryWaitStartedAtMs, outcome }); } catch { /* Diagnostics only. */ }
+  };
   for (;;) {
     try {
       await closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
+      reportDirectoryWait("released");
       return "retired";
     } catch (error) {
       if (error instanceof AgentDirectoryOperationBusyError) {
         if (Date.now() + warmRetirementDirectoryWait.pollMs <= directoryWaitDeadline) {
+          directoryPolls += 1;
           await new Promise(resolve => setTimeout(resolve, warmRetirementDirectoryWait.pollMs));
           continue;
         }
+        directoryPolls += 1;
+        reportDirectoryWait("timed_out");
         await entry.instructionWorkingCopy?.retirementFailed?.().catch(receiptError => {
           logger.warn({ err: receiptError, runId: entry.runId }, "could not keep the predecessor's agent files for later collection");
         });
@@ -13034,6 +13049,15 @@ async function executePaperclipNativeSessionAttempt(
         payload: { road, closeTimingsMs: timings ?? null },
       }).catch(() => undefined);
     },
+    // The retirement waits, up to 5 minutes, while another operation holds the predecessor's agent directory: say how long it did.
+    onDirectoryWait: (wait: { attempts: number; waitedMs: number; outcome: "released" | "timed_out" }) => {
+      void appendHeartbeatRunEvent(input.db, {
+        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
+        eventType: "native.warm_predecessor_directory_wait", stream: "system", level: wait.outcome === "timed_out" ? "warn" : "info",
+        message: "The previous warm Runner's retirement waited for its agent directory.",
+        payload: { road, ...wait },
+      }).catch(() => undefined);
+    },
   });
   const target = input.runnerExecutionTarget;
   const portableTarget = target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask ? target : undefined;
@@ -13237,6 +13261,8 @@ async function executePaperclipNativeSessionAttempt(
     await emitStartupReuse(input.onEvent, "workspace", { state: "not_applicable", reason: "not_applicable" });
   }
   const toolTrace = createNativeToolTrace(trace);
+  // Set when task.prepare ends; the warm-owner steps that follow it are timed as one named stretch up to the backend.
+  let preBackendStartedAtMs: number | undefined;
   const taskPrepareScope = trace.start("task.prepare", {
     parentName: "task.provider_session",
     startedAtMs: preparationStarts.preparationStartedAtMs,
@@ -13824,6 +13850,7 @@ async function executePaperclipNativeSessionAttempt(
     await flushControllerTimings();
     taskPrepareEndedAtMs = Date.now();
     await trace.end(taskPrepareScope);
+    preBackendStartedAtMs = Date.now();
   } catch (error) {
     await flushControllerTimings();
     taskPrepareEndedAtMs = Date.now();
@@ -13980,7 +14007,8 @@ async function executePaperclipNativeSessionAttempt(
         settlingNativeSessionScopes.has(warmSessionId) ||
         closingWarmNativeSessions.has(warmSessionId))
     ) {
-      await (claimedStartupContext
+      // Up to 30 s for the previous owner to settle and 2 minutes for its idle close: named, after task.prepare ended.
+      await timeController("warm_owner_settle_wait", () => claimedStartupContext
         ? claimedStartupContext.wait(() => waitForWarmNativeSessionSettled(warmSessionId))
         : waitForWarmNativeSessionSettled(warmSessionId));
     }
@@ -14628,9 +14656,9 @@ async function executePaperclipNativeSessionAttempt(
       if ((entry?.pluginTaskId || remoteWarmRecovery?.releasedSource) && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask) {
         const priorDescription = pluginTaskDescription?.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
           ? pluginTaskDescription : undefined;
-        const description=priorDescription ?? environmentTaskResultSchema.parse(await (executionContext
+        const description=priorDescription ?? environmentTaskResultSchema.parse(await timeController("plugin_task_describe", () => executionContext
           ? executionContext.wait(() => taskTarget.runnerTask!({kind:"describe"}, { executionContext }))
-          : taskTarget.runnerTask({kind:"describe"})));
+          : taskTarget.runnerTask!({kind:"describe"})));
         if(description.kind !== "description") throw new Error("Plugin Runner description unavailable");
         pluginTaskDescription=description;
         if (executionContext && description.executionContextVersion === 1) executionContext.pluginSupported = true;
@@ -14725,6 +14753,9 @@ async function executePaperclipNativeSessionAttempt(
   if ((claimedStartupContext && executionContext !== claimedStartupContext) || (executionContext && !existingWarmSession && !remoteWarmRecovery?.releasedSource)) {
     await finishStartupContextForFallback();
   }
+  // Everything from the end of task.prepare to here (the other-sandbox settle wait, the plugin describe, the warm owner's
+  // retirement or reuse checks) ran after the run's preparation scope closed: this is the one step that names the stretch.
+  if (preBackendStartedAtMs !== undefined) recordControllerSpan("pre_backend", "task.prepare", preBackendStartedAtMs, Date.now(), "ok");
   async function resolvePendingGovernedWait(options: { midTurn?: boolean } = {}) {
     const handoff = await nativeCaseHandoffResult(input.db, { ...input.execution.binding,
       completionContract: input.execution.completionContract.contract });
