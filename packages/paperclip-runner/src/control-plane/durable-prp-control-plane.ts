@@ -467,14 +467,27 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
 /** Work the event window costs per inbound event, counted so a test can hold it flat as the window grows. */
 export const durablePrpWorkCounters = { eventIndexBuilds: 0, evictionScanSteps: 0 };
 
-function evictionCandidate(state: StoredCoreState): number {
+/** The latest event of each anchor type in the window: those are never evicted. */
+function latestAnchorEvents(events: readonly DurableRecoveryCommittedEvent[]): Map<string, DurableRecoveryCommittedEvent> {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
-  durablePrpWorkCounters.evictionScanSteps += state.committedEvents.length;
-  for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => {
+  durablePrpWorkCounters.evictionScanSteps += events.length;
+  for (const event of events) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
+  return latest;
+}
+
+/** The oldest event that is neither the latest of its anchor type nor an unsettled semantic input, or -1. */
+function firstEvictableEvent(state: StoredCoreState, latest: ReadonlyMap<string, DurableRecoveryCommittedEvent>): number {
+  const events = state.committedEvents;
+  for (let index = 0; index < events.length; index += 1) {
     durablePrpWorkCounters.evictionScanSteps += 1;
-    return latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state);
-  });
+    const event = events[index]!;
+    if (latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state)) return index;
+  }
+  return -1;
+}
+
+function evictionCandidate(state: StoredCoreState): number {
+  return firstEvictableEvent(state, latestAnchorEvents(state.committedEvents));
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -2364,6 +2377,9 @@ class DurableCoreStore {
   #eventDeltas: StoreEventDelta[] = [];
   #committedEventsById: Map<string, DurableRecoveryCommittedEvent> | null = null;
   #committedEventsIndexedRef: readonly DurableRecoveryCommittedEvent[] | null = null;
+  #latestAnchors: Map<string, DurableRecoveryCommittedEvent> | null = null;
+  #latestAnchorsRef: readonly DurableRecoveryCommittedEvent[] | null = null;
+  #latestAnchorsCount = 0;
   revision = 0;
   onChange: (() => void) | null = null;
   #pendingEvent: {
@@ -2412,6 +2428,40 @@ class DurableCoreStore {
   #invalidateCommittedEventIndex(): void {
     this.#committedEventsById = null;
     this.#committedEventsIndexedRef = null;
+    this.#latestAnchors = null;
+    this.#latestAnchorsRef = null;
+  }
+
+  /** Which event the full window would give up next: the same answer as evictionCandidate(this.state), without a pass over the window per event. */
+  evictionCandidate(): number {
+    const events = this.#state.committedEvents;
+    if (this.#latestAnchors === null || this.#latestAnchorsRef !== events) {
+      this.#latestAnchors = latestAnchorEvents(events);
+      this.#latestAnchorsRef = events;
+      this.#latestAnchorsCount = events.length;
+    }
+    return firstEvictableEvent(this.#state, this.#latestAnchors);
+  }
+
+  /** Carry the anchor index across one committed event, like the id index. The evicted event is never a latest anchor. */
+  #syncLatestAnchors(events: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): void {
+    const latest = this.#latestAnchors;
+    if (latest === null) return;
+    // A window that is not exactly one delta past the indexed one was changed some other way: index it again on demand.
+    const expectedCount = this.#latestAnchorsCount + (delta.kind === "append" && delta.evicted === undefined ? 1 : 0);
+    if (events.length !== expectedCount || (delta.kind === "append" && events[events.length - 1] !== delta.added)) {
+      this.#latestAnchors = null;
+      this.#latestAnchorsRef = null;
+      return;
+    }
+    if (delta.kind === "append") {
+      if (delta.evicted !== undefined && latest.get(delta.evicted.eventType) === delta.evicted) latest.delete(delta.evicted.eventType);
+      if (evictionAnchorEventTypes.has(delta.added.eventType)) latest.set(delta.added.eventType, delta.added);
+    } else if (latest.get(delta.previous.eventType) === delta.previous) {
+      latest.set(delta.updated.eventType, delta.updated);
+    }
+    this.#latestAnchorsRef = events;
+    this.#latestAnchorsCount = events.length;
   }
 
   #syncCommittedEventIndex(events: readonly DurableRecoveryCommittedEvent[], delta?: StoreEventDelta): void {
@@ -2422,11 +2472,13 @@ class DurableCoreStore {
         }
         this.#committedEventsById.set(delta.added.sourceEventId, delta.added);
         this.#committedEventsIndexedRef = events;
+        this.#syncLatestAnchors(events, delta);
         return;
       }
       if (delta.kind === "replay") {
         this.#committedEventsById.set(delta.updated.sourceEventId, delta.updated);
         this.#committedEventsIndexedRef = events;
+        this.#syncLatestAnchors(events, delta);
         return;
       }
     }
@@ -5810,7 +5862,7 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? this.#store.evictionCandidate()
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -5865,7 +5917,7 @@ export class DurablePrpControlPlane {
       const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = state === this.#store.state ? this.#store.evictionCandidate() : evictionCandidate(state);
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
