@@ -360,6 +360,7 @@ import {
   settleInterruptedNativeBootstrap,
   settleCancelledLegacyPreparation,
   settleUnstartedCancelledLegacyRun,
+  markAdapterCopyBackFailure,
 } from "./legacy-execution-recovery.js";
 import { resumePauseInterruptedWork, resumeTurnStoppedRun } from "./issue-tree-resume.js";
 import { resumeAgentPauseTurnStops } from "./agent-pause-resume.js";
@@ -4284,7 +4285,8 @@ export function heartbeatService(
             onNativeSessionResumeScheduled: () => { nativeSessionResumeScheduled = true; },
             onNativeOwnershipHeld: () => { nativeOwnershipHeld = true; },
             onProviderResourceDisposition: (value) => { providerResourceDispositionForRun = value; },
-            onWorkspaceRestoreFailure: (evidence) => { requiredWorkspaceRestoreEvidence = evidence; },
+            // Only the adapter's own copy-back failure reaches here: keep that origin if the receipt write fails.
+            onWorkspaceRestoreFailure: (evidence) => { requiredWorkspaceRestoreEvidence = markAdapterCopyBackFailure(evidence); },
           },
         }));
         if (!execution.dispatched) return;
