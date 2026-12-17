@@ -5,7 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { createNativeSessionHandoffLoader, startOverReason } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -35,6 +35,10 @@ type SessionMetadataInput = Parameters<typeof buildEffectiveRunSessionConfigMeta
 type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
+
+/** A skill test's tool set does not carry read_previous_session (native-skill-test-scope.ts). */
+const isSkillTestContext = (context: Record<string, unknown>) => Boolean(context.paperclipSkillTest)
+  || context.workMode === "skill_test" || (context.paperclipIssue as { workMode?: unknown } | undefined)?.workMode === "skill_test";
 
 export interface HeartbeatSessionPreparationInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
@@ -318,6 +322,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
+    // A Pi Runner fresh start names the agent's previous session on the task (read_previous_session reads Pi sessions;
+    // a skill test's tool set does not carry it).
+    ...(piSession && !isSkillTestContext(context) ? { runId: run.id, startOverReason: startOverReason({ resetTaskSession,
+      sessionResetReason, context, hasTaskSession: taskSession != null }) } : {}),
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
