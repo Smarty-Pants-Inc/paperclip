@@ -54,6 +54,7 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { ADMITTED_PROJECT_ID_KEY } from "./admitted-project.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
   WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
@@ -164,6 +165,14 @@ export function runContextSnapshotString(key: "issueId" | "projectId" | "routine
   const field = sql.raw(`'${key}'`);
   return sql<string | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${field}) = 'string'
     then ${heartbeatRuns.contextSnapshot} ->> ${field} end`;
+}
+
+/** The run's admitted project (admitted-project.ts) in SQL: the saved admission key, else the saved project of an older run. */
+export function runAdmittedProjectIdSql() {
+  return sql<string | null>`coalesce(
+    case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)}) = 'string'
+      then ${heartbeatRuns.contextSnapshot} ->> ${sql.raw(`'${ADMITTED_PROJECT_ID_KEY}'`)} end,
+    ${runContextSnapshotString("projectId")})`;
 }
 
 /**
@@ -1171,7 +1180,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             companyId: heartbeatRuns.companyId,
             agentId: heartbeatRuns.agentId,
             issueId: boundRunIssueIdSql(),
-            projectId: runContextSnapshotString("projectId"),
+            projectId: runAdmittedProjectIdSql(),
             routineId: runContextSnapshotString("routineId"),
           })
           .from(heartbeatRuns)
