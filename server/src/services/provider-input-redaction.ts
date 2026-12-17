@@ -1,5 +1,6 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 
 /**
@@ -74,4 +75,39 @@ export async function maskProviderInputAfterEnvironment<Locals extends Record<st
   scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
   await maskProviderContext(db, scope, context);
   return (await providerInputRedactor(db, scope))(locals);
+}
+
+/** The error a delivery records when a person's input could not be masked (an unreadable registry). */
+export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
+
+/**
+ * Tell the person, once per question, that their answer was saved but not sent: it could not be checked for the task's
+ * secret values. Fixed text, written by code; it quotes nothing of the answer.
+ */
+export async function postUnmaskableAnswerNotice(db: Db, input: { companyId: string; issueId: string; interactionId: string }) {
+  const key = `unmaskable-answer:${input.interactionId}`;
+  const { issueService } = await import("./issues.js");
+  const publications: ActivityPublication[] = [];
+  await db.transaction(async (tx) => {
+    const [issue] = await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
+    if (!issue) return;
+    const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, key),
+    )).limit(1);
+    if (existing) return;
+    const body = "Your answer is saved on its card but was not sent to the agent: this task's record of secret values " +
+      "could not be read, so the answer could not be checked for secrets before sending. An admin can repair the record; " +
+      "your answer stays on the card.";
+    const notice = await issueService(tx as unknown as Db).addComment(input.issueId, body, {}, {
+      authorType: "system", clientRequestId: key,
+      presentation: { kind: "system_notice", tone: "warning", title: "Answer not sent", detailsDefaultOpen: true, density: "compact" },
+    }, tx);
+    await logActivity(tx as unknown as Db, {
+      companyId: input.companyId, actorType: "system", actorId: "question-response-delivery", action: "issue.comment_added",
+      entityType: "issue", entityId: input.issueId,
+      details: { commentId: notice.id, source: PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
+    }, publications);
+  });
+  for (const publication of publications) publishActivity(publication);
 }
