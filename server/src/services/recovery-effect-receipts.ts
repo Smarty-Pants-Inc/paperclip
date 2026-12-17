@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, sql, ne, inArray } from "drizzle-orm";
+import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
@@ -14,7 +14,7 @@ export const RUNNER_API_RELEASED_ACTION = "runner.api_released";
 
 /** The refusal holds no stored value: no target, parameters or body. What lifts it matches settleUnknownApiReceipt. */
 const unknownApiOutcome = (priorRunId: string, lifts: string) => ({ ok: false, status: null, error: "api_outcome_unknown",
-  outcome: "unknown", priorRunId, guidance: "An earlier run in this retry chain made this operation on the same target, or on one "
+  outcome: "unknown", priorRunId, guidance: "An earlier run on this task made this operation on the same target, or on one "
     + `that cannot be told apart from it, and it may already have applied. This call was not sent. Reading the current state does not lift this; ${lifts} `
     + "Independent work, reads and other operations remain available." });
 
@@ -96,7 +96,10 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
       ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`,
     ne(heartbeatRuns.id, input.runId),
-    inArray(heartbeatRuns.id, [...ancestry])));
+    // A missing recovery edge (a promoted run has none) does not prove independence: earlier runs on the task
+    // still fence, unless their target is proven distinct. Only the ancestry's exact successes are reused.
+    or(inArray(heartbeatRuns.id, [...ancestry]),
+      sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs where id = ${input.runId})`)));
   let completed: Record<string, unknown> | null = null;
   for (const source of sources) {
     for (const [callKey, value] of Object.entries(record(source.result?.apiToolReceipts))) {
@@ -126,7 +129,7 @@ export async function priorRecoveryApiReceipt(db: Db, input: {
       if (result.ok === false && typeof result.status === "number" &&
           result.status >= 400 && result.status < 500 && result.status !== 408) continue;
       if (result.ok !== true) return { state: "pending", result: unknownApiOutcome(source.id,
-        "the server's answer to the earlier call does not show whether it applied, so nothing in this retry chain lifts it.") };
+        "the server's answer to the earlier call does not show whether it applied, so no later record lifts it.") };
       // Successful effects belong to their original intent, not every later
       // request on this task. Uncertain effects above retain their wider fence.
       if (ancestry.has(source.id) && receipt.digest === input.digest) completed = receipt;

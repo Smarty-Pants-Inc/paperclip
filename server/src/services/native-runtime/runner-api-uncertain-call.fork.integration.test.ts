@@ -3,8 +3,11 @@ import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { activityLog, goals, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, completionContracts, goals, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { heartbeatService } from "../heartbeat.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // A runner's call_api mutation whose outcome the runner never learned, retried by a later run.
@@ -17,6 +20,18 @@ const callKey = (callId: string) => createHash("sha256").update(callId).digest("
 
 type Fixture = Awaited<ReturnType<Awaited<ReturnType<typeof startRunnerApiTestServer>>["fixture"]>>;
 type Result = Record<string, any>;
+type TestDb = Awaited<ReturnType<typeof startRunnerApiTestServer>>["db"];
+
+/** The comment route fails after its commit, for one run: the database refuses that run's comment activity row, which
+ * the route writes after the comment commits, with the error a full disk gives. The route answers 500; the comment stays. */
+async function failAfterCommentCommit(db: TestDb, runId: string, post: () => Promise<Result>) {
+  await db.execute(sql.raw(`create or replace function refuse_comment_activity() returns trigger language plpgsql as $$
+    begin raise exception 'could not extend file' using errcode = '53100'; end $$`));
+  await db.execute(sql.raw(`create trigger refuse_comment_activity before insert on activity_log for each row
+    when (new.action = 'issue.comment_added' and new.run_id = '${runId}') execute function refuse_comment_activity()`));
+  try { return await post(); }
+  finally { await db.execute(sql.raw("drop trigger refuse_comment_activity on activity_log")); }
+}
 
 describe("an uncertain runner API call across a retry", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -221,27 +236,21 @@ describe("an uncertain runner API call across a retry", () => {
     expect(await commentsOn(retry.authority, fixture.blockerId)).toEqual(["Dependency note."]);
   });
 
-  it("does not let an earlier run outside the retry chain fence a retry", async () => {
+  it("lets an earlier run outside the retry chain fence a retry on the same target only", async () => {
     const fixture = await server.fixture();
-    const releaseIssue = await hold(tx => tx.select({ id: issues.id }).from(issues).where(eq(issues.id, fixture.blockerId)).for("update"));
-    const posted = comment(fixture.authority, "plan-a", fixture.blockerId, "Plan A.");
-    await arrived(fixture.runId, "plan-a");
+    expect(await failAfterCommentCommit(server.db, fixture.runId, () => comment(fixture.authority, "plan-a", fixture.blockerId, "Plan A.")))
+      .toMatchObject({ ok: false, status: 500, outcome: "unknown" });
     await finish(fixture.runId);
-    // The same uncertain call fences a run in its chain.
-    const inChain = await laterRun(fixture, fixture.runId);
-    expect(await comment(inChain.authority, "plan-b-in-chain", fixture.blockerId, "Plan B."))
-      .toMatchObject({ error: "api_outcome_unknown", priorRunId: fixture.runId });
-    await finish(inChain.id);
-    // A later run on the task that is not a retry of it fails, and its own retry makes the call.
+    // A later run on the task that is not a retry of it fails, and its own retry has no edge back to the call.
     const unrelated = await laterRun(fixture, null);
     await finish(unrelated.id);
     const retry = await laterRun(fixture, unrelated.id);
-    const planB = comment(retry.authority, "plan-b", fixture.blockerId, "Plan B.");
-    await arrived(retry.id, "plan-b");
-    await releaseIssue();
-    expect(await posted).toMatchObject({ outcome: "unknown" });
-    expect(await planB).toMatchObject({ ok: true, status: 201 });
-    expect((await commentsOn(retry.authority, fixture.blockerId)).sort()).toEqual(["Plan A.", "Plan B."]);
+    const again = await comment(retry.authority, "plan-a-again", fixture.blockerId, "Plan A.");
+    // Its own task is a target proven distinct from the uncertain one.
+    const own = await comment(retry.authority, "own-note", fixture.issueId, "Own note.");
+    expect({ again, own, onTarget: await commentsOn(retry.authority, fixture.blockerId), onOwn: await commentsOn(retry.authority, fixture.issueId) })
+      .toEqual({ again: expect.objectContaining({ ok: false, status: null, error: "api_outcome_unknown", priorRunId: fixture.runId }),
+        own: expect.objectContaining({ ok: true, status: 201 }), onTarget: ["Plan A."], onOwn: ["Own note."] });
   });
 
   it.each(["finished", "released"] as const)("refuses a late request whose run is %s before its route runs", async state => {
@@ -268,5 +277,99 @@ describe("an uncertain runner API call across a retry", () => {
         .toEqual([{ details: { callKey: callKey("late-comment"), status: 409 } }]), { timeout: 10_000, interval: 25 });
       expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(state === "released" ? ["Late note."] : []);
     } finally { await relay.close(); }
+  });
+});
+
+// A run the server promotes from a waiting message has no recovery edge to the run before it, and a person's
+// Retry of the promoted run reaches only the promoted run. The earlier run's uncertain call must still fence.
+describe("an uncertain runner API call before a promoted run and a person's Retry", () => {
+  let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
+  const names = ["PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_SECRETS_MASTER_KEY_FILE", "PAPERCLIP_RUNNER_API_TOOLS_ENABLED",
+    "PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS"] as const;
+  const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  beforeAll(async () => {
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
+    delete process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED;
+    delete process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS;
+    server = await startRunnerApiTestServer({ humanSessions: true });
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = join(server.root, "master.key");
+  }, 60_000);
+  afterAll(async () => {
+    try { await server?.close(); }
+    finally { for (const name of names) { if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name]; } }
+  });
+
+  it("refuses the same comment to a person's Retry of a promoted run, and reading back shows one", async () => {
+    const fixture = await server.fixture({ connectionScenario: "fresh" });
+    const cookie = await server.humanSession(fixture.userId!);
+    const asPerson = (method: "GET" | "POST", path: string, body?: unknown) => fetch(`${server.apiUrl}/api${path}`, { method,
+      headers: { "content-type": "application/json", cookie, origin: server.apiUrl }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const note = "Handoff: the importer needs one more pass.";
+    const postNote = (runId: string, callId: string) => new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, runId })
+      .execute({ tool: "call_api", callId, arguments: { operationId: COMMENT, pathParams: { id: fixture.issueId }, body: { body: note } } }) as Promise<Result>;
+    /** Read back through the real route, as the person. */
+    const notes = async () => ((await (await asPerson("GET", `/issues/${fixture.issueId}/comments`)).json()) as Array<{ body: string }>)
+      .map(entry => entry.body).filter(body => body === note);
+    const run = async (id: string) => (await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
+
+    // A's comment commits, then the route's work after the commit fails, so the route answers 500 and A cannot know it applied.
+    const first = await failAfterCommentCommit(server.db, fixture.runId, () => postNote(fixture.runId, "handoff"));
+    expect(first).toMatchObject({ ok: false, status: 500, outcome: "unknown" });
+    expect(await notes()).toEqual([note]);
+
+    // While A runs, a person's message to the agent waits behind A's execution.
+    expect((await asPerson("POST", `/issues/${fixture.issueId}/comments`, { body: "Please also check the log." })).status).toBe(201);
+    // The route queues the agent's wake after it answers; wait for the server's own row.
+    const waiting = await vi.waitFor(async () => {
+      const [wake] = await server.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, fixture.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      expect(wake).toBeDefined();
+      return wake!;
+    }, { timeout: 10_000, interval: 25 });
+    // A's runner delivered its turn's result, and then its process was lost. These are the rows the server keeps for
+    // an accepted result; without one, the end of a native run holds the task for reconciliation and promotes nothing.
+    const [contract] = await server.db.insert(completionContracts).values({ companyId: fixture.companyId, issueId: fixture.issueId,
+      revision: 1, schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: "test", criteria: [] },
+      canonicalSha256: randomUUID(), createdByActorType: "system", createdByActorId: "test" }).returning();
+    await server.db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, fixture.runId));
+    const [accepted] = await server.db.insert(nativeRunResults).values({ companyId: fixture.companyId, issueId: fixture.issueId,
+      runId: fixture.runId, completionContractId: contract!.id, turnId: "turn-1", serverFingerprint: "test", canonicalSha256: "test",
+      schemaStatus: "accepted", resultJson: { result: { ...structuredClone(CONTROL_PLANE_CONFORMANCE_RESULT), reportedWorkDisposition: "yielded",
+        summary: "Posted the handoff.", completionClaim: { contractRevision: "test", objectiveSatisfied: false, criteria: [], remainingWork: [] },
+        evidence: [], verification: [], attentionRequests: [], artifacts: [] },
+      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" } } }).returning();
+    await server.db.insert(nativeRunFinalizations).values({ companyId: fixture.companyId, issueId: fixture.issueId, runId: fixture.runId,
+      phase: "committed", resultId: accepted!.id });
+
+    // The server's reaper ends A and releases the task; the release promotes the waiting message into B.
+    await heartbeatService(server.db).reapOrphanedRuns();
+    expect(await run(fixture.runId)).toMatchObject({ status: "failed", errorCode: "process_lost" });
+    const [promoted] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, waiting.id));
+    expect(promoted).toMatchObject({ retryOfRunId: null });
+    // The server starts B, and B fails: no runner can be started for it here.
+    await vi.waitFor(async () => expect(await run(promoted!.id)).toMatchObject({ status: "failed", finishedAt: expect.any(Date) }),
+      { timeout: 60_000, interval: 50 });
+
+    // The agent is busy on its other task, so the person's Retry waits in the agent's queue.
+    await server.db.insert(heartbeatRuns).values({ companyId: fixture.companyId, agentId: fixture.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: fixture.blockerId, invocationSource: "assignment", contextSnapshot: { issueId: fixture.blockerId } });
+    const pressed = await asPerson("POST", `/issues/${fixture.issueId}/retry`, { observedRunId: promoted!.id, idempotencyKey: randomUUID() });
+    const receipt = await pressed.json() as { requestId: string; accepted: boolean };
+    expect(pressed.status, JSON.stringify(receipt)).toBe(202);
+    const retryId = await vi.waitFor(async () => {
+      const [wake] = await server.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId));
+      expect(wake?.runId).toEqual(expect.any(String));
+      return wake!.runId!;
+    }, { timeout: 10_000, interval: 25 });
+    expect(await run(retryId)).toMatchObject({ status: "queued" });
+    // A runner claims C: the rows its claim writes.
+    await server.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", nativeIssueId: fixture.issueId })
+      .where(eq(heartbeatRuns.id, retryId));
+    await server.db.update(issues).set({ executionRunId: retryId }).where(eq(issues.id, fixture.issueId));
+
+    const again = await postNote(retryId, "handoff-again");
+    expect({ again, notes: await notes() }).toEqual({ notes: [note],
+      again: expect.objectContaining({ ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown", priorRunId: fixture.runId }) });
   });
 });
