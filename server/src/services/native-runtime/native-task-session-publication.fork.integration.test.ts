@@ -8,6 +8,7 @@ import { agents, agentTaskSessions, companies, companyMemberships, completionCon
   nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { aiConnectionService } from "../ai-connections.js";
 import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
+import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { prepareHeartbeatSession } from "../heartbeat/session-preparation.js";
 import { getAdapterSessionCodec } from "../heartbeat/run-state.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../heartbeat/workspaces.js";
@@ -143,102 +144,156 @@ describe("a stale task session on a blocked task (fork)", () => {
     expect(run.session).toMatchObject({ lastRunId: task.priorRunId, sessionParamsJson: { sessionId: task.priorSessionId } });
   });
 
-  // A -> B -> A through the real managed AI runtime and session preparation: on an organization grant, A holds a personal
-  // credential, so B's run cannot resume A's session (taskSessionCredentialCompatible false) and starts fresh. Its publication
-  // must not take A's row over, and A's next run must resume A's own session.
-  it("keeps the writer's conversation when another person's run on the task could not resume it (A, B, A)", async () => {
+  /**
+   * A blocked task on an organization grant, run through the real managed AI runtime and session preparation. `run` is one run
+   * for a person: managed (the agent's AI account) or not (the environment uses authentication configured on the remote
+   * machine: no AI binding and no managed runtime, as execution-configuration.ts and heartbeat.ts select it). `config` changes
+   * the agent's adapter configuration from that run on, so the saved fingerprint no longer matches.
+   */
+  async function realSelectionTask(cleanup: Array<() => Promise<void>>, input: { personalCredential: boolean }) {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), contractId = randomUUID();
+    const agentConfig = { provider: "pi_rpc", model: "paperclip/gateway-model" };
+    await db.insert(companies).values({ id: companyId, name: "Stale identity", issuePrefix: `I${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Pi", adapterType: "paperclip_runner", status: "running", adapterConfig: agentConfig });
+    await db.insert(companyMemberships).values(["writer-a", "commenter-b"].map(principalId =>
+      ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));
+    await db.insert(issues).values({ id: issueId, companyId, title: "Stale identity", status: "blocked", assigneeAgentId: agentId });
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "standalone-v1", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "standalone-v1", objective: "Conformance", criteria: [{ id: "objective", requirement: "Complete" }] },
+      canonicalSha256: "stale-contract", createdByActorType: "system", createdByActorId: "test" });
+    const service = aiConnectionService(db);
+    const shared = await service.save(companyId, "writer-a", { provider: "openai", method: "api_key", ownership: "shared",
+      name: "Company gateway", apiKey: "fixture-shared", agentIds: [], allAgents: true,
+      routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "https://gateway.example/v1", models: [{ id: "gateway-model" }] } },
+      "fixture-shared");
+    // With a personal credential, A's conversations are A's alone: no other person may continue one.
+    if (input.personalCredential) await service.save(companyId, "writer-a", { provider: "openai", method: "api_key", ownership: "personal",
+      name: "A's own key", apiKey: "fixture-a", agentIds: [], allAgents: true }, "fixture-a");
+    const binding = { provider: "openai", method: "api_key", mode: "shared", ...shared };
+    let configChange: Record<string, unknown> = {};
+
+    /** One run for `person`: the real session preparation, then the run as the Runner reports it, then its publication. */
+    const run = async (person: string, options: { managed?: boolean; config?: Record<string, unknown> } = {}) => {
+      const managed = options.managed ?? true;
+      if (options.config) configChange = options.config;
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      const runtime = managed ? await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: person,
+        adapterType: "paperclip_runner", binding: binding as never, config: { ...agentConfig, ...configChange } }) : undefined;
+      if (runtime) cleanup.push(() => runtime.cleanup());
+      const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
+      const runId = randomUUID(), runner = randomUUID(), control = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, status: "running",
+        runtimeMode: "native", responsibleUserId: person, runnerInstanceId: runner, completionContractId: contractId,
+        completionContractSha256: "stale-contract", startedAt: new Date(), runnerProfileJson: {}, contextSnapshot: {} });
+      // As the queue's claim stamps every run this release starts: its reads are counted from the start (queue.ts).
+      await stampReadTrackedRun(db, { companyId, runId });
+      const codec = getAdapterSessionCodec("paperclip_runner");
+      const prepared = await prepareHeartbeatSession(db, {
+        run: { id: runId, createdAt: new Date() }, agent: agent!,
+        task: { context: { issueId, taskKey: issueId }, issueRef: { id: issueId }, issueContext: null, taskProjectContext: null,
+          workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
+        session: { taskSession: taskSession ?? null, taskSessionDecodedParams: (taskSession?.sessionParamsJson ?? null) as Record<string, unknown> | null,
+          explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: codec },
+        config: { runtimeConfig: { ...agentConfig, ...configChange, ...runtime?.config }, agentIdentity: undefined, issueAssigneeOverrides: null,
+          originalAiIssueOverrides: null, managedAiRuntime: runtime, responsibleUserId: person, aiBinding: runtime ? binding as never : undefined,
+          requestedAiBinding: runtime ? binding as never : undefined, secretManifest: [], runtimeSkillEntries: [], routineEnvContext: { env: null } },
+        workspace: { requestedExecutionWorkspaceMode: "agent_default", effectiveExecutionWorkspaceMode: "agent_default",
+          projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
+          requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null } as never,
+        environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
+        getLatestAgentConfigRevision: async () => null,
+      } as never);
+      // As resolveHeartbeatAdapterSession records it: only a managed run saves an AI identity with its session.
+      if (runtime) prepared.sessionConfigMetadata.aiCredentialIdentity = runtime.sessionIdentity;
+      const previous = typeof taskSession?.sessionParamsJson?.sessionId === "string" ? taskSession.sessionParamsJson.sessionId : null;
+      // As resolveHeartbeatAdapterSession decides: a reset, or an identity that cannot resume the row, gets no session to resume.
+      const kept = !prepared.resetTaskSession && prepared.taskSessionCredentialCompatible && previous !== null;
+      const sessionId = kept ? previous! : randomUUID();
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, runId));
+      const owner = { companyId, issueId, runId, authorityRunId: runId, bootId: "identity-boot", generation: 1, leaseOwner: "identity-owner" };
+      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", controllerBootId: owner.bootId,
+        controllerGeneration: owner.generation, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
+      const portBinding: PaperclipControlPlaneBinding = { companyId, agentId, issueId, runId, sessionId, completionContractId: contractId,
+        completionContractSha256: "stale-contract", sourceInstanceId: runner, controlPlaneSourceInstanceId: control };
+      // The publication context as runtime execution builds it, with session preparation's decision about the row it read.
+      const context = { taskKey: issueId, adapterType: "paperclip_runner",
+        sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ cwd: "/working" }, prepared.configuredModel, prepared.sessionConfigMetadata),
+        ...(prepared.sessionConfigMetadata.sharedAudience ? { sharedAudience: prepared.sessionConfigMetadata.sharedAudience } : {}),
+        staleTakeover: { lastRunId: taskSession?.lastRunId ?? null, identityCompatible: prepared.taskSessionCredentialCompatible === true },
+      } as NativeTaskSessionPublicationContext;
+      const snapshot: PersistedNativeSession = { backendKind: "mock", sessionId, identity: { companyId, agentId, issueId, runId, sessionId },
+        providerSessionId: `provider-${sessionId}`, activeTurnId: null, pendingRuntimeRequests: [], goal: null,
+        semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL };
+      const port = new PaperclipControlPlanePort(db, portBinding, { taskSessionPublication: context, taskSessionPublicationOwner: owner });
+      await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: snapshot.identity, sourceInstanceId: runner });
+      await applyRunnerGoalPrpEvent(db, { ...portBinding, adapterType: "paperclip_runner" }, { eventType: "session.goal.snapshot",
+        sourceInstanceId: runner, sourceRunId: runId, sourceSeq: 1, payload: { goal: null, workingNow: false } });
+      await new PaperclipControlPlanePort(db, portBinding).completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT,
+        terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: `turn-${runId}` });
+      await port.checkpointSession(snapshot);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      return { kept, sessionId, outcome: (finished!.runnerProfileJson?.nativeTaskSessionPublication as { outcome?: string } | undefined)?.outcome };
+    };
+    return { run };
+  }
+
+  /** Runs `body` with a private Paperclip home, then releases every runtime it prepared. */
+  async function withRealSelection(body: (cleanup: Array<() => Promise<void>>) => Promise<void>) {
     const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-stale-takeover-")));
     vi.stubEnv("PAPERCLIP_HOME", home);
     vi.stubEnv("PAPERCLIP_INSTANCE_ID", "stale-takeover");
-    const runtimes: Array<{ cleanup: () => Promise<void> }> = [];
+    const cleanup: Array<() => Promise<void>> = [];
     try {
-      const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), contractId = randomUUID();
-      const agentConfig = { provider: "pi_rpc", model: "paperclip/gateway-model" };
-      await db.insert(companies).values({ id: companyId, name: "Stale identity", issuePrefix: `I${companyId.slice(0, 7)}` });
-      await db.insert(agents).values({ id: agentId, companyId, name: "Pi", adapterType: "paperclip_runner", status: "running", adapterConfig: agentConfig });
-      await db.insert(companyMemberships).values(["writer-a", "commenter-b"].map(principalId =>
-        ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));
-      await db.insert(issues).values({ id: issueId, companyId, title: "Stale identity", status: "blocked", assigneeAgentId: agentId });
-      await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
-        schemaVersion: "paperclip.completion-contract.v1", policyVersion: "standalone-v1", risk: "standard",
-        completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
-        contractJson: { revision: "standalone-v1", objective: "Conformance", criteria: [{ id: "objective", requirement: "Complete" }] },
-        canonicalSha256: "stale-contract", createdByActorType: "system", createdByActorId: "test" });
-      const service = aiConnectionService(db);
-      const shared = await service.save(companyId, "writer-a", { provider: "openai", method: "api_key", ownership: "shared",
-        name: "Company gateway", apiKey: "fixture-shared", agentIds: [], allAgents: true,
-        routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "https://gateway.example/v1", models: [{ id: "gateway-model" }] } },
-        "fixture-shared");
-      // A holds a personal credential: no other person may continue a conversation A took part in.
-      await service.save(companyId, "writer-a", { provider: "openai", method: "api_key", ownership: "personal", name: "A's own key",
-        apiKey: "fixture-a", agentIds: [], allAgents: true }, "fixture-a");
-      const binding = { provider: "openai", method: "api_key", mode: "shared", ...shared };
-
-      /** One run for `person`: the real session preparation, then the run as the Runner reports it, then its publication. */
-      const personRun = async (person: string) => {
-        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-        const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: person, adapterType: "paperclip_runner",
-          binding: binding as never, config: { ...agentConfig } });
-        runtimes.push(runtime);
-        const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
-        const runId = randomUUID(), runner = randomUUID(), control = randomUUID();
-        await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, status: "running",
-          runtimeMode: "native", responsibleUserId: person, runnerInstanceId: runner, completionContractId: contractId,
-          completionContractSha256: "stale-contract", startedAt: new Date(), runnerProfileJson: {}, contextSnapshot: {} });
-        const codec = getAdapterSessionCodec("paperclip_runner");
-        const prepared = await prepareHeartbeatSession(db, {
-          run: { id: runId, createdAt: new Date() }, agent: agent!,
-          task: { context: { issueId, taskKey: issueId }, issueRef: { id: issueId }, issueContext: null, taskProjectContext: null,
-            workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
-          session: { taskSession: taskSession ?? null, taskSessionDecodedParams: (taskSession?.sessionParamsJson ?? null) as Record<string, unknown> | null,
-            explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: codec },
-          config: { runtimeConfig: { ...agentConfig, ...runtime.config }, agentIdentity: undefined, issueAssigneeOverrides: null,
-            originalAiIssueOverrides: null, managedAiRuntime: runtime, responsibleUserId: person, aiBinding: binding as never,
-            requestedAiBinding: binding as never, secretManifest: [], runtimeSkillEntries: [], routineEnvContext: { env: null } },
-          workspace: { requestedExecutionWorkspaceMode: "agent_default", effectiveExecutionWorkspaceMode: "agent_default",
-            projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
-            requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null } as never,
-          environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
-          getLatestAgentConfigRevision: async () => null,
-        } as never);
-        prepared.sessionConfigMetadata.aiCredentialIdentity = runtime.sessionIdentity;
-        const previous = typeof taskSession?.sessionParamsJson?.sessionId === "string" ? taskSession.sessionParamsJson.sessionId : null;
-        const kept = !prepared.resetTaskSession && previous !== null;
-        const sessionId = kept ? previous! : randomUUID();
-        await db.update(heartbeatRuns).set({ nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, runId));
-        const owner = { companyId, issueId, runId, authorityRunId: runId, bootId: "identity-boot", generation: 1, leaseOwner: "identity-owner" };
-        await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", controllerBootId: owner.bootId,
-          controllerGeneration: owner.generation, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
-        const portBinding: PaperclipControlPlaneBinding = { companyId, agentId, issueId, runId, sessionId, completionContractId: contractId,
-          completionContractSha256: "stale-contract", sourceInstanceId: runner, controlPlaneSourceInstanceId: control };
-        // The publication context as runtime execution builds it, with session preparation's decision about the row it read.
-        const context = { taskKey: issueId, adapterType: "paperclip_runner",
-          sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ cwd: "/working" }, prepared.configuredModel, prepared.sessionConfigMetadata),
-          staleTakeover: { lastRunId: taskSession?.lastRunId ?? null, identityCompatible: prepared.taskSessionCredentialCompatible === true },
-        } as NativeTaskSessionPublicationContext;
-        const snapshot: PersistedNativeSession = { backendKind: "mock", sessionId, identity: { companyId, agentId, issueId, runId, sessionId },
-          providerSessionId: `provider-${sessionId}`, activeTurnId: null, pendingRuntimeRequests: [], goal: null,
-          semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL };
-        const port = new PaperclipControlPlanePort(db, portBinding, { taskSessionPublication: context, taskSessionPublicationOwner: owner });
-        await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: snapshot.identity, sourceInstanceId: runner });
-        await applyRunnerGoalPrpEvent(db, { ...portBinding, adapterType: "paperclip_runner" }, { eventType: "session.goal.snapshot",
-          sourceInstanceId: runner, sourceRunId: runId, sourceSeq: 1, payload: { goal: null, workingNow: false } });
-        await new PaperclipControlPlanePort(db, portBinding).completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT,
-          terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: `turn-${runId}` });
-        await port.checkpointSession(snapshot);
-        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-        return { kept, sessionId, outcome: (run!.runnerProfileJson?.nativeTaskSessionPublication as { outcome?: string } | undefined)?.outcome };
-      };
-      const a1 = await personRun("writer-a");
-      const b = await personRun("commenter-b");
-      const a2 = await personRun("writer-a");
-      expect({ a1: a1.outcome, bKept: b.kept, b: b.outcome, a2Kept: a2.kept, a2Session: a2.sessionId === a1.sessionId })
-        .toEqual({ a1: "published", bKept: false, b: "suppressed_newer", a2Kept: true, a2Session: true });
+      await body(cleanup);
     } finally {
-      for (const runtime of runtimes) await runtime.cleanup();
+      for (const release of cleanup) await release();
       vi.unstubAllEnvs();
       await rm(home, { recursive: true, force: true });
     }
-  });
+  }
+
+  // A -> B -> A through the real managed AI runtime and session preparation: on an organization grant, A holds a personal
+  // credential, so B's run cannot resume A's session (taskSessionCredentialCompatible false) and starts fresh. Its publication
+  // must not take A's row over, and A's next run must resume A's own session.
+  it("keeps the writer's conversation when another person's run on the task could not resume it (A, B, A)", () => withRealSelection(async cleanup => {
+    const task = await realSelectionTask(cleanup, { personalCredential: true });
+    const a1 = await task.run("writer-a");
+    const b = await task.run("commenter-b");
+    const a2 = await task.run("writer-a");
+    expect({ a1: a1.outcome, bKept: b.kept, b: b.outcome, a2Kept: a2.kept, a2Session: a2.sessionId === a1.sessionId })
+      .toEqual({ a1: "published", bKept: false, b: "suppressed_newer", a2Kept: true, a2Session: true });
+  }));
+
+  // Managed -> unmanaged -> managed: A's run saves its session under A's AI identity. The environment then switches to the remote
+  // machine's own authentication, so the next run has no managed identity: preparation calls it compatible (nothing to compare),
+  // yet it starts fresh (the fingerprint differs). Its session carries no AI identity, so taking A's row over would leave A's
+  // next managed run a row it rejects, and A's conversation would be lost.
+  it("keeps the writer's conversation across a run with no managed AI identity (managed, unmanaged, managed)", () => withRealSelection(async cleanup => {
+    const task = await realSelectionTask(cleanup, { personalCredential: true });
+    const a1 = await task.run("writer-a");
+    const hostAuth = await task.run("writer-a", { managed: false });
+    const a2 = await task.run("writer-a");
+    expect({ a1: a1.outcome, hostAuthKept: hostAuth.kept, hostAuth: hostAuth.outcome, a2Kept: a2.kept, a2Session: a2.sessionId === a1.sessionId })
+      .toEqual({ a1: "published", hostAuthKept: false, hostAuth: "suppressed_newer", a2Kept: true, a2Session: true });
+  }));
+
+  // What must still work: a takeover whose identity is unchanged. Unmanaged to unmanaged after a configuration change, and two
+  // people on a clean organization grant (nobody holds a personal credential): the fresh session takes the stale row over and the
+  // next run continues it.
+  it.each([
+    { kind: "unmanaged to unmanaged", personalCredential: false, managed: false, second: "writer-a" },
+    { kind: "clean organization sharing", personalCredential: false, managed: true, second: "commenter-b" },
+  ])("a fresh session with the same identity takes the stale row over ($kind)", ({ personalCredential, managed, second }) =>
+    withRealSelection(async cleanup => {
+      const task = await realSelectionTask(cleanup, { personalCredential });
+      const first = await task.run("writer-a", { managed });
+      const changed = await task.run(second, { managed, config: { env: { STALE_TAKEOVER_MARK: "moved" } } });
+      const next = await task.run("writer-a", { managed });
+      expect({ first: first.outcome, changedKept: changed.kept, changed: changed.outcome, nextKept: next.kept,
+        nextSession: next.sessionId === changed.sessionId })
+        .toEqual({ first: "published", changedKept: false, changed: "published", nextKept: true, nextSession: true });
+    }));
 });
