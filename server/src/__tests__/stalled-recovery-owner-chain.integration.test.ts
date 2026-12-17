@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -14,7 +16,11 @@ import {
   userCompanyPreferences,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
+import { issueService } from "../services/issues.js";
 import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 
@@ -67,7 +73,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
 
   /** The worker's run failed and its saved files could not be restored; the real writer records the spent hold. */
   async function spentRecovery(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert> = {}) {
-    const issueId = randomUUID(), runId = randomUUID();
+    const issueId = task.id ?? randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Ship the report", status: "blocked",
       assigneeAgentId: workerId, createdByUserId: PERSON, statusVersion: 3, ...task });
     const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId,
@@ -87,10 +93,10 @@ suite("a spent saved-work recovery that nobody waits on", () => {
   }
 
   const wakesFor = async (agentId: string) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
-  /** The open tasks an agent holds that point at the stalled task (a recovery task under it). */
+  /** The open tasks an agent holds that point at the stalled task (its recovery task, by origin). */
   const recoveryTasksFor = async (agentId: string, stalledIssueId: string) =>
     (await db.select().from(issues).where(eq(issues.assigneeAgentId, agentId)))
-      .filter((issue) => issue.parentId === stalledIssueId && !["done", "cancelled"].includes(issue.status));
+      .filter((issue) => issue.originId === stalledIssueId && !["done", "cancelled"].includes(issue.status));
 
   it("control: a stalled child wakes its parent's agent", async () => {
     const { companyId, ids } = await company(["lead"]);
@@ -113,7 +119,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const wakes = await wakesFor(ids.lead!);
     expect(wakes.length, "the lead is woken").toBeGreaterThan(0);
     const tasks = await recoveryTasksFor(ids.lead!, spent.issueId);
-    expect(tasks, "a recovery task under the stalled task, held by the lead").toHaveLength(1);
+    expect(tasks, "a recovery task for the stalled task, held by the lead").toHaveLength(1);
     expect(wakes.map((wake) => (wake.payload as Record<string, unknown> | null)?.issueId)).toContain(tasks[0]!.id);
     // The stuck assignee is not the one asked to recover it.
     expect(await recoveryTasksFor(ids.worker!, spent.issueId)).toEqual([]);
@@ -179,9 +185,12 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, spent.issueId));
     expect(holds.length, "a second spent recovery action").toBe(2);
 
+    const wakesBefore = (await wakesFor(ids.lead!)).length;
     const result = await sweep(companyId);
     expect(result.failed).toBe(0);
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+    // The open task stays with its first stall: it is not woken again under the new action.
+    expect((await wakesFor(ids.lead!)).length).toBe(wakesBefore);
   }, 60_000);
 
   it("does not write a wake on every pass for an agent that no longer takes wakes", async () => {
@@ -234,5 +243,123 @@ suite("a spent saved-work recovery that nobody waits on", () => {
 
     await sweep(companyId);
     expect((await wakesFor(ids.lead!)).length, "no wake for an agent that may not read it").toBe(before);
+  }, 60_000);
+  it("keeps a private task's text from an agent whose access was withdrawn after the hand-off", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const app = (actor: Record<string, unknown>) => {
+      const instance = express();
+      instance.use(express.json());
+      instance.use((req, _res, next) => { (req as any).actor = actor; next(); });
+      instance.use("/api", issueRoutes(db, {} as never));
+      instance.use(errorHandler);
+      return instance;
+    };
+    const person = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
+    const lead = { type: "agent", source: "agent_jwt", companyId, agentId: ids.lead!, onBehalfOfUserId: null,
+      onBehalfOfMemberships: [] };
+    // A person's private task, worked by the worker and shared with its lead.
+    const sourceId = randomUUID();
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, identifier: "PRV-7", title: "Merger plan ALPHA",
+      description: "Board-only numbers", visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON });
+    const share = await request(app(person)).post(`/api/issues/${spent.issueId}/access-grants`)
+      .send({ subjectType: "agent", subjectId: ids.lead! });
+    expect(share.status, JSON.stringify(share.body)).toBeLessThan(300);
+    await sweep(companyId);
+    const [task] = (await db.select().from(issues).where(eq(issues.assigneeAgentId, ids.lead!)))
+      .filter((issue) => issue.originId === spent.issueId);
+    expect(task, "the lead, who may read the task, is handed its recovery").toBeTruthy();
+
+    // The person withdraws the lead's access and rewrites the task.
+    const revoke = await request(app(person)).post(`/api/issues/${spent.issueId}/access-grants/${share.body.id}/revoke`).send({});
+    expect(revoke.status, JSON.stringify(revoke.body)).toBeLessThan(300);
+    await db.update(issues).set({ title: "Merger plan BRAVO", description: "New board-only numbers" })
+      .where(eq(issues.id, spent.issueId));
+
+    const secrets = ["PRV-7", "Merger plan", "board-only numbers", "Board-only numbers"];
+    const leaks = (text: string) => secrets.filter((secret) => text.includes(secret));
+    const read = await request(app(lead)).get(`/api/issues/${task!.id}`);
+    expect(leaks(JSON.stringify(read.body)), "the recovery task's read").toEqual([]);
+    const context = await request(app(lead)).get(`/api/issues/${task!.id}/heartbeat-context`);
+    expect(leaks(JSON.stringify(context.body)), "the heartbeat context").toEqual([]);
+
+    // The ordinary stranded-assignment dispatch builds the lead's prompt for its task.
+    await db.update(agentWakeupRequests).set({ status: "skipped" }).where(eq(agentWakeupRequests.agentId, ids.lead!));
+    await heartbeatService(db).checkAssignedWorkInvariant({ companyId, issueId: task!.id });
+    const [run] = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, ids.lead!)))
+      .filter((row) => (row.contextSnapshot as Record<string, unknown> | null)?.issueId === task!.id);
+    const runRow = run ?? (await db.insert(heartbeatRuns).values({ companyId, agentId: ids.lead!, invocationSource: "assignment",
+      issueId: task!.id, status: "running", contextSnapshot: { issueId: task!.id, wakeReason: "issue_assigned" } }).returning())[0]!;
+    const [agent] = await db.select().from(agents).where(eq(agents.id, ids.lead!));
+    const [taskRow] = await db.select().from(issues).where(eq(issues.id, task!.id));
+    const promptContext: Record<string, unknown> = { ...(runRow.contextSnapshot as Record<string, unknown>) };
+    const prepared = await prepareHeartbeatTaskContext(db, { run: runRow, agent: agent!,
+      task: { issueRef: taskRow as never, issueContext: taskRow as never, context: promptContext, taskSession: null },
+      policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} as never, recovering: false },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: async () => null } });
+    expect(leaks(JSON.stringify(promptContext)) , "the task prompt").toEqual([]);
+    expect(leaks(JSON.stringify(prepared.paperclipWakePayload ?? {})), "the wake payload").toEqual([]);
+  }, 60_000);
+  it("hands over a detached, neutral recovery task that names its source only to those who may read it", async () => {
+    const OTHER = "owner-chain-other-person";
+    await db.insert(authUsers).values({ id: OTHER, name: "Other", email: "other@owner-chain.example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    const { companyId, ids } = await company(["lead"]);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: OTHER,
+      status: "active", membershipRole: "member" });
+    const app = (actor: Record<string, unknown>) => {
+      const instance = express();
+      instance.use(express.json());
+      instance.use((req, _res, next) => { (req as any).actor = actor; next(); });
+      instance.use("/api", issueRoutes(db, {} as never));
+      instance.use(errorHandler);
+      return instance;
+    };
+    const person = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
+    const other = { type: "board", source: "session", userId: OTHER, companyIds: [companyId], isInstanceAdmin: false };
+    const lead = { type: "agent", source: "agent_jwt", companyId, agentId: ids.lead!, onBehalfOfUserId: null,
+      onBehalfOfMemberships: [] };
+    const sourceId = randomUUID();
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, identifier: "PRV-8", title: "Acquisition target",
+      visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON });
+    const share = await request(app(person)).post(`/api/issues/${spent.issueId}/access-grants`)
+      .send({ subjectType: "agent", subjectId: ids.lead! });
+    expect(share.status, JSON.stringify(share.body)).toBeLessThan(300);
+    const ownerView = async () => ((await request(app(person)).get(`/api/companies/${companyId}/issues?includeBlockedInboxAttention=true`))
+      .body as Array<{ id: string; blockedInboxAttention?: Record<string, unknown> }>).find((issue) => issue.id === spent.issueId);
+    const before = await ownerView();
+    expect(before, "the person sees the stalled task").toBeTruthy();
+    await sweep(companyId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(task, "handed to the lead").toBeTruthy();
+
+    // (d) Detached, neutral, ordinary visibility, and no responsible person: its runs act as the agent alone.
+    expect(task).toMatchObject({ parentId: null, visibility: "open", responsibleUserId: null,
+      title: "Recover a stalled task" });
+    expect(`${task!.title} ${task!.description}`).not.toMatch(/PRV-8|Acquisition target/);
+
+    // (c) Its agent reads it.
+    const read = await request(app(lead)).get(`/api/issues/${task!.id}`);
+    expect(read.status).toBe(200);
+
+    // (a) Another person sees the recovery task in the Blocked view, but not its source;
+    // the task's person sees the source named on it, as today.
+    const list = async (actor: Record<string, unknown>) => {
+      const res = await request(app(actor)).get(`/api/companies/${companyId}/issues?includeBlockedInboxAttention=true`);
+      expect(res.status).toBe(200);
+      return res.body as Array<{ id: string; blockedInboxAttention?: { sourceIssue?: { id: string } | null } }>;
+    };
+    const otherList = await list(other);
+    const otherRow = otherList.find((issue) => issue.id === task!.id);
+    expect(otherRow, "the recovery task is an ordinary task").toBeTruthy();
+    // With the source withheld, the row names only itself (sourceIssue falls back to the row).
+    expect(otherRow!.blockedInboxAttention?.sourceIssue?.id).not.toBe(spent.issueId);
+    expect(JSON.stringify(otherList)).not.toMatch(/PRV-8|Acquisition target/);
+    const ownerRow = (await list(person)).find((issue) => issue.id === task!.id);
+    expect(ownerRow?.blockedInboxAttention?.sourceIssue?.id).toBe(spent.issueId);
+
+    // (b) The task's person sees the stalled task in the Blocked view exactly as before the hand-off:
+    // the private recovery task adds no item and changes none.
+    const after = await ownerView();
+    expect(after?.blockedInboxAttention).toEqual(before?.blockedInboxAttention);
   }, 60_000);
 });
