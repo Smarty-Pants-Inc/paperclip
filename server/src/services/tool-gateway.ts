@@ -28,7 +28,7 @@ import type { runPromptInjectionProvider } from "./prompt-injection-provider.js"
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import type { BudgetServiceHooks } from "./budgets.js";
-import type { PromptInjectionDetectorMetadata } from "@paperclipai/shared";
+import type { PromptInjectionDetectorMetadata, ToolRedactedValueSummary } from "@paperclipai/shared";
 import { connectionManagementService, type ConnectionManagementContext } from "./connection-management.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { measureToolDiscovery, measureRunPhase, recordConnectionCatalogCounts } from "./execution-preparation-timing.js";
@@ -291,7 +291,7 @@ import {
   type ToolRuntimeSlotView,
 } from "./tool-runtime-supervisor.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
+import { TOOL_ERROR_STATUS_KEY, unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
   createPaperclipCloudConnector,
@@ -585,6 +585,17 @@ const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for t
 const secretsHandedOver = new AsyncLocalStorage<string[]>();
 const REDACTED_RESULT_VALUE = "***REDACTED***";
 const RESULT_SUMMARY_WITHHELD = "[result summary withheld: it could not be checked for the run's secret values]";
+
+/**
+ * The resultSummary of a failed call: the HTTP status of the error the tool threw, before any gateway
+ * reclassification (Paperclip's own services throw HttpError, which the gateway answers as 502). The recovery
+ * fence (recovery-effect-receipts.ts) treats a definitive client-error refusal as resolved: nothing applied.
+ */
+function failedCallSummary(error: unknown): ToolRedactedValueSummary | null {
+  const status = error instanceof ToolGatewayHttpError || error instanceof HttpError ? error.status : null;
+  return status === null ? null
+    : { summary: `The call failed (HTTP ${status}).`, [TOOL_ERROR_STATUS_KEY]: status } as ToolRedactedValueSummary;
+}
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
   const toolCode = error instanceof ToolGatewayHttpError && typeof error.details.toolCode === "string" ? error.details.toolCode : undefined;
@@ -13995,13 +14006,12 @@ export function createToolGatewayService(
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary = argumentValidation.summary;
 
-      if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read" &&
-          // This owner has an exact publication receipt/reconciliation protocol.
-          !(tool.providerType === "paperclip_github_chat" &&
-            ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? ""))) {
+      if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read") {
+        // GitHub chat publication owners and the review preflight are exempt inside the fence.
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
+          providerType: tool.providerType, upstreamToolName: tool.upstreamToolName,
         });
         if (unresolved) throw new ToolGatewayHttpError(409,
           "A previous operation has an unconfirmed outcome. Reconcile it before repeating this operation; reads and independent work remain available.",
@@ -14870,6 +14880,7 @@ export function createToolGatewayService(
           throw normalizedError;
         }
         const completedAt = new Date();
+        const failedSummary = failedCallSummary(err);
         await db
           .update(toolInvocations)
           .set({
@@ -14881,6 +14892,7 @@ export function createToolGatewayService(
                   : "failed",
             errorCode: reasonCode,
             errorMessage: message,
+            ...(failedSummary ? { resultSummary: failedSummary } : {}),
             completedAt,
             updatedAt: completedAt,
           })
