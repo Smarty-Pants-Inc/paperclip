@@ -606,6 +606,21 @@ export function findCreateProviderReplacement({
   );
 }
 
+/** A provider that links existing entries but never stores a value Paperclip is given, such as 1Password. */
+export function isLinkOnlyProvider(provider: SecretProviderDescriptor | null | undefined): boolean {
+  return provider?.supportsManagedValues === false && provider.supportsExternalReferences !== false;
+}
+
+/**
+ * The form's mode once a vault is chosen: a link-only vault links an existing entry, and a vault that cannot link
+ * stores a value. Chosen together with the vault, so the form never falls back to another vault for the wrong mode.
+ */
+export function createModeForVault(provider: SecretProviderDescriptor | null | undefined, mode: CreateMode): CreateMode {
+  if (isLinkOnlyProvider(provider)) return "external";
+  if (mode === "external" && provider?.supportsExternalReferences === false) return "managed";
+  return mode;
+}
+
 export interface CreateVaultOption {
   value: string;
   provider: SecretProvider;
@@ -632,7 +647,9 @@ export function buildCreateVaultOptions(input: {
   const options: CreateVaultOption[] = [];
   const defaultLocalConfigId = getSelectableProviderConfig(input.providerConfigs, "local_encrypted")?.id ?? "";
   for (const provider of input.providers) {
-    const builtInBlockReason = getCreateProviderBlockReason(provider, input.mode, input.health, null);
+    // Choosing a link-only vault also chooses linking, so it is offered by what linking needs.
+    const mode = isLinkOnlyProvider(provider) ? "external" : input.mode;
+    const builtInBlockReason = getCreateProviderBlockReason(provider, mode, input.health, null);
     // Once a provider has a usable vault, new secrets for it always go to a
     // vault, so its built-in storage is not a choice the form can honor.
     const hasUsableVault = Boolean(getSelectableProviderConfig(input.providerConfigs, provider.id));
@@ -657,7 +674,7 @@ export function buildCreateVaultOptions(input: {
         label: `${config.displayName} · ${vaultKindLabel(input.providers, provider.id)}${config.id === defaultLocalConfigId ? " (default)" : ""}`,
         blockReason:
           getProviderConfigBlockReason(config) ??
-          getCreateProviderBlockReason(provider, input.mode, input.health, config),
+          getCreateProviderBlockReason(provider, mode, input.health, config),
       });
     }
   }
@@ -982,6 +999,20 @@ export function Secrets() {
     createForm.provider !== "local_encrypted" &&
     selectedCreateProvider?.supportsExternalReferences !== false &&
     !createProviderBlockReason;
+  // A usable link-only vault (1Password), offered for linking from a vault that cannot link.
+  const createLinkOnlyOption = createCanLink
+    ? null
+    : createVaultOptions.find((option) =>
+      !option.blockReason && isLinkOnlyProvider(providers.find((provider) => provider.id === option.provider))) ?? null;
+  function chooseCreateVault(option: CreateVaultOption) {
+    // The vault and its mode change together, before the form's fallback for a vault the mode cannot use runs.
+    setCreateMode((current) => createModeForVault(providers.find((provider) => provider.id === option.provider), current));
+    setCreateForm((current) => ({
+      ...current,
+      provider: option.provider,
+      providerConfigId: option.providerConfigId,
+    }));
+  }
   const createLeafName = createNamePrefix ? createForm.name.slice(createNamePrefix.length) : createForm.name;
   // What an agent given access now will read: the user secret's own key, or
   // the company secret's name as an environment variable.
@@ -997,7 +1028,9 @@ export function Secrets() {
           : "Paste the value to store."
         : createForm.externalRef.trim()
           ? null
-          : "Paste the secret's ARN or path.";
+          : createForm.provider === "onepassword"
+            ? "Paste the field's ids: op://<vaultId>/<itemId>/<fieldId>."
+            : "Paste the secret's ARN or path.";
   const createKeyError =
     secretValueProvider === "user" && !editingDefinition && !createForm.key.trim()
       ? "Add the environment variable name agents will read."
@@ -3021,6 +3054,14 @@ export function Secrets() {
                   >
                     Use a secret that already exists in {createVaultLabel} instead
                   </button>
+                ) : createLinkOnlyOption ? (
+                  <button
+                    type="button"
+                    className="self-start text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                    onClick={() => chooseCreateVault(createLinkOnlyOption)}
+                  >
+                    Link a field that already exists in {createLinkOnlyOption.label} instead
+                  </button>
                 ) : null}
               </div>
             ) : null}
@@ -3098,11 +3139,7 @@ export function Secrets() {
                   onChange={(event) => {
                     const option = createVaultOptions.find((candidate) => candidate.value === event.target.value);
                     if (!option) return;
-                    setCreateForm((current) => ({
-                      ...current,
-                      provider: option.provider,
-                      providerConfigId: option.providerConfigId,
-                    }));
+                    chooseCreateVault(option);
                   }}
                 >
                   {createVaultOptions.some((option) => option.value === createVaultValue) ? null : (
