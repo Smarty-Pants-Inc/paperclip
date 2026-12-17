@@ -2,6 +2,7 @@ import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-uti
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
+import { interruptionNoticeEvents, type InterruptionNotice } from "./interruption-notice.js";
 import { nativeSha256 } from "./canonical.js";
 import {
   caseExecutionMarkdown,
@@ -41,6 +42,7 @@ import {
   runnerCommandBytes,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
+  normalizePaperclipWakePayload,
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -97,6 +99,9 @@ export interface BuildNativeExecutionInput {
   /** Skill keys selected from the admitted, manager-authored GitHub configuration. */
   githubInstructionSkillKeys?: readonly string[];
   resumedSession?: boolean;
+  /** Ours: a kept session whose cut turn had already received the person's message (interruption-notice.ts). On a resumed session the
+   * turn's input is the fixed notice instead of the prompt, the conversation's included. */
+  interruptionNotice?: InterruptionNotice | null;
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
@@ -323,7 +328,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...((input.initialCommunicationGuidance || input.freshSessionHandoff) ? {
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
-    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn ? {
+    ...(input.resumedSession === true && input.interruptionNotice ? { continuationPrompt: interruptionNoticeEvents(input.interruptionNotice) }
+      : input.resumedSession === true && input.conversationMode !== true && input.previousTurn ? {
       continuationPrompt: buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
         previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
@@ -453,7 +459,12 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     const bootstrapDelivered = renderedContinuation
       ? continuationMessageRevisions((renderedContinuation as ExecutionContinuationEnvelope).messages ?? []) : {};
     let delivered: Record<string, string> = {};
-    if (typeof resumePrompt === "string" && resumePrompt) {
+    const noticed = input.resumedSession === true && input.interruptionNotice ? input.interruptionNotice.commentIds : null;
+    if (noticed) {
+      // Ours: the notice replaces the messages the cut turn had already received; they are in the conversation this turn resumes.
+      const envelope = normalizePaperclipWakePayload(input.wakePayload)?.executionContinuation;
+      delivered = continuationMessageRevisions((envelope?.messages ?? []).filter(message => noticed.includes(message.id)));
+    } else if (typeof resumePrompt === "string" && resumePrompt) {
       try {
         const events = JSON.parse(resumePrompt) as { messages?: unknown };
         delivered = Array.isArray(events.messages) ? continuationMessageRevisions(events.messages) : {};
