@@ -21,6 +21,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { ConfigurationSupersededFailure } from "./execution-configuration-fence.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -156,7 +157,7 @@ export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
   options: {
-    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup" }) => NativeSessionBackend;
+    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> }) => NativeSessionBackend;
     pluginWorkerManager?: PluginWorkerManager;
   };
   task: Pick<Selection["task"], "issueContext" | "context" | "executionContinuation"> & {
@@ -223,6 +224,8 @@ export interface HeartbeatRuntimeExecutionInput {
     >;
     /** Guarded admission for a replacement Runner that a reattach claim launches after the gate. */
     admitReplacementRunnerLaunch?: () => Promise<void>;
+    /** The dispatch fence again, just before a fresh Runner is spawned with the consumed environment. */
+    admitFreshRunnerLaunch?: () => Promise<void>;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
@@ -802,6 +805,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 nativeDispatchAtMs,
               }),
             );
+            let nativeRunnerEnvironment: Record<string, string> = {};
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
@@ -818,13 +822,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               admitReplacementRunnerLaunch: input.control.admitReplacementRunnerLaunch,
+              admitFreshRunnerLaunch: input.control.admitFreshRunnerLaunch,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:
                 stopCleanup
                   ? options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "stop_cleanup" })
-                  : options.nativeSessionBackendFactory?.(nativeExecution),
+                  // A test backend stands in for the Runner: it sees the environment the Runner is launched with.
+                  : options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "execution", runnerEnvironment: () => nativeRunnerEnvironment }),
               useRunnerd: agent.adapterType === "paperclip_runner",
               adapterType: agent.adapterType,
               sessionGoalControl,
@@ -881,7 +887,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
-              runnerEnvironment: {
+              runnerEnvironment: nativeRunnerEnvironment = {
                 ...configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys ?? []),
                 ...buildNativeProviderEnvironment(
                   adapterEnv,
@@ -1262,6 +1268,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
+    if (thrown instanceof ConfigurationSupersededFailure && thrown.beforeRunnerLaunch) {
+      // Refused before any Runner was spawned: no provider work, no output. Ownership is decided only by the
+      // heartbeat's owner-checked park, and another controller may already hold the run. Until then nothing
+      // run-wide is written or revoked here; the heartbeat revokes the run's tokens once the park proves it owned them.
+      preserveRunGatewayTokens = true;
+      throw thrown;
+    }
     // Control-only signals hand the run to another owner and publish nothing; keep them as they are.
     // Any other error's text can hold the run's output: without the masks keep only the fixed one.
     const controlOnly = [NativeCancellationPendingRecoveryError, NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError,

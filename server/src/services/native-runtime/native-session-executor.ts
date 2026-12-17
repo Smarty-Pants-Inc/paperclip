@@ -12825,6 +12825,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** Guarded admission (the dispatch fence under the final ownership locks) required before a reattach
    * claim launches a replacement Runner with the newly resolved environment. Absent outside heartbeat. */
   admitReplacementRunnerLaunch?: () => Promise<void>;
+  /** Guarded admission (the dispatch fence under the final ownership locks) required just before a fresh
+   * Runner is spawned with the environment the dispatch consumed. Absent outside heartbeat. */
+  admitFreshRunnerLaunch?: () => Promise<void>;
   /** Release recovery preparation's renewal after execution owns its reference. */
   onExecutionLeaseAcquired?: () => Promise<void>;
   onSpawn?: (meta: {
@@ -16150,6 +16153,8 @@ async function executePaperclipNativeSessionAttempt(
             }),
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
+              // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
+              else await input.admitFreshRunnerLaunch?.();
               // Invalidate prior stop evidence before a backend can spawn.
               await appendHeartbeatRunEvent(input.db, {
                 companyId: input.execution.binding.companyId,
@@ -16987,6 +16992,28 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await controlPlane.flushEventPersistenceObservers().catch(() => {});
+        await trace.finish("ok");
+        throw error;
+      }
+      if (error instanceof Error && (error as { beforeRunnerLaunch?: unknown }).beforeRunnerLaunch === true) {
+        // The launch admission refused a changed configuration before any Runner was spawned: no provider
+        // work started. A relaunch of a released warm Runner already claimed that cached owner: relinquish
+        // exactly this owner (its controller is retired, its settled checkpoint stays on disk) so a later
+        // message or Retry does not meet it busy. The coordinator claim is NOT given back here: the
+        // heartbeat gives it back and parks the same wake in one owner-checked step, so no other controller
+        // can take the run over in between.
+        await stoppedLeaseRenewal;
+        if (warmSessionId !== null) {
+          const owned = warmNativeSessions.get(warmSessionId);
+          if (owned?.ownerToken === warmSessionOwnerToken && owned.session !== existingWarmSession) {
+            if (owned.idleTimer !== null) clearTimeout(owned.idleTimer);
+            owned.idleTimer = null;
+            forgetWarmNativeSession(warmSessionId, owned);
+          }
+        }
+        (error as { claim?: { leaseOwner: string; attempt: number } }).claim = { leaseOwner, attempt };
+        if (taskSettleScope) await trace.end(taskSettleScope, { outcome: "ok" });
         await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
         throw error;
