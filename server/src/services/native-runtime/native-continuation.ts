@@ -15,7 +15,8 @@ export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
   issue: { title: string; description: string | null };
-  previousIssue: { title: string; description: string | null };
+  /** The brief the session last received; null when unknown (its last run submitted none), so the turn carries it. */
+  previousIssue: { title: string; description: string | null } | null;
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
   allowExternalChat?: boolean;
   previousGitHubReviewConfigurationKeys?: readonly string[];
@@ -83,7 +84,7 @@ export function buildNativeContinuationPrompt(input: {
   ) return null;
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
-      .filter((key) => input.issue[key] !== input.previousIssue[key])
+      .filter((key) => !input.previousIssue || input.issue[key] !== input.previousIssue[key])
       .map((key) => [key, input.issue[key]]),
   );
   const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);

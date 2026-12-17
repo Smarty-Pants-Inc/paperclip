@@ -29,7 +29,7 @@ import {
   readNativeReviewAssignmentContext,
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
-import { projectHumanInteractionResponse, type buildExecutionContinuation } from "../execution-continuation.js";
+import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -111,7 +111,8 @@ type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & 
 
 /**
  * The previous turn a kept native session's next opening is measured against: its run, the task brief it carries
- * (the saved canonical brief for external chat, whose native inputs use a neutral title).
+ * (the saved canonical brief for external chat, whose native inputs use a neutral title), and whether that run
+ * delivered no brief at all (a session control run prepares the task but submits only the control).
  */
 export function previousNativeTurn(
   previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
@@ -121,6 +122,7 @@ export function previousNativeTurn(
     const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
     const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
     const githubReviewConfigurationKeys = previousWake?.githubReviewConfigurations.map((config) => config.key);
+    const deliveredNoBrief = submitsNoTaskOpening(previousNativeRun.contextSnapshot);
     if (input.currentExternalChat || previousWake?.externalChatProvider) {
       // External native inputs use a neutral task title. Compare the saved canonical brief so old provider text is
       // not repeated as a change, while genuine edits still arrive.
@@ -128,9 +130,10 @@ export function previousNativeTurn(
       if (savedIssue.id !== input.issueId || typeof savedIssue.title !== "string" ||
         (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
       return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description as string | null },
-        githubReviewConfigurationKeys, nativeExecutionInput: previousInput };
+        githubReviewConfigurationKeys, nativeExecutionInput: previousInput, deliveredNoBrief };
     }
-    return { runId: previousNativeRun.id, task: previousInput.task, githubReviewConfigurationKeys, nativeExecutionInput: previousInput };
+    return { runId: previousNativeRun.id, task: previousInput.task, githubReviewConfigurationKeys, nativeExecutionInput: previousInput,
+      deliveredNoBrief };
   } catch {
     // An invalid prior snapshot must use the fresh bootstrap.
     return null;
