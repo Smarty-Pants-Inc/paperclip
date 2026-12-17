@@ -399,4 +399,38 @@ suite("a spent saved-work recovery that nobody waits on", () => {
       .toEqual({ ids: [], count: 0 });
     expect((await search(person, "zebra")).ids, "the task's person still finds it").toContain(task!.id);
   }, 60_000);
+
+  it.each([
+    ["a private task", "task"],
+    ["an ordinary task under a private parent", "parent"],
+  ])("never opens a recovery task for %s, even for an agent the person shared it with", async (_label, privatePart) => {
+    const { companyId, ids } = await company(["lead"]);
+    const app = (actor: Record<string, unknown>) => {
+      const instance = express();
+      instance.use(express.json());
+      instance.use((req, _res, next) => { (req as any).actor = actor; next(); });
+      instance.use("/api", issueRoutes(db, {} as never));
+      instance.use(errorHandler);
+      return instance;
+    };
+    const person = { type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false };
+    const parentId = randomUUID(), sourceId = randomUUID();
+    if (privatePart === "parent") {
+      await db.insert(issues).values({ id: parentId, companyId, title: "A person's private plan", status: "in_progress",
+        visibility: "private", privacyRootIssueId: parentId, responsibleUserId: PERSON, createdByUserId: PERSON,
+        assigneeUserId: PERSON });
+    }
+    const spent = await spentRecovery(companyId, ids.worker!, privatePart === "task"
+      ? { id: sourceId, visibility: "private", privacyRootIssueId: sourceId, responsibleUserId: PERSON }
+      : { id: sourceId, parentId });
+    const shared = privatePart === "task" ? sourceId : parentId;
+    const share = await request(app(person)).post(`/api/issues/${shared}/access-grants`)
+      .send({ subjectType: "agent", subjectId: ids.lead! });
+    expect(share.status, JSON.stringify(share.body)).toBeLessThan(300);
+
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private task").toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
 });
