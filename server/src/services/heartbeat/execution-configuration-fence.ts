@@ -11,6 +11,7 @@ import { parseIssueExecutionWorkspaceSettings } from "../execution-workspace-pol
 import { resolveFreshHeartbeatEnvironmentId, type HeartbeatEnvironmentSelectionSnapshot } from "./environment-selection.js";
 import { environmentService } from "../environments.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 
 /** A fresh preparation lost to a configuration write; no provider work is owed. */
 export class ConfigurationSupersededFailure extends Error {
@@ -212,7 +213,8 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
     const settings = await instanceSettingsService(tx).getReadOnly();
     if (!settings || stableHash({ ...selection,
       executionMode: settings.general.executionMode ?? "any",
-      managedSandboxOnly: settings.experimental.enableManagedSandboxOnly === true,
+      // Preparation records the managed floor (Cloud OR flag); compare the same floor.
+      managedSandboxOnly: managedSandboxRequired(settings.experimental),
       ...(Object.hasOwn(selection, "instanceDefaultEnvironmentId")
         ? { instanceDefaultEnvironmentId: settings.defaultEnvironmentId ?? null } : {}),
     }) !== stableHash(selection)) changed();
