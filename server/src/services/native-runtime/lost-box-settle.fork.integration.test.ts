@@ -344,7 +344,8 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
         leaseOwner: null, leaseExpiresAt: at(120) }).where(eq(nativeRunFinalizations.runId, ownerId));
       const ownerLease = { companyId, id: ownerLeaseId, issueId, heartbeatRunId: ownerId, provider: "boat", providerLeaseId };
       const receipt = { ...remoteTerminationReceipt(ownerLease, { providerLeaseId, state: "stopped" })!, confirmedAt: at(100).toISOString() };
-      await db.update(environmentLeases).set({ status: "expired", createdAt: at(180), updatedAt: at(1), metadata: { remoteCwd: box.remoteCwd, remoteExecutionTermination: receipt } })
+      // A lease the product expired carries releasedAt (the release path stamps it): here the instant H's lease was acquired.
+      await db.update(environmentLeases).set({ status: "expired", createdAt: at(180), updatedAt: at(1), releasedAt: at(1), metadata: { remoteCwd: box.remoteCwd, remoteExecutionTermination: receipt } })
         .where(eq(environmentLeases.id, ownerLeaseId));
       const execution = { ...prior, binding: { ...prior.binding, runId: keptId, executionWorkspaceId: keptId }, task: { ...prior.task, prompt: "Second" } };
       await db.insert(heartbeatRuns).values({ id: keptId, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native", nativeSessionId: normalizedSessionId,
@@ -402,6 +403,10 @@ suite("the lost-box settle of a cut turn, from the rows to the box", () => {
       }
       process.stdout.write(`CASE3 after settle: lifecycle=${after.lifecycle} outbox=${(after.outbox ?? []).length} thread/start=${JSON.stringify(await box.calls("thread/start"))} thread/resume=${JSON.stringify(await box.calls("thread/resume"))} turn/start=${JSON.stringify(await box.calls("turn/start"))}\n`);
     } catch (error) {
+      try {
+        const st = JSON.parse(await readFile(join(box.runtime, "sessions", hash(normalizedSessionId), "runner", "runner-state.json"), "utf8"));
+        process.stdout.write(`CASE3_STATE lifecycle=${st.lifecycle} runId=${st.runId === ownerId ? "owner" : st.runId} warmTransition=${JSON.stringify(st.warmTransition)} pendingTerminalDelivery=${JSON.stringify(st.pendingTerminalDelivery)} pendingProviderCleanup=${JSON.stringify(st.pendingProviderCleanup)} outbox=${JSON.stringify((st.outbox ?? []).map((item: { eventType: string }) => item.eventType))}\n`);
+      } catch (readError) { process.stdout.write(`CASE3_STATE unreadable: ${(readError as Error).message}\n`); }
       process.stdout.write(`CASE3_FAILED ${(error as Error).message}\nlogs=${logs.join("").split("=== SETTLE ===").pop()!.slice(-2500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nsent=${box.sent.map(entry => entry.label).join(",")}\n`);
       throw error;
     } finally { await box.close(); }
