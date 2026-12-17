@@ -442,4 +442,29 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
       marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
       .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 0 });
   }, 60_000);
+
+  // (A) Answers a run carries without naming it on their delivery: one whose wake was deferred while a turn held the task
+  // (its delivery names no run; the run took the wake when it was promoted), and one coalesced into the queued run.
+  it.each([
+    ["an answer whose wake was deferred while a turn held the task, and the run took it when it was promoted", "deferred"],
+    ["an answer coalesced into the queued run", "coalesced"],
+  ] as const)("(A) %s fails once, and the person is told, when the run leaves it out", async (_name, how) => {
+    const f = await task();
+    const card = await answeredCard(f, REGISTERED);
+    const [delivery] = await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId,
+      interactionId: card.id, sourceRunId: f.runId, correlationId: randomUUID(), payloadSha256: "0".repeat(64), attemptCount: 1,
+      acknowledgedAt: new Date(), ...(how === "deferred"
+        ? { targetRunId: null, status: "fallback_queued", deliveryMode: "wake_fallback" }
+        : { targetRunId: f.runId, status: "delivered", deliveryMode: "coalesced" }) }).returning();
+    if (how === "deferred") {
+      // The deferred wake, as promotion leaves it: bound to the run it started.
+      await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+        reason: "issue_commented", status: "claimed", idempotencyKey: `question-response:${card.id}`, runId: f.runId });
+    }
+    const run = await plainMessage(f);
+    const [after] = await ctx.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
+    expect({ started: run.started, delivery: { status: after!.status, code: after!.lastErrorCode, run: after!.targetRunId },
+      notices: (await notices(f.issueId)).length })
+      .toEqual({ started: true, delivery: { status: "failed", code: "provider_input_id_holds_registered_value", run: f.runId }, notices: 1 });
+  }, 60_000);
 });
