@@ -513,4 +513,18 @@ describe("a same-run retry whose preparation fails before provider work", () => 
       retryAt: boundWait.retryAt, waitingForOwner: boundWait.owner })).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
     expect(await readOwner()).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout", leaseOwner: null });
   }, 60_000);
+
+  // A busy agent directory at an attempt whose claim carries an owner wait already past its bound does not defer the
+  // run again (it would be due at once, at a bound that has passed, up to its deferral limit): the run ends there, as
+  // the owner wait itself ends it, before any provider turn with the session kept.
+  it("ends the run at the bound when a busy agent directory meets an owner wait already past it", async () => {
+    const { companyId, runId, leaseOwner, waitingForOwner, readOwner } = await claimedAfterOwnerWait(WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000);
+    await expect(deferNativeRunForBusyAgentDirectory(db, { companyId, runId, leaseOwner, retryAt: new Date(Date.now() + 30_000),
+      maxDeferrals: 30 })).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+    expect(await readOwner()).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout",
+      leaseOwner: null, nextAttemptAt: null, failureDetail: expect.objectContaining({ providerSessionEstablished: false,
+        waitingForOwner: expect.objectContaining({ runId: waitingForOwner.runId, controllerBootId: waitingForOwner.controllerBootId }) }) });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect((run!.contextSnapshot as Record<string, unknown>).agentDirectoryBusyDeferrals).toBeUndefined();
+  }, 60_000);
 });
