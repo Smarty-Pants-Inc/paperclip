@@ -3611,9 +3611,23 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     agentId: string,
     permissionGrants: PortableAgentPermissionGrant[],
     grantedByUserId: string | null,
+    warn: (message: string) => void = () => {},
   ) {
     if (permissionGrants.length === 0) return;
+    // The same guard the export uses: some callers hand the service a bare db stand-in.
+    const canRead = typeof (db as { select?: unknown }).select === "function";
+    const hasInboxRead = async () => canRead && await db.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, agentId),
+      eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
+    )).limit(1).then((rows) => rows.length > 0);
+    const hadInboxRead = await hasInboxRead();
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
+    if (hadInboxRead) {
+      const stillThere = await hasInboxRead();
+      if (!stillThere) warn(`The inbox:read grant of re-activated agent ${agentId} was removed: ${INBOX_READ_DROPPED_WARNING}`);
+    }
     for (const grant of permissionGrants) {
       await access.setPrincipalPermission(
         companyId,
@@ -5850,6 +5864,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               updated.id,
               await importedGrants(targetCompany.id, updated, manifestAgent),
               actorUserId ?? null,
+              (message) => warnings.push(message),
             );
             agentStatusById.set(updated.id, updated.status ?? agentStatusById.get(updated.id) ?? null);
             await secrets.syncEnvBindingsForTarget?.(
