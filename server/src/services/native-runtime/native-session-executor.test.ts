@@ -14249,7 +14249,7 @@ describe("native warm session supervision", () => {
     ])("names a retirement before admission for %s in the run's preparation, with its reason", async (reason, why) => {
       const f = await start(`managed-named-${reason}`);
       // The close takes long enough to reach the run log (steps under 50 ms are not recorded).
-      f.close.mockImplementationOnce(() => new Promise<void>(resolve => setTimeout(resolve, 70)));
+      f.close.mockImplementationOnce(() => new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 70)));
       const runId = `managed-named-${reason}-two`;
       const target = reason === "replaced-environment" ? { ...f.target, remoteCwd: "/different" } : f.target;
       await preparationTiming.createRunPreparationTiming(runId)("instructions", () => f.reserve(async () => reason !== "canonical-edit", target));

@@ -55,6 +55,7 @@ export const EXECUTION_PREPARATION_SPAN_ATTRS = {
   connectionCount: "paperclip.execution.connectionCount",
   repositoryCacheOutcome: "paperclip.execution.repositoryCache.outcome",
   repositoryCacheReferenceSupplied: "paperclip.execution.repositoryCache.reference_supplied",
+  reason: "paperclip.execution.reason",
 } as const;
 
 /**
