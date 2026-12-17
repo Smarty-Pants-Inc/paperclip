@@ -83,7 +83,7 @@ suite("a spent saved-work recovery that nobody waits on", () => {
 
   async function sweep(companyId: string) {
     const heartbeat = heartbeatService(db);
-    await wakeWaitersOfStalledIssues(db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
+    return wakeWaitersOfStalledIssues(db, heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId });
   }
 
   const wakesFor = async (agentId: string) => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
@@ -151,5 +151,51 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     await sweep(companyId);
 
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+  }, 60_000);
+  it("never hands a private task to an agent that cannot read it", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    // Only the assignee may read a private task; the lead up the chain may not.
+    const spent = await spentRecovery(companyId, ids.worker!, { visibility: "private" });
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no recovery task reveals the private task").toEqual([]);
+    expect(await wakesFor(ids.lead!), "the lead is not woken about it").toEqual([]);
+  }, 60_000);
+
+  it("a stall that recurs while its recovery task is open is already handed, without failing the pass", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+
+    // A new failed run on the same task writes a new spent recovery action.
+    const runId = randomUUID();
+    const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: ids.worker!,
+      invocationSource: "assignment", issueId: spent.issueId, status: "running", runtimeMode: "legacy",
+      startedAt: new Date(), nextEventSeq: 1, contextSnapshot: { issueId: spent.issueId } }).returning();
+    await terminalizeLegacyExecution({ db, run: run!, status: "failed",
+      patch: { finishedAt: new Date(), errorCode: "adapter_failed", resultJson: { workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [] } } } });
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, spent.issueId));
+    expect(holds.length, "a second spent recovery action").toBe(2);
+
+    const result = await sweep(companyId);
+    expect(result.failed).toBe(0);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+  }, 60_000);
+
+  it("does not write a wake on every pass for an agent that no longer takes wakes", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!);
+    await sweep(companyId);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+    // The lead is paused and its wake was refused, as the heartbeat records a refusal.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, ids.lead!));
+    await db.update(agentWakeupRequests).set({ status: "skipped" }).where(eq(agentWakeupRequests.agentId, ids.lead!));
+    const afterFirst = (await wakesFor(ids.lead!)).length;
+
+    await sweep(companyId);
+    await sweep(companyId);
+    expect((await wakesFor(ids.lead!)).length, "no new wake row per pass").toBe(afterFirst);
   }, 60_000);
 });
