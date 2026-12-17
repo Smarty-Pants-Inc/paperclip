@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentApiKeys, issueAccessGrants, agentWakeupRequests, agents, authUsers, budgetIncidents, budgetPolicies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, instanceUserRoles, issueWorkProducts, issues, principalPermissionGrants, projects, routineRevisions, routineRuns, routines, userCompanyPreferences } from "@paperclipai/db";
 import { authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -349,6 +349,16 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       { channel: "general", tasks: [{ key: "a", title: "Owner batch task", assigneeAgentId: agentId }] }), "control: the owner").toBe(201);
     expect(await status(owner, "POST", `/companies/${companyId}/channels/posts`,
       { channel: "general", status: "todo", title: "Owner post", assigneeAgentId: agentId }), "control: the owner's post").toBe(201);
+  });
+
+  it("(3h) refuses linking an approval to the owner's chat from the company route; the owner may", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const approval = { type: "request_board_approval", payload: { title: "Please approve" }, issueIds: [chatId] };
+    expect.soft(await status(member, "POST", `/companies/${companyId}/approvals`, approval), "link an approval to it").toBe(403);
+    expect(await server.db.select({ id: issueApprovals.approvalId }).from(issueApprovals).where(eq(issueApprovals.issueId, chatId)), "no approval linked").toHaveLength(0);
+    expect(await status(owner, "POST", `/companies/${companyId}/approvals`, approval), "control: the owner").toBe(201);
+    expect(await status(member, "POST", `/companies/${companyId}/approvals`, { ...approval, issueIds: [] }), "control: the member's unlinked approval").toBe(201);
   });
 
   it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
