@@ -5140,7 +5140,7 @@ export function recoveryService(
             .catch((err) => logger.warn({ err, runId: lastRun.id }, "Pi selection notice repair deferred"));
         }
         if (lastRun?.status === "succeeded" || lastRun?.errorCode === "pi_model_provider_required") {
-          if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
+          if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id, { cardWaitNotice: true })) {
             const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
             if (current) Object.assign(issue, current);
           }
