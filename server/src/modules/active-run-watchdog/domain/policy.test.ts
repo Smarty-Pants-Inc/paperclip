@@ -45,6 +45,16 @@ describe("domain", () => {
         expected: "2026-01-01T00:04:00.000Z",
       },
       {
+        name: "ignores a runner process start inherited from an earlier run on a resumed session",
+        run: {
+          lastOutputAt: null,
+          processStartedAt: new Date("2026-01-01T00:45:00.000Z"),
+          startedAt: new Date("2026-01-01T03:38:05.000Z"),
+          createdAt: new Date("2026-01-01T03:38:04.000Z"),
+        },
+        expected: "2026-01-01T03:38:05.000Z",
+      },
+      {
         name: "falls back to the run creation time last",
         run: {
           lastOutputAt: null,
