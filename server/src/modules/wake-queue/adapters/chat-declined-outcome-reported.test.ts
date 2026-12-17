@@ -45,7 +45,7 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
     await database?.cleanup();
   });
 
-  async function seed(input: { outcomeCount?: number; read: boolean; toolAction?: boolean; status?: string; historical?: number }) {
+  async function seed(input: { outcomeCount?: number; read: boolean; toolAction?: boolean; status?: string; historical?: number; display?: boolean }) {
     const [issue] = await db.insert(issues).values({ companyId, title: "Chat with CEO", status: "in_progress", assigneeAgentId: agentId,
       conversationAgentId: agentId, conversationUserId: `person-${randomUUID()}`, conversationState: "waiting" }).returning();
     // Older declines come first in the agent's interaction list.
@@ -67,7 +67,9 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
         interactions: [...history, card].map(row => ({ id: row.id, kind: row.kind, status: row.status, payload: row.payload })) });
     }
     const [reply] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorAgentId: agentId, createdByRunId: run.id,
-      body: "Understood. The approval for that read was already declined, so I won't use the app." }).returning();
+      body: "Understood. The approval for that read was already declined, so I won't use the app.",
+      // Prose shown beside a card is saved under this key and is no reply.
+      ...(input.display ? { clientRequestId: `native-prose-before-card:${run.id}:turn` } : {}) }).returning();
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     await db.update(issues).set({ executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issue.id));
     const context = { issueId: issue.id, taskId: issue.id, interactionId: card.id, interactionIds: [card.id],
@@ -86,7 +88,9 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
     { read: true, done: true, mode: "reply" }, { read: false, done: true, mode: "reply" },
     { read: true, done: false, mode: "atomic" }, { read: true, done: false, mode: "source_comment" },
     { read: true, done: false, mode: "silent" }, { read: true, done: false, mode: "aborted" },
+    { read: true, done: false, mode: "display" },
   ])("settles exactly a mid-run answer consumed by its live run: %j", async ({ read, done, mode }) => {
+    // "display": the only text the run saved after reading the answer is prose shown beside a card: it answers nothing, so the answer's continuation still runs.
     const settle = read && mode === "reply";
     const [issue] = await db.insert(issues).values({ companyId, title: "Mid-run card answer", status: "in_progress", assigneeAgentId: agentId }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "running",
@@ -136,7 +140,8 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
     // Reading never barges in or removes the person's live Steer/Interrupt.
     expect(await readQueuedInteractionResponse(db, companyId, issue.id, wake.payload)).not.toBeNull();
     if (mode !== "silent") await db.insert(issueComments).values({ companyId, issueId: issue.id, authorAgentId: agentId, createdByRunId: run.id,
-      body: read && !["atomic", "aborted"].includes(mode) ? "The answer is $90." : "Still working; I have not read the answer." });
+      body: read && !["atomic", "aborted"].includes(mode) ? "The answer is $90." : "Still working; I have not read the answer.",
+      ...(mode === "display" ? { clientRequestId: `native-prose-before-card:${run.id}:turn` } : {}) });
     await db.update(issues).set({ status: done ? "done" : "in_progress", completedAt: done ? new Date() : null,
       executionRunId: run.id, executionLockedAt: new Date() }).where(eq(issues.id, issue.id));
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
@@ -304,6 +309,7 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
     ["the card is not a tool action", { read: true, toolAction: false }],
     ["the card was accepted", { read: true, status: "accepted" }],
     ["the batch recorded more outcomes than it lists", { read: true, outcomeCount: 9 }],
+    ["the earlier turn's only text is prose shown beside a card, which is no reply", { read: true, display: true }],
   ] as const)("still runs the continuation when %s", async (_label, input) => {
     const { run, wake } = await seed(input);
     const promotion = vi.fn((): never => { throw new Error("promotion reached the host"); });

@@ -31,6 +31,11 @@ export function acknowledgedSteersOf(resultJson: unknown): Array<{ commentId: st
   });
 }
 
+/** A decision for display-only prose names no comment (commentId null, as for a card-only turn): the words are no reply, so nothing may read the decision as the run's answer. */
+export function withoutDisplayCommentId<T extends { commentId?: unknown }>(decision: T): T {
+  return { ...decision, commentId: null };
+}
+
 export function chatProseBesideCardEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env[CHAT_PROSE_BESIDE_CARD_ENV]?.trim().toLowerCase();
   return value === "1" || value === "true" || value === "on";
