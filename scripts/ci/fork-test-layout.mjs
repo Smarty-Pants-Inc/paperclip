@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Fork test layout: a pull request into the fork's lines may add end-to-end and black-box integration tests,
-// but no new unit-shaped test file, unless the file is a caught RED, keep-listed, or arrived from upstream.
+// but no new unit-shaped test file, unless the file is keep-listed or arrived from upstream. A fix's RED is shown
+// with an integration or e2e test (real database, real git, the real route), not a new unit test.
 // Rule: prove a change end to end or black box; no new unit tests. It judges only files the pull
 // request ADDS; files already on the line, moves and edits are not judged.
 //
-// node scripts/ci/fork-test-layout.mjs --base <sha> --head <sha> [--body-file <path>] [--upstream-ref <ref>]
+// node scripts/ci/fork-test-layout.mjs --base <sha> --head <sha> [--upstream-ref <ref>]
 //   [--keep-list-ref <ref>] [--report-only]
 // Prints one line per added test file. Exit 1 when a file is refused, unless --report-only.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -18,10 +18,9 @@ const opt = (name) => {
 const base = opt("--base");
 const head = opt("--head");
 if (!base || !head) {
-  console.error("usage: fork-test-layout.mjs --base <sha> --head <sha> [--body-file <path>] [--upstream-ref <ref>] [--keep-list-ref <ref>] [--report-only]");
+  console.error("usage: fork-test-layout.mjs --base <sha> --head <sha> [--upstream-ref <ref>] [--keep-list-ref <ref>] [--report-only]");
   process.exit(2);
 }
-const bodyFile = opt("--body-file");
 const upstreamRef = opt("--upstream-ref");
 const keepListRef = opt("--keep-list-ref") ?? base;
 const reportOnly = args.includes("--report-only");
@@ -40,7 +39,6 @@ export const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 // Browser and black-box suites that run the product from the outside.
 export const E2E_DIRS = ["tests/e2e/", "tests/perf/"];
 export const INTEGRATION_FILE = /\.integration\.test\.[cm]?[jt]sx?$/;
-export const CAUGHT_RED_LINE = /^[\s>*-]*Caught RED:\s*\S+/im;
 export const KEEP_LIST_PATH = "scripts/ci/fork-test-layout-keep.json";
 
 export function classify(path) {
@@ -66,8 +64,6 @@ const mergeBase = git("merge-base", base, head).trim();
 const added = git("diff", "--diff-filter=A", "-M", "--name-only", "-z", mergeBase, head)
   .split("\0")
   .filter((path) => path && TEST_FILE.test(path));
-const body = bodyFile ? readFileSync(bodyFile, "utf8") : "";
-const caughtRed = body.match(CAUGHT_RED_LINE)?.[0].trim();
 const keepList = readKeepList();
 
 function addedFromUpstream(path) {
@@ -86,7 +82,6 @@ for (const path of added) {
   if (kind !== "unit-shaped") verdict = `PASS ${kind}`;
   else if (addedFromUpstream(path)) verdict = "PASS upstream";
   else if (keepList.has(path)) verdict = `PASS keep-listed (${keepList.get(path)})`;
-  else if (caughtRed) verdict = `PASS caught RED (${caughtRed})`;
   else {
     verdict = "REFUSE unit-shaped";
     refused += 1;
@@ -119,8 +114,7 @@ console.log(`RESULT added_test_files=${added.length} refused=${refused} new_case
 if (refused > 0) {
   console.log(
     "A refused file is a new unit-shaped test. Prove the change end to end (tests/e2e/) or with a black-box " +
-      "*.integration.test.* file instead. If the file is a caught RED (it fails on the base before the fix), add a " +
-      "'Caught RED: <run URL or RED-first commit and its fix commit>' line to the pull request body.",
+      "*.integration.test.* file instead (real database, real git, the real route). A fix's RED is shown the same way.",
   );
 }
 process.exit(refused > 0 && !reportOnly ? 1 : 0);

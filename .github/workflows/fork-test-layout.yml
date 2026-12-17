@@ -1,11 +1,11 @@
 name: Fork test layout
 # Fork-only. Names each test file a pull request into the fork's lines adds, and refuses a new unit-shaped one
-# unless it is a caught RED, keep-listed or from upstream. Report-only until it becomes a
+# unless it is keep-listed or from upstream. Report-only until it becomes a
 # required queue condition; then the --report-only flag below is removed.
 on:
   pull_request:
     branches: [fix-line, future-line]
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
 concurrency:
@@ -28,9 +28,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
-          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.txt"
           # The check runs from the base, so a pull request cannot change the check that judges it.
           if git cat-file -e "$BASE_SHA:scripts/ci/fork-test-layout.mjs" 2>/dev/null; then
             git show "$BASE_SHA:scripts/ci/fork-test-layout.mjs" > "$RUNNER_TEMP/fork-test-layout.mjs"
@@ -38,5 +36,5 @@ jobs:
             cp scripts/ci/fork-test-layout.mjs "$RUNNER_TEMP/fork-test-layout.mjs"
           fi
           node "$RUNNER_TEMP/fork-test-layout.mjs" --base "$BASE_SHA" --head "$HEAD_SHA" \
-            --body-file "$RUNNER_TEMP/pr-body.txt" --upstream-ref upstream/master --report-only | tee "$RUNNER_TEMP/report.txt"
+            --upstream-ref upstream/master --report-only | tee "$RUNNER_TEMP/report.txt"
           { echo '### Fork test layout'; echo '```'; cat "$RUNNER_TEMP/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
