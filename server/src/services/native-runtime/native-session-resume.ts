@@ -914,50 +914,30 @@ export function piInstructionsOnlyChanged(
 }
 
 /**
- * Fork (pi_rpc): the parts of a runtime context that reach a Pi session only as the system text of each launch
- * (composeNativeSystemInstructions: the runtime prompt and the connection instructions). A resumed Pi session takes its
- * launch's system text at its next turn, as it does an edited AGENTS.md, so a change confined to these parts (a release
- * that changes the runtime prompt's template, a connection whose instructions text changed) keeps the session. Everything
- * that is the session's identity still refuses: the provider and model (compared before this), the tool set (mcp), the
- * skills and the instructions bundle (their own rules), and an added or removed connection block.
+ * Fork (pi_rpc): a release that changes only the runtime prompt (its template revision and text). The prompt reaches a Pi session only as
+ * the system text of each launch (composeNativeSystemInstructions), which a resumed Pi session takes at its next turn, as it does an edited
+ * AGENTS.md. Strict and alone: both sides Pi with exactly the same provider (model and settings), and every other part of the runtime
+ * context exactly equal (the tool set, skills, instructions and connection instructions). It never composes with another rule (tool refresh,
+ * a skill or instructions replay, a Pi model change): a prompt change together with any other change still refuses.
  */
-function piLaunchTextAligned(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot): { context: NativeRuntimeContextSnapshot; refreshed: string[] } {
-  const refreshed: string[] = [];
-  if (previous.prompt.digest !== current.prompt.digest) refreshed.push("prompt");
-  // Only a changed text of a connection block both sides have: a block added or removed is not a text change.
-  const connectionText = previous.connectionInstructions !== undefined && current.connectionInstructions !== undefined
-    && previous.connectionInstructions.digest !== current.connectionInstructions.digest;
-  if (connectionText) refreshed.push("connectionInstructions");
-  if (refreshed.length === 0) return { context: previous, refreshed };
-  const { aggregateDigest: _previousDigest, ...parts } = previous;
-  const aligned = { ...parts, prompt: current.prompt, ...(connectionText ? { connectionInstructions: current.connectionInstructions } : {}) };
-  return { context: { ...aligned, aggregateDigest: canonicalNativeRuntimeContextDigest(aligned) }, refreshed };
-}
-
-function runtimeContextsMatchAs(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot, pi: boolean,
-  toolRefreshOnResume?: boolean, allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean): boolean {
-  return nativeRuntimeContextsMatch(previous, current, toolRefreshOnResume) ||
-    (allowPiSkillVersionChange === true && pi && piSkillVersionsOnlyChanged(previous, current, toolRefreshOnResume)) ||
-    (allowPiInstructionChange === true && pi && piInstructionsOnlyChanged(previous, current, toolRefreshOnResume));
-}
-
-/** The runtime-context parts a kept Pi session takes from its new launch's system text (empty: none, or not accepted that way). */
-function piRefreshedLaunchText(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
-  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean): string[] {
-  if (!("runtimeContext" in previous && "runtimeContext" in current)) return [];
-  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc") return [];
-  if (runtimeContextsMatchAs(previous.runtimeContext, current.runtimeContext, true, toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange)) return [];
-  const { context, refreshed } = piLaunchTextAligned(previous.runtimeContext, current.runtimeContext);
-  return refreshed.length > 0 && runtimeContextsMatchAs(context, current.runtimeContext, true, toolRefreshOnResume, allowPiSkillVersionChange,
-    allowPiInstructionChange) ? refreshed : [];
+export function piRuntimePromptOnlyChanged(previous: NativeExecutionInput, current: NativeExecutionInput): boolean {
+  if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
+  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
+  const { aggregateDigest: _previousDigest, ...parts } = previous.runtimeContext;
+  return !isDeepStrictEqual(previous.runtimeContext.prompt, current.runtimeContext.prompt) &&
+    canonicalNativeRuntimeContextDigest({ ...parts, prompt: current.runtimeContext.prompt }) === current.runtimeContext.aggregateDigest;
 }
 
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
   allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
-  return runtimeContextsMatchAs(previous.runtimeContext, current.runtimeContext, pi, toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange) ||
-    piRefreshedLaunchText(previous, current, toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange).length > 0;
+  return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
+    (allowPiSkillVersionChange === true && pi &&
+      piSkillVersionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+    (allowPiInstructionChange === true && pi &&
+      piInstructionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+    piRuntimePromptOnlyChanged(previous, current);
 }
 
 /**
@@ -1135,15 +1115,6 @@ export function rebindNativeSessionCheckpoint(input: {
 
   const priorSemanticResult = record(rawCheckpoint.semanticResult);
   if (hasRetiredCaseHandoffContinuation(priorSemanticResult)) return null;
-  // Fork (pi_rpc): a kept session that takes a changed runtime prompt or connection text from this launch is recorded for the run
-  // (the parts and the prompt revisions; never the text).
-  const refreshedParts = piRefreshedLaunchText(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-    input.allowPiInstructionChange);
-  if (refreshedParts.length > 0 && "runtimeContext" in previousExecution && "runtimeContext" in current) {
-    logger.info({ event: "native_checkpoint_runtime_context_refreshed", runId: current.binding.runId, priorRunId: input.previousRun.id,
-      normalizedSessionId, parts: refreshedParts, fromPromptRevision: previousExecution.runtimeContext.prompt.revision,
-      toPromptRevision: current.runtimeContext.prompt.revision }, "kept Pi session takes its new launch's runtime context text");
-  }
   const priorContinuation = record(priorSemanticResult.continuation);
   const rawGoal = rawCheckpoint.goal;
   const hasUnfinishedGoal =

@@ -52,6 +52,7 @@ import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
+  piRuntimePromptOnlyChanged,
   buildNativeRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
@@ -1173,6 +1174,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         });
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
+      }
+      // Fork (pi_rpc): a kept session that takes a changed runtime prompt from this launch (a release) is recorded on the run, once its
+      // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
+      const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
+      if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
+        && piRuntimePromptOnlyChanged(savedExecution, nativeExecution)) {
+        await onAdapterEvent({ eventType: "native.runtime_context_refreshed", stream: "system", level: "info",
+          message: "The kept session takes this release's runtime prompt.",
+          payload: { priorRunId: previousNativeRun.id, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
+            fromPromptRevision: savedExecution.runtimeContext.prompt.revision, toPromptRevision: nativeExecution.runtimeContext.prompt.revision } });
       }
       if (
         nativeSessionId !==
