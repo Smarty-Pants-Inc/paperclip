@@ -1,14 +1,16 @@
-// Ours (fork-only): what the model receives from a native run's selection is masked with every value registered for the
-// task's runs and this run, in both registries (provider-input-redaction.ts), including a value this run's environment
-// resolved to. Three projections carried the stored text as is: (G1) the task brief's title and description, (G2) the
-// continuation's objective and latest message when no wake comment carries it, and (G3) a saved answer the run takes as
-// an interaction response. The stored task, comments and answers keep their original text. Each case reads the final
-// model serialization (buildNativeModelEnvelope, fresh and resumed) of the selected native input.
+// Ours (fork-only): what a native run's model receives is masked with every value registered for the task's runs and
+// this run, in both registries (provider-input-redaction.ts), including a value this run's environment resolved to.
+// Projections that carried the stored text as is: (G1) the task brief's title and description, (G2) the continuation's
+// objective and latest message when no wake comment carries them, (G3) a saved answer the run takes as an interaction
+// response, (G4) a planning run's plan and review context, and (G5) the fresh-session handoff of earlier messages, which
+// the runner prepends to the first turn. Only text is masked: ids, kinds, modes and receipts stay as they are, even when a
+// registered value happens to contain one. The stored task, comments and answers keep their original text. Each case
+// reads the text the session's first turn is started with (session.startTurn), as well as the selected input.
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -16,7 +18,9 @@ import { buildNativeRuntimeContext } from "../native-runtime/runtime-context.js"
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { prepareNativeWorkspaceSync } from "../native-runtime/native-workspace-sync.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../native-runtime/runtime-mode.js";
-import { buildNativeModelEnvelope, canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
+import { buildNativeModelEnvelope, canonicalNativeRuntimeContextDigest, executeNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { documentService } from "../documents.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import { selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 
@@ -56,15 +60,16 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
   });
 
   /** A task with a running native run whose environment resolved NEW_TO_RUN (registered before selection). */
-  async function fixture(issueText: { title?: string; description?: string } = {}) {
+  async function fixture(issueText: { title?: string; description?: string; workMode?: "standard" | "planning" } = {}, registered = [NEW_TO_RUN]) {
     const [company] = await db.insert(companies).values({ name: "Provider mask", issuePrefix: `M${randomUUID().slice(0, 4).toUpperCase()}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Assistant", status: "running", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex", model: "gpt-5.6-luna" } }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company!.id, title: issueText.title ?? "Complete this task",
-      description: issueText.description ?? "Preserve the requested work", assigneeAgentId: agent!.id }).returning();
+      description: issueText.description ?? "Preserve the requested work", assigneeAgentId: agent!.id,
+      ...(issueText.workMode ? { workMode: issueText.workMode } : {}) }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId: agent!.id, issueId: issue!.id, scopeKind: "issue",
       status: "running", contextSnapshot: { issueId: issue!.id, taskId: issue!.id } }).returning();
-    await createRunOutputSecretStore(db).registerAll(company!.id, run!.id, [NEW_TO_RUN]);
+    await createRunOutputSecretStore(db).registerAll(company!.id, run!.id, registered);
     const now = new Date();
     const input: HeartbeatRuntimeSelectionInput = {
       run: run!, agent: agent!,
@@ -89,13 +94,50 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
     return { input, issue: issue!, run: run!, agent: agent!, companyId: company!.id };
   }
 
-  /** The final model serialization of the selected input, fresh and resumed, and the input itself. */
+  /** The text the session's first turn is started with: the runner builds it from the selected input and prepends the
+   * fresh-session handoff (native-session-runtime.ts). The fake session records it and ends the run there. */
+  async function startTurnText(execution: Parameters<typeof executeNativeSession>[0]["input"],
+    getFreshSessionHandoff: (() => Promise<string | null>) | undefined) {
+    const texts: string[] = [];
+    const identity = { runId: execution.binding.runId, sessionId: "session-mask", companyId: execution.binding.companyId,
+      issueId: execution.binding.issueId, agentId: execution.binding.agentId };
+    const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    const session = {
+      identity: () => identity, async capabilities() { return capabilities; },
+      async *events() { /* none: the turn is recorded, then the run ends */ },
+      async startTurn(input: { message: { text: string } }) { texts.push(input.message.text); throw new Error("turn_recorded"); },
+      async result() { throw new Error("turn_recorded"); },
+      async snapshot() {
+        return { backendKind: "mock", sessionId: "session-mask", identity, providerSessionId: "provider-mask", cursor: null,
+          activeTurnId: null, semanticResult: null, terminal: null, terminalTurns: [], pendingRuntimeRequests: [], lineage: [] };
+      },
+      async close() {},
+    };
+    const backend = {
+      async descriptor() { return { kind: "mock", name: "mask-probe", version: "1", capabilities,
+        runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }; },
+      async openSession() { return session; },
+    };
+    const port = {
+      async openRun() {}, async checkpointSession() {},
+      async appendEvent(event: { sourceSeq: number }) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+      async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+      async completeRun() {},
+    };
+    await executeNativeSession({ input: execution, backend: backend as never, controlPlane: port as never, getFreshSessionHandoff,
+      runnerInstanceId: "runner-mask", controlPlaneInstanceId: "control-mask" }).catch(() => undefined);
+    expect(texts).toHaveLength(1);
+    return texts[0]!;
+  }
+
+  /** What the model receives: the first turn's text, and the selected input's serializations (fresh and resumed). */
   async function modelReceives(input: HeartbeatRuntimeSelectionInput) {
     const selected = await selectHeartbeatRuntime(db, input);
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
     const execution = selected.nativeExecution;
-    return JSON.stringify([buildNativeModelEnvelope(execution), buildNativeModelEnvelope(execution, { resumedSession: true }),
-      execution.task, execution.completionContract.contract, execution.interactionResponses]);
+    const turn = await startTurnText(execution, selected.getNativeFreshSessionHandoff);
+    return JSON.stringify([turn, buildNativeModelEnvelope(execution), buildNativeModelEnvelope(execution, { resumedSession: true }),
+      execution.task, execution.completionContract.contract, execution.interactionResponses, execution.planningContext ?? null]);
   }
 
   it("(G1) the task brief's title and description", async () => {
@@ -131,5 +173,32 @@ describe.skipIf(!support.supported)("what a native run's model receives is maske
     const [stored] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interaction!.id));
     expect({ sent: sent.includes(NEW_TO_RUN), answered: sent.includes(interaction!.id),
       storedKept: JSON.stringify(stored!.result).includes(NEW_TO_RUN) }).toEqual({ sent: false, answered: true, storedKept: true });
+  }, 120_000);
+
+  it("(G4) a planning run's plan", async () => {
+    const f = await fixture({ workMode: "planning" });
+    await documentService(db).upsertIssueDocument({ issueId: f.issue.id, key: "plan", title: "Plan", format: "markdown",
+      body: `1. Rotate ${NEW_TO_RUN}\n2. Redeploy the service`, baseRevisionId: null });
+    const sent = await modelReceives(f.input);
+    expect({ sent: sent.includes(NEW_TO_RUN), keepsTheRest: sent.includes("Redeploy the service") }).toEqual({ sent: false, keepsTheRest: true });
+  }, 120_000);
+
+  it("(G5) the fresh-session handoff of earlier messages, prepended to the first turn", async () => {
+    const f = await fixture();
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issue.id, authorType: "user", authorUserId: "task-owner",
+      body: `Earlier: the staging key is ${NEW_TO_RUN}, keep it handy`, createdAt: new Date(Date.now() - 120_000) });
+    f.input.session.getFreshSessionHandoff = createNativeSessionHandoffLoader({ db, companyId: f.companyId, issueId: f.issue.id,
+      agentId: f.agent.id, before: new Date() });
+    const sent = await modelReceives(f.input);
+    expect({ sent: sent.includes(NEW_TO_RUN), handoff: sent.includes("keep it handy") }).toEqual({ sent: false, handoff: true });
+  }, 120_000);
+
+  it("only text is masked: a work mode that a registered value happens to contain stays as it is", async () => {
+    // A letters-only value that contains the work mode "standard".
+    const f = await fixture({}, ["QWRTXstandardZMNPKLHGV"]);
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    expect({ workMode: selected.nativeExecution.task.workMode, issueId: selected.nativeExecution.binding.issueId })
+      .toEqual({ workMode: "standard", issueId: f.issue.id });
   }, 120_000);
 });
