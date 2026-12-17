@@ -36,7 +36,7 @@ import { isConversation } from "../agent-conversations.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
+import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -45,7 +45,6 @@ import os from "node:os";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { publicChatTaskUrl } from "../chat-task-url.js";
-import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
@@ -136,6 +135,10 @@ import { logActivity, persistActivity, publishActivity } from "../activity-log.j
 import { captureRunIdentity } from "../run-identity.js";
 import { projectedReceiptKey } from "../tool-access/connections/content-cleaning.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
+import {
+  deliverableFileInput, effectiveRunnerActionArguments, normalizeCommentaryArguments, normalizeRequestHumanInputArguments,
+  normalizeSetDependenciesArguments, normalizeSetTaskTitleArguments,
+} from "./runner-action-arguments.js";
 import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
 import type { StreamedWorkspaceFile } from "./remote-deliverable-file.js";
@@ -1467,12 +1470,16 @@ export class PaperclipRunnerToolAuthority {
     // catalog does not list has no risk, and the decision then refuses any policy whose conditions need it.
     const sideEffectClass = CAPABILITY_CANONICAL_OPERATIONS.find((operation) => operation.operationId === tool)?.sideEffectClass;
     const riskLevel = sideEffectClass === undefined ? null : sideEffectClass === "read" ? "read" : "write";
+    // The arguments as the action will use them. Input the action would refuse cannot be normalized: the decision then
+    // gets none, a policy with conditions refuses as one it cannot evaluate, and the action raises its own input error.
+    let effective: Record<string, unknown> | undefined;
+    try { effective = effectiveRunnerActionArguments(tool, input); } catch { effective = undefined; }
     const decision = await toolAccessPolicyService(this.db).decideRunnerAction({
       companyId: this.binding.companyId,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },
       // The routine, if any, is found by the decision from the run's snapshot or the task's origin.
       runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id, projectId: issue.projectId },
-      request: { toolName: tool, providerType: "paperclip_runner_action", arguments: input, riskLevel, sideEffecting: riskLevel !== "read" },
+      request: { toolName: tool, providerType: "paperclip_runner_action", arguments: effective, riskLevel, sideEffecting: riskLevel !== "read" },
     });
     if (!decision.allowed) throw forbidden(`This action does not run here: ${decision.explanation}`, { reason: decision.reasonCode });
   }
@@ -3391,9 +3398,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #submitCommentary(tool: "submit_complaint" | "submit_suggestion", input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
-    const parsed = agentCommentaryToolInputSchema.safeParse(input);
-    if (!parsed.success) throw badRequest("Feedback accepts only a nonempty body of at most 524288 characters and a retry key of at most 240 characters");
-    const value = { ...parsed.data, kind: tool === "submit_complaint" ? "complaint" : "suggestion" };
+    const value = normalizeCommentaryArguments(tool, input);
     const authorize = (tx: Db) => this.#lockAuthorizedMutationContext(tx);
     const result = receiptOnly
       ? await submitAgentCommentary(this.db, this.binding, value, authorize, { receiptOnly: true })
@@ -3402,8 +3407,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #setTaskTitle(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
-    const titleInput = setIssueTitleSchema.parse(input);
-    requiredString(titleInput.idempotencyKey);
+    const titleInput = normalizeSetTaskTitleArguments(input);
     // Use the shared title receipt so native and HTTP retries have the same
     // identity and cannot overwrite a later user edit when switching surfaces.
     const receipt = await this.db.transaction(async (tx) => {
@@ -3523,11 +3527,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #setDependencies(input: Record<string, unknown>): Promise<unknown> {
-    const idempotencyKey = requiredString(input.idempotencyKey);
-    if (!Array.isArray(input.blockedByTaskIds)) {
-      throw new Error("paperclip_runner_tool_input_invalid");
-    }
-    const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
+    const { idempotencyKey, blockedByTaskIds: blockedByIssueIds } = normalizeSetDependenciesArguments(input);
     return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
       if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
         const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
@@ -3577,14 +3577,7 @@ export class PaperclipRunnerToolAuthority {
       readRemoteTaskFile: this.binding.readRemoteTaskFile,
     } as const;
     const prior = record(record(current.run.resultJson).semanticToolReceipts)[idempotencyKey];
-    const verifiedFile = prior === undefined ? await readVerifiedWorkspaceFile(fileBinding, {
-      filename: typeof input.filename === "string" ? input.filename : "",
-      contentType: typeof input.contentType === "string" ? input.contentType : "",
-      byteSize: typeof input.byteSize === "number" ? input.byteSize : Number.NaN,
-      sha256: typeof input.sha256 === "string" ? input.sha256 : "",
-      contentRef: typeof input.contentRef === "string" ? input.contentRef : "",
-      title: typeof input.title === "string" ? input.title : "",
-    }) : null;
+    const verifiedFile = prior === undefined ? await readVerifiedWorkspaceFile(fileBinding, deliverableFileInput(input)) : null;
     let publication:
       Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     let rollbackDefinitePreCommitFailure: (() => Promise<void>) | null = null;
@@ -4249,7 +4242,8 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
-    const interactionKind = requiredString(input.interactionKind);
+    const normalized = normalizeRequestHumanInputArguments(input);
+    const interactionKind = normalized.interactionKind;
     const interactionKinds = {
       confirmation: "request_confirmation",
       project_git_authorization: "request_confirmation",
@@ -4262,18 +4256,16 @@ export class PaperclipRunnerToolAuthority {
       interactionKind as keyof typeof interactionKinds
     ];
     if (!kind) throw new Error("paperclip_runner_interaction_kind_invalid");
-    const prompt = requiredString(input.prompt);
-    const idempotencyKey = requiredString(input.idempotencyKey);
+    const prompt = normalized.prompt;
+    const idempotencyKey = normalized.idempotencyKey;
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const apply = async (tx: Db, context: {
       run: typeof heartbeatRuns.$inferSelect;
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
-        const suppliedPayload = interactionKind === "project_git_authorization"
-          ? { projectGitAuthorization: { version: 1, projectId: requiredString(record(input.payload).projectId) } }
-          : record(input.payload);
-        const targetRevisionId = nullableProviderId(input.targetRevisionId);
+        const suppliedPayload: Record<string, any> = normalized.payload;
+        const targetRevisionId = normalized.targetRevisionId;
         const suppliedTarget = record(suppliedPayload.target);
         const inferredPlanningTarget = targetRevisionId !== null
           && suppliedPayload.target === undefined
@@ -4325,10 +4317,10 @@ export class PaperclipRunnerToolAuthority {
           idempotencyKey,
           sourceRunId: this.binding.runId,
           ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) } : {}),
-          title: requiredString(input.title),
+          title: normalized.title,
           summary: prompt,
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
-          continuationPolicy: requiredString(input.continuationPolicy),
+          continuationPolicy: normalized.continuationPolicy,
           payload: {
             ...normalizedPayload,
             version: 1,
