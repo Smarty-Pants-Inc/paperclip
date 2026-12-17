@@ -27,7 +27,7 @@ import {
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
-import { assertInboxReadGrantScopes } from "./inbox-read-grant-scope.js";
+import { assertInboxReadGrantScopes, assertNoInboxReadWidening } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -514,6 +514,7 @@ export function accessService(db: Db) {
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId)))
         .for("update").then(rows => rows[0] ?? null);
       if (!member) return null;
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, member.principalType, member.principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -622,6 +623,7 @@ export function accessService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? existing);
 
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, existing.principalType, existing.principalId, data.grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1011,6 +1013,7 @@ export function accessService(db: Db) {
   ) {
     await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1112,6 +1115,7 @@ export function accessService(db: Db) {
     }
 
     await assertInboxReadGrantScopes(db, companyId, [{ permissionKey, scope }]);
+    await assertNoInboxReadWidening(db, companyId, principalType, principalId, [{ permissionKey, scope }]);
     await ensureMembership(companyId, principalType, principalId, "member", "active");
 
     const existing = await db
