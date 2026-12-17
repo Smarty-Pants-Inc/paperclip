@@ -7,8 +7,8 @@ import { RUNNER_API_RESPONSE_DEADLINE_MS } from "./runner-api-response-limits.js
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
-/** The storage namespace of a saved response. A retained one (a mutation's response, an app tool's result) lives under `runner-api-keep`, which the eviction never selects. */
-export const RUNNER_API_KEEP_NAMESPACE = "runner-api-keep";
+/** The storage namespace of a saved response. A retained one (a mutation's response, an app tool's result) lives under `runner-api/keep/`, which the eviction never selects. The key stays under `runner-api/`, so what reads and counts the namespace is unchanged. */
+export const RUNNER_API_KEEP_NAMESPACE = "runner-api/keep";
 /** An app tool's result (source runner.assigned_tool) always records an action that already happened; a call_api response does when the client says so (a request that is not a GET). */
 export function runnerApiCaptureRetained(source: "runner.call_api" | "runner.assigned_tool", options?: { retain?: boolean }): boolean {
   return source === "runner.assigned_tool" || options?.retain === true;

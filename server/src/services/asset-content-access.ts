@@ -13,7 +13,7 @@ function namespace(asset: Asset) {
 }
 
 export async function isRunnerApiResponseAsset(db: Pick<Db, "select">, asset: Asset): Promise<boolean> {
-  if (namespace(asset) === "runner-api" || namespace(asset) === "runner-api-keep") return true;
+  if (namespace(asset) === "runner-api") return true;
   return !!(await db.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations)
     .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))).limit(1))[0];
 }
@@ -37,7 +37,7 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   const captures = await db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
     .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
     .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId)));
-  if ((namespace(asset) === "runner-api" || namespace(asset) === "runner-api-keep") && !captures.length) return false;
+  if (namespace(asset) === "runner-api" && !captures.length) return false;
   for (const { run } of captures) {
     const owns = run && (actor.type === "agent"
       ? actor.agentId === run.agentId && (!run.responsibleUserId || actor.onBehalfOfUserId === run.responsibleUserId)

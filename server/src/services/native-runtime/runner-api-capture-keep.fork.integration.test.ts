@@ -20,12 +20,12 @@ const ioWith = (saveResponse: RunnerApiIo["saveResponse"]): RunnerApiIo => ({
 
 describe("which saved responses the producer marks as retained", () => {
   it("a mutation's large response is saved with retain; a GET read is not", async () => {
-    const saved = vi.fn(async () => ({ artifactId: "saved", byteSize: big.length }));
-    await executeRunnerApi({ operationId: "GET /api/companies/{companyId}/projects", pathParams: { companyId: "company-a" } } as never, context, ioWith(saved as never));
+    const saved = vi.fn<RunnerApiIo["saveResponse"]>(async () => ({ artifactId: "saved", byteSize: big.length }));
+    await executeRunnerApi({ operationId: "GET /api/companies/{companyId}/projects", pathParams: { companyId: "company-a" } } as never, context, ioWith(saved));
     expect(saved).toHaveBeenCalledTimes(1);
     expect(saved.mock.calls[0]![2]).toBeUndefined();
-    const savedMutation = vi.fn(async () => ({ artifactId: "saved", byteSize: big.length }));
-    await executeRunnerApi({ operationId: "POST /api/companies/{companyId}/projects", pathParams: { companyId: "company-a" }, body: { name: "x" } } as never, context, ioWith(savedMutation as never));
+    const savedMutation = vi.fn<RunnerApiIo["saveResponse"]>(async () => ({ artifactId: "saved", byteSize: big.length }));
+    await executeRunnerApi({ operationId: "POST /api/companies/{companyId}/projects", pathParams: { companyId: "company-a" }, body: { name: "x" } } as never, context, ioWith(savedMutation));
     expect(savedMutation).toHaveBeenCalledTimes(1);
     expect(savedMutation.mock.calls[0]![2]).toEqual({ retain: true });
   });
@@ -37,11 +37,11 @@ describe("which saved responses the producer marks as retained", () => {
     expect(runnerApiCaptureRetained("runner.call_api", { retain: true })).toBe(true);
   });
 
-  it("a retained capture lives in its own namespace (a case's too); a plain one keeps the old namespace", () => {
+  it("a retained capture lives under keep/ inside the same namespace (a case's too); a plain one keeps the old key", () => {
     expect(runnerApiCaptureNamespace({})).toBe("runner-api");
-    expect(runnerApiCaptureNamespace({ retain: true })).toBe("runner-api-keep");
+    expect(runnerApiCaptureNamespace({ retain: true })).toBe("runner-api/keep");
     expect(runnerApiCaptureNamespace({ caseId: "c1" })).toBe("cases/c1/runner-api");
-    expect(runnerApiCaptureNamespace({ retain: true, caseId: "c1" })).toBe("cases/c1/runner-api-keep");
+    expect(runnerApiCaptureNamespace({ retain: true, caseId: "c1" })).toBe("cases/c1/runner-api/keep");
   });
 });
 
@@ -70,7 +70,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   it("evicts a saved GET read to make room, and never a mutation's retained response, whatever its age", async () => {
-    const f = await company([{ namespace: "runner-api-keep", bytes: 1_000 }, { namespace: "runner-api", bytes: 1_000 }]);
+    const f = await company([{ namespace: "runner-api/keep", bytes: 1_000 }, { namespace: "runner-api", bytes: 1_000 }]);
     expect(await runnerApiCaptureUsageBytes(db, f.companyId)).toBe(2_000);
     await db.transaction(async tx => { await markRunnerApiCaptureEvictions(tx as never, f.companyId, 1_500); });
     const left = await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, f.companyId));
@@ -78,7 +78,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it("with only retained captures left, nothing is evicted and the usage still counts them", async () => {
-    const f = await company([{ namespace: "runner-api-keep", bytes: 1_000 }, { namespace: "cases/c1/runner-api-keep", bytes: 1_000 }]);
+    const f = await company([{ namespace: "runner-api/keep", bytes: 1_000 }, { namespace: "cases/c1/runner-api/keep", bytes: 1_000 }]);
     const result = await db.transaction(async tx => markRunnerApiCaptureEvictions(tx as never, f.companyId, 1_500));
     expect(result.pendingBytes).toBe(0);
     expect((await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, f.companyId))).length).toBe(2);
@@ -86,7 +86,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it("access is unchanged: a retained capture is a runner-API response asset, and without its reservation it fails closed like a plain one", async () => {
-    const f = await company([{ namespace: "runner-api-keep", bytes: 10 }, { namespace: "runner-api", bytes: 10 }]);
+    const f = await company([{ namespace: "runner-api/keep", bytes: 10 }, { namespace: "runner-api", bytes: 10 }]);
     for (const asset of f.rows) expect(await isRunnerApiResponseAsset(db, asset)).toBe(true);
     await db.delete(runnerApiResponseReservations).where(eq(runnerApiResponseReservations.companyId, f.companyId));
     const actor = { type: "agent", agentId: randomUUID(), companyId: f.companyId, source: "agent_key" } as never;
