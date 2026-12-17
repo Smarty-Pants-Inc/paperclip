@@ -153,6 +153,16 @@ export function deferredWakeJoinsFirstTurn(
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
+/**
+ * A chat's report run takes the person's message only when it is the one message waiting in the chat: one turn
+ * answers it with one reply. With two or more, none joins and they keep their own run (the owed-input and reply
+ * readers name one question per reply). Read under the seal's issue and wake locks, so a message saved meanwhile
+ * either is counted here or waits for the turn boundary.
+ */
+function chatJoinHasOneMessage(issue: { conversationAgentId: string | null } | undefined, waiting: Array<{ payload: unknown }>) {
+  return !issue?.conversationAgentId || new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).size === 1;
+}
+
 /** The chat's own report run (chat-completion-delivery.ts) and a message of the chat's person, in the chat's current session. */
 function chatReportRunTakesPersonMessage(
   wake: { requestedByActorType: string | null; requestedByActorId: string | null },
@@ -315,7 +325,7 @@ export async function claimFirstTurnQueuedInput(
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
-    const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
+    const joining = !ownsIssue || !chatJoinHasOneMessage(issue, wakes) ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
@@ -468,6 +478,9 @@ export async function firstTurnQueuedCommentIds(
     return wakeIds.filter(id => sealed.has(id));
   }
   if (!ownsFirstTurnIssue(row, run) || !run.responsibleUserId) return [];
+  if (row.conversationAgentId && !chatJoinHasOneMessage(row, await tx.select({ payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+      eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`)))) return [];
   if (!deferredWakeJoinsFirstTurn(wake, run, row) ||
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession === true) return [];
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
