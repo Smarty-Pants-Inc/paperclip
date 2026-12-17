@@ -8,7 +8,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { inspectRemoteWarmSessionRecovery, isCutRemoteWarmControlState } from "./remote-warm-session-recovery.js";
 import { dispatchLostBoxSettle } from "./lost-box-dispatch.js";
-import { isKeptContinuationCandidate } from "./lost-box-owner.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxSettleIncomplete, readLostBoxClaim } from "./lost-box-owner.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -198,19 +198,42 @@ describe("a continuation that may need its preimages kept", () => {
   }, 60_000);
 });
 
+describe("the settle's one attempt, shared across servers", () => {
+  it("is claimed once; only its claimant moves it, in order; an unsaved dispatch is incomplete until saved", async () => {
+    const w = await world();
+    const claim = { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId };
+    expect(await claimLostBoxCustody(db as never, claim)).toBe(true);
+    expect(await claimLostBoxCustody(db as never, { ...claim, settlerRunId: randomUUID() })).toBe(false);
+    expect(await readLostBoxClaim(db as never, claim)).toEqual({ claimedBy: w.keptId, state: "claimed" });
+    // another run cannot move it; nothing moves out of order or twice
+    expect(await advanceLostBoxClaim(db as never, { ...claim, settlerRunId: randomUUID(), from: "claimed", to: "copied" })).toBe(false);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "copied", to: "dispatch_consumed" })).toBe(false);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "claimed", to: "copied", extra: { directory: "d" } })).toBe(true);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "claimed", to: "copied" })).toBe(false);
+    expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(false);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "copied", to: "dispatch_consumed" })).toBe(true);
+    expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(true);
+    expect(await advanceLostBoxClaim(db as never, { ...claim, from: "dispatch_consumed", to: "saved" })).toBe(true);
+    expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(false);
+    const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.ownerLeaseId));
+    // the record added fields only: the lease's own metadata is untouched
+    expect(row!.metadata).toMatchObject({ remoteCwd: CWD, lostBoxCustody: { claimedBy: w.keptId, state: "saved", directory: "d" } });
+  }, 60_000);
+});
+
 describe("the dispatch fence of the settle's one Runner spawn", () => {
   async function fenced(options: Options = {}) {
     const w = await world(options);
     const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, w.ownerLeaseId));
     await db.update(environmentLeases).set({ releasedAt: new Date(), cleanupStatus: "success",
-      metadata: { ...(row!.metadata ?? {}), lostBoxCustody: { directory: "x", objectStore: false } } }).where(eq(environmentLeases.id, w.ownerLeaseId));
+      metadata: { ...(row!.metadata ?? {}), lostBoxCustody: { claimedBy: w.keptId, state: "copied", directory: "x", objectStore: false } } }).where(eq(environmentLeases.id, w.ownerLeaseId));
     return w;
   }
   const call = (w: Awaited<ReturnType<typeof world>>, over: { recheck?: () => Promise<boolean>; leaseOwner?: string } = {}) => {
     let consumed = 0, started = 0;
     const run = dispatchLostBoxSettle({ db: db as never, owner: { companyId: w.companyId, issueId: w.issueId, runId: w.keptId, authorityRunId: w.keptId, bootId: w.bootId, leaseOwner: over.leaseOwner ?? "owner", generation: 1 } as never,
       ownerRunId: w.ownerId, ownerLeaseId: w.ownerLeaseId, leaseId: w.keptLeaseId, environmentId: w.environmentId, remoteCwd: CWD, providerLeaseId: BOX,
-      recheck: over.recheck ?? (async () => true), consumeDispatch: () => { consumed += 1; }, signal: new AbortController().signal }, async () => { started += 1; return "spawned"; });
+      recheck: over.recheck ?? (async () => true), consumeDispatch: async tx => { if (!await advanceLostBoxClaim(tx, { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId, from: "copied", to: "dispatch_consumed" })) throw new Error("exited_idle_predecessor_changed"); consumed += 1; }, signal: new AbortController().signal }, async () => { started += 1; return "spawned"; });
     return { run, counts: () => ({ consumed, started }) };
   };
   it("holds the claim through the spawn: the owner's lease is stamped, the successor's lease active on the same cwd, the cut unchanged: it spawns once and consumes the dispatch once", async () => {
@@ -236,7 +259,7 @@ describe("the dispatch fence of the settle's one Runner spawn", () => {
       let consumed = 0, started = 0;
       const run = dispatchLostBoxSettle({ db: db as never, owner: { companyId: w.companyId, issueId: w.issueId, runId: w.keptId, authorityRunId: w.keptId, bootId: w.bootId, leaseOwner: "owner", generation: 1 } as never,
         ownerRunId: w.ownerId, ownerLeaseId: w.ownerLeaseId, leaseId: w.keptLeaseId, environmentId: w.environmentId, remoteCwd: CWD, providerLeaseId: BOX,
-        recheck: async () => box.cut === "the-cut", consumeDispatch: () => { consumed += 1; }, signal: new AbortController().signal },
+        recheck: async () => box.cut === "the-cut", consumeDispatch: async tx => { if (!await advanceLostBoxClaim(tx, { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId, from: "copied", to: "dispatch_consumed" })) throw new Error("exited_idle_predecessor_changed"); consumed += 1; }, signal: new AbortController().signal },
       async () => { started += 1; await new Promise(resolve => setTimeout(resolve, 300)); box.cut = "suspended"; return "spawned"; });
       return { run: run.then(value => ({ value }), (error: Error) => ({ error: error.message })), counts: () => ({ consumed, started }) };
     });
@@ -246,6 +269,23 @@ describe("the dispatch fence of the settle's one Runner spawn", () => {
     const counts = settlers.map(settler => settler.counts());
     expect(counts.reduce((sum, count) => sum + count.started, 0)).toBe(1);
     expect(counts.reduce((sum, count) => sum + count.consumed, 0)).toBe(1);
+  }, 60_000);
+  it("two settlers of ONE claim whose box still reads as the cut: the shared claim in the database lets exactly one dispatch (a settler on another server needs no other help)", async () => {
+    const w = await fenced();
+    const settlers = [0, 1].map(() => {
+      let started = 0;
+      const run = dispatchLostBoxSettle({ db: db as never, owner: { companyId: w.companyId, issueId: w.issueId, runId: w.keptId, authorityRunId: w.keptId, bootId: w.bootId, leaseOwner: "owner", generation: 1 } as never,
+        ownerRunId: w.ownerId, ownerLeaseId: w.ownerLeaseId, leaseId: w.keptLeaseId, environmentId: w.environmentId, remoteCwd: CWD, providerLeaseId: BOX,
+        recheck: async () => true, signal: new AbortController().signal,
+        consumeDispatch: async tx => { if (!await advanceLostBoxClaim(tx, { companyId: w.companyId, leaseId: w.ownerLeaseId, settlerRunId: w.keptId, from: "copied", to: "dispatch_consumed" })) throw new Error("exited_idle_predecessor_changed"); } },
+      async () => { started += 1; return "spawned"; });
+      return { run: run.then(value => ({ value }), (error: Error) => ({ error: error.message })), started: () => started };
+    });
+    const results = await Promise.all(settlers.map(settler => settler.run));
+    expect(results.filter(result => "value" in result)).toHaveLength(1);
+    expect(settlers.reduce((sum, settler) => sum + settler.started(), 0)).toBe(1);
+    expect((await readLostBoxClaim(db as never, { companyId: w.companyId, leaseId: w.ownerLeaseId })).state).toBe("dispatch_consumed");
+    expect(await lostBoxSettleIncomplete(db as never, { companyId: w.companyId, ownerRunId: w.ownerId })).toBe(true);
   }, 60_000);
   it("refuses when the owner's ended lease carries no custody stamp", async () => {
     const w = await world();

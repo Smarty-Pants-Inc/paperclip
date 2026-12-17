@@ -322,7 +322,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { isKeptContinuationCandidate, lostBoxOwnerAdmitted } from "./lost-box-owner.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmitted, readLostBoxClaim } from "./lost-box-owner.js";
 import { advanceLostBoxAttempt, captureLostBoxCustody, createLostBoxEventSink, lostBoxPiSessionStillHasPrefix, recordLostBoxEmptyDisposition, type LostBoxCustodyCapture } from "./lost-box-custody-capture.js";
 import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
 import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "./lost-box-custody-object.js";
@@ -22818,6 +22818,14 @@ async function createRunnerdBackendWithinSessionClaim(
         const checkpointTurn = (recovery.checkpoint as { activeTurnId?: unknown }).activeTurnId ?? null;
         if ((checkpointTurn !== null && checkpointTurn !== provider.activeProviderTurnId)
           || (recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId !== provider.threadId) return await refuse("lost_box_checkpoint_not_the_boxes");
+        // The shared claim comes first, before anything is read from or written to the box: one settler per owner across servers. A claim of this very run that never got further is its own
+        // (a restart before the copy); a dispatched settle that never saved leaves the box possibly half settled and is held, never retried around.
+        const claimInput = { companyId: input.execution.binding.companyId, leaseId: leases[0]!.id, settlerRunId: input.execution.binding.runId };
+        if (!await claimLostBoxCustody(input.db, claimInput)) {
+          const existing = await readLostBoxClaim(input.db, claimInput);
+          if (existing.state === "dispatch_consumed") throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched and never saved");
+          if (!(existing.claimedBy === input.execution.binding.runId && existing.state === "claimed")) return await refuse("lost_box_custody_claimed_elsewhere");
+        }
         const capture = await captureLostBoxCustody({ runner: remoteCommandRunner, remoteStateDirectory, root: scopedRunnerdStateRoot(input.execution), ownerRunId: identity.runId,
           normalizedSessionId: nativeSessionKey(input.execution),
           expectedProviderSessionId: String((recovery.checkpoint as { providerSessionId?: unknown }).providerSessionId ?? ""), providerStateFilename: runnerProviderStateFilename(input.execution),
@@ -22835,9 +22843,8 @@ async function createRunnerdBackendWithinSessionClaim(
           if (published.status !== "published") return await refuse("lost_box_custody_object_store_unsupported");
         }
         // Added metadata only on the owner's ended lease row: where the original is kept. No existing field is overwritten.
-        await input.db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-          lostBoxCustody: { directory: basename(capture.directory), objectStore: objectStore !== null, capturedAt: new Date().toISOString() } })}::jsonb` })
-          .where(and(eq(environmentLeases.id, leases[0]!.id), eq(environmentLeases.companyId, input.execution.binding.companyId)));
+        if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "claimed", to: "copied",
+          extra: { directory: basename(capture.directory), objectStore: objectStore !== null, capturedAt: new Date().toISOString() } })) return await refuse("lost_box_custody_claim_lost");
         lostBoxCutDigest = capture.cutDigest;
         // The exited-idle machinery's own proof, for a result-less owner: the dispatch fence holds this run's claim through the Runner spawn and re-reads the exact cut; the child
         // checks the four cut digests on the box before it starts the Runner (idleTurnFence); verifySuspension proves the suspended box and that the kept Pi bytes are still its prefix;
@@ -22855,7 +22862,10 @@ async function createRunnerdBackendWithinSessionClaim(
             await recovery.revalidate();
             return dispatchLostBoxSettle({ db: input.db, owner: dispatchOwner, ownerRunId: identity.runId, ownerLeaseId: leases[0]!.id, leaseId: remoteTarget!.leaseId!,
               environmentId: remoteTarget!.environmentId!, remoteCwd: recovery.remote.remoteCwd, providerLeaseId: recovery.remote.providerLeaseId, recheck: sameCut, signal: settleSignal,
-              consumeDispatch: () => advanceLostBoxAttempt(scopedRunnerdStateRoot(input.execution), identity.runId, "dispatch_consumed") }, () => start(capture.cut));
+              consumeDispatch: async tx => {
+                if (!await advanceLostBoxClaim(tx, { ...claimInput, from: "copied", to: "dispatch_consumed" })) throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
+                advanceLostBoxAttempt(scopedRunnerdStateRoot(input.execution), identity.runId, "dispatch_consumed");
+              } }, () => start(capture.cut));
           },
           verifySuspension: async () => {
             await recovery.revalidate();
@@ -22863,6 +22873,7 @@ async function createRunnerdBackendWithinSessionClaim(
             if (!stopped.complete || !stopped.runnerState || REMOTE_RUNNER_IDENTITY_FIELDS.some(key => stopped.runnerState?.[key] !== identity[key])
               || !await lostBoxPiSessionStillHasPrefix(remoteCommandRunner as never, capture.piSession)) throw new Error("runner_harness_state_mismatch: lost_box_suspension_unproven");
             advanceLostBoxAttempt(scopedRunnerdStateRoot(input.execution), identity.runId, "saved");
+            if (!await advanceLostBoxClaim(input.db, { ...claimInput, from: "dispatch_consumed", to: "saved" })) throw new Error("runner_harness_state_mismatch: lost_box_suspension_unproven");
           },
         };
         recovery.onLostBoxCustody?.(capture);
