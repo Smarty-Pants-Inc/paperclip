@@ -162,6 +162,17 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(row?.title, "the conversation is still there, as its owner left it").toBe("Renamed by an instance admin");
   });
 
+  it("(3c) refuses the same writes when the path is written in other letter cases", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    // Routes match paths case-insensitively, so the gate must too.
+    expect.soft(await status(member, "PATCH", `/Issues/${chatId}`, { title: "Renamed through /Issues" }), "rename").toBe(403);
+    expect.soft(await status(member, "PUT", `/ISSUES/${chatId}/Title`, { title: "Titled through /ISSUES" }), "title").toBe(403);
+    expect.soft(await status(member, "DELETE", `/Issues/${chatId}`), "delete").toBe(403);
+    const [row] = await server.db.select().from(issues).where(eq(issues.id, chatId));
+    expect(row?.title, "the conversation is still there, as its owner left it").not.toMatch(/through/);
+  });
+
   it("(3b) keeps a conversation its owner made private closed to other members", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);

@@ -1,0 +1,64 @@
+import type { Request } from "express";
+import { eq, type SQL } from "drizzle-orm";
+import { issues, type Db } from "@paperclipai/db";
+import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
+import { forbidden } from "../errors.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { hasCompanyAccess } from "./authz.js";
+
+/** The issue fields the conversation write gate decides on. */
+export type GatedConversationIssue = {
+  id: string;
+  companyId: string;
+  projectId: string | null;
+  parentId: string | null;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  status: string;
+  conversationAgentId: string | null;
+  conversationUserId: string | null;
+};
+
+const gatedConversationColumns = {
+  id: issues.id,
+  companyId: issues.companyId,
+  projectId: issues.projectId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  status: issues.status,
+  conversationAgentId: issues.conversationAgentId,
+  conversationUserId: issues.conversationUserId,
+};
+
+async function loadGatedIssue(db: Db, where: SQL): Promise<GatedConversationIssue | null> {
+  return db.select(gatedConversationColumns).from(issues).where(where).then((rows) => rows[0] ?? null);
+}
+
+/** The issue an `/issues/:id` reference names (a UUID or an identifier such as PAP-12), or null. */
+export async function gatedIssueByReference(db: Db, raw: string): Promise<GatedConversationIssue | null> {
+  const ref = raw.trim();
+  if (isUuidLike(ref)) return loadGatedIssue(db, eq(issues.id, ref.toLowerCase()));
+  const identifier = normalizeIssueIdentifier(ref);
+  return identifier ? loadGatedIssue(db, eq(issues.identifier, identifier)) : null;
+}
+
+export async function gatedIssueById(db: Db, issueId: string): Promise<GatedConversationIssue | null> {
+  return isUuidLike(issueId) ? loadGatedIssue(db, eq(issues.id, issueId)) : null;
+}
+
+/**
+ * A person's conversation with their own primary agent is readable by the company (subject to the ordinary
+ * read and privacy checks) and writable only by that person and instance admins. A chat with another person's
+ * primary agent is not writable either: a message there would wake that agent. Every route that writes to a
+ * chat issue, its files or its holds calls this. Throws 403; issues that are not such a chat pass unchanged.
+ */
+export async function assertMayWriteConversation(db: Db, req: Request, issue: GatedConversationIssue | null) {
+  // The route itself answers for an unknown issue or another company's.
+  if (!issue?.conversationAgentId || !hasCompanyAccess(req, issue.companyId)) return;
+  const authorization = authorizationService(db);
+  const denial = await authorization.decidePrimaryConversationWrite(req.actor, issue)
+    ?? await authorization.decidePrimaryAgentControl({ actor: req.actor, action: "issue:comment",
+      companyId: issue.companyId, agentId: issue.conversationAgentId });
+  if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+}

@@ -425,6 +425,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { assertMayWriteConversation, gatedIssueByReference } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -4040,32 +4041,13 @@ export function issueRoutes(
     next();
   });
 
-  // A person's conversation with their own primary agent is readable by the company (subject to the
-  // ordinary read and privacy checks) and writable only by that person and instance admins. A chat with
-  // another person's primary agent is not writable either: a message there would wake that agent. One gate
-  // for every write under /issues/:id; the reader's own read and inbox state stays theirs to change.
-  router.use(async (req, _res, next) => {
+  // One gate for every write under /issues/:id to a person's chat with their primary agent (see
+  // assertMayWriteConversation). It is bound to the same route parameter, and so the same case-insensitive
+  // path matching, as the routes it guards. The reader's own read and inbox state stays theirs to change.
+  router.use("/issues/:id", async (req, _res, next) => {
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
-    const match = /^\/issues\/([^/]+)(\/.*)?$/.exec(req.path);
-    if (!match || /^\/(read|inbox-archive)\/?$/.test(match[2] ?? "")) return next();
-    let ref: string;
-    try { ref = decodeURIComponent(match[1]!).trim(); } catch { return next(); }
-    const identifier = isUuidLike(ref) ? null : normalizeIssueReferenceIdentifier(ref);
-    if (!identifier && !isUuidLike(ref)) return next();
-    const conversation = await db.select({
-      companyId: issueRows.companyId,
-      conversationAgentId: issueRows.conversationAgentId,
-      conversationUserId: issueRows.conversationUserId,
-    }).from(issueRows)
-      .where(identifier ? eq(issueRows.identifier, identifier) : eq(issueRows.id, ref.toLowerCase()))
-      .then((rows) => rows[0] ?? null);
-    // The route itself answers for an unknown issue or another company's.
-    if (!conversation?.conversationAgentId || !hasCompanyAccess(req, conversation.companyId)) return next();
-    const authorization = authorizationService(db);
-    const denial = await authorization.decidePrimaryConversationWrite(req.actor, conversation)
-      ?? await authorization.decidePrimaryAgentControl({ actor: req.actor, action: "issue:comment",
-        companyId: conversation.companyId, agentId: conversation.conversationAgentId });
-    if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+    if (/^\/(read|inbox-archive)\/?$/i.test(req.path)) return next();
+    await assertMayWriteConversation(db, req, await gatedIssueByReference(db, req.params.id as string));
     next();
   });
 
