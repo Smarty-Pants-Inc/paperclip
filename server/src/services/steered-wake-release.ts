@@ -56,7 +56,12 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const terminal = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
     const graceOver = input.graceMs !== undefined && run.finishedAt != null && run.finishedAt.getTime() + input.graceMs <= now.getTime();
     const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || graceOver);
-    if (run.status === "succeeded" && !decided) return [];
+    if (run.status === "succeeded" && !decided) {
+      // Not decidable yet: the run's end (the live completion path ends through here, not through the terminal projection) tells the work, in this transaction, so the run is decided
+      // when its presentation is recorded or its grace ends, without waiting for the next server start.
+      await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: run.id });
+      return [];
+    }
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
