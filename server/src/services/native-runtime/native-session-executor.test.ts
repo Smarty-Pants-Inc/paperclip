@@ -13276,6 +13276,8 @@ describe("native warm session supervision", () => {
     const spans = events.map(event => event.payload?.span).filter((span): span is string => typeof span === "string");
     expect(spans).toContain("native.controller.warm_predecessor_close");
     expect(spans).toContain("native.controller.pre_backend");
+  });
+
   // A real long-lived child is the provider boundary: reading its process.env
   // catches reuse of the old owner, not merely passing new config to a double.
   it("native warm process receives the new configured value without changing session", async () => {
