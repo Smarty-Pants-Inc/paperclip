@@ -12,8 +12,9 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
-  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
+  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projectWorkspaces, workspaceOperations, type Db,
 } from "@paperclipai/db";
+import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY } from "./remote-workspace-base.js";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
@@ -467,6 +468,16 @@ export async function prepareRemoteWorkspace(input: {
   let createdStandardFolder = false;
   // Where the restore spent its time and the storage requests it sent.
   const restoreTiming = newWorkspaceSnapshotStorageTiming();
+  // Ours: a new workspace whose project workspace names a base prepared from exactly this source and provision command
+  // starts from that base (remote-workspace-base.ts): the base becomes its first saved version and the restore below
+  // publishes it, so the prepared folder is not captured before the first turn. Only for a workspace with no saved version,
+  // no migration, no recovered files and no runtime provision command, as the unchanged-baseline check below requires.
+  if (!sameAllocation && initial.snapshotId === null && !initial.dirty && migration === null && !input.runtimeProvisionCommand?.trim()) {
+    const adopted = await adoptRemoteWorkspaceBase({ db: input.db, workspace: input.workspace, runId: input.runId,
+      epoch: initial.epoch, source: input.source ?? initial.source, provisionCommand: input.provisionCommand });
+    // This preparation's own view of the authority, as the workspace row now holds it.
+    if (adopted) initial.snapshotId = adopted;
+  }
   const hasRetainedRecoveredFiles = Array.isArray(input.workspace.metadata?.remoteWorkspaceRecoveredFiles)
     && input.workspace.metadata.remoteWorkspaceRecoveredFiles.length > 0;
   let retiredOperationIds: ReadonlySet<string> = new Set();
@@ -718,6 +729,64 @@ export async function prepareRemoteWorkspace(input: {
     throw error;
   }
   return prepared;
+}
+
+/**
+ * Ours: adopt the project workspace's base as this workspace's first saved version, in the authority transaction, or
+ * return null. A committed generation-1 record of this workspace names the base's object and key, sealed under the base's
+ * identity (sealedAs); nothing is captured or copied. Only the marked base of THIS workspace's project workspace source
+ * can be named, so a record never opens another workspace's object.
+ */
+async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; runId: string; epoch: number;
+  source: RemoteWorkspaceSource; provisionCommand?: string | null }): Promise<string | null> {
+  const { companyId, projectWorkspaceId } = input.workspace;
+  if (!projectWorkspaceId) return null;
+  const [owner] = await input.db.select({ metadata: projectWorkspaces.metadata }).from(projectWorkspaces)
+    .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, companyId)));
+  const baseSnapshotId = owner?.metadata?.[REMOTE_WORKSPACE_BASE_KEY];
+  if (typeof baseSnapshotId !== "string") return null;
+  const [run] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, input.runId)));
+  const retained = input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
+  // A run that brings recovered files is prepared as before: those files are written after the restore.
+  if ((Array.isArray(retained) && retained.length > 0) || typeof run?.context?.taskRetryRequestId === "string"
+    || run?.context?.explicitUserContinuation) return null;
+  return input.db.transaction(async tx => {
+    const issueId = await lockWorkspaceRunParents(tx, companyId, input.runId);
+    const workspace = await currentWorkspace(tx, companyId, input.workspace.id);
+    const current = readRemoteWorkspaceAuthority(workspace.metadata);
+    if (!current || current.epoch !== input.epoch || current.writerRunId !== input.runId || current.snapshotId !== null
+      || current.dirty || current.location || workspace.projectWorkspaceId !== projectWorkspaceId) return null;
+    const base = await adoptableRemoteWorkspaceBase(tx as unknown as Db, { companyId, projectWorkspaceId, baseSnapshotId,
+      source: input.source, provisionCommand: input.provisionCommand });
+    if (!base) return null;
+    // The first version only: no record or save operation of this workspace may exist yet.
+    const [earlier] = await tx.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+      eq(executionWorkspaceSnapshots.companyId, companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).limit(1);
+    const [saving] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+      eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+      eq(workspaceOperations.phase, "remote_workspace_snapshot"))).limit(1);
+    if (earlier || saving) return null;
+    const at = new Date();
+    const [operation] = await tx.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspace.id,
+      heartbeatRunId: input.runId, issueId, phase: "remote_workspace_base_adoption", status: "succeeded", finishedAt: at,
+      metadata: { epoch: current.epoch, generation: 1, baseSnapshotId: base.id } }).returning();
+    const [adopted] = await tx.insert(executionWorkspaceSnapshots).values({ companyId, executionWorkspaceId: workspace.id,
+      sourceOperationId: operation!.id, sourceRunId: input.runId, parentSnapshotId: null, generation: 1, epoch: current.epoch,
+      status: "committed", format: base.format, objectKey: base.objectKey, sha256: base.sha256, byteSize: base.byteSize,
+      key: base.key, manifestDigest: base.manifestDigest, deleteAfter: null,
+      metadata: { adoptedFrom: base.id, sealedAs: { workspaceId: base.executionWorkspaceId, id: base.id, generation: base.generation } },
+    }).returning();
+    await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: { ...current, snapshotId: adopted!.id } },
+      updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
+    await tx.update(workspaceOperations).set({ metadata: { ...operation!.metadata, snapshotId: adopted!.id } })
+      .where(eq(workspaceOperations.id, operation!.id));
+    await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
+    await persistActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "remote-workspaces",
+      action: "workspace.snapshot_adopted_base", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
+      details: { snapshotId: adopted!.id, baseSnapshotId: base.id, epoch: current.epoch } });
+    return adopted!.id;
+  });
 }
 
 /** The workspace lock fences new invocations while completed final authority

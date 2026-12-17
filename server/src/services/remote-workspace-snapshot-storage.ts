@@ -35,11 +35,27 @@ export interface WorkspaceSnapshotRef {
   byteSize: number;
   key: StoredSecretVersionMaterial;
   manifestDigest: string;
+  /**
+   * Ours: set only on a workspace's first version adopted from a base (remote-workspace-base.ts). Its object and data
+   * key are the base's, sealed under the base's identity, so the key binding, the object's place and the cipher's
+   * associated data are checked against this identity; the version itself keeps its own id, workspace and generation.
+   */
+  sealedAs?: { workspaceId: string; id: string; generation: number };
 }
-type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id">;
+type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id" | "sealedAs">;
 function failure(reason: string): never { throw new Error(`remote_workspace_snapshot_${reason}`); }
 const aad = (ref: Pick<WorkspaceSnapshotRef, "companyId" | "workspaceId" | "id" | "generation">) =>
   Buffer.from(JSON.stringify([SCHEMA, ref.companyId, ref.workspaceId, ref.id, ref.generation]));
+/** The identity the stored object and its key were sealed under: the version's own, or an adopted base's. */
+const sealedIdentity = (ref: WorkspaceSnapshotRef) => ref.sealedAs ? { companyId: ref.companyId, ...ref.sealedAs } : ref;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function readSealedAs(value: unknown): WorkspaceSnapshotRef["sealedAs"] {
+  if (value === undefined) return undefined;
+  const sealed = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  if (typeof sealed.workspaceId !== "string" || !UUID.test(sealed.workspaceId) || typeof sealed.id !== "string" || !UUID.test(sealed.id)
+    || typeof sealed.generation !== "number" || !Number.isSafeInteger(sealed.generation) || sealed.generation < 1) failure("reference_invalid");
+  return { workspaceId: sealed.workspaceId as string, id: sealed.id as string, generation: sealed.generation as number };
+}
 const scope = (input: { companyId: string; workspaceId: string; snapshotId: string }) => and(
   eq(executionWorkspaceSnapshots.id, input.snapshotId), eq(executionWorkspaceSnapshots.companyId, input.companyId),
   eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspaceId),
@@ -48,12 +64,15 @@ function reference(row: SnapshotRow): WorkspaceSnapshotRef {
   if (!row.objectKey || !row.sha256 || !row.byteSize || !row.key || !row.manifestDigest) failure("not_uploaded");
   const value = { schema: SCHEMA, id: row.id, companyId: row.companyId, workspaceId: row.executionWorkspaceId,
     generation: row.generation, objectKey: row.objectKey!, sha256: row.sha256!, byteSize: row.byteSize!, key: row.key!, manifestDigest: row.manifestDigest! } as WorkspaceSnapshotRef;
+  const sealedAs = readSealedAs(row.metadata?.sealedAs);
+  if (sealedAs) value.sealedAs = sealedAs;
   validateReference(value);
   return value;
 }
 function validateReference(ref: WorkspaceSnapshotRef) {
+  const sealed = sealedIdentity(ref);
   if (ref.schema !== SCHEMA || !Number.isSafeInteger(ref.generation) || ref.generation < 1
-    || !ref.objectKey.startsWith(`${ref.companyId}/workspace-snapshots/${ref.workspaceId}/${ref.id}/`)
+    || !ref.objectKey.startsWith(`${ref.companyId}/workspace-snapshots/${sealed.workspaceId}/${sealed.id}/`)
     || !/^[a-f0-9]{64}$/.test(ref.sha256) || !/^[a-f0-9]{64}$/.test(ref.manifestDigest)
     || !Number.isSafeInteger(ref.byteSize) || ref.byteSize < MAGIC.length + 12 + 16
     || !ref.key || typeof ref.key !== "object") failure("reference_invalid");
@@ -394,8 +413,9 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
 async function snapshotKey(ref: WorkspaceSnapshotRef) {
   validateReference(ref);
   const wrapped = JSON.parse(await localEncryptedProvider.resolveVersion({ material: ref.key, externalRef: null }));
-  if (wrapped.schema !== KEY_SCHEMA || wrapped.companyId !== ref.companyId || wrapped.workspaceId !== ref.workspaceId
-    || wrapped.id !== ref.id || wrapped.generation !== ref.generation || !/^[a-f0-9]{64}$/.test(wrapped.plaintextSha256 ?? "")
+  const sealed = sealedIdentity(ref);
+  if (wrapped.schema !== KEY_SCHEMA || wrapped.companyId !== ref.companyId || wrapped.workspaceId !== sealed.workspaceId
+    || wrapped.id !== sealed.id || wrapped.generation !== sealed.generation || !/^[a-f0-9]{64}$/.test(wrapped.plaintextSha256 ?? "")
     || !Number.isSafeInteger(wrapped.plaintextBytes) || wrapped.plaintextBytes < 0) failure("key_binding_invalid");
   return wrapped;
 }
@@ -723,7 +743,7 @@ async function downloadDecryptAndVerifyToFile(input: {
           end: ref.byteSize - GCM_TAG_BYTES,
           key,
           iv: header.subarray(MAGIC.length),
-          aad: aad(ref),
+          aad: aad(sealedIdentity(ref)),
           authTag: tail,
         }, input.signal));
     } finally {
