@@ -130,8 +130,8 @@ import { captureRunIdentity } from "../run-identity.js";
 import { projectedReceiptKey } from "../tool-access/connections/content-cleaning.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import {
-  effectiveRunnerAction, normalizeCommentaryArguments, normalizeRegisterDeliverableArguments,
-  normalizeSetDependenciesArguments, normalizeSetTaskTitleArguments, prepareRequestHumanInputCard,
+  effectiveRunnerAction, governedRequestHumanInputArguments, normalizeCommentaryArguments, normalizeRegisterDeliverableArguments,
+  normalizeSetDependenciesArguments, normalizeSetTaskTitleArguments, prepareRequestHumanInputCard, runnerActionArgumentPathKnown,
 } from "./runner-action-arguments.js";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import {
@@ -1461,7 +1461,17 @@ export class PaperclipRunnerToolAuthority {
    * An outward action asks the tool-access policy before it writes: the run's trust must name the
    * action's class, and no block policy may match the run's agent, project, routine or task.
    */
-  async #assertRunnerActionAllowed(tool: string, issue: Pick<typeof issues.$inferSelect, "id" | "projectId" | "workMode">, input: Record<string, unknown>) {
+  /**
+   * `final`: the call's values after the interaction service's own governance, decided inside the write's
+   * transaction under the run's lock. A card is decided only then: before it, the run's trust and the blocks
+   * without conditions apply, and the conditions wait for the values the card is stored with.
+   */
+  async #assertRunnerActionAllowed(
+    tool: string,
+    issue: Pick<typeof issues.$inferSelect, "id" | "projectId" | "workMode">,
+    input: Record<string, unknown>,
+    final?: { arguments: Record<string, unknown>; db: Db },
+  ) {
     // A policy condition reads the call's own arguments and its risk, so the decision gets both, as the gateway does.
     // The risk comes from the operation catalog: a read is read, any other side effect is a write. An action the
     // catalog does not list has no risk, and the decision then refuses any policy whose conditions need it.
@@ -1469,15 +1479,17 @@ export class PaperclipRunnerToolAuthority {
     const riskLevel = sideEffectClass === undefined ? null : sideEffectClass === "read" ? "read" : "write";
     // The arguments as the action will use them. Input the action would refuse cannot be prepared: the decision then
     // applies the run's trust and the blocks without conditions, and the action raises its own input error.
-    let effective: ReturnType<typeof effectiveRunnerAction> | undefined;
-    try { effective = effectiveRunnerAction(tool, input, issue); } catch { effective = undefined; }
-    const decision = await toolAccessPolicyService(this.db).decideRunnerAction({
+    const cardPending = tool === "request_human_input" && final === undefined;
+    let effective: Pick<ReturnType<typeof effectiveRunnerAction>, "arguments" | "knownArgumentPath"> | undefined;
+    if (final) effective = { arguments: final.arguments, knownArgumentPath: runnerActionArgumentPathKnown(tool, final.arguments) };
+    else if (!cardPending) { try { effective = effectiveRunnerAction(tool, input, issue); } catch { effective = undefined; } }
+    const decision = await toolAccessPolicyService(final?.db ?? this.db).decideRunnerAction({
       companyId: this.binding.companyId,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId },
       // The routine, if any, is found by the decision from the run's snapshot or the task's origin.
       runContext: { heartbeatRunId: this.binding.runId, issueId: issue.id },
       request: { toolName: tool, providerType: "paperclip_runner_action", arguments: effective?.arguments, riskLevel, sideEffecting: riskLevel !== "read" },
-    }, { argumentsInvalid: effective === undefined, knownArgumentPath: effective?.knownArgumentPath });
+    }, { argumentsInvalid: effective === undefined && !cardPending, conditionsDeferred: cardPending, knownArgumentPath: effective?.knownArgumentPath });
     if (!decision.allowed) throw forbidden(`This action does not run here: ${decision.explanation}`, { reason: decision.reasonCode });
   }
 
@@ -4003,8 +4015,20 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
-        // The card the policy decided on: prepared from the task as this transaction sees it.
-        const { kind, create } = prepareRequestHumanInputCard(input, context.issue);
+        // The card, prepared once from the task as this transaction sees it and then governed by the interaction
+        // service (resolver, company cap, git-authorization and quality-review rules). The policy decides on those
+        // final values and the card is stored exactly as prepared.
+        const { kind, create, interactionKind, targetRevisionId } = prepareRequestHumanInputCard(input, context.issue);
+        const cardActor = { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId };
+        const interactions = issueThreadInteractionService(tx);
+        const prepared = await interactions.prepare(context.issue, {
+          ...create,
+          sourceRunId: this.binding.runId,
+          ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) } : {}),
+        } as never, cardActor);
+        await this.#assertRunnerActionAllowed("request_human_input", context.issue, input, {
+          arguments: governedRequestHumanInputArguments(prepared, { interactionKind, targetRevisionId }), db: tx,
+        });
         let replayAcceptedInteractionIds: string[] = [];
         try {
           const execution = parseNativeExecutionInput(record(context.run.runnerProfileJson).nativeExecutionInput);
@@ -4018,12 +4042,8 @@ export class PaperclipRunnerToolAuthority {
             ).map(response => response.interactionId);
           }
         } catch {}
-        const interaction = await issueThreadInteractionService(tx).create(context.issue, {
-          ...create,
-          sourceRunId: this.binding.runId,
-          ...(kind === "ask_user_questions" ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, this.binding) } : {}),
-        } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay });
+        const interaction = await interactions.createPrepared(context.issue, prepared, cardActor,
+          { replayAcceptedInteractionIds, requireAcceptedReplay });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,

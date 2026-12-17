@@ -1,6 +1,6 @@
 import { agentCommentaryToolInputSchema, createIssueThreadInteractionSchema, setIssueTitleSchema } from "@paperclipai/shared";
 import { badRequest, unprocessable } from "../../errors.js";
-import { prepareCreateInteractionInput } from "../issue-thread-interactions.js";
+import { prepareCreateInteractionInput, type PreparedInteraction } from "../issue-thread-interactions.js";
 import { normalizeNativeRunnerFileHandoffInput, type NativeRunnerFileHandoffInput } from "./native-runner-file-handoff.js";
 
 /**
@@ -145,6 +145,7 @@ export function prepareRequestHumanInputCard(input: Record<string, unknown>, iss
   return {
     kind,
     interactionKind,
+    targetRevisionId,
     create,
     arguments: {
       interactionKind,
@@ -159,6 +160,29 @@ export function prepareRequestHumanInputCard(input: Record<string, unknown>, iss
   };
 }
 
+/**
+ * The card as the interaction service will store it, after the company's resolver governance, the
+ * git-authorization and quality-review overrides and the chat addressee: the values a policy decides on.
+ */
+export function governedRequestHumanInputArguments(
+  prepared: PreparedInteraction,
+  card: { interactionKind: string; targetRevisionId: string | null },
+): Record<string, unknown> {
+  const { data, normalizedData, policy, defaultAddresseeUserId } = prepared;
+  return {
+    interactionKind: card.interactionKind,
+    idempotencyKey: data.idempotencyKey ?? undefined,
+    title: data.title ?? undefined,
+    prompt: data.summary ?? undefined,
+    continuationPolicy: data.continuationPolicy,
+    resolverPolicy: normalizedData.resolverPolicy,
+    effectiveResolverPolicy: policy.effectiveResolverPolicy,
+    targetRevisionId: card.targetRevisionId,
+    addresseeUserId: data.addresseeUserId ?? defaultAddresseeUserId ?? undefined,
+    payload: data.payload as Record<string, unknown>,
+  };
+}
+
 /** The payload keys the interaction schema declares for a card kind, or null when the schema cannot be read. */
 function declaredPayloadKeys(kind: string): Set<string> | null {
   const options = (createIssueThreadInteractionSchema as unknown as { options?: Array<{ shape?: Record<string, any> }> }).options;
@@ -168,7 +192,10 @@ function declaredPayloadKeys(kind: string): Set<string> | null {
 }
 
 const SCALAR_ARGUMENTS: Record<string, readonly string[]> = {
-  request_human_input: ["interactionKind", "idempotencyKey", "title", "prompt", "continuationPolicy", "resolverPolicy", "targetRevisionId"],
+  request_human_input: [
+    "interactionKind", "idempotencyKey", "title", "prompt", "continuationPolicy", "resolverPolicy", "effectiveResolverPolicy",
+    "targetRevisionId", "addresseeUserId",
+  ],
   set_task_title: ["title", "onlyIfProvisional", "idempotencyKey"],
   set_dependencies: ["idempotencyKey"],
   submit_complaint: ["body", "idempotencyKey", "kind"],
