@@ -1,0 +1,114 @@
+/**
+ * A first native_provider_process_crashed ends its run and leaves the saved provider session alone ("the next run on the
+ * session resumes it", native-session-executor.ts). The executor's hold projection treated every terminal_failure as
+ * exhausted: the task became Blocked, and the hold and its owner became the board's, so a first crash was a person's
+ * card. Here the hold stays the system's, the task is not blocked, and the system's own pass continues the task; the
+ * board gets it only through the same hand-off as any system-held native terminal hold (a definitive refusal, or once
+ * it is older than NATIVE_TERMINAL_HOLD_HANDOFF_MS).
+ */
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  nativeRunFinalizations } from "@paperclipai/db";
+import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+
+const provider = vi.hoisted(() => ({ execute: vi.fn() }));
+vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>()), executeNativeSession: provider.execute,
+}));
+import { NativeProviderProcessCrashedError } from "../../vendor/paperclip-runner/index.js";
+import { executePaperclipNativeSession } from "./native-session-executor.js";
+import { buildNativeCompletionContract } from "./completion-contracts.js";
+import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
+import { attentionService } from "../attention.js";
+import { heartbeatService } from "../heartbeat.js";
+import { deliverReconciledExecutions, handOffAgedNativeTerminalHolds, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
+
+describe("a first native provider process crash", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => { temporary = await startEmbeddedPostgresTestDatabase("native-provider-crash-hold-"); db = createDb(temporary.connectionString); });
+  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+
+  /** One agent with a task in progress and a native run that crashes at provider start. */
+  async function crashedRun() {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), boardUserId = `board-${companyId}`;
+    await db.insert(companies).values({ id: companyId, name: "Crash hold", issuePrefix: `C${companyId.slice(0, 6).toUpperCase().replace(/-/g, "")}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", permissions: {},
+      adapterConfig: { provider: "opencode", model: "test-model" } });
+    await db.insert(authUsers).values({ id: boardUserId, name: "Board", email: `${boardUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: boardUserId, status: "active", membershipRole: "owner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Reconcile the ledger", status: "in_progress", workMode: "standard",
+      assigneeAgentId: agentId, createdByUserId: boardUserId, responsibleUserId: boardUserId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: boardUserId, contextSnapshot: { issueId } });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
+      .where(eq(heartbeatRuns.id, runId)).returning();
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const native = await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId: randomUUID() });
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+    const execution: NativeExecutionInputV1 = {
+      schema: "paperclip.native-execution-input.v1", binding: { companyId, runId, issueId, agentId, executionWorkspaceId: runId },
+      provider: { kind: "codex", model: "test-model" },
+      task: { identifier: issueId, title: issue!.title, description: null, prompt: "Continue the task using its history.", workMode: "standard" },
+      workspace: { cwd: "/tmp", repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: native.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+        contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
+      interactionResponses: [], credentialBindings: [],
+    };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
+    provider.execute.mockReset().mockRejectedValue(new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null));
+    const unexpected = async () => { throw new Error("Unexpected provider call"); };
+    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend: { descriptor: unexpected, openSession: unexpected } })
+      .catch(() => undefined);
+    return { companyId, agentId, issueId, runId, boardUserId };
+  }
+  const holdOf = async (issueId: string) => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))[0];
+  async function boardCards(f: { companyId: string; issueId: string; boardUserId: string }) {
+    const found: string[] = [];
+    for (const view of ["mine", "company", "unassigned", "all"] as const) {
+      const feed = await attentionService(db).list(f.companyId, { userId: f.boardUserId, view });
+      for (const item of feed.items) if (item.subject.id === f.issueId) found.push(`${view}:${item.dedupKey}`);
+    }
+    return found;
+  }
+
+  it("leaves the task unblocked and its hold with the system, so nothing is a person's card", async () => {
+    const f = await crashedRun();
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_provider_process_crashed" });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).not.toBe("blocked");
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "system", status: "active", cause: "native_provider_process_crashed" });
+    expect(await boardCards(f)).toEqual([]);
+  }, 120_000);
+
+  it("is continued by the system's own pass: the hold is settled to a continuation and the task gets its next run", async () => {
+    const f = await crashedRun();
+    await settleUnrecoverableExecutions(db, new Date());
+    const hold = await holdOf(f.issueId);
+    expect(hold, "the pass settled the hold into a continuation, not into a card").toMatchObject({ status: "resolved", ownerType: "system", outcome: "restored" });
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId)));
+    expect(next.filter(run => run.id !== f.runId), "a next run exists for the task").not.toEqual([]);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).not.toBe("blocked");
+  }, 120_000);
+
+  it("hands the hold to the board once it is older than the hand-off bound", async () => {
+    const f = await crashedRun();
+    await handOffAgedNativeTerminalHolds(db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1_000));
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board" });
+  }, 120_000);
+
+  it("keeps a person-owned stop of the same shape with the board (guard)", async () => {
+    const f = await crashedRun();
+    await db.update(issueRecoveryActions).set({ cause: "native_provider_side_effect_pending", ownerType: "board" })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    await handOffAgedNativeTerminalHolds(db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1_000));
+    expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", cause: "native_provider_side_effect_pending" });
+  }, 120_000);
+});
