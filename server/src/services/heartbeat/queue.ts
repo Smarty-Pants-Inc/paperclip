@@ -226,7 +226,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -2906,9 +2906,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const serverFull = await serverRunAtCapacity(db);
     const cutoff = await getWorktreeExecutionCutoff();
-    // Reserved runs first (a member's own agent's, a person's own chat's: reservedRunSql), then the oldest.
-    const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId, reserved: reservedRunSql() })
+    // Under a run limit, reserved runs first (a member's own agent's, a person's own chat's: reservedRunSql), then
+    // the oldest. Without one, every run starts as it comes, as before.
+    const limited = serverRunLimit() !== null || localDispatch?.capped === true;
+    const query = db
+      .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -2922,7 +2924,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
         ),
       )
-      .orderBy(heartbeatRuns.createdAt, heartbeatRuns.id);
+      .$dynamic();
+    const queuedRuns = await (limited ? query.orderBy(heartbeatRuns.createdAt, heartbeatRuns.id) : query);
 
     const agentIds = [...new Set([...queuedRuns.filter(run => run.reserved), ...queuedRuns].map((r) => r.agentId))];
     for (const agentId of agentIds) {
@@ -3232,7 +3235,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots));
             if (admission.full) {
               await start.release();
-              break;
+              // This process is full; a reserved run still passes, so keep looking for one (as for the server limit).
+              reservedRunIds ??= await readPassReservedRunIds();
+              if (reservedRunIds.size === 0) break;
+              continue;
             }
             claimed = admission.result;
           }

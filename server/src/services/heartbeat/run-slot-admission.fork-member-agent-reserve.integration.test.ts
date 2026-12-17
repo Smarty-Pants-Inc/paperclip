@@ -199,7 +199,7 @@ describe.skipIf(!support.supported)("a full server and the runs of a member's ow
         expect(await f.status(run.id)).toBe("running");
       }, 120_000);
 
-      it("still holds other agents' runs, and the agent of a member who left, while the server is full", async () => {
+      it("still holds other agents' runs (no member picked them as their own), and the agent of a member who left, while the server is full", async () => {
         const f = await server(arm);
         const otherTask = await f.task(f.others[2]!);
         await f.assign(f.others[2]!.id, otherTask.id);
@@ -213,6 +213,56 @@ describe.skipIf(!support.supported)("a full server and the runs of a member's ow
         expect((await f.runOf(f.gone.id, goneTask.id)).status).toBe("queued");
         expect(await f.status(foreign.id)).toBe("queued");
         expect(f.deps.executeRun).not.toHaveBeenCalled();
+      }, 120_000);
+
+      it("does not reserve an agent no member picked as their own, even one an active member works with", async () => {
+        const f = await server(arm);
+        await db.insert(authUsers).values({ id: "member-three", name: "member-three", email: "member-three@paperclip.test",
+          createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+        await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: "member-three",
+          status: "active", membershipRole: "operator" });
+        const [unpicked] = await db.insert(agents).values({ companyId: f.company.id, name: "Member three's assistant",
+          role: "engineer", status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+          createdByUserId: "member-three" }).returning();
+        const task = await f.task(unpicked!);
+        await f.assign(unpicked!.id, task.id);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect((await f.runOf(unpicked!.id, task.id)).status).toBe("queued");
+        expect(f.deps.executeRun).not.toHaveBeenCalled();
+      }, 120_000);
+
+      it("keeps the member's agent's own concurrency setting as its bound", async () => {
+        const f = await server(arm);
+        await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.own.id));
+        await f.running(f.own.id);
+        const task = await f.task(f.own);
+        await f.assign(f.own.id, task.id);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect((await f.runOf(f.own.id, task.id)).status).toBe("queued");
+        expect(f.deps.executeRun).not.toHaveBeenCalled();
+      }, 120_000);
+
+      // This process's own limit exists only under cross-process work.
+      (arm === "ON" ? it : it.skip)("with only this process full, still starts a person's chat run queued behind another run of its agent", async () => {
+        const f = await server(arm);
+        vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "10");
+        const agent = f.others[2]!;
+        const task = await f.task(agent);
+        // A person's retry of an ordinary task sorts first among the agent's queued runs.
+        const earlier = await f.queued(agent.id, { createdAt: new Date(Date.now() - 60_000),
+          contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "task_retry" } });
+        const [chat] = await db.insert(issues).values({ companyId: f.company.id, title: "Chat with another agent",
+          status: "in_progress", assigneeAgentId: agent.id, conversationAgentId: agent.id, conversationUserId: "member-two",
+          conversationState: "active" }).returning();
+        const deliveryId = randomUUID();
+        const chatRun = await f.queued(agent.id, { contextSnapshot: { issueId: chat!.id, taskId: chat!.id,
+          wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [deliveryId], conversationSessionGeneration: 0 } });
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(await f.status(chatRun.id)).toBe("running");
+        expect(await f.status(earlier.id)).toBe("queued");
       }, 120_000);
 
       it("does not count the member's agent's running runs toward the limit the other agents share", async () => {
