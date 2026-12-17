@@ -262,8 +262,24 @@ function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase,
   if (phases.length < maxPerRun) phases.push(phase);
 }
 
+/**
+ * Where the steps a run makes while it executes go. Preparation steps are drained into the run's spans before dispatch; the
+ * executor registers a sink when its trace exists so a step made after that (a plugin dispatch for the Runner's start, a sync,
+ * a describe) is written to the run log too, instead of leaving an OpenTelemetry span at most.
+ */
+export type RunStepSink = (step: RecordedPreparationPhase) => void;
+const runStepSinks = new Map<string, RunStepSink>();
+export function setRunStepSink(runId: string, sink: RunStepSink): void {
+  if (!runStepSinks.has(runId) && runStepSinks.size >= MAX_RECORDED_RUNS) {
+    const oldest = runStepSinks.keys().next().value;
+    if (oldest !== undefined) runStepSinks.delete(oldest);
+  }
+  runStepSinks.set(runId, sink);
+}
+
 /** Returns and forgets the recorded preparation phases of a run. */
 export function drainRunPreparationPhases(runId: string): RecordedPreparationPhase[] {
+  runStepSinks.delete(runId);
   const phases = recordedPreparationPhases.get(runId) ?? [];
   recordedPreparationPhases.delete(runId);
   return phases;
@@ -393,9 +409,12 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       outcome = "ok";
       return value;
     } finally {
-      if (recordedRunId) {
-        const attributes = reasonAttributes(counts);
-        recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
+      const attributes = reasonAttributes(counts);
+      const step = { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) };
+      if (recordedRunId) recordPreparationPhase(recordedRunId, step);
+      else if (step.endedAtMs - step.startedAtMs >= MIN_RECORDED_PHASE_MS) {
+        // Not in a preparation phase: the run is executing. Hand the step to the executor's trace when it has one.
+        try { runStepSinks.get(owned.runId)?.(step); } catch { /* Diagnostics only. */ }
       }
     }
   });

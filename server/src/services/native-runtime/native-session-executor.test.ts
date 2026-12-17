@@ -13798,6 +13798,26 @@ describe("native warm session supervision", () => {
     expect(spans).toContain("native.controller.pre_backend");
   });
 
+  it("puts a plugin dispatch made while the run executes, after task.prepare, into the run log", async () => {
+    const name = `exec-dispatch-${randomUUID()}`;
+    const current = { ...execution, binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
+      session: { ...execution.session, normalizedSessionId: name } } as NativeExecutionInputV1;
+    const result = { result: { summary: "done" }, terminal: { runTerminalState: "succeeded" },
+      turnId: name, normalizedSessionId: name, providerSessionId: name, driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      // What the plugin worker manager does for every RPC, made here while the provider starts.
+      await preparationTiming.measureRunPhase("execution.plugin_dispatch", () => new Promise<void>(resolve => setTimeout(resolve, 80)));
+      return result;
+    });
+    const events: AdapterRuntimeEvent[] = [];
+    // The heartbeat runs the whole attempt inside this scope.
+    await preparationTiming.withRunExecutionTiming(name, () => executePaperclipNativeSession({ db: leaseDb(current), execution: current,
+      runnerInstanceId: name, onEvent: async event => { events.push(event); } }));
+    const dispatch = events.find(event => event.payload?.span === "execution.plugin_dispatch");
+    expect(dispatch?.payload).toMatchObject({ span: "execution.plugin_dispatch", parentSpan: "task.provider_session" });
+  });
+
   it.each([
     { runTerminalState: "failed", managedFiles: true },
     { runTerminalState: "cancelled", managedFiles: true },
