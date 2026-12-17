@@ -2528,10 +2528,24 @@ export function createToolGatewayService(
         );
       }
       if (projectId && projectId !== issue.projectId) {
-        throw new ToolGatewayHttpError(
-          403,
-          "Project context does not match issue context",
-          "run_context_mismatch",
+        // The task this run was admitted on moved to another project while the run was live. The product lets a
+        // live run finish on its admitted context and applies the move at the next admission, so the run keeps
+        // the project it was admitted with for context and grants. A move can only tighten: the tool-access
+        // policy also applies the blocks of the project the task is in now (tool-access-policy.ts). Only the
+        // run's own saved project on its own saved issue qualifies; a project the caller supplied that differs
+        // from the saved one was refused above, and a caller-supplied project with no saved one still is.
+        const movedAfterAdmission = snapshotProjectId !== null && projectId === snapshotProjectId
+          && snapshotIssueId !== null && issueId === snapshotIssueId;
+        if (!movedAfterAdmission) {
+          throw new ToolGatewayHttpError(
+            403,
+            "Project context does not match issue context",
+            "run_context_mismatch",
+          );
+        }
+        logger.info(
+          { runId: input.runId, issueId, admittedProjectId: snapshotProjectId, currentProjectId: issue.projectId },
+          "task moved project after admission",
         );
       }
       projectId = projectId ?? issue.projectId;
