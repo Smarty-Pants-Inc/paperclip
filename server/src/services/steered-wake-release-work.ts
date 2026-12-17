@@ -1,16 +1,18 @@
-import { and, asc, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import { logger } from "../middleware/logger.js";
 import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes } from "./steered-wake-release.js";
+import { decodeSteeredWakeReleaseScope, type SteeredWakeReleaseScope } from "./steered-wake-release-notifications.js";
 
 /**
  * The scheduler's owner of the steered-message release: a native run that ended with acknowledged steered messages and no recorded decision about them (`steeredWakeReviewed`) is decided
  * here. It covers a release that failed (the work framework retries a failing entry with its own backoff and never drops it), a restart between the run's status commit and its
  * presentation, and a succeeded run whose reply was never presented: such a run is decided when its presentation decision is recorded, or `PRESENTATION_GRACE_MS` after it finished
  * (the grace only waits for a reply still being written; no entry is ever dropped for age). The release is idempotent: its own markers keep it from releasing a message twice.
+ * The work is told of a run when it becomes eligible (steered-wake-release-notifications.ts), not only at startup.
  */
 export const PRESENTATION_GRACE_MS = 30 * 60_000;
 const TERMINAL = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -21,15 +23,17 @@ type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean 
 export function steeredWakeReleaseWork(db: Db) {
   const cursors = new Map<string, string>();
   return {
-    load: async (): Promise<{ rows: Entry[]; complete: boolean }> => {
-      const cursor = cursors.get("*");
+    /** With a scope, only that run (a signal from the write that made it eligible); without one, every run still undecided, a page at a time. */
+    load: async (scope?: SteeredWakeReleaseScope): Promise<{ rows: Entry[]; complete: boolean }> => {
+      const cursor = scope ? undefined : cursors.get("*");
       const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
         presented: sql<boolean>`${heartbeatRuns.resultJson} ? 'presentationDecision'` }).from(heartbeatRuns).where(and(
         sql`${heartbeatRuns.runtimeMode} = 'native'`, inArray(heartbeatRuns.status, TERMINAL),
         sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`not (${heartbeatRuns.resultJson} ? 'steeredWakeReviewed')`,
+        scope ? and(eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId)) : undefined,
         cursor ? gt(heartbeatRuns.id, cursor) : undefined)).orderBy(asc(heartbeatRuns.id)).limit(100);
       const complete = rows.length < 100;
-      if (complete) cursors.delete("*"); else cursors.set("*", rows.at(-1)!.id);
+      if (!scope) { if (complete) cursors.delete("*"); else cursors.set("*", rows.at(-1)!.id); }
       const now = Date.now();
       return { rows: rows.map(row => {
         const waits = row.status === "succeeded" && !row.presented;
@@ -47,7 +51,7 @@ export function steeredWakeReleaseWork(db: Db) {
       try { await releaseUncoveredSteeredWakes(db, { companyId: entry.companyId, runId: entry.id, final: true }); }
       catch (error) {
         logger.error({ error, runId: entry.id }, "could not release uncovered steered wakes");
-        await recordSteeredWakeReleaseFailure(db, { companyId: entry.companyId, runId: entry.id, error })
+        await recordSteeredWakeReleaseFailure(db, { companyId: entry.companyId, runId: entry.id, error, notify: false })
           .catch(markError => logger.error({ error: markError, runId: entry.id }, "could not record a steered wake release failure"));
         throw error;
       }
@@ -58,11 +62,12 @@ export function steeredWakeReleaseWork(db: Db) {
 
 export function registerSteeredWakeReleaseWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
   const work = steeredWakeReleaseWork(db);
-  return registerScopedDeadlineWork<Entry, undefined>(coordinator, {
+  // A signal names its run (the writes that make a run eligible: a terminal status with acknowledgements, a release that failed), so it reloads at once; the unscoped reload keeps its gap.
+  return registerScopedDeadlineWork<Entry, SteeredWakeReleaseScope>(coordinator, {
     queue: DELIVERY_QUEUES.steeredWakeReleases,
-    reconstructionIntervalMs: 30_000,
-    decodeScope: () => undefined,
-    matches: () => true,
+    reconstructionIntervalMs: scope => scope ? 0 : 30_000,
+    decodeScope: decodeSteeredWakeReleaseScope,
+    matches: (entry, scope) => !scope || (entry.id === scope.runId && entry.companyId === scope.companyId),
     load: work.load,
     check: work.check,
   }, canRun);

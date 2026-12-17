@@ -10,6 +10,7 @@ import { notifyNativeRunProjection } from "../native-run-projection-notification
 import { randomUUID } from "node:crypto";
 import { logger } from "../../middleware/logger.js";
 import { recordSteeredWakeReleaseFailure, releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
+import { notifySteeredWakeRelease } from "../steered-wake-release-notifications.js";
 import { and, eq, exists, inArray, isNotNull, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
@@ -56,6 +57,13 @@ export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbea
       await recordSteeredWakeReleaseFailure(tx, { companyId: run.companyId, runId: run.id, error })
         .catch(markError => logger.error({ error: markError, runId: run.id }, "could not record a steered wake release failure"));
     }
+  }
+  // A native run that ends with acknowledged steered messages nobody has decided yet is the steered-wake release work's to decide (after its presentation, or after the grace): tell the work now,
+  // in this transaction, so it does not wait for the next server start to find the run. Every terminal projection comes through here.
+  if (run.runtimeMode === "native" && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) {
+    const [undecided] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+      sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`not (${heartbeatRuns.resultJson} ? 'steeredWakeReviewed')`)).limit(1);
+    if (undecided) await notifySteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id });
   }
   if (run.runtimeMode !== "native" || !run.wakeupRequestId || !run.finishedAt
     || !["succeeded", "failed", "cancelled"].includes(run.status)) return;

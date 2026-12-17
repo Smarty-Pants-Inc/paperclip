@@ -2,6 +2,8 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifySteeredWakeRelease } from "./steered-wake-release-notifications.js";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
 /**
@@ -44,6 +46,12 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     };
     if (acknowledgements.length === 0) { await settleFailureMark(); return []; }
     if (result.steeredWakeReviewed) return [];
+    // One eligibility rule, read under the run's lock before any wake changes: a succeeded run is decided only after its reply is presented (its presentation decision is recorded), or when the
+    // caller says this is the last word (`final`). Until then nothing is released: a reply still being written, or one whose decision write failed, would otherwise be answered a second
+    // time by the released wake. The scheduler's work decides it when the decision is recorded or after the grace.
+    const terminal = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
+    const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || input.final === true);
+    if (run.status === "succeeded" && !decided) return [];
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
@@ -85,11 +93,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
         payload: withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: run.id }, ordered),
       }).where(eq(agentWakeupRequests.id, wake.id));
+      // The wake is a saved row again: tell the deferred-wake worker in this same transaction, or an idle chat keeps it until unrelated work happens to look.
+      await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake.id });
     }
-    // Every acknowledged message of a finished run is decided once: released, covered, or owned by the Stop path. A succeeded run is decided only after its reply is presented (its
-    // presentation decision is recorded), or when the caller says this is the last word (`final`), so a reply still being written is never mistaken for none.
-    const terminal = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
-    const decided = terminal && (run.status !== "succeeded" || result.presentationDecision != null || input.final === true);
+    // Every acknowledged message of a finished run is decided once: released, covered, or owned by the Stop path (the rule above).
     if (done.length > 0 || decided || result.steeredWakeReleaseFailure) {
       const { steeredWakeReleaseFailure: _settled, ...kept } = result;
       await tx.update(heartbeatRuns).set({ resultJson: { ...kept, ...(done.length > 0 ? { steeredWakeReleases: released } : {}),
@@ -100,12 +107,18 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   });
 }
 
-/** A release that failed is visible on the run, not only in a log: the run's result names it, so a person or a sweeper can find the message that was left without an owner. */
-export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date }): Promise<void> {
+/**
+ * A release that failed is visible on the run, not only in a log: the run's result names it, so a person or a sweeper can find the message that was left without an owner. The mark also
+ * tells the scheduler's work to look at the run again (`notify`, on by default; the work itself passes false: its own failure backoff retries it).
+ */
+export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date; notify?: boolean }): Promise<void> {
   const now = input.now ?? new Date();
   const message = (input.error instanceof Error ? input.error.message : String(input.error)).slice(0, 300);
-  await db.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: { at: now.toISOString(), message } })}::jsonb`,
-    updatedAt: now,
-  }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  await db.transaction(async tx => {
+    await tx.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: { at: now.toISOString(), message } })}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    if (input.notify !== false) await notifySteeredWakeRelease(tx, { companyId: input.companyId, runId: input.runId });
+  });
 }
