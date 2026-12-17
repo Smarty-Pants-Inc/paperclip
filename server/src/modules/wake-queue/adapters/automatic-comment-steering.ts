@@ -9,7 +9,7 @@ import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
-import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
+import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -107,8 +107,10 @@ export async function steerCommittedQueuedComment(
   // Parked input and a person's explicit Steer for this run are not held by a 'queue' default (findAutomaticSteeringHead).
   const exempt = wake.payload?.preDispatchInputOnly === true || wakeCarriesExplicitSteer(wake.payload, row.run.id);
   if (!comment?.authorAgentId && !chatMessageSteers({ agent: receiver, inChat, source: "person", exempt })) return;
-  if (comment && (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn" ||
-      isConversationReset(comment.body))) return;
+  // A saved choice holds the message, except a Queue choice whose reply has ended (queueHoldSpent).
+  if (comment && ((comment.chatDeliveryIntent?.mode && !await queueHoldSpent(db, { companyId: scope.companyId,
+      intent: comment.chatDeliveryIntent, activeRunId: row.run.id, parked: wake.payload?.preDispatchInputOnly === true })) ||
+      comment.chatDeliveryIntent?.state === "withdrawn" || isConversationReset(comment.body))) return;
   const userId = answeredByUserId ?? comment?.authorUserId;
   const actor = comment?.authorAgentId
     ? { actorType: "agent" as const, actorId: comment.authorAgentId, agentId: comment.authorAgentId,
