@@ -9,7 +9,7 @@ import type { NextFunction, Request, Response } from "express";
  *   they make never becomes anyone's primary agent.
  * - `instanceAdmin`: the actor is an instance admin (or the local board), who may rename a primary agent.
  */
-export type RequestAttribution = { personUserId: string | null; instanceAdmin: boolean };
+export type RequestAttribution = { personUserId: string | null; instanceAdmin: boolean; nameAuthorized?: boolean };
 
 const store = new AsyncLocalStorage<RequestAttribution>();
 const SIGNED_IN_SOURCES = new Set(["session", "cloud_tenant", "local_implicit"]);
@@ -26,6 +26,20 @@ export function hireMaySetPrimary(createdByUserId: string): boolean {
 
 export function currentActorIsInstanceAdmin(): boolean {
   return store.getStore()?.instanceAdmin === true;
+}
+
+/**
+ * May the current write rename a live primary agent? An instance admin may. So may a server flow that has itself
+ * verified the right to name the agent (see `runWithNameAuthority`).
+ */
+export function currentNameAuthority(): boolean {
+  const attribution = store.getStore();
+  return attribution?.instanceAdmin === true || attribution?.nameAuthorized === true;
+}
+
+/** Run one write with a rename authority the caller has just verified on the server (never from a request body). */
+export function runWithNameAuthority<T>(work: () => T): T {
+  return store.run({ ...(store.getStore() ?? { personUserId: null, instanceAdmin: false }), nameAuthorized: true }, work);
 }
 
 export function runWithAttribution<T>(attribution: RequestAttribution, work: () => T): T {

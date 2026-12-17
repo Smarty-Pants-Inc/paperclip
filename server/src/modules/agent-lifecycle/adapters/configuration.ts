@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { conflict, forbidden } from "../../../errors.js";
-import { currentActorIsInstanceAdmin } from "../../../lib/request-attribution.js";
+import { currentNameAuthority } from "../../../lib/request-attribution.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -108,7 +108,7 @@ function assertConfigurationFields(data: AgentConfigurationPatch) {
 async function assertPrimaryNameKept(tx: Db, current: typeof agents.$inferSelect, nextName: string | undefined) {
   if (typeof nextName !== "string" || nextName === current.name) return;
   if (current.status === "pending_approval" || current.lifecycleHolds.includes("setup")) return;
-  if (currentActorIsInstanceAdmin()) return;
+  if (currentNameAuthority()) return;
   const [row] = await tx.select({ id: userCompanyPreferences.id }).from(userCompanyPreferences)
     .where(and(eq(userCompanyPreferences.companyId, current.companyId), eq(userCompanyPreferences.primaryAgentId, current.id))).limit(1);
   if (row) throw forbidden("This Smarty's name is fixed.");
