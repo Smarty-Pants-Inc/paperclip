@@ -10,7 +10,7 @@ import { assertSkillSnapshotPath } from "../skill-snapshot.js";
 import { MAX_SKILL_PACKAGE_PATH_LENGTH, SkillPackageFileTooLarge } from "../skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR } from "../skill-repository-package.js";
 import { settleRunnerBridgeRead } from "./runner-bridge-tools.js";
-import { fileContinuesInstruction, skillPageEnd, type SkillPage } from "./skill-file-pages.fork.js";
+import { fileContinuesInstruction, skillPageEnd, textFieldReserve, type SkillPage } from "./skill-file-pages.fork.js";
 
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
 type SkillText = { text: string; sha256: string; byteSize: number };
@@ -136,11 +136,17 @@ export async function executeSkillLibraryTool(input: {
     const splitsCharacter = (offset: number) => offset > 0 && offset < text.length
       && /[\uD800-\uDBFF]/u.test(text[offset - 1]!) && /[\uDC00-\uDFFF]/u.test(text[offset]!);
     if (args.offset > text.length || splitsCharacter(args.offset)) return fail("runner_skill_invalid_offset", "Use nextOffset from the previous page.");
-    let end = input.page ? skillPageEnd(text, args.offset, input.page) : Math.min(args.offset + 6000, text.length);
+    const guidance = "Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions.";
+    const head = { ...skill, skillId: skill.id, versionId, path: args.path };
+    // The page is bounded by the serialized result through the end of the text field, so reserve for the fields before it at their
+    // longest: nextOffset at most the text's length, and the continue line.
+    const reserved = input.page ? textFieldReserve({ ...head, nextOffset: text.length,
+      instruction: `${fileContinuesInstruction(text.length, { versionId: true })}. ${guidance}` }) : 0;
+    let end = input.page ? skillPageEnd(text, args.offset, input.page, reserved) : Math.min(args.offset + 6000, text.length);
     if (splitsCharacter(end)) end--;
     // nextOffset and the continue line come before the text: a harness that cuts a long result loses the fields after it.
-    const instruction = `${end < text.length ? `${fileContinuesInstruction(end, { versionId: true })}. ` : ""}Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions.`;
-    return { ...skill, skillId: skill.id, versionId, path: args.path, nextOffset: end < text.length ? end : null, instruction,
+    const instruction = `${end < text.length ? `${fileContinuesInstruction(end, { versionId: true })}. ` : ""}${guidance}`;
+    return { ...head, nextOffset: end < text.length ? end : null, instruction,
       text: text.slice(args.offset, end),
       sha256: args.offset === 0 && args.fileOffset === 0 ? content.sha256 : null, byteSize: content.byteSize,
       files: files.slice(args.fileOffset, args.fileOffset + 50), fileCount: files.length,
