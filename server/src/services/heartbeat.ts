@@ -76,7 +76,7 @@ import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
-import { handBackFailedReattachPreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS } from "./native-runtime/native-execution-lease.js";
+import { handBackFailedReattachPreparation, handBackFailedResumePreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_RETIREMENT_BOUND_MS, RESUME_PREPARATION_RETRY_MS, dueHandedBackResumeAfterRetirement } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
@@ -2337,6 +2337,50 @@ export function heartbeatService(
       }
       return !nativeOwnershipHeld;
     };
+    // A same-run retry holds the run's own coordinator lease (its resume claim), and preserving the workspace reads
+    // that lease as another owner's hold. Nothing else would ever retry the run: hand it back to its same-run retry
+    // (bounded), or, past the bound or after a Stop, release only its lease so the ordinary failure settles it.
+    let resumeHandedBack = false, awaitingPredecessorRetirement = false;
+    const handBackFailedResumeClaim = async (failureError: unknown): Promise<"handed_back" | "released" | "not_owned"> => {
+      const leaseOwner = runOptions.nativeRestartRecovery ? undefined : runOptions.nativeLeaseOwner;
+      if (!leaseOwner || run.runtimeMode !== "native" || legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return "not_owned";
+      const failure = describeReattachPreparationFailure(failureError,
+        failedPreparation && failedPreparation.error === failureError ? failedPreparation.step : undefined);
+      // The attempt may still hold its warm predecessor's agent directory, released (and the predecessor retired)
+      // only in this attempt's cleanup: the retry is due once that is confirmed, and at the latest past its bound.
+      awaitingPredecessorRetirement = Boolean(instructionWorkingCopy?.nativeInstructionReservation);
+      const nextAttemptAt = new Date(Date.now()
+        + (awaitingPredecessorRetirement ? RESUME_PREPARATION_RETIREMENT_BOUND_MS : RESUME_PREPARATION_RETRY_MS));
+      const handBack = await handBackFailedResumePreparation({ db, companyId: run.companyId, runId: run.id,
+        leaseOwner, failure, nextAttemptAt }).catch(handBackError => {
+        logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
+        return null;
+      });
+      if (handBack?.outcome === "handed_back") {
+        nativeSessionResumeScheduled = true;
+        logger.warn({ runId: run.id, handBack: handBack.count, maxHandBacks: RESUME_PREPARATION_MAX_HAND_BACKS, ...failure,
+          nextAttemptAt: nextAttemptAt.toISOString() }, "preparation failed on a same-run retry before provider work; the same run is retried");
+        try {
+          publishLiveEvent({ companyId: run.companyId, type: "heartbeat.run.event",
+            payload: { runId: run.id, agentId: run.agentId, issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
+              seq: handBack.event.seq, eventType: handBack.event.eventType,
+              stream: handBack.event.stream, level: handBack.event.level, color: handBack.event.color,
+              message: handBack.event.message, payload: handBack.event.payload, transcriptBody: false,
+              currentToolName: null, lastAssistantSnippet: null, lastEventAt: handBack.event.createdAt.toISOString() } });
+        } catch { /* Notification remains best-effort; the run event is already durable. */ }
+        resumeHandedBack = true;
+        if (!awaitingPredecessorRetirement) scheduleNativeSessionResumeDispatch(run.id, nextAttemptAt);
+        return "handed_back";
+      }
+      if (handBack?.outcome === "released") {
+        logger.warn({ runId: run.id, reason: handBack.reason, handBacks: handBack.count, ...failure },
+          "a failed same-run retry released its own lease; the run fails the ordinary way");
+        // The hold that stopped the workspace from being preserved was this attempt's own lease.
+        nativeOwnershipHeld = false;
+        return "released";
+      }
+      return "not_owned";
+    };
     let nativeLifecycleTelemetryForRun:
       | {
           provider: string;
@@ -4427,7 +4471,13 @@ export function heartbeatService(
           logger.warn({ err: error, runId: run.id }, "could not prepare a fresh sandbox for the next attempt; keeping the failed workspace");
           return null;
         });
-        if (!predecessorRetirementFallback && !(await preserveNativeWorkspaceOnFailure())) {
+        let workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure();
+        if (!workspacePreserved) {
+          const handBack = await handBackFailedResumeClaim(err);
+          if (handBack === "handed_back") return;
+          if (handBack === "released") workspacePreserved = await preserveNativeWorkspaceOnFailure();
+        }
+        if (!predecessorRetirementFallback && !workspacePreserved) {
           const claim = runOptions.nativeRestartRecovery;
           let releaseFailed = false;
           restartClaimLapsed = claim !== undefined && await releaseLapsedNativeRestartClaim({ db, companyId: run.companyId, runId: run.id,
@@ -4538,8 +4588,13 @@ export function heartbeatService(
         if (cancelledBeforeDispatch) {
           logger.info({ runId: run.id }, "run preparation stopped after cancellation");
         } else {
-          await preserveNativeWorkspaceOnFailure();
-          if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+          let handedBack = false;
+          if (!await preserveNativeWorkspaceOnFailure()) {
+            const handBack = await handBackFailedResumeClaim(outerErr);
+            handedBack = handBack === "handed_back";
+            if (handBack === "released") await preserveNativeWorkspaceOnFailure();
+          }
+          if (!handedBack && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
@@ -4566,6 +4621,15 @@ export function heartbeatService(
           retirementCleanupFailed = true;
           logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed");
         });
+        // The handed-back retry waited for this release: the predecessor is retired, so the retry is due now. A failed
+        // retirement leaves the retry due only at its bound.
+        if (resumeHandedBack && awaitingPredecessorRetirement && !retirementCleanupFailed) {
+          const dueAt = new Date(Date.now() + RESUME_PREPARATION_RETRY_MS);
+          if (await dueHandedBackResumeAfterRetirement(db, { companyId: run.companyId, runId: run.id, nextAttemptAt: dueAt })
+            .catch(error => { logger.warn({ err: error, runId: run.id }, "a handed-back retry stays due at its bound"); return false; })) {
+            scheduleNativeSessionResumeDispatch(run.id, dueAt);
+          }
+        }
         if (managedAiRuntime) await managedAiRuntime.cleanup().catch(() => {
           retirementCleanupFailed = true;
           logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed");
