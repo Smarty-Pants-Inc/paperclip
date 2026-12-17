@@ -12,7 +12,7 @@ import { getConversationConfirmationContext } from "../conversation-confirmation
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { maskProviderContext } from "../provider-input-redaction.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
@@ -141,9 +141,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     readNonEmptyString(context.issueId),
     commentIds,
   );
-  const issueRedactionValuesPromise = issueRef
-    ? createRunSecretRedactionRegistry(db).redactionValuesForIssue(agent.companyId, issueRef.id)
-    : Promise.resolve<string[]>([]);
 
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
@@ -266,7 +263,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     conversationConfirmationsResult,
     taskPlanResult,
     standingChecksResult,
-    issueRedactionValuesResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -391,7 +387,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       && readNonEmptyString(context.wakeReason) === "heartbeat_timer"
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
-    issueRedactionValuesPromise,
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -465,7 +460,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
-  const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
   if (paperclipWakePayload) {
     context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
   } else {
@@ -665,40 +659,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
-    const redactedWakeContext = redactRegisteredSecretValues(
-      {
-        paperclipIssue: context.paperclipIssue,
-        paperclipWakeComment: context.paperclipWakeComment,
-        paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
-        paperclipTaskMarkdown: context.paperclipTaskMarkdown,
-        paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
-        paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
-        paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
-      },
-      issueRedactionValues,
-    );
-    context.paperclipIssue = redactedWakeContext.paperclipIssue;
-    context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
-    if (redactedWakeContext.paperclipWakeComment) {
-      context.paperclipWakeComment =
-        redactedWakeContext.paperclipWakeComment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdown) {
-      context.paperclipTaskMarkdown =
-        redactedWakeContext.paperclipTaskMarkdown;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownCompact) {
-      context.paperclipTaskMarkdownCompact =
-        redactedWakeContext.paperclipTaskMarkdownCompact;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignment) {
-      context.paperclipTaskMarkdownAssignment =
-        redactedWakeContext.paperclipTaskMarkdownAssignment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignmentCompact) {
-      context.paperclipTaskMarkdownAssignmentCompact =
-        redactedWakeContext.paperclipTaskMarkdownAssignmentCompact;
-    }
+    // Ours: the union of both registries of the issue's runs and this run, read strictly (provider-input-redaction.ts).
+    // The full wake comment is the copy a Pi chat receives whole when its preview was clipped, so it takes the same mask
+    // as the preview; an unreadable registry fails the preparation rather than sending an unmasked copy.
+    await maskProviderContext(db, { companyId: agent.companyId, issueId: issueRef.id, runId: input.run.id }, context);
   }
   if (issueRef) {
     const digest = (value: string | null | undefined) =>
