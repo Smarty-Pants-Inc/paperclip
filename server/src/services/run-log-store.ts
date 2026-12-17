@@ -626,6 +626,10 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
     },
     flush: async handle => { await writable(handle).flush?.(handle); },
+    // The object store keeps the proof a re-attached writer needs to take an inherited log without re-reading it.
+    recordVerifiedSourcePrefix: async (handle, sourceCursor) => {
+      await writable(handle).recordVerifiedSourcePrefix?.(handle, sourceCursor);
+    },
     finalize: (handle, options) => writable(handle).finalize(handle, options),
     read: (handle, opts) => {
       if (handle.store === "s3_segments" || handle.store === "s3_archive") {
