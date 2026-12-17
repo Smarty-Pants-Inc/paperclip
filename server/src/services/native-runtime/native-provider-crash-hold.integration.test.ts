@@ -7,9 +7,9 @@
  * it is older than NATIVE_TERMINAL_HOLD_HANDOFF_MS).
  */
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
+import { activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -18,7 +18,8 @@ const provider = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>()), executeNativeSession: provider.execute,
 }));
-import { NativeProviderProcessCrashedError } from "../../vendor/paperclip-runner/index.js";
+import { NativeProviderProcessCrashedError, NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { executePaperclipNativeSession } from "./native-session-executor.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
@@ -34,7 +35,8 @@ describe("a first native provider process crash", () => {
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   /** One agent with a task in progress and a native run that crashes at provider start. */
-  async function crashedRun() {
+  async function crashedRun(failure: Error = new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null),
+    options: { beforeRun?: (f: { companyId: string; issueId: string }) => Promise<void> | void } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), boardUserId = `board-${companyId}`;
     await db.insert(companies).values({ id: companyId, name: "Crash hold", issuePrefix: `C${companyId.slice(0, 6).toUpperCase().replace(/-/g, "")}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", permissions: {},
@@ -62,7 +64,8 @@ describe("a first native provider process crash", () => {
       interactionResponses: [], credentialBindings: [],
     };
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
-    provider.execute.mockReset().mockRejectedValue(new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null));
+    await options.beforeRun?.({ companyId, issueId });
+    provider.execute.mockReset().mockRejectedValue(failure);
     const unexpected = async () => { throw new Error("Unexpected provider call"); };
     await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend: { descriptor: unexpected, openSession: unexpected } })
       .catch(() => undefined);
@@ -111,4 +114,48 @@ describe("a first native provider process crash", () => {
     await handOffAgedNativeTerminalHolds(db, new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1_000));
     expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", cause: "native_provider_side_effect_pending" });
   }, 120_000);
+
+  describe("the activity of a failure that blocks the task", () => {
+    const blockingFailure = () => new NativeProviderTerminalFailure("provider_failed", false);
+    const rows = (issueId: string) => db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated")));
+
+    function watch() {
+      const seen: Array<{ action: string; entityId: string }> = [];
+      let off = () => {};
+      return { seen, beforeRun: ({ companyId }: { companyId: string }) => {
+        off = subscribeCompanyLiveEvents(companyId, event => {
+          if (event.type === "activity.logged") seen.push({ action: (event.payload as { action: string }).action, entityId: (event.payload as { entityId: string }).entityId });
+        });
+      }, stop: () => off() };
+    }
+
+    it("saves the issue.updated row with the unblock owner and publishes it once, after the commit", async () => {
+      const watcher = watch();
+      try {
+        const f = await crashedRun(blockingFailure(), { beforeRun: watcher.beforeRun });
+        expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("blocked");
+        const saved = await rows(f.issueId);
+        expect(saved).toHaveLength(1);
+        expect(saved[0]!.details).toMatchObject({ status: "blocked", previousStatus: "in_progress", unblockOwner: "board" });
+        expect(watcher.seen.filter(event => event.action === "issue.updated" && event.entityId === f.issueId)).toHaveLength(1);
+      } finally { watcher.stop(); }
+    }, 120_000);
+
+    it("saves and publishes nothing when the failure's transaction rolls back", async () => {
+      const watcher = watch();
+      const guard = `refuse_hold_${randomUUID().replaceAll("-", "")}`;
+      await db.execute(sql.raw(`create function ${guard}() returns trigger language plpgsql as $$ begin raise exception 'hold write refused'; end $$`));
+      try {
+        await db.execute(sql.raw(`create trigger ${guard} before insert on issue_recovery_actions for each row execute function ${guard}()`));
+        const f = await crashedRun(blockingFailure(), { beforeRun: watcher.beforeRun });
+        expect(await rows(f.issueId)).toEqual([]);
+        expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).not.toBe("blocked");
+        expect(watcher.seen.filter(event => event.action === "issue.updated" && event.entityId === f.issueId)).toEqual([]);
+      } finally {
+        watcher.stop();
+        await db.execute(sql.raw(`drop trigger if exists ${guard} on issue_recovery_actions`));
+        await db.execute(sql.raw(`drop function if exists ${guard}()`));
+      }
+    }, 120_000);
+  });
 });
