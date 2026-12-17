@@ -239,4 +239,49 @@ suite("a kept Pi session never receives another person's text", () => {
     expect(f.runs[0]).toMatchObject({ kept: true, fresh: false });
     expect(f.runs[0]!.delivered).toEqual(expect.arrayContaining(f.said));
   }, 60_000);
+
+  /**
+   * alice's chat with the agent: her Pi run failed owing her earlier message and bob's (the run's own queued input), and its stop left a hold. alice's next
+   * message releases it through the real wake admission (the run stays queued: the agent's only slot is taken).
+   */
+  async function releasedChatHold(owedAuthors: string[]) {
+    const issueId = randomUUID(), sourceId = randomUUID(), sessionId = randomUUID();
+    const started = new Date(Date.now() - 3 * 60 * 60_000), finished = new Date(Date.now() - 2 * 60 * 60_000);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", assigneeAgentId: agentId, responsibleUserId: alice, status: "in_progress",
+      conversationAgentId: agentId, conversationUserId: alice, conversationState: "active" });
+    const owed: string[] = [];
+    for (const author of owedAuthors) owed.push(await comment(issueId, author, author === alice ? "Use the March numbers." : "Also add my private note."));
+    await db.insert(heartbeatRuns).values({ companyId, agentId, id: sourceId, issueId, nativeIssueId: issueId, runtimeMode: "native", driverKind: "pi_rpc", status: "failed",
+      processPid: 999999999, responsibleUserId: alice, errorCode: "adapter_failed", nativeSessionId: sessionId, sessionIdAfter: "provider-session",
+      createdAt: started, startedAt: started, finishedAt: finished, contextSnapshot: withQueuedCommentIdsInRunContext({ issueId }, owed),
+      runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: "40",
+        identity: { companyId, agentId, issueId, runId: sourceId, sessionId } } } });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: sourceId, eventType: "turn.started", seq: 1 });
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: sourceId });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: sourceId, phase: "terminal_failure", attempt: 1,
+      failureDetail: { replacementDenied: "uncertain_external_action" } });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
+      fingerprint: sourceId, status: "resolved", outcome: "blocked", nextAction: "Automatic recovery stopped.",
+      evidence: { runId: sourceId, originalFailureCode: "adapter_failed", automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } });
+    const next = await comment(issueId, alice, "Please continue");
+    const [busy] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: busy!.id, status: "running", contextSnapshot: { issueId: busy!.id } });
+    await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+      requestedByActorId: alice, payload: { issueId, commentId: next }, contextSnapshot: { issueId, wakeCommentId: next } });
+    const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")));
+    expect(queued).toHaveLength(1);
+    const context = queued[0]!.contextSnapshot as Record<string, unknown>;
+    return { owed, next, context };
+  }
+
+  // GUARD (never OK: another person's text in a kept session). A message that releases a held chat carries into the run only the chat person's own owed
+  // messages: the owed-input read filters on the chat's person (conversation-owed-input.ts:90-91), so bob's message never enters alice's kept session.
+  it("GUARD (a message that releases a held chat): bob's owed message never enters alice's kept session; hers are delivered", async () => {
+    const f = await releasedChatHold([alice, bob]);
+    const observed = { previousRunIdSet: typeof f.context.previousRunId === "string", ...kept(f.context) };
+    console.log("OBS release-chat-mixed", JSON.stringify(observed));
+    expect(observed.previousRunIdSet).toBe(true);
+    expect(observed.delivered).toEqual(expect.arrayContaining([f.owed[0]!, f.next]));
+    expect(observed.kept && observed.delivered.includes(f.owed[1]!)).toBe(false);
+  }, 60_000);
 });
