@@ -7084,3 +7084,133 @@ describe("host-tool callback orphaned by a server restart", () => {
     }
   });
 });
+
+// ---- Allocation per inbound event and per queued command ----------------------------------------------------------------------
+// The controller serves many sessions on one thread; every clone and every JSON.stringify of a record is garbage it must collect.
+// This counts the characters cloned (structuredClone) and serialized (JSON.stringify) BY the control plane's own source, by function,
+// on a real plane over a real socket in the controller's own mode (checkpoints go to the persistence callback, not to a state file).
+type WorkRow = { calls: number; chars: number };
+let workBucket = "";
+async function measureControlPlaneWork<T>(run: () => Promise<T>): Promise<{ value: T; rows: Map<string, WorkRow> }> {
+  const rows = new Map<string, WorkRow>();
+  const realClone = globalThis.structuredClone, realStringify = JSON.stringify;
+  let busy = false;
+  const note = (kind: string, chars: number) => {
+    const frame = new Error().stack!.split("\n").slice(3).find(line => line.includes("durable-prp-control-plane.ts"));
+    if (!frame) return;
+    const name = /at (?:async )?(\S+) \(/.exec(frame)?.[1] ?? "?";
+    const key = `${workBucket}|${kind} ${name}`;
+    const row = rows.get(key) ?? { calls: 0, chars: 0 };
+    row.calls += 1; row.chars += chars; rows.set(key, row);
+  };
+  (globalThis as { structuredClone: unknown }).structuredClone = (value: unknown, options?: StructuredSerializeOptions) => {
+    if (!busy) { busy = true; try { note("clone", realStringify(value)?.length ?? 0); } finally { busy = false; } }
+    return realClone(value, options);
+  };
+  (JSON as { stringify: unknown }).stringify = (...args: Parameters<typeof JSON.stringify>) => {
+    const out = realStringify(...args);
+    if (!busy && typeof out === "string") { busy = true; try { note("stringify", out.length); } finally { busy = false; } }
+    return out;
+  };
+  workBucket = "";
+  try { return { value: await run(), rows }; }
+  finally { (globalThis as { structuredClone: unknown }).structuredClone = realClone; (JSON as { stringify: unknown }).stringify = realStringify; }
+}
+/** Characters by rows whose bucket and "<kind> <function>" name match. */
+const chars = (rows: Map<string, WorkRow>, match: (name: string, bucket: string) => boolean) =>
+  [...rows].filter(([key]) => match(key.slice(key.indexOf("|") + 1), key.slice(0, key.indexOf("|")))).reduce((sum, [, row]) => sum + row.chars, 0);
+
+const NORMALIZE = [[/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, "<time>"], [/\b1[0-9]{12}\b/g, "<ms>"], [/[0-9a-f]{24,}/g, "<hex>"], [/[A-Za-z0-9_-]{40,}/g, "<token>"]] as const;
+const normalized = (text: string) => NORMALIZE.reduce((out, [pattern, to]) => out.replace(pattern, to), text);
+
+/** One real plane, its persisted checkpoint records and the frames its client decrypts, for a fixed run of events then commands.
+ * `bucket` names, per command, the bucket the work of that command is counted in. */
+async function allocationScenario(events: number, commands: number, bucket: (command: number) => string = () => "") {
+  const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-allocation-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  // The stored checkpoint after the last write, by record (how writes were batched does not matter), and the frames in order.
+  const records: Record<string, string> = {}, frames: string[] = [];
+  core.setCheckpointPersistence(async saved => {
+    if (saved.reset) for (const key of Object.keys(records)) delete records[key];
+    for (const [key, text] of saved.changedRecords) records[key] = normalized(text);
+    for (const key of saved.removedRecords) delete records[key];
+  });
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    for (let seq = 1; seq <= events; seq += 1) {
+      const envelope = semanticInputEvent(seq);
+      const event = envelope.payload as Record<string, unknown>;
+      event.eventType = "harness.diagnostic";
+      event.payload = { text: "e".repeat(400) };
+      sendSecure(client, envelope);
+      frames.push(normalized(JSON.stringify(await receiveSecure(client))));
+    }
+    for (let index = 1; index <= commands; index += 1) {
+      workBucket = bucket(index);
+      core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "get_task_context", input: {}, sourceEventId: `event-${index}`,
+        sourceEventType: "semantic_tool.input", correlation: {}, result: { text: "r".repeat(2000) } }, undefined, true);
+      frames.push(normalized(JSON.stringify(await receiveSecure(client))));
+    }
+    workBucket = "";
+    return { records, frames };
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe("control plane allocation", () => {
+  const EVENTS = 100, COMMANDS = 80;
+  it("does no canonicalJson work for an inbound event", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
+    expect(chars(rows, name => name.includes("canonicalJson"))).toBe(0);
+  }, 60_000);
+  it("sends the frames it builds without cloning them first", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(EVENTS, COMMANDS));
+    expect(chars(rows, name => name.startsWith("clone ") && name.includes("#sendJson"))).toBe(0);
+  }, 60_000);
+  it("serializes a queued command once for its size check and its checkpoint record", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS));
+    // Each command is about 2,400 characters; the size check and the checkpoint record are the same text.
+    const serialized = chars(rows, name => name.startsWith("stringify ") && (name.includes("queueCommand") || name.includes("CheckpointRecordCache.record")));
+    expect(serialized / COMMANDS).toBeLessThanOrEqual(1.2 * 2_400);
+  }, 60_000);
+  it("re-serializes only the part of the header that changed for each command it sends", async () => {
+    const { rows } = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS));
+    // The header (identity, tickets, leases, history, counters) is about 2,600 characters and only a counter in it moves per command.
+    const header = chars(rows, name => name.startsWith("stringify ") && name.includes("serializeCheckpointHeader")) / COMMANDS;
+    expect(header).toBeLessThanOrEqual(800);
+  }, 60_000);
+  it("stays within half of the characters it cloned and serialized per event and per command", async () => {
+    const events = await measureControlPlaneWork(() => allocationScenario(EVENTS, 0));
+    const commands = await measureControlPlaneWork(() => allocationScenario(0, COMMANDS));
+    // Before: 5,798 characters per event (a 1.1 KB event) and 21,201 per command (a 2.4 KB command), measured on this scenario.
+    expect(chars(events.rows, () => true) / EVENTS).toBeLessThanOrEqual(2_900);
+    expect(chars(commands.rows, () => true) / COMMANDS).toBeLessThanOrEqual(10_600);
+  }, 120_000);
+});
+
+describe("control plane outputs", () => {
+  it("writes the same checkpoint records and sends the same frames as before for a fixed run", async () => {
+    const run = await allocationScenario(30, 12);
+    const golden = new URL("../../test/fixtures/control-plane-allocation-golden.json", import.meta.url);
+    if (process.env.UPDATE_CONTROL_PLANE_GOLDEN === "1") writeFileSync(golden, `${JSON.stringify(run, null, 1)}\n`);
+    expect(run).toEqual(JSON.parse(readFileSync(golden, "utf8")));
+  }, 60_000);
+  it("keeps a command's payload isolated from the caller after it is queued", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-isolation-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      core.setCheckpointPersistence(async () => undefined);
+      const payload = { callId: "call-1", operationId: "get_task_context", input: {}, sourceEventId: "event-1", sourceEventType: "semantic_tool.input",
+        correlation: {}, result: { text: "before" } };
+      const queued = core.queueCommand("semantic_tool.result", payload, undefined, false);
+      payload.result.text = "after";
+      expect((queued.payload.result as { text: string }).text).toBe("before");
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
