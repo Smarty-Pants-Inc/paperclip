@@ -162,11 +162,28 @@ function processStopped(pid: number): boolean {
  * head), and its stop is not anyone's decision to make, so its recovery is never handed to the board either.
  */
 export function isServerSupersededGitHubReview(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  return isServerSupersessionCancellation(run) && supersededReviewPersonStop(run) === null;
+}
+
+/** The server's own cancellation of a superseded GitHub review, read from the run's cancellation record and its cancelling actor. */
+export function isServerSupersessionCancellation(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
   const cancellation = readRunCancellation(run.resultJson);
   const result = (run.resultJson ?? {}) as Record<string, unknown>;
   return Boolean(cancellation?.expected) && cancellation!.source === "control_plane" && cancellation!.initiator.type === "system"
     && result.cancelledByActorType == null && result.cancelledByUserId == null;
+}
+
+/**
+ * Ours: a person's Stop pressed in Pi is recorded on its own (personStop, native-person-stop-delivery.ts), not as the run's
+ * cancelling actor. A confirmed or held one is the person's move ("stopped"). One whose press is still settling is decided once
+ * it settles ("settling"); a press that found no turn leaves no Stop.
+ */
+export function supersededReviewPersonStop(run: Pick<Run, "resultJson">): "stopped" | "settling" | null {
+  const result = run.resultJson;
+  if (result?.personStopHeld != null) return "stopped";
+  const outcome = personStopOutcome(result);
+  return outcome === "confirmed" ? "stopped" : outcome === "pending" ? "settling" : null;
 }
 
 // GitHub supersession stops the stale review after it has a separate queued wake.
