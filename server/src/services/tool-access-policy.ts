@@ -1,6 +1,8 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { githubBotConnectionIdsForRun } from "./chat-github-tools.js";
+import { loadRunTrust, toolAllowedForTrust } from "./low-trust-mcp-connections.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1669,6 +1671,33 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     } : result;
   }
 
+  async function lowTrustConnectionDenial(
+    input: ToolAccessDecisionInput,
+    ctx: ToolAccessContext,
+    redaction: RedactionResult,
+    cache: ToolAccessDecisionCache | undefined,
+  ): Promise<ToolAccessDecision | null> {
+    if (ctx.actorType !== "agent" || !ctx.heartbeatRunId || !ctx.connectionId) return null;
+    const run = { companyId: ctx.companyId, agentId: input.runContext?.originatingAgentId ?? ctx.agentId ?? "", runId: ctx.heartbeatRunId };
+    const { trust, githubBotConnectionIds } = await cachedRead(cache, `low-trust:${run.runId}`, async () => {
+      const resolved = await loadRunTrust(db, run);
+      return {
+        trust: resolved,
+        githubBotConnectionIds: resolved.kind === "standard"
+          ? new Set<string>() : await githubBotConnectionIdsForRun(db, run.companyId, run.agentId, run.runId),
+      };
+    });
+    if (trust.kind === "standard") return null;
+    const connectionId = ctx.connectionId;
+    const [connection] = await cachedRead(cache, `low-trust-connection:${connectionId}`, async () =>
+      db.select({ config: toolConnections.config }).from(toolConnections)
+        .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, ctx.companyId))));
+    if (toolAllowedForTrust(trust, { id: connectionId, config: connection?.config }, githubBotConnectionIds, { riskLevel: ctx.riskLevel })) return null;
+    return decision("deny", "deny_low_trust_boundary",
+      "This run is under a low-trust review boundary that does not allow this connection or tool.",
+      [], [], { redactionPlan: redaction.redactionPlan });
+  }
+
   async function decideInternal(
     input: ToolAccessDecisionInput,
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
@@ -1680,6 +1709,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const loaded = await loadContext(input, cache);
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
+    // A run whose trust resolves low-trust reaches only the connections its boundary names a class for,
+    // whatever its session or token was admitted with (a stale runner included).
+    const lowTrustDenial = await lowTrustConnectionDenial(input, ctx, redaction, cache);
+    if (lowTrustDenial) return lowTrustDenial;
     // A final handoff rechecks current permissions for work already admitted by
     // the gateway. Its own last consumed slot cannot reject that same work.
     // Only durable consumption of an unchanged rule retains that slot; new or

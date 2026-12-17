@@ -15,6 +15,7 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import { forbidden } from "../errors.js";
+import { connectorToolAllowedForTrust, loadRunTrust } from "./low-trust-mcp-connections.js";
 import { emailChannelService } from "./email-channels.js";
 import {
   AGENTMAIL_TOOLS,
@@ -124,7 +125,8 @@ export type ConnectorAssignment = {
   tools: Tool[];
 };
 
-export async function resolveConnectorAssignments(
+/** Every assigned connector, before a run's trust is applied. */
+async function resolveAllConnectorAssignments(
   db: Db,
   binding: AgentBinding,
 ): Promise<ConnectorAssignment[]> {
@@ -141,6 +143,40 @@ export async function resolveConnectorAssignments(
   return results.flatMap(result => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
+  });
+}
+
+/**
+ * The connectors a run carries. A run whose trust resolves low-trust carries a
+ * connector only for the tools its boundary names a class for; a lookup with no
+ * run (the agent's own settings view) is not a run and is not narrowed.
+ */
+export async function resolveConnectorAssignments(
+  db: Db,
+  binding: AgentBinding,
+): Promise<ConnectorAssignment[]> {
+  const assignments = await resolveAllConnectorAssignments(db, binding);
+  if (!binding.runId || assignments.length === 0) return assignments;
+  const trust = await loadRunTrust(db, { companyId: binding.companyId, agentId: binding.agentId, runId: binding.runId });
+  if (trust.kind === "standard") return assignments;
+  return assignments.flatMap((assignment) => {
+    const tools = assignment.tools.filter((tool) => connectorToolAllowedForTrust(trust, tool.name));
+    return tools.length ? [{ ...assignment, tools }] : [];
+  });
+}
+
+/** Connector tools assigned to this run but left out because its low-trust boundary does not name them (the run's notice). */
+export async function connectorsLeftOutForTrust(
+  db: Db,
+  binding: AgentBinding & { runId: string },
+): Promise<Array<{ id: string; name: string }>> {
+  const trust = await loadRunTrust(db, { companyId: binding.companyId, agentId: binding.agentId, runId: binding.runId });
+  if (trust.kind === "standard") return [];
+  return (await resolveAllConnectorAssignments(db, binding)).flatMap((assignment) => {
+    const removed = assignment.tools.filter((tool) => !connectorToolAllowedForTrust(trust, tool.name)).map((tool) => tool.name);
+    if (removed.length === 0) return [];
+    return [{ id: assignment.key, name: removed.length === assignment.tools.length || assignment.tools.length === 0
+      ? assignment.label : `${assignment.label} (${removed.join(", ")})` }];
   });
 }
 
@@ -168,7 +204,11 @@ export async function executeConnectorTool(
   const connector = connectors.find((entry) =>
     entry.tools.some((tool) => tool.name === name),
   );
-  if (!connector || !(await connector.resolve(db, binding)).length)
+  if (!connector) throw forbidden("This connector is no longer assigned or authorized");
+  // A stale runner must not reach a connector tool the run's low-trust boundary does not name.
+  const trust = await loadRunTrust(db, { companyId: binding.companyId, agentId: binding.agentId, runId: binding.runId });
+  if (!connectorToolAllowedForTrust(trust, name)) throw forbidden("This run's low-trust boundary does not allow this connector tool");
+  if (!(await connector.resolve(db, binding)).length)
     throw forbidden("This connector is no longer assigned or authorized");
   return connector.execute(db, binding, name, value);
 }

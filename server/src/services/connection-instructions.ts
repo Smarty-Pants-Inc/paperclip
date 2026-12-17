@@ -55,10 +55,17 @@ function connectionLeftOutForHealthNotice(healthStatus: string, healthMessage?: 
     + "a continuation with its tools is queued.";
 }
 
+/** The run's notice for a permitted connection its low-trust boundary does not allow. */
+function connectionLeftOutForTrustNotice(): string {
+  return "left out of this run because the run is under a low-trust review boundary that does not allow it. "
+    + "Its tools are not in this run, and requesting the connection will not add them.";
+}
+
 /** Freeze server-owned delivery for this turn, overwriting untrusted wake/config fields. */
 export async function prepareConnectionInstructionDelivery(input: {
   resolve: () => Promise<ConnectionInstructionsSnapshot | null>;
   leftOutForHealth?: ReadonlyArray<Pick<ToolConnection, "name" | "healthStatus" | "healthMessage">>;
+  leftOutForTrust?: ReadonlyArray<Pick<ToolConnection, "name">>;
   context: Record<string, unknown>;
   config: Record<string, unknown>;
   native: boolean;
@@ -68,9 +75,12 @@ export async function prepareConnectionInstructionDelivery(input: {
   // Only standing instructions identify the native session. Health changes belong
   // to this turn's wake; legacy adapters also read the combined text directly.
   let turn = input.native ? null : snapshot;
-  if (input.leftOutForHealth?.length) {
-    const notices = input.leftOutForHealth.map(({ name, healthStatus, healthMessage }) =>
-      `- ${JSON.stringify(name)}: ${connectionLeftOutForHealthNotice(healthStatus, healthMessage)}`);
+  if (input.leftOutForHealth?.length || input.leftOutForTrust?.length) {
+    const notices = [
+      ...(input.leftOutForTrust ?? []).map(({ name }) => `- ${JSON.stringify(name)}: ${connectionLeftOutForTrustNotice()}`),
+      ...(input.leftOutForHealth ?? []).map(({ name, healthStatus, healthMessage }) =>
+        `- ${JSON.stringify(name)}: ${connectionLeftOutForHealthNotice(healthStatus, healthMessage)}`),
+    ];
     turn = instructionSnapshot([turn?.text, `## Connections left out of this run\n\n${notices.join("\n")}`].filter(Boolean).join("\n\n"));
   }
   input.context.connectionInstructions = input.native ? snapshot : turn;

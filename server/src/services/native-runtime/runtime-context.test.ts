@@ -44,6 +44,10 @@ import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@open
 import { withRunExecutionTiming } from "../execution-preparation-timing.js";
 import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 
+// These cases hand in a stand-in database, so each run's trust is handed in: every run here is a trusted one.
+// The trust read from real rows is covered in __tests__/low-trust-mcp-connections.test.ts.
+const trust = { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} } as const;
+
 const temporaryRoots: string[] = [];
 let previousPaperclipHome: string | undefined;
 let previousInstanceId: string | undefined;
@@ -113,7 +117,7 @@ describe("buildNativeRuntimeContext", () => {
     serviceMocks.readCommittedForRuntime.mockResolvedValue({
       revision: { entryFile: "AGENTS.md" }, content: "Saved canonical instructions\n",
     });
-    const context = await buildNativeRuntimeContext({
+    const context = await buildNativeRuntimeContext({ trust,
       db: {} as Db,
       agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterType: "paperclip_runner", adapterConfig: { instructionsBundleMode: "managed" } },
       runId: "run-1", runtimeConfig: {}, runtimeSkillEntries: [],
@@ -127,7 +131,7 @@ describe("buildNativeRuntimeContext", () => {
 
   it("does not substitute canonical managed instructions into an external bundle", async () => {
     serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "External instructions\n" } });
-    const context = await buildNativeRuntimeContext({
+    const context = await buildNativeRuntimeContext({ trust,
       db: {} as Db,
       agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterConfig: { instructionsBundleMode: "external" } },
       runId: "run-1", runtimeConfig: {}, runtimeSkillEntries: [],
@@ -145,7 +149,7 @@ describe("buildNativeRuntimeContext", () => {
     const workingRoot = path.join(temporaryRoots.at(-1)!, "private-run-copy");
     await mkdir(path.join(workingRoot, "instructions"), { recursive: true });
     await writeFile(path.join(workingRoot, "instructions/CHARter.md"), "Original instructions.\n");
-    const context = await buildNativeRuntimeContext({
+    const context = await buildNativeRuntimeContext({ trust,
       db: {} as Db,
       agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterType: "paperclip_runner", adapterConfig: {} },
       runId: "run-1",
@@ -182,7 +186,7 @@ describe("buildNativeRuntimeContext", () => {
         }],
       });
 
-      const context = await buildNativeRuntimeContext({
+      const context = await buildNativeRuntimeContext({ trust,
         db: {} as Db,
         agent: {
           id: "agent-1",
@@ -237,7 +241,7 @@ describe("buildNativeRuntimeContext", () => {
       ],
     });
 
-    const context = await buildNativeRuntimeContext({
+    const context = await buildNativeRuntimeContext({ trust,
       db: {} as Db,
       agent: {
         id: "agent-1",
@@ -276,7 +280,7 @@ describe("buildNativeRuntimeContext", () => {
       { key: "company-1/reviewer", runtimeName: "reviewer", source: selectedRoot, versionId: "version-1" },
       { key: "company-1/unused", runtimeName: "unused", source: unselectedRoot, versionId: "version-2" },
     ];
-    const input = {
+    const input = { trust,
       db: {} as Db,
       agent: {
         id: "agent-1",
@@ -344,7 +348,7 @@ describe("buildNativeRuntimeContext", () => {
 
   it("does not materialize assigned skills or external MCP in preconfigured mode", async () => {
     serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
-    const context = await buildNativeRuntimeContext({ db: {} as Db,
+    const context = await buildNativeRuntimeContext({ trust, db: {} as Db,
       agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterType: "paperclip_runner", adapterConfig: {} },
       runId: "run-1", runtimeConfig: { homeMode: "preconfigured", paperclipSkillSync: { desiredSkills: ["missing"] } },
       runtimeSkillEntries: [{ key: "missing", runtimeName: "missing", source: "/does/not/exist", sourceStatus: "missing" }],
@@ -367,7 +371,7 @@ describe("buildNativeRuntimeContext", () => {
       },
       runId: "run-1",
     };
-    await expect(buildNativeRuntimeContext({
+    await expect(buildNativeRuntimeContext({ trust,
       ...base,
       runtimeConfig: { paperclipSkillSync: { desiredSkills: ["company-1/missing"] } },
       runtimeSkillEntries: [{
@@ -381,7 +385,7 @@ describe("buildNativeRuntimeContext", () => {
     const supportedRoot = await mkdtemp(path.join(tmpdir(), "paperclip-native-supported-skill-"));
     temporaryRoots.push(supportedRoot);
     await writeFile(path.join(supportedRoot, "SKILL.md"), "# Supported\n");
-    const context = await buildNativeRuntimeContext({
+    const context = await buildNativeRuntimeContext({ trust,
       ...base,
       runtimeConfig: {
         paperclipSkillSync: {
@@ -418,7 +422,7 @@ it("pins both permitted GitHub tool catalogs even when another user’s health p
   });
   const limit = vi.fn(async () => [{ responsibleUserId: "A", activeIdentityContextId: "context-A" }]);
   const db = { select: () => ({ from: () => ({ where: () => ({ limit }) }) }) } as unknown as Db;
-  const snapshot = await resolveNativeRuntimeMcpSnapshot({ db, agent: { id: "agent-1", companyId: "company-1" }, runId: "run-1" });
+  const snapshot = await resolveNativeRuntimeMcpSnapshot({ trust, db, agent: { id: "agent-1", companyId: "company-1" }, runId: "run-1" });
   const expected = createHash("sha256").update(JSON.stringify({
     version: 1, agentId: "agent-1", connections: ["github-A", "github-B"],
     tools: ["github-A-get_me", "github-B-get_me"],
@@ -437,7 +441,7 @@ it("pins channel tools only when the current task run is bound to that bot", asy
     }],
     allowedTools: [{ id: "bot-read-pr", connectionId: "bot-connection" }],
   });
-  const input = { db: {} as Db, agent: { id: "agent-1", companyId: "company-1" }, runId: "run-1" };
+  const input = { trust, db: {} as Db, agent: { id: "agent-1", companyId: "company-1" }, runId: "run-1" };
   expect((await resolveNativeRuntimeMcpSnapshot(input)).bindingId).toBeNull();
   serviceMocks.githubBotConnectionIdsForRun.mockResolvedValue(new Set(["bot-connection"]));
   expect((await resolveNativeRuntimeMcpSnapshot(input)).bindingId).toBe("native-mcp:run-1");
@@ -448,7 +452,7 @@ it("pins a voice tool only when the current requester can call through that assi
   serviceMocks.getEffectiveToolAssignmentsForAgent.mockResolvedValue({ entries: [{ effect: "include", connectionId: "voice-connection" }], installedConnections: [{ id: "voice-connection", status: "active", enabled: true, healthStatus: "healthy", transport: "voice", config: { provider: "speko" }, transportConfig: {} }], allowedTools: [{ id: "phone-tool", connectionId: "voice-connection" }] });
   const limit = vi.fn().mockResolvedValue([{ issueId: "task-1", activeIdentityContextId: "identity-1" }]);
   const db = { select: () => ({ from: () => ({ where: () => ({ limit }) }) }) } as unknown as Db;
-  const input = { db, agent: { id: "agent-1", companyId: "company-1" }, runId: "run-1" };
+  const input = { trust, db, agent: { id: "agent-1", companyId: "company-1" }, runId: "run-1" };
   expect((await resolveNativeRuntimeMcpSnapshot(input)).bindingId).toBeNull();
   serviceMocks.spekoToolsForSession.mockResolvedValue([{ connectionId: "voice-connection" }]);
   expect((await resolveNativeRuntimeMcpSnapshot(input)).bindingId).toBe("native-mcp:run-1");
@@ -471,7 +475,7 @@ it("keeps instructions, selected skills, and MCP concurrent and distinguishes co
   const source = path.join(temporaryRoots.at(-1)!, "selected-skill");
   await mkdir(source);
   await writeFile(path.join(source, "SKILL.md"), "Private skill fixture");
-  const input = {
+  const input = { trust,
     db: {} as Db, agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterConfig: {} },
     runId: "concurrent-context", runtimeConfig: { paperclipSkillSync: { desiredSkills: ["selected"] } },
     runtimeSkillEntries: [{ key: "selected", runtimeName: "selected", source }],
