@@ -47,7 +47,11 @@ plainSuite("a local sandbox box's Pi proxy that files a result", () => {
       const session = join(runtimeDir, "pi-sessions", createHash("sha256").update(normalizedSessionId).digest("hex"), "session.jsonl");
       const entries = (await readFile(session, "utf8")).trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
       expect(entries[0]).toMatchObject({ type: "session", version: 3, id: LOCAL_BOX_PI_SESSION_ID });
-      expect(entries.at(-1)).toMatchObject({ type: "message", message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } });
+      // Pi's own links: the proxy-start entry has an id, the turn's prompt hangs off it, and the reply off the prompt.
+      expect(entries.at(-3)).toMatchObject({ type: "custom", id: expect.stringMatching(/^start\d+$/), parentId: null });
+      expect(entries.at(-2)).toMatchObject({ type: "message", parentId: entries.at(-3)!.id, message: { role: "user", content: "Run it." } });
+      expect(entries.at(-1)).toMatchObject({ type: "message", parentId: entries.at(-2)!.id,
+        message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } });
       const calls = await box.callLog();
       expect(calls.indexOf("pi-session-final-reply:written")).toBeGreaterThan(-1);
       expect(calls.indexOf("pi-session-final-reply:written")).toBeLessThan(calls.indexOf("proxy-run-result:sent"));
