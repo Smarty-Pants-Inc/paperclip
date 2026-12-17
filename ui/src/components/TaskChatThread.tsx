@@ -2565,15 +2565,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const relabel = (entry: IssueQueuedCommentQueue["entries"][number]): IssueQueuedCommentQueue["entries"][number] => {
       const { source } = entry;
       if (source?.kind !== "interaction" || !waitingAnswerIds.has(source.interactionId)) return entry;
-      const title = source.summary?.trim().replace(/^Answered:\s*/, "").trim();
-      const answers = title ? `answers to “${title}”` : "answers";
+      // The card's title comes from the receipt's own line ("Answered: <title>"). Without one the row keeps its
+      // readable line; it is never replaced by a generic label.
+      const line = source.summary?.trim() || entry.comment.body.split("\n")[0]?.trim() || "";
+      const title = /^Answered:\s*\S/.test(line) ? line.replace(/^Answered:\s*/, "") : "";
+      if (!title) return entry;
+      // "Your" only for the person who answered; anyone else reads whose answers they are not.
+      const answers = `${entry.comment.authorUserId != null && entry.comment.authorUserId === currentUserId ? "your answers" : "answers"} to “${title}”`;
       // Who reads it comes first: a long card title is what the row's length limit cuts.
-      return { ...entry, source: { ...source, summary: stopHeld ? `Your ${answers}` : `Waiting for ${answerReaderName}’s next turn: your ${answers}` } };
+      return { ...entry, source: { ...source, summary: stopHeld ? `${answers[0]!.toUpperCase()}${answers.slice(1)}`
+        : `Waiting for ${answerReaderName}’s next turn: ${answers}` } };
     };
     const { pendingQueue } = queuedMessageQueue;
     return { ...queuedMessageQueue, entries: queuedMessageQueue.entries.map(relabel),
       pendingQueue: pendingQueue ? { ...pendingQueue, entries: pendingQueue.entries.map(relabel) } : pendingQueue };
-  }, [queuedMessageQueue, emptyQueuedCommentQueue, waitingAnswerIds, answerReaderName]);
+  }, [queuedMessageQueue, emptyQueuedCommentQueue, waitingAnswerIds, answerReaderName, currentUserId]);
 
   // Reply ownership comes from the server's question map (also encoded in the
   // saved native key). Neither browser storage nor the order in which history,
