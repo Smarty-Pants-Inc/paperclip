@@ -108,6 +108,8 @@ export async function dispatchNativeSessionResumptions(input: {
   dispatch: (claim: NativeSessionResumeClaim) => void;
   deferIneligible?: boolean;
   onError?: (error: unknown) => void;
+  /** Called for each candidate the claim deferred instead of claiming. */
+  onDeferred?: (runId: string) => void;
 }) {
   const claims = await claimNativeSessionResumptions(input);
   for (const claim of claims) input.dispatch(claim);
@@ -128,6 +130,8 @@ export async function claimNativeSessionResumptions(input: {
   limit?: number;
   deferIneligible?: boolean;
   onError?: (error: unknown) => void;
+  /** Called for each candidate the claim deferred instead of claiming. */
+  onDeferred?: (runId: string) => void;
 }): Promise<NativeSessionResumeClaim[]> {
   const now = input.now ?? new Date();
   const candidates = await input.db
@@ -471,6 +475,7 @@ export async function claimNativeSessionResumptions(input: {
         or(isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt), lte(nativeRunFinalizations.leaseExpiresAt, now)),
       )).returning({ runId: nativeRunFinalizations.runId });
       // A dispatch for named runs (a timed same-run retry) expected to claim this run now: say why it did not.
+      if (deferred.length) input.onDeferred?.(candidate.runId);
       if (deferred.length && input.runIds?.length) {
         logger.warn({ runId: candidate.runId, check: refusedBy, deferredUntil: deferredUntil.toISOString() },
           "a due native session resumption was not claimable; it is deferred 30 s");
