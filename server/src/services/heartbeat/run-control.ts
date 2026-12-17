@@ -1,4 +1,3 @@
-import { retryFailedSteeredWakeReleases } from "../steered-wake-release.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1105,8 +1104,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
   async function resumeExecutionWaitComments(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
-    // A steered message whose release failed at its run's end is released again on every tick, not only at the next run end.
-    await retryFailedSteeredWakeReleases(db, { companyId: scope.companyId }).catch(err => logger.warn({ err }, "Steered wake release retry deferred"));
     await reconcileTaskChatRetryReceipts(db, scope);
     const retries = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
