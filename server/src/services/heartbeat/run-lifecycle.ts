@@ -746,7 +746,7 @@ function readNonEmptyString(value: unknown): string | null {
  * What the run already owes a person's steered messages survives its terminal write, whatever the status: the acknowledgements (without them the run's end finds nothing to release), the
  * release markers, the reply receipts and the progress-note receipts (what tells a progress note from an answer). The row's own value wins over the writer's snapshot.
  */
-const STEERED_MESSAGE_OBLIGATION_KEYS = ["queuedSteeringAcknowledgements", "steeredWakeReleases", "steeredWakeReleaseFailure", "continuousReplies", "semanticToolReceipts"] as const;
+export const STEERED_MESSAGE_OBLIGATION_KEYS = ["queuedSteeringAcknowledgements", "steeredWakeReleases", "steeredWakeReleaseFailure", "continuousReplies", "semanticToolReceipts"] as const;
 function steeredMessageObligations(previous: Record<string, unknown> | null | undefined): Record<string, unknown> {
   if (!previous || typeof previous !== "object" || Array.isArray(previous)) return {};
   return Object.fromEntries(STEERED_MESSAGE_OBLIGATION_KEYS.flatMap(key => (previous[key] !== undefined ? [[key, previous[key]]] : [])));
