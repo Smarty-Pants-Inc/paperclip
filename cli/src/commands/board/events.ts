@@ -66,6 +66,8 @@ async function runSchedulesList(opts: SchedulesListOptions): Promise<void> {
     console.log(
       `  ${pc.cyan(item.id)}  [${item.status}]  ${item.target}  next=${item.nextRunAt}  ${item.message}`,
     );
+    // A schedule cancelled at delivery says why it was not posted.
+    if (item.failureReason) console.log(`    ${pc.red(item.failureReason)}`);
   }
 }
 
