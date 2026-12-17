@@ -197,12 +197,20 @@ export interface CommandRoundTripTiming {
   flushes: Array<{ startedAt: number; endedAt: number }>;
 }
 
-/** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. */
-export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number) {
-  const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number }> = [];
+/** What the controller sent in a run.attach: the tool catalog's digest (12 hex) and whether it equals the catalog the
+ * provider was started with. The Runner decides on its own whether the provider is kept; this is what it was given. */
+export type AttachCatalogNote = { catalogDigest: string; toolsUnchanged?: boolean };
+
+/** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. The catalog note rides on
+ * runner_reply: the time the Runner took is where a changed tool list restarts the provider. */
+export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number, catalog?: AttachCatalogNote) {
+  const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number;
+    attributes?: Record<string, string | boolean> }> = [];
   const add = (name: string, startedAtMs?: number, endedAtMs?: number) => {
     if (startedAtMs !== undefined && endedAtMs !== undefined && endedAtMs >= startedAtMs)
-      spans.push({ name: `runner.attach.${name}`, parentName: "runner.transport.attach", startedAtMs, endedAtMs });
+      spans.push({ name: `runner.attach.${name}`, parentName: "runner.transport.attach", startedAtMs, endedAtMs,
+        ...(name === "runner_reply" && catalog ? { attributes: {
+          catalogDigest: catalog.catalogDigest, ...(catalog.toolsUnchanged === undefined ? {} : { toolsUnchanged: catalog.toolsUnchanged }) } } : {}) });
   };
   add("send", timing.queuedAt, timing.sentAt);
   add("runner_reply", timing.sentAt, timing.firstFrameAt);
