@@ -71,6 +71,27 @@ import type {
   SecretProviderWriteContext,
 } from "../secrets/types.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
+import {
+  assertOnePasswordLatestOnly,
+  assertOnePasswordTarget,
+  checkOnePasswordVault,
+  onePasswordGlobalHealth,
+  ONEPASSWORD_PROVIDER_ID,
+  ONEPASSWORD_REFUSALS,
+  prepareOnePasswordPointerVersion,
+  requireOnePasswordReference,
+  verifyOnePasswordField,
+} from "../secrets/onepassword-provider.js";
+import { onePasswordProviderError } from "../secrets/onepassword/client.js";
+import type { OnePasswordSafeCode, OnePasswordVerifyResult } from "../secrets/onepassword/operations.js";
+import {
+  formatOnePasswordReference,
+  onePasswordPointerIdentity,
+  parseOnePasswordReference,
+} from "../secrets/onepassword/reference.js";
+import { readOnePasswordProviderSettings } from "../secrets/onepassword/settings.js";
+import { isOnePasswordProviderToken } from "../secrets/onepassword-token.js";
+import { isOnePasswordConnection } from "./connectors/onepassword/catalog.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
 import {
@@ -832,7 +853,27 @@ type SecretResolutionErrorCode =
   | "user_secret_missing"
   | "version_missing"
   | "version_inactive"
-  | "provider_error";
+  | "provider_error"
+  | OnePasswordSafeCode;
+
+// The 1Password provider's fixed safe codes. They are written to the access records instead of `provider_error`.
+const ONEPASSWORD_SAFE_CODES: ReadonlySet<string> = new Set<OnePasswordSafeCode>([
+  "not_found",
+  "invalid_request",
+  "throttled",
+  "access_denied",
+  "provider_unavailable",
+]);
+// The partial unique index: one live company-scope pointer per 1Password field.
+const ONEPASSWORD_POINTER_UNIQUE_CONSTRAINT = "company_secrets_onepassword_reference_uq";
+
+/** A 1Password provider refusal as the HTTP error a route returns: its status, its fixed message and its safe code. */
+function onePasswordHttpError(error: unknown): unknown {
+  if (isSecretProviderClientError(error) && error.provider === ONEPASSWORD_PROVIDER_ID) {
+    return new HttpError(error.status, error.message, { code: error.code, provider: ONEPASSWORD_PROVIDER_ID });
+  }
+  return error;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -919,9 +960,16 @@ function defaultProviderConfigStatus(provider: SecretProvider): SecretProviderCo
 }
 
 function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
-  if (isSecretProviderClientError(error)) return "provider_error";
+  if (isSecretProviderClientError(error)) {
+    return error.provider === ONEPASSWORD_PROVIDER_ID && ONEPASSWORD_SAFE_CODES.has(error.code)
+      ? error.code as OnePasswordSafeCode
+      : "provider_error";
+  }
   if (error instanceof HttpError) {
     const details = asRecord(error.details);
+    if (details?.provider === ONEPASSWORD_PROVIDER_ID && typeof details.code === "string" && ONEPASSWORD_SAFE_CODES.has(details.code)) {
+      return details.code as OnePasswordSafeCode;
+    }
     switch (details?.code) {
       case "binding_missing":
       case "secret_deleted":
@@ -1443,9 +1491,49 @@ function createSecretService(db: Db | DbTransaction) {
     companyId: string,
     secretId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
+    versionSelector?: unknown,
   ) {
-    const [secret] = await assertSecretsBindable(companyId, [secretId], source);
+    const [secret] = await assertSecretsBindable(companyId, [secretId], source, undefined,
+      versionSelector === undefined ? undefined : [{ secretId, versionSelector }]);
     return secret;
+  }
+
+  /**
+   * A 1Password pointer is bound only while it can be served: the provider is ready, the pointer's provider vault is
+   * the company's mapped vault in the `ready` state, its item is not refused, and the binding asks for `latest`.
+   * No call is made to 1Password.
+   */
+  async function assertOnePasswordPointersBindable(
+    companyId: string,
+    secrets: Array<typeof companySecrets.$inferSelect>,
+    source: Pick<Db | DbTransaction, "select">,
+    versionSelectors?: ReadonlyArray<{ secretId: string; versionSelector?: unknown }>,
+  ) {
+    const operation = "secret.bind";
+    try {
+      for (const secret of secrets) {
+        if (secret.provider !== ONEPASSWORD_PROVIDER_ID) continue;
+        for (const selector of versionSelectors ?? []) {
+          if (normalizeUuidKey(selector.secretId) !== normalizeUuidKey(secret.id)) continue;
+          const version = selector.versionSelector;
+          if (version !== undefined && version !== null && version !== "latest") {
+            assertOnePasswordLatestOnly({ version: version as number }, operation);
+          }
+        }
+        const providerConfig = secret.providerConfigId
+          ? await source.select().from(companySecretProviderConfigs)
+            .where(eq(companySecretProviderConfigs.id, secret.providerConfigId)).then((rows) => rows[0] ?? null)
+          : null;
+        assertOnePasswordTarget({
+          companyId,
+          providerConfig: providerConfig?.companyId === companyId ? toProviderVaultRuntimeConfig(providerConfig) : null,
+          ids: requireOnePasswordReference(secret.externalRef, operation),
+          operation,
+        });
+      }
+    } catch (error) {
+      throw onePasswordHttpError(error);
+    }
   }
 
   async function assertSecretsBindable(
@@ -1453,6 +1541,7 @@ function createSecretService(db: Db | DbTransaction) {
     secretIds: string[],
     source: Pick<Db | DbTransaction, "select"> = db,
     lock?: "key share",
+    versionSelectors?: ReadonlyArray<{ secretId: string; versionSelector?: unknown }>,
   ) {
     if (secretIds.length === 0) return [];
     const uniqueIds = [...new Set(secretIds)];
@@ -1473,6 +1562,7 @@ function createSecretService(db: Db | DbTransaction) {
       secrets.push(secret);
     }
     await assertNoConnectionOAuthTokens(companyId, secretIds, source);
+    await assertOnePasswordPointersBindable(companyId, secrets, source, versionSelectors);
     return secrets;
   }
 
@@ -1546,9 +1636,13 @@ function createSecretService(db: Db | DbTransaction) {
     return found;
   }
 
-  async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
+  async function lockCompanySecretsForBindings(
+    executor: SecretBindingDb,
+    companyId: string,
+    refs: Array<{ secretId: string; versionSelector?: unknown }>,
+  ) {
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
-    await assertSecretsBindable(companyId, secretIds, executor, "key share");
+    await assertSecretsBindable(companyId, secretIds, executor, "key share", refs);
   }
 
   async function getProviderConfigById(id: string) {
@@ -1680,6 +1774,120 @@ function createSecretService(db: Db | DbTransaction) {
     };
   }
 
+  /**
+   * A 1Password provider vault may be created, and its health checked, only for the vault the operator mapped this
+   * company to. A board user cannot change the mapping; it is a server setting.
+   */
+  function assertOnePasswordVaultMapped(companyId: string, config: Record<string, unknown>) {
+    const settings = readOnePasswordProviderSettings();
+    const mapped = settings.allowedVaults.get(companyId.toLowerCase()) ?? null;
+    const vaultId = typeof config.vaultId === "string" ? config.vaultId.trim().toLowerCase() : null;
+    if (!mapped || vaultId !== mapped) {
+      throw unprocessable(ONEPASSWORD_REFUSALS.notMapped, { code: "access_denied", provider: ONEPASSWORD_PROVIDER_ID });
+    }
+  }
+
+  /**
+   * For each 1Password connection of the company: whether its own credential is the provider's token. Both are
+   * compared by SHA-256 inside the server; neither is shown, logged or stored. A person's own grant does not count.
+   */
+  async function onePasswordConnectionTokenMatches(companyId: string) {
+    const connections = await db.select({
+      id: toolConnections.id,
+      name: toolConnections.name,
+      transport: toolConnections.transport,
+      config: toolConnections.config,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    }).from(toolConnections).where(eq(toolConnections.companyId, companyId));
+    const matches: Array<{ connectionId: string; name: string; credentialIsProviderToken: boolean | null }> = [];
+    for (const connection of connections) {
+      if (!isOnePasswordConnection({ transport: connection.transport, config: connection.config })) continue;
+      const ref = (connection.credentialSecretRefs ?? []).find((entry) => entry.configPath === "credentials.authorization");
+      let credentialIsProviderToken: boolean | null = null;
+      if (ref) {
+        try {
+          const value = (await resolveSecretValueInternal(companyId, ref.secretId, "latest", {
+            accessContext: {
+              consumerType: "system",
+              consumerId: "onepassword-provider-health",
+              actorType: "system",
+              actorId: null,
+              configPath: ref.configPath,
+            },
+          })).value;
+          credentialIsProviderToken = isOnePasswordProviderToken(value);
+        } catch {
+          credentialIsProviderToken = null;
+        }
+      }
+      matches.push({ connectionId: connection.id, name: connection.name, credentialIsProviderToken });
+    }
+    return matches;
+  }
+
+  /** This company's 1Password resolutions in the last 24 hours, by outcome code, from the access records. */
+  async function onePasswordAccessCodeCounts(companyId: string): Promise<Record<string, number>> {
+    const rows = await db
+      .select({ outcome: secretAccessEvents.outcome, errorCode: secretAccessEvents.errorCode, count: sql<number>`count(*)::int` })
+      .from(secretAccessEvents)
+      .where(and(
+        eq(secretAccessEvents.companyId, companyId),
+        eq(secretAccessEvents.provider, ONEPASSWORD_PROVIDER_ID),
+        sql`${secretAccessEvents.createdAt} > now() - interval '24 hours'`,
+      ))
+      .groupBy(secretAccessEvents.outcome, secretAccessEvents.errorCode);
+    return Object.fromEntries(rows.map((row) => [row.outcome === "success" ? "success" : row.errorCode ?? "failure", row.count]));
+  }
+
+  /** The per-vault health of a 1Password provider vault: the settings, the mapping, one read of the vault, the connections' tokens and the codes. */
+  async function onePasswordProviderConfigHealth(
+    existing: NonNullable<Awaited<ReturnType<typeof getProviderConfigById>>>,
+  ): Promise<Omit<SecretProviderConfigHealthResponse, "checkedAt">> {
+    const global = onePasswordGlobalHealth();
+    const runtime = toProviderVaultRuntimeConfig(existing);
+    const settings = readOnePasswordProviderSettings();
+    const mapped = settings.allowedVaults.get(existing.companyId.toLowerCase()) ?? null;
+    const vaultId = typeof existing.config?.vaultId === "string" ? existing.config.vaultId.toLowerCase() : null;
+    const vaultMapped = Boolean(mapped && vaultId === mapped);
+    let vault: { vaultVisible: boolean; code: string | null } = { vaultVisible: false, code: "provider_unavailable" };
+    try {
+      vault = await checkOnePasswordVault({ companyId: existing.companyId, providerConfig: runtime });
+    } catch (error) {
+      vault = { vaultVisible: false, code: isSecretProviderClientError(error) ? error.code : "provider_unavailable" };
+    }
+    const [connections, accessCodeCounts] = await Promise.all([
+      onePasswordConnectionTokenMatches(existing.companyId).catch(() => []),
+      onePasswordAccessCodeCounts(existing.companyId).catch(() => ({})),
+    ]);
+    const message = vault.vaultVisible
+      ? "The mapped 1Password vault is visible to the provider's token."
+      : !global.ready
+        ? "The 1Password provider is not ready: its token, company-to-vault mapping or refused item list is missing or invalid."
+        : !vaultMapped
+          ? ONEPASSWORD_REFUSALS.notMapped
+          : "The mapped 1Password vault could not be read with the provider's token.";
+    return {
+      configId: existing.id,
+      provider: ONEPASSWORD_PROVIDER_ID,
+      status: vault.vaultVisible ? (existing.status === "warning" ? "warning" : "ready") : "error",
+      message,
+      details: {
+        code: vault.vaultVisible ? "provider_ready" : vault.code ?? "provider_unavailable",
+        message,
+        onePassword: {
+          tokenPresent: global.tokenPresent,
+          allowedVaultsParse: global.allowedVaultsParse,
+          deniedItemsPresent: global.deniedItemsPresent,
+          deniedItemCount: global.deniedItemCount,
+          vaultMapped,
+          vaultVisible: vault.vaultVisible,
+          connections,
+          accessCodeCounts,
+        },
+      },
+    };
+  }
+
   /** Newest successful resolution per secret, read backwards on (secret_id, created_at). */
   async function lastSuccessfulResolutions(secretIds: string[]): Promise<Map<string, Date>> {
     if (secretIds.length === 0) return new Map();
@@ -1746,6 +1954,13 @@ function createSecretService(db: Db | DbTransaction) {
       ])) {
         throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
       }
+      if (providerId === ONEPASSWORD_PROVIDER_ID) {
+        // Company scope only. Only `latest`: a pinned version is refused before `latest` is turned into a number.
+        if (secret.scope !== "company") {
+          throw onePasswordProviderError("access_denied", "provider_resolve", ONEPASSWORD_REFUSALS.companyScopeOnly);
+        }
+        assertOnePasswordLatestOnly({ version }, "provider_resolve");
+      }
       const trustPreloaded = secret.provider === "local_encrypted" && !secret.providerConfigId;
       await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
       const binding = await assertBindingContext(
@@ -1765,6 +1980,9 @@ function createSecretService(db: Db | DbTransaction) {
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
       if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
         throw unprocessable("Secret version is not active", { code: "version_inactive" });
+      }
+      if (providerId === ONEPASSWORD_PROVIDER_ID) {
+        assertOnePasswordLatestOnly({ providerVersionRef: versionRow.providerVersionRef }, "provider_resolve");
       }
       const provider = getSecretProvider(providerId);
       const providerConfig = await getSelectableRuntimeProviderConfig({
@@ -2271,6 +2489,13 @@ function createSecretService(db: Db | DbTransaction) {
     const secret = loaded?.secret ?? null;
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+    if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
+      try {
+        assertOnePasswordLatestOnly({ version, providerVersionRef: loaded?.version?.providerVersionRef }, "secret.identity");
+      } catch (error) {
+        throw onePasswordHttpError(error);
+      }
+    }
     const resolvedVersion = version === "latest" ? secret.latestVersion : version;
     if (secret.status === "deleted") {
       throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
@@ -2324,6 +2549,9 @@ function createSecretService(db: Db | DbTransaction) {
         const secret = secretsById.get(normalizeUuidKey(item.secretId)) ?? null;
         if (!secret) throw notFound("Secret not found");
         if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+        if (secret.provider === ONEPASSWORD_PROVIDER_ID && item.version !== "latest") {
+          throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.identity", ONEPASSWORD_REFUSALS.pinnedVersion));
+        }
         const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
         if (secret.status === "deleted") {
           throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
@@ -2333,6 +2561,9 @@ function createSecretService(db: Db | DbTransaction) {
         }
         const versionRow = versionsByKey.get(`${normalizeUuidKey(secret.id)}:${resolvedVersion}`) ?? null;
         if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
+        if (secret.provider === ONEPASSWORD_PROVIDER_ID && versionRow.providerVersionRef) {
+          throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.identity", ONEPASSWORD_REFUSALS.pinnedVersion));
+        }
         if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
           throw unprocessable("Secret version is not active", { code: "version_inactive" });
         }
@@ -2359,6 +2590,7 @@ function createSecretService(db: Db | DbTransaction) {
 
     const normalized: AgentEnvConfig = {};
     const referencedSecretIds: string[] = [];
+    const referencedVersions: Array<{ secretId: string; versionSelector: number | "latest" }> = [];
     for (const [key, rawBinding] of Object.entries(record)) {
       assertSafeEnvName(key);
 
@@ -2386,6 +2618,7 @@ function createSecretService(db: Db | DbTransaction) {
       }
 
       referencedSecretIds.push(binding.secretId);
+      referencedVersions.push({ secretId: binding.secretId, versionSelector: binding.version });
       normalized[key] = {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2394,7 +2627,7 @@ function createSecretService(db: Db | DbTransaction) {
         projectionAllowlistKey: binding.projectionAllowlistKey,
       };
     }
-    await assertSecretsBindable(companyId, referencedSecretIds);
+    await assertSecretsBindable(companyId, referencedSecretIds, db, undefined, referencedVersions);
     return normalized;
   }
 
@@ -2464,7 +2697,7 @@ function createSecretService(db: Db | DbTransaction) {
     }
     const binding = canonicalizeBinding(parsed.data as EnvBinding);
     if (binding.type === "secret_ref") {
-      await assertSecretInCompany(companyId, binding.secretId);
+      await assertSecretInCompany(companyId, binding.secretId, db, binding.version);
       return {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2638,6 +2871,175 @@ function createSecretService(db: Db | DbTransaction) {
     }
   }
 
+  async function findLiveOnePasswordPointer(
+    companyId: string,
+    reference: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    return source
+      .select()
+      .from(companySecrets)
+      .where(and(
+        eq(companySecrets.companyId, companyId),
+        eq(companySecrets.scope, "company"),
+        eq(companySecrets.provider, ONEPASSWORD_PROVIDER_ID),
+        eq(companySecrets.externalRef, reference),
+        isNull(companySecrets.deletedAt),
+      ))
+      .then((rows) => rows[0] ?? null);
+  }
+
+  /** One pointer per field: a live active pointer of the same provider vault is the answer; any other state is a conflict naming it. */
+  function reuseOnePasswordPointer(existing: typeof companySecrets.$inferSelect, providerConfigId: string) {
+    if (existing.status === "active" && existing.providerConfigId === providerConfigId) return existing;
+    throw conflict(`This 1Password field is already linked by secret ${existing.id}, which is ${existing.status}.`, {
+      code: "onepassword_pointer_exists",
+      existingSecretId: existing.id,
+    });
+  }
+
+  /**
+   * Links one 1Password field as a company pointer, or returns the live pointer that already links it. Every check is
+   * made before any call: the reference is ids only, `latest` only, the provider is ready, the provider vault is the
+   * company's mapped vault and `ready`, and the item is not refused. A new link is then verified with one read; the
+   * stored reference, key and name are built from the ids verification returned, never from the caller's text or the
+   * item's title. The partial unique index makes two links at once end on the same row.
+   */
+  async function linkOnePasswordPointer(
+    companyId: string,
+    input: {
+      providerConfigId?: string | null;
+      externalRef?: string | null;
+      providerVersionRef?: string | null;
+      description?: string | null;
+    },
+    actor: { userId?: string | null; agentId?: string | null } | undefined,
+    operation: string,
+  ): Promise<{ secret: typeof companySecrets.$inferSelect; created: boolean }> {
+    try {
+      assertOnePasswordLatestOnly({ providerVersionRef: input.providerVersionRef }, operation);
+      const ids = requireOnePasswordReference(input.externalRef?.trim(), operation);
+      const providerConfigRow = input.providerConfigId ? await getProviderConfigById(input.providerConfigId) : null;
+      const providerConfig = providerConfigRow?.companyId === companyId ? toProviderVaultRuntimeConfig(providerConfigRow) : null;
+      assertOnePasswordTarget({ companyId, providerConfig, ids, operation });
+      const requested = prepareOnePasswordPointerVersion(ids);
+      const existing = await findLiveOnePasswordPointer(companyId, requested.externalRef!);
+      if (existing) return { secret: reuseOnePasswordPointer(existing, providerConfig!.id), created: false };
+
+      const verified = await verifyOnePasswordField({ companyId, providerConfig, ids });
+      // The tags are a hint at link time only: an item tagged as a service's own key is refused.
+      if (verified.carriesServiceTags) {
+        throw onePasswordProviderError("access_denied", operation, ONEPASSWORD_REFUSALS.serviceTagged);
+      }
+      const verifiedIds = {
+        vaultId: verified.vaultId,
+        itemId: verified.itemId,
+        sectionId: verified.sectionId,
+        fieldId: verified.fieldId,
+      };
+      const prepared = prepareOnePasswordPointerVersion(verifiedIds);
+      const { name, key } = onePasswordPointerIdentity(verifiedIds);
+      const sameName = await getByName(companyId, name);
+      if (sameName && !(sameName.provider === ONEPASSWORD_PROVIDER_ID && sameName.externalRef === prepared.externalRef)) {
+        throw conflict(`Secret already exists: ${name}`);
+      }
+      const sameKey = await getByKey(companyId, key);
+      if (sameKey && !(sameKey.provider === ONEPASSWORD_PROVIDER_ID && sameKey.externalRef === prepared.externalRef)) {
+        throw conflict(`Secret key already exists: ${key}`);
+      }
+      try {
+        const secret = await db.transaction(async (tx) => {
+          const now = new Date();
+          const inserted = await tx
+            .insert(companySecrets)
+            .values({
+              companyId,
+              scope: "company",
+              key,
+              name,
+              provider: ONEPASSWORD_PROVIDER_ID,
+              providerConfigId: providerConfig!.id,
+              status: "active",
+              managedMode: "external_reference",
+              externalRef: prepared.externalRef,
+              providerMetadata: null,
+              latestVersion: 1,
+              description: input.description?.trim() || null,
+              lastRotatedAt: now,
+              createdByAgentId: actor?.agentId ?? null,
+              createdByUserId: actor?.userId ?? null,
+            })
+            .returning()
+            .then((rows) => rows[0]!);
+          await tx.insert(companySecretVersions).values({
+            secretId: inserted.id,
+            version: 1,
+            material: prepared.material,
+            valueSha256: prepared.valueSha256,
+            fingerprintSha256: prepared.fingerprintSha256 ?? prepared.valueSha256,
+            providerVersionRef: null,
+            status: "current",
+            createdByAgentId: actor?.agentId ?? null,
+            createdByUserId: actor?.userId ?? null,
+          });
+          return inserted;
+        });
+        return { secret, created: true };
+      } catch (error) {
+        if (
+          isUniqueConstraintViolation(error, ONEPASSWORD_POINTER_UNIQUE_CONSTRAINT)
+          || isUniqueConstraintViolation(error, "company_secrets_company_name_uq")
+          || isUniqueConstraintViolation(error, "company_secrets_company_key_uq")
+        ) {
+          const raced = await findLiveOnePasswordPointer(companyId, prepared.externalRef!);
+          if (raced) return { secret: reuseOnePasswordPointer(raced, providerConfig!.id), created: false };
+        }
+        throw error;
+      }
+    } catch (error) {
+      throw onePasswordHttpError(error);
+    }
+  }
+
+  /**
+   * Verifies a 1Password field with one read and returns the facts verification gives, its SHA-256 among them, for an
+   * internal comparison with a local version's `value_sha256`. Without `pointer` it verifies the secret's stored
+   * reference; with `pointer` it verifies that pointer instead (the secret may still be local), and stores nothing.
+   * Every rule of verification applies either way. Not routed: the SHA-256 is never stored and never returned to a
+   * caller of the API, and the field's value never leaves the provider's worker. Errors carry a fixed safe code.
+   */
+  async function verifyPointerField(input: {
+    companyId: string;
+    secretId: string;
+    pointer?: { providerConfigId: string; externalRef: string };
+  }): Promise<{ secretId: string; reference: string } & OnePasswordVerifyResult> {
+    const operation = "provider_verify";
+    try {
+      const secret = await getById(input.secretId);
+      if (!secret || secret.companyId !== input.companyId || secret.status === "deleted" || secret.scope !== "company") {
+        throw onePasswordProviderError("not_found", operation, "Secret not found.");
+      }
+      if (!input.pointer && secret.provider !== ONEPASSWORD_PROVIDER_ID) {
+        throw onePasswordProviderError("invalid_request", operation, "Secret is not a 1Password pointer; give the pointer to verify.");
+      }
+      const providerConfigId = input.pointer ? input.pointer.providerConfigId : secret.providerConfigId;
+      const externalRef = input.pointer ? input.pointer.externalRef : secret.externalRef;
+      const ids = requireOnePasswordReference(externalRef, operation);
+      const providerConfigRow = providerConfigId ? await getProviderConfigById(providerConfigId) : null;
+      if (!providerConfigRow || providerConfigRow.companyId !== input.companyId || providerConfigRow.provider !== ONEPASSWORD_PROVIDER_ID) {
+        throw onePasswordProviderError("invalid_request", operation, "The provider vault must be this company's 1Password provider vault.");
+      }
+      const verified = await verifyOnePasswordField({
+        companyId: input.companyId,
+        providerConfig: toProviderVaultRuntimeConfig(providerConfigRow),
+        ids,
+      });
+      return { secretId: secret.id, reference: formatOnePasswordReference(verified), ...verified };
+    } catch (error) {
+      throw onePasswordHttpError(error);
+    }
+  }
+
   // The body `create:` below runs, unchanged. Extracted to a named function so
   // `create:` can wrap it in `withAccountHomeSecretMutationLock` only for the
   // one provider (`local_encrypted`) that can hold a literal directory path,
@@ -2660,6 +3062,16 @@ function createSecretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
+    if (input.provider === ONEPASSWORD_PROVIDER_ID) {
+      // Stage 1 links existing fields only, as company secrets. The name and key are built from the field's ids.
+      if (instanceOwner || systemPurpose) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.create", ONEPASSWORD_REFUSALS.companyScopeOnly));
+      }
+      if ((input.managedMode ?? "paperclip_managed") !== "external_reference" || input.value?.trim()) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.create", ONEPASSWORD_REFUSALS.linkOnly));
+      }
+      return (await linkOnePasswordPointer(companyId, input, actor, "secret.create")).secret;
+    }
     const existing = instanceOwner ? null : await getByName(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
@@ -2887,6 +3299,16 @@ function createSecretService(db: Db | DbTransaction) {
     if (secret.status !== "active") throw unprocessable("Cannot rotate a non-active secret");
     if (input.expectedLatestVersion !== undefined && secret.latestVersion !== input.expectedLatestVersion) {
       throw conflict(SECRET_VERSION_STALE_CONFLICT);
+    }
+    if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
+      // Stage 1 writes nothing to 1Password, keeps each pointer on its field and vault, and serves only `latest`.
+      const refuse = (message: string) => {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.rotate", message));
+      };
+      if (input.value?.trim()) refuse(ONEPASSWORD_REFUSALS.linkOnly);
+      if (input.providerVersionRef?.trim()) refuse(ONEPASSWORD_REFUSALS.pinnedVersion);
+      if (input.externalRef?.trim() && input.externalRef.trim() !== secret.externalRef) refuse(ONEPASSWORD_REFUSALS.relink);
+      if (input.providerConfigId !== undefined && input.providerConfigId !== secret.providerConfigId) refuse(ONEPASSWORD_REFUSALS.relink);
     }
     const providerId = secret.provider as SecretProvider;
     const provider = getSecretProvider(providerId);
@@ -3137,6 +3559,16 @@ function createSecretService(db: Db | DbTransaction) {
         .then((rows) => rows[0] ?? null);
       if (duplicateKey && duplicateKey.id !== secret.id) {
         throw conflict(`Secret key already exists: ${nextKey}`);
+      }
+    }
+    if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
+      // A pointer keeps its field, its provider vault, and the name and key built from the field's ids.
+      const relink = (patch.externalRef !== undefined && patch.externalRef !== secret.externalRef)
+        || (patch.providerConfigId !== undefined && patch.providerConfigId !== secret.providerConfigId);
+      const renamed = (patch.name !== undefined && patch.name !== secret.name)
+        || (patch.key !== undefined && normalizeSecretKey(patch.key) !== secret.key);
+      if (relink || renamed) {
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "secret.update", ONEPASSWORD_REFUSALS.relink));
       }
     }
     const deleting = patch.status === "deleted";
@@ -3407,6 +3839,10 @@ function createSecretService(db: Db | DbTransaction) {
     provider: SecretProvider,
     metadata: Record<string, unknown> | null | undefined,
   ): Record<string, unknown> | null {
+    if (metadata && provider === ONEPASSWORD_PROVIDER_ID) {
+      // Minimal non-AWS metadata: the item's category only. No title, tag or field value.
+      return typeof metadata.category === "string" ? { category: metadata.category } : null;
+    }
     if (!metadata || provider !== "aws_secrets_manager") return null;
     const safe: Record<string, unknown> = {};
     for (const key of ["createdDate", "lastAccessedDate", "lastChangedDate", "deletedDate"]) {
@@ -3463,7 +3899,16 @@ function createSecretService(db: Db | DbTransaction) {
     if (!providerConfig) throw notFound("Provider vault not found");
     const provider = providerConfig.provider as SecretProvider;
     assertSelectableProviderConfig(providerConfig, companyId, provider);
-    return { providerConfig, provider, runtimeConfig: toProviderVaultRuntimeConfig(providerConfig) };
+    const runtimeConfig = toProviderVaultRuntimeConfig(providerConfig);
+    if (provider === ONEPASSWORD_PROVIDER_ID) {
+      // Listing and linking need the company's mapped vault in the `ready` state.
+      try {
+        assertOnePasswordTarget({ companyId, providerConfig: runtimeConfig, operation: "remote_import" });
+      } catch (error) {
+        throw onePasswordHttpError(error);
+      }
+    }
+    return { providerConfig, provider, runtimeConfig };
   }
 
   async function createUserSecretValueInternal(
@@ -3491,6 +3936,9 @@ function createSecretService(db: Db | DbTransaction) {
     if (existing) throw conflict("User secret value already exists");
 
     const providerId = definition.provider as SecretProvider;
+    if (providerId === ONEPASSWORD_PROVIDER_ID) {
+      throw onePasswordHttpError(onePasswordProviderError("invalid_request", "user_secret.create", ONEPASSWORD_REFUSALS.companyScopeOnly));
+    }
     const managedMode = definition.managedMode as "paperclip_managed" | "external_reference";
     if (managedMode === "external_reference" && !input.externalRef?.trim()) {
       throw unprocessable("External reference user secrets require externalRef");
@@ -4740,6 +5188,7 @@ function createSecretService(db: Db | DbTransaction) {
         throw unprocessable("Only ready or warning provider vaults can be default");
       }
       const normalizedConfig = validateProviderConfigPayload(input.provider, input.config ?? {});
+      if (input.provider === ONEPASSWORD_PROVIDER_ID) assertOnePasswordVaultMapped(companyId, normalizedConfig);
       return db.transaction(async (tx) => {
         if (input.isDefault) {
           await tx
@@ -4793,6 +5242,9 @@ function createSecretService(db: Db | DbTransaction) {
         patch.config === undefined
           ? existing.config
           : validateProviderConfigPayload(provider, patch.config);
+      if (provider === ONEPASSWORD_PROVIDER_ID && patch.config !== undefined) {
+        assertOnePasswordVaultMapped(existing.companyId, normalizedConfig ?? {});
+      }
       return db.transaction(async (tx) => {
         if (patch.isDefault) {
           await tx
@@ -4890,7 +5342,9 @@ function createSecretService(db: Db | DbTransaction) {
         config: existing.config ?? {},
       });
       const provider = getSecretProvider(existing.provider as SecretProvider);
-      const health = staticHealth ?? mapProviderModuleHealth({
+      const health = staticHealth ?? (existing.provider === ONEPASSWORD_PROVIDER_ID
+        ? await onePasswordProviderConfigHealth(existing)
+        : null) ?? mapProviderModuleHealth({
         configId: existing.id,
         provider: existing.provider as SecretProvider,
         providerStatus: existing.status as SecretProviderConfigStatus,
@@ -4999,6 +5453,10 @@ function createSecretService(db: Db | DbTransaction) {
       },
       actor?: { userId?: string | null; agentId?: string | null },
     ) => {
+      if (input.provider === ONEPASSWORD_PROVIDER_ID) {
+        // A user's own value is never a 1Password pointer in stage 1.
+        throw onePasswordHttpError(onePasswordProviderError("invalid_request", "user_secret_definition.create", ONEPASSWORD_REFUSALS.companyScopeOnly));
+      }
       const key = input.key.trim();
       const duplicate = await getUserSecretDefinitionByKey(companyId, key);
       if (duplicate) throw conflict(`User secret definition already exists: ${key}`);
@@ -5396,8 +5854,11 @@ function createSecretService(db: Db | DbTransaction) {
       for (const remote of listed.secrets) {
         const externalRef = remote.externalRef.trim();
         const remoteName = remote.name.trim() || deriveSecretNameFromExternalRef(externalRef);
-        const name = remoteName || deriveSecretNameFromExternalRef(externalRef);
-        const key = normalizeSecretKey(name);
+        // A 1Password pointer's name and key are built from the field's ids; the title is shown to the board only.
+        const onePasswordIds = providerId === ONEPASSWORD_PROVIDER_ID ? parseOnePasswordReference(externalRef) : null;
+        const onePasswordIdentity = onePasswordIds ? onePasswordPointerIdentity(onePasswordIds) : null;
+        const name = onePasswordIdentity?.name ?? (remoteName || deriveSecretNameFromExternalRef(externalRef));
+        const key = onePasswordIdentity?.key ?? normalizeSecretKey(name);
         let canonicalExternalRef = externalRef;
         const conflicts: RemoteSecretImportConflict[] = [];
         try {
@@ -5478,6 +5939,45 @@ function createSecretService(db: Db | DbTransaction) {
       }
       const maps = await buildRemoteImportConflictMaps(companyId, providerId);
       const results: RemoteSecretImportRowResult[] = [];
+
+      if (providerId === ONEPASSWORD_PROVIDER_ID) {
+        // Each row is a link: verified with one read, built from the ids verification returned, one pointer per field.
+        for (const selection of input.secrets) {
+          const externalRef = selection.externalRef.trim();
+          const ids = parseOnePasswordReference(externalRef);
+          const identity = ids ? onePasswordPointerIdentity(ids) : { name: externalRef, key: "" };
+          try {
+            const linked = await linkOnePasswordPointer(companyId, {
+              providerConfigId: providerConfig.id,
+              externalRef,
+              providerVersionRef: selection.providerVersionRef ?? null,
+              description: selection.description ?? null,
+            }, actor, "remote_import.commit");
+            results.push(linked.created
+              ? { externalRef, name: linked.secret.name, key: linked.secret.key, status: "imported", reason: null, secretId: linked.secret.id, conflicts: [] }
+              : {
+                externalRef, name: linked.secret.name, key: linked.secret.key, status: "skipped", reason: "exact_reference_duplicate", secretId: null,
+                conflicts: [{ type: "exact_reference", existingSecretId: linked.secret.id, message: "An existing secret already links this exact provider reference." }],
+              });
+          } catch (error) {
+            results.push({
+              externalRef, name: identity.name, key: identity.key, status: "error",
+              reason: remoteImportRowFailureReason(error, "Import failed", {
+                companyId, provider: providerId, providerConfigId: providerConfig.id, operation: "remote_import.commit",
+              }),
+              secretId: null, conflicts: [],
+            });
+          }
+        }
+        return {
+          providerConfigId: providerConfig.id,
+          provider: providerId,
+          importedCount: results.filter((result) => result.status === "imported").length,
+          skippedCount: results.filter((result) => result.status === "skipped").length,
+          errorCount: results.filter((result) => result.status === "error").length,
+          results,
+        };
+      }
 
       for (const selection of input.secrets) {
         const externalRef = selection.externalRef.trim();
@@ -5659,6 +6159,8 @@ function createSecretService(db: Db | DbTransaction) {
     getByName,
     getByKey,
     resolveSecretValue,
+    /** Internal only, never routed: verifies a 1Password pointer's field and returns its SHA-256 among the facts. */
+    verifyPointerField,
     resolveSystemSecretValue: async (companyId: string, secretId: string, version: number | "latest", purpose: Exclude<SecretSystemPurpose, "connection_oauth">, consumerId: string) =>
       (await resolveSecretValueInternal(companyId, secretId, version, {
         accessContext: { consumerType: "system", consumerId, actorType: "system", actorId: null },
@@ -5795,7 +6297,7 @@ function createSecretService(db: Db | DbTransaction) {
       projectionClass?: SecretProjectionClass;
       projectionAllowlistKey?: string | null;
     }) => {
-      await assertSecretInCompany(input.companyId, input.secretId);
+      await assertSecretInCompany(input.companyId, input.secretId, db, input.versionSelector ?? "latest");
       assertSecretBindingConfigPath(input);
       assertClass3StaticLeaseAllowed({
         targetType: input.targetType,
@@ -6025,6 +6527,9 @@ function createSecretService(db: Db | DbTransaction) {
       }
       for (const [companyId, secretIds] of secretIdsByCompany) {
         await assertNoConnectionOAuthTokens(companyId, secretIds, readDb);
+        const companyRows = secretIds.flatMap((id) => loadedSecretsById.get(normalizeUuidKey(id)) ?? []);
+        await assertOnePasswordPointersBindable(companyId, companyRows, readDb,
+          normalizedRefs.filter((ref) => ref.companyId === companyId));
       }
 
       const writeBindings = async (executor: SecretBindingDb) => {

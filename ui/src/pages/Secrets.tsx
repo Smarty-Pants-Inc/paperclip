@@ -202,6 +202,8 @@ type ProviderVaultForm = {
   address: string;
   mountPath: string;
   secretPathPrefix: string;
+  /** A 1Password vault's 26-character id. */
+  vaultId: string;
 };
 
 type SafeProviderErrorDetails = {
@@ -229,7 +231,15 @@ const PROVIDER_ORDER: SecretProvider[] = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "onepassword",
 ];
+
+const ONEPASSWORD_VAULT_ID_RE = /^[a-z0-9]{26}$/i;
+
+/** Whether a provider's vaults list their entries for import: the descriptor's flag, or AWS for older servers. */
+function providerListsRemoteSecrets(providers: SecretProviderDescriptor[], provider: SecretProvider): boolean {
+  return providers.find((entry) => entry.id === provider)?.listsRemoteSecrets ?? provider === "aws_secrets_manager";
+}
 
 function defaultProviderVaultStatus(provider: SecretProvider): SecretProviderConfigStatus {
   return provider === "gcp_secret_manager" || provider === "vault" ? "coming_soon" : "ready";
@@ -253,6 +263,7 @@ function emptyProviderVaultForm(provider: SecretProvider = "local_encrypted"): P
     address: "",
     mountPath: "",
     secretPathPrefix: "",
+    vaultId: "",
   };
 }
 
@@ -299,6 +310,7 @@ function providerVaultFormFromConfig(config: CompanySecretProviderConfig): Provi
     region: providerConfigValue(config.config, "region"),
     namespace: providerConfigValue(config.config, "namespace"),
     secretNamePrefix: providerConfigValue(config.config, "secretNamePrefix"),
+    vaultId: providerConfigValue(config.config, "vaultId"),
     kmsKeyId: providerConfigValue(config.config, "kmsKeyId"),
     ownerTag: providerConfigValue(config.config, "ownerTag"),
     environmentTag: providerConfigValue(config.config, "environmentTag"),
@@ -695,6 +707,8 @@ function buildProviderVaultConfig(form: ProviderVaultForm): Record<string, unkno
         mountPath: compact(form.mountPath),
         secretPathPrefix: compact(form.secretPathPrefix),
       };
+    case "onepassword":
+      return { vaultId: form.vaultId.trim() };
     default:
       return {};
   }
@@ -1037,6 +1051,10 @@ export function Secrets() {
   const vaultRegionError =
     vaultForm.provider === "aws_secrets_manager" && !vaultForm.region.trim()
       ? "Enter the AWS region, such as us-east-1."
+      : null;
+  const vaultIdError =
+    vaultForm.provider === "onepassword" && !ONEPASSWORD_VAULT_ID_RE.test(vaultForm.vaultId.trim())
+      ? "Enter the 1Password vault's 26-character id. The server's operator maps this company to it."
       : null;
 
   const unifiedRows = useMemo<UnifiedSecretRow[]>(
@@ -3018,7 +3036,9 @@ export function Secrets() {
                   onChange={(event) =>
                     setCreateForm((current) => ({ ...current, externalRef: event.target.value }))
                   }
-                  placeholder="arn:aws:secretsmanager:us-east-1:…"
+                  placeholder={createForm.provider === "onepassword"
+                    ? "op://<vaultId>/<itemId>/<fieldId>"
+                    : "arn:aws:secretsmanager:us-east-1:…"}
                   autoComplete="off"
                   spellCheck={false}
                   className="font-mono"
@@ -3032,7 +3052,9 @@ export function Secrets() {
                 >
                   {createAttempted && createValueError
                     ? createValueError
-                    : "Paperclip reads the value from your vault when a run starts. Change the value there."}
+                    : createForm.provider === "onepassword"
+                      ? "Use ids only: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section. Paperclip names the secret from these ids and reads the value from 1Password each time it is used."
+                      : "Paperclip reads the value from your vault when a run starts. Change the value there."}
                 </p>
                 <button
                   type="button"
@@ -3283,7 +3305,9 @@ export function Secrets() {
             <DialogDescription>
               {vaultForm.provider === "aws_secrets_manager"
                 ? "Paperclip connects with the AWS role its server runs as. No access keys are stored."
-                : "Only settings are saved here. Credentials stay with Paperclip's server."}
+                : vaultForm.provider === "onepassword"
+                  ? "Paperclip reads with the 1Password service account its server holds; no token is saved here. Only the vault this company is mapped to on the server can be added, and its items are linked, never written."
+                  : "Only settings are saved here. Credentials stay with Paperclip's server."}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -3292,7 +3316,7 @@ export function Secrets() {
             onSubmit={(event) => {
               event.preventDefault();
               setVaultAttempted(true);
-              if (saveVaultMutation.isPending || vaultNameError || vaultRegionError) return;
+              if (saveVaultMutation.isPending || vaultNameError || vaultRegionError || vaultIdError) return;
               setVaultError(null);
               saveVaultMutation.mutate();
             }}
@@ -3330,6 +3354,24 @@ export function Secrets() {
                   />
                   {vaultAttempted && vaultRegionError ? (
                     <p className="text-xs text-destructive" role="alert">{vaultRegionError}</p>
+                  ) : null}
+                </div>
+              ) : null}
+              {vaultForm.provider === "onepassword" ? (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-sm font-medium" htmlFor="provider-vault-onepassword-id">1Password vault id</label>
+                  <Input
+                    id="provider-vault-onepassword-id"
+                    value={vaultForm.vaultId}
+                    onChange={(event) => setVaultForm((current) => ({ ...current, vaultId: event.target.value }))}
+                    placeholder="26 letters and digits"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="font-mono"
+                    aria-invalid={vaultAttempted && Boolean(vaultIdError)}
+                  />
+                  {vaultAttempted && vaultIdError ? (
+                    <p className="text-xs text-destructive" role="alert">{vaultIdError}</p>
                   ) : null}
                 </div>
               ) : null}
@@ -3897,6 +3939,7 @@ export function ProviderVaultsTab({
             onSetDefault={() => onSetDefault(config)}
             onHealthCheck={() => onHealthCheck(config)}
             onImportSecrets={() => onImportSecrets(config)}
+            canImportSecrets={providerListsRemoteSecrets(providers, config.provider)}
           />
         ))}
       </ul>
@@ -3917,6 +3960,7 @@ function ProviderVaultCard({
   onSetDefault,
   onHealthCheck,
   onImportSecrets,
+  canImportSecrets,
 }: {
   config: CompanySecretProviderConfig;
   providerName: string;
@@ -3931,6 +3975,8 @@ function ProviderVaultCard({
   onSetDefault: () => void;
   onHealthCheck: () => void;
   onImportSecrets: () => void;
+  /** Whether this vault's provider lists entries for import. Defaults to AWS only, as before. */
+  canImportSecrets?: boolean;
 }) {
   const blockReason = getProviderConfigBlockReason(config);
   const details = config.healthDetails;
@@ -4016,7 +4062,7 @@ function ProviderVaultCard({
           <DropdownMenuItem onSelect={onHealthCheck}>
             <RefreshCw className="h-4 w-4" /> Check connection
           </DropdownMenuItem>
-          {config.provider === "aws_secrets_manager" ? (
+          {(canImportSecrets ?? config.provider === "aws_secrets_manager") ? (
             <DropdownMenuItem
               onSelect={onImportSecrets}
               disabled={Boolean(blockReason)}
@@ -4087,6 +4133,11 @@ function ProviderVaultFields({
         <TextField label="Environment tag" value={form.environmentTag} onChange={(value) => setField("environmentTag", value)} placeholder="prod" />
       </div>
     );
+  }
+
+  if (form.provider === "onepassword") {
+    // The vault id is the only setting, shown beside the name. The token and the company mapping are server settings.
+    return null;
   }
 
   if (form.provider === "gcp_secret_manager") {

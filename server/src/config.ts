@@ -178,7 +178,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       ? (providerFromEnvRaw as SecretProvider)
       : null;
   const providerFromFile = fileSecrets?.provider;
-  const secretsProvider: SecretProvider = providerFromEnv ?? providerFromFile ?? "local_encrypted";
+  const requestedSecretsProvider: SecretProvider = providerFromEnv ?? providerFromFile ?? "local_encrypted";
+  // `onepassword` links existing items only; it is never the default store for new values.
+  const secretsProvider: SecretProvider = requestedSecretsProvider === "onepassword" ? "local_encrypted" : requestedSecretsProvider;
 
   const storage = loadStorageConfig(fileConfig);
   validateManagedCloudPrerequisites({ ...storage,

@@ -924,9 +924,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
   const observabilityCacheable = observabilitySnapshot.state === "disabled" || observabilitySnapshot.state === "enabled";
+  // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
+  const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
   if (
     warmEligible &&
     !hasStoredVersions &&
+    !holdsOnePasswordValue &&
     warmCacheKey &&
     observabilityCacheable &&
     preAiResolvedConfig &&
@@ -1020,7 +1023,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     logger.info(
       {
         runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-        outcome: "skipped", reason: !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : hasStoredVersions ? "stored_skill_versions" : "missing_pre_ai_snapshot",
+        outcome: "skipped", reason: holdsOnePasswordValue ? "onepassword_value" : !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : hasStoredVersions ? "stored_skill_versions" : "missing_pre_ai_snapshot",
       },
       "WarmTurnPrepareCache store skipped",
     );

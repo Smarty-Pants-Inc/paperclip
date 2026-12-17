@@ -3949,6 +3949,13 @@
       "when": 1797395504913,
       "tag": "0566_run_compaction_index",
       "breakpoints": true
+    },
+    {
+      "idx": 568,
+      "version": "7",
+      "when": 1797395505913,
+      "tag": "0568_onepassword_pointer_index",
+      "breakpoints": true
     }
   ]
 }

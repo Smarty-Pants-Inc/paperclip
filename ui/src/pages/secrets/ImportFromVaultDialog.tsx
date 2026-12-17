@@ -61,13 +61,17 @@ interface DraftSelection {
 const KEY_PATTERN = /^[a-z0-9_.-]+$/;
 const PAGE_SIZE = 50;
 
-function isAwsSelectable(config: CompanySecretProviderConfig) {
-  if (config.provider !== "aws_secrets_manager") return false;
+// Providers whose vaults list their entries for import. A 1Password vault is used only in the `ready` state.
+const IMPORT_PROVIDERS: ReadonlySet<string> = new Set(["aws_secrets_manager", "onepassword"]);
+
+function isImportSelectable(config: CompanySecretProviderConfig) {
+  if (!IMPORT_PROVIDERS.has(config.provider)) return false;
+  if (config.provider === "onepassword") return config.status === "ready";
   return config.status === "ready" || config.status === "warning";
 }
 
 function eligibleVaults(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
-  return configs.filter(isAwsSelectable);
+  return configs.filter(isImportSelectable);
 }
 
 function pickDefaultVault(
@@ -82,8 +86,8 @@ function pickDefaultVault(
   return (eligible.find((vault) => vault.isDefault) ?? eligible[0]).id;
 }
 
-function awsVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
-  return configs.filter((vault) => vault.provider === "aws_secrets_manager");
+function importVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
+  return configs.filter((vault) => IMPORT_PROVIDERS.has(vault.provider));
 }
 
 function formatRelativeShort(value: string | null | undefined): string {
@@ -130,6 +134,17 @@ function isPermissionError(error: unknown): boolean {
     message.includes("access denied") ||
     message.includes("not authorized")
   );
+}
+
+/** The provider an error names in its safe details, if any. */
+function errorProvider(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  const body = error.body;
+  if (!body || typeof body !== "object") return null;
+  const details = (body as Record<string, unknown>).details;
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const provider = (details as Record<string, unknown>).provider;
+  return typeof provider === "string" ? provider : null;
 }
 
 function isThrottlingError(error: unknown): boolean {
@@ -262,7 +277,7 @@ export function ImportFromVaultDialog({
 }: ImportFromVaultDialogProps) {
   const queryClient = useQueryClient();
   const toast = useToastActions();
-  const awsVaults = useMemo(() => awsVaultOptions(providerConfigs), [providerConfigs]);
+  const awsVaults = useMemo(() => importVaultOptions(providerConfigs), [providerConfigs]);
   const eligible = useMemo(() => eligibleVaults(providerConfigs), [providerConfigs]);
   const noEligibleVaults = eligible.length === 0;
 
@@ -1019,6 +1034,31 @@ function PreviewError({
 }) {
   const isPermission = isPermissionError(error);
   const isThrottling = isThrottlingError(error);
+  if (errorProvider(error) === "onepassword") {
+    return (
+      <div role="alert" className="flex flex-col gap-2" data-testid="preview-error-banner">
+        <p className="flex items-start gap-2 text-sm text-destructive">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <span>
+            {isPermission
+              ? "This vault can't be listed: the company is not mapped to it on this server, or 1Password denied the read."
+              : isThrottling
+                ? "1Password is limiting requests right now. Wait a moment, then try again."
+                : "Paperclip couldn't load the items in this vault."}{" "}
+            {isPermission && onManageVaults && (
+              <button type="button" className="underline underline-offset-4" onClick={onManageVaults}>
+                Check it in Vaults
+              </button>
+            )}
+          </span>
+        </p>
+        <p className="text-xs text-muted-foreground">{readableErrorMessage(error)}</p>
+        <Button type="button" variant="outline" size="sm" className="self-start" onClick={onRetry}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   return (
     <div role="alert" className="flex flex-col gap-2" data-testid="preview-error-banner">
       <p className="flex items-start gap-2 text-sm text-destructive">
