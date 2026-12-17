@@ -17,6 +17,8 @@ const NOTE_WORDS = new Set((
   + "available commands compacted fingerprint non non-p0 only operator p0 pre prior reached reconciling reexecutable remain reserve semantic soft "
   + "arrived call calls codex completed contains different emitted exceed exceeds id many named omitted outside parent requested resolve resumed reused unauthorized valid "
   + "task terminal terminated thread timed timeout tool transition transport turn unacknowledged unavailable unknown unreadable unsupported upgrade usage version warm websocket write"
+  // The fork's Runner notes (runner-core durable/state.rs: a display activity replaced by a harness diagnostic).
+  + " diagnostic harness replaced"
 ).split(" "));
 /** A Runner note can quote a provider, so only words from the fixed list above leave it. Everything else becomes "*". */
 const knownWords = (note: string) => note.split(/[^A-Za-z0-9_-]+/).flatMap(word => /^[A-Za-z]+(?:-[A-Za-z]+)+$/.test(word) ? word.split("-") : word).filter(Boolean).slice(0, 60)
