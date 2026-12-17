@@ -183,12 +183,28 @@ export function governedRequestHumanInputArguments(
   };
 }
 
+/** The keys a zod schema declares, across every branch of a union and through refinements, transforms and wrappers. */
+function schemaKeys(schema: unknown, seen: Set<unknown> = new Set()): Set<string> {
+  const keys = new Set<string>();
+  const visit = (node: any) => {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    if (node.shape && typeof node.shape === "object") for (const key of Object.keys(node.shape)) keys.add(key);
+    if (Array.isArray(node.options)) for (const option of node.options) visit(option);
+    const def = node.def ?? node._def;
+    if (def) for (const next of [def.in, def.out, def.innerType, def.schema, def.left, def.right]) visit(next);
+    if (typeof node.unwrap === "function") { try { visit(node.unwrap()); } catch { /* not a wrapper */ } }
+  };
+  visit(schema);
+  return keys;
+}
+
 /** The payload keys the interaction schema declares for a card kind, or null when the schema cannot be read. */
 function declaredPayloadKeys(kind: string): Set<string> | null {
   const options = (createIssueThreadInteractionSchema as unknown as { options?: Array<{ shape?: Record<string, any> }> }).options;
   const option = options?.find((candidate) => candidate.shape?.kind?.value === kind);
-  const shape = option?.shape?.payload?.shape;
-  return shape && typeof shape === "object" ? new Set(Object.keys(shape)) : null;
+  const keys = schemaKeys(option?.shape?.payload);
+  return keys.size > 0 ? keys : null;
 }
 
 const SCALAR_ARGUMENTS: Record<string, readonly string[]> = {

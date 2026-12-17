@@ -1814,6 +1814,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // The project and issue the run saved at admission, when the task has since moved to another project.
     let movedAfterAdmission: { issueId: string; admittedProjectId: string } | null = null;
     let movedToProjectId: string | null = null;
+    // The task the server bound to the run. A task id a caller supplied for a run that has none is not one.
+    let serverBoundIssueId: string | null = null;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       let runRows: Array<{
@@ -1852,6 +1854,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
+      serverBoundIssueId = runIssueId;
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
       if ((issueId && runIssueId && issueId !== runIssueId)
@@ -1907,8 +1910,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       projectId = projectId ?? issue.projectId;
       // A routine's task names the routine on its origin. A run woken by assignment has no routine in its
-      // snapshot, so the task's origin is where the routine is found.
-      if (!routineId && issue.originKind === "routine_execution" && issue.originId && ROUTINE_ID_RE.test(issue.originId)) {
+      // snapshot, so the task's origin is where the routine is found, but only for the task the server bound to
+      // the run: a routine's permissions never come from a task id a caller supplied.
+      if (!routineId && serverBoundIssueId === contextIssueId && issue.originKind === "routine_execution" && issue.originId && ROUTINE_ID_RE.test(issue.originId)) {
         routineId = issue.originId;
       }
     }
@@ -2883,7 +2887,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    let matchingPolicies = policyMatch.matching;
+    const matchingPolicies = policyMatch.matching;
     if (ctx.movedToProjectId) {
       // A block of the project the task moved to refuses as well: the blocks of either project apply.
       const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
@@ -2893,12 +2897,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
           [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
       }
-      const movedBlocks = movedMatch.matching.filter(({ policy }) => policy.policyType === "block"
+      // Priority orders policies within one project. A block of the project the task moved to refuses before any
+      // grant of the project it was admitted with, whatever the two priorities are: a move tightens, never loosens.
+      const movedBlock = movedMatch.matching.find(({ policy }) => policy.policyType === "block"
         && !matchingPolicies.some((entry) => entry.policy.id === policy.id));
-      // In the order policies are always read (priority, then age), as if the task were in that project too.
-      matchingPolicies = [...matchingPolicies, ...movedBlocks].sort((left, right) =>
-        left.policy.priority - right.policy.priority
-        || new Date(left.policy.createdAt).getTime() - new Date(right.policy.createdAt).getTime());
+      if (movedBlock) {
+        return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds,
+          [movedBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+      }
       // An explicit exclusion in a profile bound to the moved-to project refuses too.
       const movedProfiles = await effectiveProfiles(movedCtx, cache);
       const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));
@@ -3004,7 +3010,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           if (policy.config?.source === "connection_intent" && explicitBlock) {
             return decision("deny", "deny_policy_block", "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
-          return requireApproval(ctx, "requires_approval_policy", "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+          return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
