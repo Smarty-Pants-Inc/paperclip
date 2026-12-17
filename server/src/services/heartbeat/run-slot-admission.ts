@@ -93,14 +93,18 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
 // own concurrency per live conversation, never any other issue's run.
 export function reservedRunSql() {
   const r = heartbeatRuns, i = issues;
+  const notSuperseded = sql`coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)`;
+  // A member's own agent's run parked for a configuration change and re-queued as the same run (state 'ready',
+  // configuration-supersession.ts) stays reserved; a receipt in any other state does not.
+  const readyAgain = sql`${r.resultJson} #>> '{configurationSupersession,state}' = 'ready'`;
   return sql<boolean>`(${r.status} = 'queued'
-    and coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)
-    and (${memberOwnAgentSql(r.companyId, r.agentId)} or exists (select 1 from ${i}
+    and ((${memberOwnAgentSql(r.companyId, r.agentId)} and (${notSuperseded} or ${readyAgain}))
+      or (${notSuperseded} and exists (select 1 from ${i}
       where ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId} and ${i.assigneeAgentId} = ${r.agentId}
         and ${i.conversationUserId} is not null
         and ${i.id}::text = coalesce(${r.issueId}::text, ${r.nativeIssueId}::text, ${r.contextSnapshot} ->> 'issueId')
         and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
-        and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text))))`;
+        and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
 }
 
 export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[]) {
