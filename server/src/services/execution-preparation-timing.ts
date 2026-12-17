@@ -200,7 +200,16 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
+/** What a step may say about itself beyond its timing: sizes, and for a plugin dispatch the plugin, the RPC and the phase that made it. */
+export type PhaseDetails = { fileCount?: number; bytes?: number; plugin?: string; method?: string; enclosingPhase?: string };
+export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
+  attributes?: { plugin: string; method: string; enclosingPhase: string } };
+const NAME_LABEL = /^[A-Za-z0-9_.:@/-]{1,120}$/;
+function dispatchAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
+  const { plugin, method, enclosingPhase } = details ?? {};
+  return plugin && method && enclosingPhase && [plugin, method, enclosingPhase].every(label => NAME_LABEL.test(label))
+    ? { plugin, method, enclosingPhase } : undefined;
+}
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
@@ -262,7 +271,7 @@ export function drainRunControllerPhases(runId: string): RecordedPreparationPhas
   return phases;
 }
 
-function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: { fileCount?: number; bytes?: number } = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
+function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   const startedAtMs = Date.now();
   // The board's startup status follows the same timed steps (run-startup-stage).
   try { noteRunStartupStep(runId, name); } catch { /* Status display never fails the work. */ }
@@ -284,7 +293,7 @@ function measure<T>(runId: string, name: string, work: () => T | Promise<T>, ind
   return operation;
 }
 
-function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: { fileCount?: number; bytes?: number } = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
+function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   let operation: Promise<T> | undefined;
   const run = (span?: Span, parent?: Context) => {
     if (operation) return operation;
@@ -327,6 +336,8 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
+        ...Object.fromEntries(Object.entries(dispatchAttributes(counts) ?? {}).map(([key, value]) =>
+          [EXECUTION_PREPARATION_SPAN_ATTRS[({ plugin: "pluginKey", method: "pluginMethod", enclosingPhase: "enclosingPhase" } as const)[key as "plugin"]], value])),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
     }, parent ?? ROOT_CONTEXT, span => {
@@ -355,7 +366,7 @@ export function withRunResponsePresentationTiming<T>(runId: string, work: () => 
   return measure(runId, "task.response_presentation", work, true);
 }
 
-export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: { fileCount?: number; bytes?: number }): Promise<T> {
+export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: PhaseDetails): Promise<T> {
   return withDatabaseOperation(phase, async () => {
     const owned = ownership.getStore();
     if (!owned || owned.ended) return work();
@@ -367,18 +378,23 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       isPreparationPhaseName(owned.phase) || PRE_DISPATCH_EXECUTION_PHASES.has(phase)
         ? owned.runId
         : owned.recordRunId ?? null;
+    // A dispatch also says which phase made it: sibling phases run at once, so overlap in time alone does not.
+    const details = counts?.plugin ? { ...counts, enclosingPhase: owned.phase } : counts;
     const startedAtMs = Date.now();
     let outcome: RecordedPreparationPhase["outcome"] = "failed";
     try {
       // A startup step can be more specific than the owning run phase. Keep that
       // causal parent while the child publishes its own context to plugin workers.
       const value = endpointEnabled()
-        ? await measure(owned.runId, phase, work, false, counts, getActiveStepContext()?.parentContext as Context | undefined, recordedRunId ?? undefined)
+        ? await measure(owned.runId, phase, work, false, details, getActiveStepContext()?.parentContext as Context | undefined, recordedRunId ?? undefined)
         : await work();
       outcome = "ok";
       return value;
     } finally {
-      if (recordedRunId) recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome });
+      if (recordedRunId) {
+        const attributes = dispatchAttributes(details);
+        recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
+      }
     }
   });
 }
