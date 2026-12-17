@@ -1,7 +1,6 @@
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
-
-const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
 /**
@@ -9,8 +8,8 @@ const record = (value: unknown): Record<string, unknown> => (value && typeof val
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
  * and no wake.
  *
- * Covered means: the run's exact reply receipt names it (continuousReplies), or the run saved a reply of its own AFTER the acknowledgement (the model saw the message when it wrote it).
- * A reply saved before the acknowledgement was written without it and covers nothing new.
+ * Covered means: the run's exact reply receipt names it (continuousReplies), or one reply the run saved AFTER the acknowledgement answers it (steered-reply-coverage.ts: a reply bound to a final
+ * the model wrote after the message entered its turn; a progress note, a final written before the entry, or a suppressed final covers nothing).
  *
  * For each acknowledged message that is not covered, its cancelled wake is released ONCE: the wake goes back to `deferred_issue_execution` and the release drain that follows the run's end
  * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). The run records the release
@@ -26,7 +25,12 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
-    if (acknowledgements.length === 0) return [];
+    const settleFailureMark = async () => {
+      if (!result.steeredWakeReleaseFailure) return;
+      const { steeredWakeReleaseFailure: _settled, ...kept } = result;
+      await tx.update(heartbeatRuns).set({ resultJson: kept, updatedAt: now }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
+    };
+    if (acknowledgements.length === 0) { await settleFailureMark(); return []; }
     const released = record(result.steeredWakeReleases);
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
@@ -37,37 +41,26 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
       if (!message) continue;
-      const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, message.issueId), eq(issueComments.createdByRunId, run.id),
-        eq(issueComments.authorAgentId, run.agentId), isNull(issueComments.deletedAt), gt(issueComments.createdAt, ack.acknowledgedAt),
-        sql`btrim(${issueComments.body}) <> ''`, sql`${issueComments.body} <> ${NO_SUMMARY_PLACEHOLDER}`)).limit(1);
-      if (reply) {
-        // The save time of a reply says nothing about what the model had read when it wrote it. Where the run's events show the message ENTERING the turn, only a final written AFTER that
-        // entry covers it; a final written before it, saved late, does not. Without the entry event the save-time rule stands.
-        const [entered] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
-          eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "item.started"),
-          sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
-          sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${ack.commentId}`)).orderBy(heartbeatRunEvents.seq).limit(1);
-        if (!entered) continue;
-        const [later] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
-          eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "item.completed"),
-          gt(heartbeatRunEvents.seq, entered.seq),
-          sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'agentMessage'`,
-          sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'channel' = 'final'`)).limit(1);
-        if (later) continue;
-      }
+      const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
+        agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
+      if ((covered as unknown as Array<{ covered: boolean }>)[0]?.covered === true) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
-      if (!wake || wake.status !== "cancelled") continue;
-      await tx.update(agentWakeupRequests).set({
+      if (!wake) continue;
+      // Two messages sent while the run works merge into ONE wake: both are steered in under its queue id. The release is per MESSAGE: the first one reopens the cancelled wake, and each
+      // further uncovered message of that same wake (already reopened by this run's release) is recorded as released too, so none of them is counted as delivered afterwards.
+      const reopenedByThisRun = wake.status === "deferred_issue_execution" && record(wake.payload).steeredWakeReleasedFromRun === run.id;
+      if (wake.status !== "cancelled" && !reopenedByThisRun) continue;
+      if (wake.status === "cancelled") await tx.update(agentWakeupRequests).set({
         status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: now,
         payload: { ...record(wake.payload), steeredWakeReleasedFromRun: run.id },
       }).where(eq(agentWakeupRequests.id, wake.id));
       released[ack.commentId] = { wakeId: wake.id, at: now.toISOString() };
       done.push(ack.commentId);
     }
-    if (done.length > 0) {
-      await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: released }, updatedAt: now })
+    if (done.length > 0 || result.steeredWakeReleaseFailure) {
+      const { steeredWakeReleaseFailure: _settled, ...kept } = result;
+      await tx.update(heartbeatRuns).set({ resultJson: { ...kept, steeredWakeReleases: released }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     }
     return done;
@@ -82,4 +75,19 @@ export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ steeredWakeReleaseFailure: { at: now.toISOString(), message } })}::jsonb`,
     updatedAt: now,
   }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+}
+
+/**
+ * A release that failed is retried: every run end first re-runs the release of the runs that recorded a failure (the release is idempotent: its own marker keeps it from releasing a
+ * message twice), and a run whose release now succeeds drops the failure key. A bounded number per call; the oldest failures first.
+ */
+export async function retryFailedSteeredWakeReleases(db: Db, input: { companyId: string; now?: Date; limit?: number }): Promise<string[]> {
+  const failed = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    sql`${heartbeatRuns.resultJson} ? 'steeredWakeReleaseFailure'`)).orderBy(heartbeatRuns.updatedAt).limit(input.limit ?? 5);
+  const retried: string[] = [];
+  for (const run of failed) {
+    try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: run.id, now: input.now }); retried.push(run.id); }
+    catch (error) { await recordSteeredWakeReleaseFailure(db, { companyId: input.companyId, runId: run.id, error }).catch(() => undefined); }
+  }
+  return retried;
 }
