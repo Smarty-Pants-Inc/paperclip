@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { verifyLostBoxCustody } from "./lost-box-custody.js";
-import { persistLostBoxPreimages, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
+import { persistLostBoxPreimages, readBoundedNoFollow, readPersistedLostBoxPreimages } from "./lost-box-preimages.js";
+import { symlinkSync } from "node:fs";
 
 // Real files only: the local journal and supervisor checkpoint as they are on disk right now.
 const temporary: string[] = [];
@@ -64,5 +65,22 @@ describe("the server's local preimages, written down before the first replacemen
     const two = persistLostBoxPreimages({ root: w.root, runId: other, sources: w.sources });
     expect(two.directory).not.toBe(one.directory);
     expect(readPersistedLostBoxPreimages(w.root, other)!.find(file => file.name === "preimage-control-plane-state.json")!.bytes.toString()).toBe('{"journal":"another run saw this"}');
+  });
+  it("reads a file within its bound without following a link: a symlink, a directory and an oversize file are refused, an absent one is null", () => {
+    const w = world();
+    expect(readBoundedNoFollow(w.journal, 1024)!.toString()).toBe('{"journal":"as the server held it"}');
+    expect(readBoundedNoFollow(join(w.local, "missing"), 1024)).toBeNull();
+    symlinkSync(w.journal, join(w.local, "link.json"));
+    expect(() => readBoundedNoFollow(join(w.local, "link.json"), 1024)).toThrow("lost_box_preimage_not_a_regular_file");
+    mkdirSync(join(w.local, "dir"));
+    expect(() => readBoundedNoFollow(join(w.local, "dir"), 1024)).toThrow("lost_box_preimage_not_a_regular_file");
+    expect(() => readBoundedNoFollow(w.journal, 4)).toThrow("lost_box_preimage_too_large");
+  });
+  it("persists nothing for a source that is a link", () => {
+    const w = world();
+    rmSync(w.journal);
+    symlinkSync(w.supervisor, w.journal);
+    expect(() => persistLostBoxPreimages({ root: w.root, runId: w.runId, sources: w.sources })).toThrow("lost_box_preimage_not_a_regular_file");
+    expect(readPersistedLostBoxPreimages(w.root, w.runId)).toBeNull();
   });
 });

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { LOST_BOX_CUSTODY_ENTRY, lostBoxCustodyDirectories, verifyLostBoxCustody, writeLostBoxCustody, type LostBoxCustodyFile } from "./lost-box-custody.js";
 
@@ -11,6 +11,31 @@ import { LOST_BOX_CUSTODY_ENTRY, lostBoxCustodyDirectories, verifyLostBoxCustody
 const PREIMAGE_PREFIX = "preimage-";
 const ABSENT = "preimage-absent.json";
 
+/**
+ * One regular file read within its bound without ever following a link: opened O_NOFOLLOW (a symlink is refused, not read), checked to be a regular file by the descriptor itself, its size
+ * bounded BEFORE any byte is read, read exactly, and the descriptor re-checked afterwards (a file that changed while it was read is refused). Null when the path does not exist.
+ */
+export function readBoundedNoFollow(file: string, maxBytes: number): Buffer | null {
+  const before = lstatSync(file, { throwIfNoEntry: false });
+  if (!before) return null;
+  if (!before.isFile()) throw new Error("lost_box_preimage_not_a_regular_file");
+  const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(descriptor);
+    if (!stat.isFile() || stat.ino !== before.ino || stat.dev !== before.dev) throw new Error("lost_box_preimage_not_a_regular_file");
+    if (stat.size > maxBytes) throw new Error("lost_box_preimage_too_large");
+    const bytes = Buffer.alloc(stat.size);
+    for (let read = 0; read < bytes.length;) {
+      const count = readSync(descriptor, bytes, read, bytes.length - read, read);
+      if (count <= 0) throw new Error("lost_box_preimage_changed_while_read");
+      read += count;
+    }
+    const after = fstatSync(descriptor);
+    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new Error("lost_box_preimage_changed_while_read");
+    return bytes;
+  } finally { closeSync(descriptor); }
+}
+
 export interface LostBoxPreimageSource { name: string; path: string; maxBytes: number; source: string }
 
 /** Persist the preimages once; returns the directory of the first copy. */
@@ -21,9 +46,8 @@ export function persistLostBoxPreimages(input: { root: string; runId: string; so
   const files: LostBoxCustodyFile[] = [];
   const absent: string[] = [];
   for (const source of input.sources) {
-    if (!existsSync(source.path)) { absent.push(source.name); continue; }
-    const bytes = readFileSync(source.path);
-    if (bytes.byteLength > source.maxBytes) throw new Error("lost_box_preimage_too_large");
+    const bytes = readBoundedNoFollow(source.path, source.maxBytes);
+    if (bytes === null) { absent.push(source.name); continue; }
     files.push({ name: source.name, bytes, source: source.source });
   }
   if (absent.length > 0 || files.length === 0) files.push({ name: ABSENT, bytes: Buffer.from(JSON.stringify({ absent })), source: "preimages that did not exist" });
