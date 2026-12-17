@@ -116,6 +116,11 @@ suite("a spent saved-work recovery that nobody waits on", () => {
     expect(wakes.map((wake) => (wake.payload as Record<string, unknown> | null)?.issueId)).toContain(tasks[0]!.id);
     // The stuck assignee is not the one asked to recover it.
     expect(await recoveryTasksFor(ids.worker!, spent.issueId)).toEqual([]);
+    // Once per stall: another sweep adds no task and no wake.
+    const wakeCount = (await wakesFor(ids.lead!)).length;
+    await sweep(companyId);
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toHaveLength(1);
+    expect((await wakesFor(ids.lead!)).length).toBe(wakeCount);
   }, 60_000);
 
   it("the fallback goes past a person's own chat assistant in the chain", async () => {
