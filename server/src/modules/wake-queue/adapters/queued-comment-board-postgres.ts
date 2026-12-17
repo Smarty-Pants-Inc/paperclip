@@ -381,7 +381,7 @@ async function chatSteeringBoundary(_executor: IssueQueueDb, _issue: Pick<Automa
  * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
  * so a plain Send is not shown as joining it: one saved before the run was created or behind a multi-input opening, and every entry
  * queued behind it (nothing overtakes a held person message). A person's Steer is still offered except
- * during a carried opening batch, which must finish on its own.
+ * during a carried opening batch, which must finish on its own, and while a steered message in the run is unanswered.
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
@@ -394,10 +394,12 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
   if (!conversationAgentId) return;
   const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-    createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
   if (!run || run.status !== "running") return;
-  const separate = waitsForCarriedOpening(run, wake);
+  // While a steered message in the run is unanswered, nothing more is steered (findAutomaticSteeringHead holds it and a person's Steer is refused):
+  // the queue shows the next message held for its own turn and offers no Steer, as for a carried opening.
+  const separate = waitsForCarriedOpening(run, wake) || holdsUnansweredSteer(run, "");
   if (separate) queue.steeringDisposition = "unsupported";
   // The boundary is the run's creation (or Infinity behind a carried opening): a message saved before it is the pre-creation backlog, and the loop below marks it. It must not return here: the
   // boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
