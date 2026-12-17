@@ -24,17 +24,6 @@ type Db = ReturnType<typeof createDb>;
 
 const INBOUND_DEFAULT_CLASSES = ["git.read", "github.pr.read", "tests.local"];
 
-// The catalog check reads no table, so it runs wherever the tests do, with or without an embedded database.
-describe("the runner's gated actions in the operation catalog", () => {
-  it("every gated action is in the operation catalog, with a write side effect", () => {
-    for (const operationId of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
-      const operation = CAPABILITY_CANONICAL_OPERATIONS.find((candidate) => candidate.operationId === operationId);
-      expect(operation?.sideEffectClass, operationId).toBeDefined();
-      expect(operation?.sideEffectClass, operationId).not.toBe("read");
-    }
-  });
-});
-
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("the runner's outward actions", () => {
   let db: Db;
@@ -184,6 +173,14 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await allowed.authority.execute(card("risk-read"))).toMatchObject({ disposition: "applied" });
     } finally {
       await removePolicy(reads.id);
+    }
+  });
+
+  it("every gated action is in the operation catalog, with a write side effect", () => {
+    for (const operationId of Object.keys(RUNNER_ACTION_TOOL_CLASSES)) {
+      const operation = CAPABILITY_CANONICAL_OPERATIONS.find((candidate) => candidate.operationId === operationId);
+      expect(operation?.sideEffectClass, operationId).toBeDefined();
+      expect(operation?.sideEffectClass, operationId).not.toBe("read");
     }
   });
 
@@ -469,6 +466,25 @@ const support = await getEmbeddedPostgresTestSupport();
           expect(await authority.execute(call).then(() => "applied", (e: { status?: number }) => e.status), `${policyType} ${call.tool}`).not.toBe(403);
         }
       } finally { await removePolicy(policy!.id); }
+    }
+  });
+
+  it("RED 19: a question card's declared fields are recognised across the payload's union branches", async () => {
+    // runtimeRequestId and questionSet are declared by the question payload, which is a union of two shapes.
+    for (const path of ["payload.runtimeRequestId", "payload.questionSet", "payload.submitLabel"]) {
+      const exists = await block(`Block questions with ${path}`, { projectIds: [mailProjectId] }, { arguments: { fieldExists: [path] } });
+      try {
+        const { authority } = await startTask({ projectId: mailProjectId });
+        expect(await authority.execute(questionCard(`union-exists-${path}`)), path).toMatchObject({ disposition: "applied" });
+      } finally { await removePolicy(exists.id); }
+      const absent = await block(`Block questions without ${path}`, { projectIds: [mailProjectId] }, { arguments: { fieldAbsent: [path] } });
+      try {
+        const { issueId, authority } = await startTask({ projectId: mailProjectId });
+        const error = await authority.execute(questionCard(`union-absent-${path}`)).then(() => null, (e: { status?: number; message?: string }) => e);
+        expect(error?.status, path).toBe(403);
+        expect(error?.message, path).not.toContain("cannot be evaluated");
+        expect(await cardsOn(issueId), path).toEqual([]);
+      } finally { await removePolicy(absent.id); }
     }
   });
 
