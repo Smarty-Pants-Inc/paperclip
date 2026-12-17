@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -60,6 +61,11 @@ async function piSession() {
   // After the first run: the agent's MCP set changes, then a skill's version.
   const mcpChanged = variant(context => { context.mcp = { assignmentSetId: "assigned-2", digest: "b".repeat(64), bindingId: "binding-2" }; }, first);
   const skillChanged = variant(context => { context.skills[0]!.versionId = "version-2"; context.skills[0]!.bundle.digest = "c".repeat(64); }, mcpChanged);
+  // Then a release that changes only the runtime prompt's template (its revision and text).
+  const promptChanged = variant(context => {
+    const text = `${context.prompt.text}\nA sentence of the next release's runtime prompt.`;
+    context.prompt = { revision: "paperclip-execution.next", text, digest: createHash("sha256").update(text).digest("hex") };
+  }, skillChanged);
   const instructions = (run: string) => `Run ${run}: read ${bundle}/AGENTS.md before you start.`;
   const journalPath = join(root, "control-plane", "control-plane-state.json");
   const journal = async () => JSON.parse(await readFile(journalPath, "utf8")) as Journal;
@@ -82,14 +88,14 @@ async function piSession() {
     try { execFileSync("pkill", ["-9", "-f", root]); } catch { /* none left */ }
     await rm(root, { recursive: true, force: true });
   };
-  return { root, contexts: { first, mcpChanged, skillChanged }, instructions, journal, count, open, turn, cleanup };
+  return { root, contexts: { first, mcpChanged, skillChanged, promptChanged }, instructions, journal, count, open, turn, cleanup };
 }
 
 it("carries each run's own runtime grant through three cold rotations of a kept Pi session, so the last run's restart re-attach matches", async () => {
   const session = await piSession();
   const opened: Array<ReturnType<typeof session.open>> = [];
   try {
-    const { first, mcpChanged, skillChanged } = session.contexts;
+    const { first, mcpChanged, skillChanged, promptChanged } = session.contexts;
     const firstRun = session.open("first", first);
     opened.push(firstRun);
     const thread = (await firstRun.transport.request("thread/start", { cwd: session.root, model: "example/model",
@@ -98,8 +104,8 @@ it("carries each run's own runtime grant through three cold rotations of a kept 
     expect((await session.journal()).runAttachTemplate?.provider?.runtimeContext?.aggregateDigest).toBe(first.aggregateDigest);
     await firstRun.transport.close();
 
-    // Three cold rotations: the MCP set changes, then a skill version, then nothing.
-    for (const [run, context] of [["second", mcpChanged], ["third", skillChanged], ["fourth", skillChanged]] as const) {
+    // Cold rotations: the MCP set changes, then a skill version, then nothing, then only the runtime prompt (a release).
+    for (const [run, context] of [["second", mcpChanged], ["third", skillChanged], ["fourth", skillChanged], ["fifth", promptChanged]] as const) {
       const next = session.open(run, context);
       opened.push(next);
       expect((await next.transport.request("thread/read", { threadId: thread.id })).thread).toMatchObject({ id: thread.id });
@@ -119,7 +125,7 @@ it("carries each run's own runtime grant through three cold rotations of a kept 
     }
     // The same provider session throughout: one thread start, every run's turn once.
     expect(await session.count("thread/start")).toBe(1);
-    expect(await session.count("turn/start")).toBe(4);
+    expect(await session.count("turn/start")).toBe(5);
   } finally {
     await Promise.allSettled(opened.map(bundle => withTimeout(bundle.transport.close(), 5_000)));
     await session.cleanup();
