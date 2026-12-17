@@ -109,36 +109,81 @@ describe("the opening of a kept native session's next turn", () => {
   // A kept session over several runs: each run's delta holds only what the session has not received, whether the run
   // before it opened with the compact delta or with the full history. Pi's runs record their accepted turn and the
   // session they resumed (checkpoint and read state), but no session.* event and no provider id in the coverage.
-  it("keeps each run's delta to the comments posted since the run before it", async () => {
-    const issue = await task();
+  // What a run delivered is what its submitted opening carried WHOLE (its receipt), not everything its snapshot held:
+  // a comment the bootstrap history clipped is still owed.
+  async function keptSessionRuns(issue: Awaited<ReturnType<typeof task>>, posts: Array<{ body: string; atMinute: number }[]>) {
     const sessionId = randomUUID(), providerSessionId = randomUUID();
-    const post = async (body: string, at: Date) => (await db.insert(issueComments).values({ companyId, issueId: issue.id,
-      authorType: "user", authorUserId: owner, body, createdAt: at, updatedAt: at }).returning())[0]!;
-    const start = Date.now() - 60 * 60_000;
-    for (let index = 0; index < 5; index += 1) await post(`Earlier post ${index}`, new Date(start + index * 60_000));
-    // One run of the kept session: its continuation is built the way run preparation builds it, then stored with the
-    // read state and the session it resumed, and its turn is accepted.
+    const start = Date.now() - 6 * 60 * 60_000;
     let previousRunId: string | null = null;
     const deltas: string[][] = [];
-    for (let turn = 0; turn < 3; turn += 1) {
-      const comment = await post(`Bridge post ${turn}`, new Date(start + (10 + turn * 10) * 60_000));
-      const turnRunId = randomUUID(), createdAt = new Date(start + (11 + turn * 10) * 60_000);
-      const context = { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment.id] };
+    const postedIds: string[][] = [];
+    const compactOpenings: boolean[] = [];
+    for (let turn = 0; turn < posts.length; turn += 1) {
+      const ids: string[] = [];
+      for (const { body, atMinute } of posts[turn]!) {
+        const at = new Date(start + atMinute * 60_000);
+        ids.push((await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
+          body, createdAt: at, updatedAt: at }).returning())[0]!.id);
+      }
+      postedIds.push(ids);
+      const turnRunId = randomUUID(), createdAt = new Date(start + (posts[turn]!.at(-1)!.atMinute + 1) * 60_000);
+      const context = { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [ids.at(-1)!] };
       let readState: unknown = null;
       const envelope = await buildExecutionContinuation({ db, companyId, issueId: issue.id, agentId, context,
         previousContextRunId: previousRunId, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId,
         runId: turnRunId, summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { readState = state; } });
       if (previousRunId) deltas.push((envelope.resumeDelta?.messages ?? []).map(message => message.id));
+      // The opening this run submits, and its receipt of what it carried whole (as runtime selection records it).
+      // On this line the wake input takes the continuation run preparation stored in the run's context snapshot.
+      const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId,
+        contextSnapshot: { ...context, executionContinuation: envelope } });
+      let receipt: { delivered: Record<string, string>; bootstrap: Record<string, string> } = { delivered: {}, bootstrap: {} };
+      const taskShape = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
+      const built = buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: taskShape, taskPrompt: "Keep the bridge running.",
+        resumedSession: previousRunId !== null, ...(previousRunId ? { previousTurn: { runId: previousRunId, task: taskShape } } : {}),
+        wakePayload: wake, workspace: { id: turnRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId, provider: "codex",
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
+        runtimeContext: nativeRuntimeContextFixture(),
+        onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => { receipt = { delivered, bootstrap }; } });
+      compactOpenings.push(typeof built.continuationPrompt === "string");
       await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
         nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation", createdAt,
-        startedAt: createdAt, finishedAt: new Date(createdAt.getTime() + 60_000),
+        startedAt: createdAt, finishedAt: new Date(createdAt.getTime() + 30_000),
         contextSnapshot: { ...context, executionContinuation: envelope, nativeContinuationReadState: readState },
-        runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } });
+        runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId }, nativeExecutionInput: built,
+          nativeDeliveredContinuationMessages: receipt.delivered, nativeBootstrapDeliveredContinuationMessages: receipt.bootstrap } });
       await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, index) =>
         ({ companyId, agentId, runId: turnRunId, seq: index + 1, eventType })));
-      expect(deltas.at(-1) ?? [comment.id], `turn ${turn}: only the new post`).toEqual([comment.id]);
       previousRunId = turnRunId;
     }
-    expect(deltas).toHaveLength(2);
+    return { deltas, postedIds, compactOpenings };
+  }
+
+  it("keeps each run's delta to the comments posted since the run before it", async () => {
+    const issue = await task();
+    const { deltas, postedIds, compactOpenings } = await keptSessionRuns(issue, [
+      [0, 1, 2, 3, 4, 10].map(minute => ({ body: `Post at ${minute}`, atMinute: minute })),
+      [{ body: "Bridge post 1", atMinute: 20 }],
+      [{ body: "Bridge post 2", atMinute: 30 }],
+    ]);
+    expect(deltas).toEqual([postedIds[1], postedIds[2]]);
+    // The second and third runs opened with the compact continuation (their receipts then need both forms).
+    expect(compactOpenings).toEqual([false, true, true]);
   }, 60_000);
+
+  // A person's long instruction that the first opening's bootstrap history clipped was not delivered whole: the next
+  // run's delta still carries it. One the history carried whole is not sent again.
+  it("keeps a comment the bootstrap history clipped in the next run's delta, and not one it carried whole", async () => {
+    const issue = await task();
+    const { deltas, postedIds } = await keptSessionRuns(issue, [
+      [{ body: `Long pasted instruction: ${"y".repeat(500_000)} END`, atMinute: 0 }, { body: "Short note", atMinute: 1 }],
+      [{ body: "Bridge post 1", atMinute: 20 }],
+    ]);
+    const [clipped, whole] = postedIds[0]!;
+    expect(deltas[0]).toContain(clipped);
+    expect(deltas[0]).not.toContain(whole);
+    expect(deltas[0]).toContain(postedIds[1]![0]);
+  }, 120_000);
 });
