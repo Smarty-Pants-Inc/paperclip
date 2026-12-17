@@ -1,3 +1,5 @@
+-- paperclip:migration-compat online_compatible: a new table, one constant-default column and two nullable columns on existing tables, and CHECK constraints added NOT VALID, so no existing table is rewritten or scanned. The previous release never writes the new columns, so its rows take the default or NULL, which the new checks accept, and it reads both tables as before. The classifier recognizes each of those statements; it does not recognize SET LOCAL, which only bounds the brief ALTER TABLE locks to 5s, so a wait behind a long transaction fails instead of queueing reads of companies.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE "company_secret_binding_approval_requirements" (
 	"secret_id" uuid PRIMARY KEY NOT NULL,
 	"company_id" uuid NOT NULL,

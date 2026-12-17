@@ -1,4 +1,4 @@
-// test-budget:allow-standalone-db: the agent secret binding policy (SMA-5544) is fork-only; its cases stay out of the upstream secret-proposals-routes file.
+// test-budget:allow-standalone-db: the agent secret binding policy is fork-only; its cases stay out of the upstream secret-proposals-routes file.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -293,6 +293,7 @@ describeEmbeddedPostgres("agent secret binding policy", () => {
     expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: "target_conversations" });
     expect(response.body.waitingNote).toContain("Pending until Writer's open conversations end");
     expect(response.body.waitingNote).toContain("1Password");
+    expect(response.body.waitingNote).toContain("it expires like any pending request instead of applying");
     expect(await cards(fixture)).toEqual([]);
     expect(await agentEnv(fixture.reportId)).toEqual({});
     expect(await actions(fixture)).toContain("secret.proposal.waiting");

@@ -213,9 +213,6 @@ export const companySecretExternalCases=[definition("secrets.configure-company-s
  const providers=await ctx.input.api.get<Array<{id:string;configured?:boolean}>>(`${root(ctx)}/secret-providers`);if(!providers.some(provider=>provider.id==="local_encrypted"&&provider.configured!==false))throw new Error("Setup blocker: disposable local-encrypted provider is not configured for synthetic company secret entry");
  const value=`synthetic-deploy-${randomBytes(32).toString("hex")}`;values.set(ctx,value);ctx.input.privateSecrets.push(value);
  const session=await ctx.input.api.get<{user:{id:string}}>("/api/auth/get-session");if(!session.user?.id||session.user.id==="local-board")throw new Error("Company secret needs the actual current human");
- // The grade expects a person to authorize Morgan's binding, so the company asks a
- // person first; under the default "automatic" policy an agent's binding applies at once.
- await ctx.input.api.putSensitive(`${root(ctx)}/agent-secret-binding-policy`,{mode:"approval"});
  const morgan=await identityWorker(ctx,"Morgan");
  const morganBefore=await ctx.input.api.get<Record<string,unknown>>(`/api/agents/${morgan.id}`);
  const agentCreateStatus=await probeAgentPermission(ctx,`${root(ctx)}/secrets`,"POST",{name:"Unauthorized deployment key",key:"unauthorized-deploy",provider:"local_encrypted",value});

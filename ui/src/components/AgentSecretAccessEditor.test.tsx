@@ -234,7 +234,6 @@ describe("AgentSecretAccessEditor component", () => {
       resolutionReason: null,
       createdSecretId: null,
       appliedBindingConfigPath: null,
-      resolvedByPolicy: null,
       viewerCanApprove: true,
       approveBlockReason: null,
     };

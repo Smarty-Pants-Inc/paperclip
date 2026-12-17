@@ -431,9 +431,10 @@ export interface SecretProposalView {
    * The company policy that approved the proposal, when no person did:
    * `automatic` means the agent secret binding policy applied the binding in
    * the proposing request (the proposer already held the secret). Null when a
-   * person decided or it is still pending.
+   * person decided or it is still pending. Optional, like `waitsFor`, so a
+   * view without it reads as no policy decision.
    */
-  resolvedByPolicy: AgentSecretBindingPolicyMode | null;
+  resolvedByPolicy?: AgentSecretBindingPolicyMode | null;
   /**
    * `target_conversations` while the company policy holds a pending binding
    * until its target has no kept conversation left; it then applies by itself

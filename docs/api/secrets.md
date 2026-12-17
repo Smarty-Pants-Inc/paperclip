@@ -125,8 +125,10 @@ of the target ends, and every ten minutes while it waits. The response's
 `waitingNote` says this in plain words; the target sees the same proposal on its
 own `GET /api/agents/me/secret-proposals`. If the policy no longer allows it
 by then (for example the company turned to `approval`), it gets a person's card;
-if the write fails, it is rejected with the reason. A waiting binding expires
-like any pending proposal.
+if the write fails, it is rejected with the reason. A waiting binding still
+expires 14 days after it was raised (`expiresAt`), like any pending proposal: a
+target that always holds an open conversation ends `expired`, not applied, and
+nothing errors. The agent may raise it again then.
 
 The request runs the same checks and the same write as a person's approval:
 the chain-of-command check, the agent configuration write, `agent.updated`, and

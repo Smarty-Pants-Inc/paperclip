@@ -860,7 +860,9 @@ export function createSecretProposalsService(db: Db) {
       waitingNote: waiting
         ? `Pending until ${target?.name ?? "this agent"}'s open conversations end. It then applies by itself, `
           + "and no conversation starts over. Until then, a run that needs the value can fetch it at run time "
-          + "from where it is kept (for example 1Password), inside the script that uses it."
+          + "from where it is kept (for example 1Password), inside the script that uses it. "
+          + "If they have not ended by expiresAt (14 days after it was raised), it expires like any "
+          + "pending request instead of applying; raise it again then."
         : null,
     };
   }
