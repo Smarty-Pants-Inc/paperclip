@@ -1,6 +1,7 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
+import { WORKSPACE_BASE_PREPARATION_KEY } from "./workspace-base-preparation.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -3638,6 +3639,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.manualUserWake;
       delete payload.taskRetry;
       delete payload[WAKE_DISPATCH_SLOT];
+      delete payload[WORKSPACE_BASE_PREPARATION_KEY];
+    }
+    // Ours: a base preparation is recorded on the wake only for an authenticated user (workspace-base-preparation.ts).
+    if (opts.workspaceBasePreparation) {
+      if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
+        throw new HttpError(403, "A workspace base preparation requires an authenticated board user");
+      }
+      payload = { ...payload, [WORKSPACE_BASE_PREPARATION_KEY]: true };
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {

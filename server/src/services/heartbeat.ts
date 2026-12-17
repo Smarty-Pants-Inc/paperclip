@@ -608,6 +608,7 @@ import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
+import { isWorkspaceBasePreparationRun, saveWorkspaceBasePreparation } from "./heartbeat/workspace-base-preparation.js";
 
 import {
   clearHeartbeatRunRuntimeStatus,
@@ -3444,6 +3445,18 @@ export function heartbeatService(
         workspaceRestoreSource,
       } = preparedWorkspace;
       fenceExecutionTarget = executionTarget;
+      // Ours: a base preparation the board asked for ends here, its workspace prepared and its writer released unchanged,
+      // before any runtime selection or agent turn (heartbeat/workspace-base-preparation.ts).
+      if (await isWorkspaceBasePreparationRun(db, run)) {
+        const prepared = await saveWorkspaceBasePreparation(db, { run, workspaceId: persistedExecutionWorkspace?.id,
+          target: executionTarget, assertOwned: () => controllerLease.assertOwned() });
+        await setRunStatus(run.id, "succeeded", { finishedAt: new Date(), resultJson: { workspaceBasePreparation: prepared },
+          issueCommentStatus: "not_applicable" });
+        await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
+        await releaseIssueExecutionAndPromote((await getRun(run.id))!, { suppressImmediateRecovery: true });
+        await finalizeAgentStatus(agent.id, "succeeded");
+        return;
+      }
       const preparedAgentFilesConfig = selectedEnvironment?.driver === "sandbox" ? parseObject(selectedEnvironment.config) : {};
       const instructionsTarget = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
         && typeof preparedAgentFilesConfig.from === "string" && preparedAgentFilesConfig.from.trim()

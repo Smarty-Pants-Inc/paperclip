@@ -472,11 +472,13 @@ export async function prepareRemoteWorkspace(input: {
   // starts from that base (remote-workspace-base.ts): the base becomes its first saved version and the restore below
   // publishes it, so the prepared folder is not captured before the first turn. Only for a workspace with no saved version,
   // no migration, no recovered files and no runtime provision command, as the unchanged-baseline check below requires.
+  let adoptedBase = false;
   if (!sameAllocation && initial.snapshotId === null && !initial.dirty && migration === null && !input.runtimeProvisionCommand?.trim()) {
     const adopted = await adoptRemoteWorkspaceBase({ db: input.db, workspace: input.workspace, runId: input.runId,
-      epoch: initial.epoch, source: input.source ?? initial.source, provisionCommand: input.provisionCommand });
+      epoch: initial.epoch, source: input.source ?? initial.source, provisionCommand: input.provisionCommand,
+      environmentId: input.lease.environmentId ?? null });
     // This preparation's own view of the authority, as the workspace row now holds it.
-    if (adopted) initial.snapshotId = adopted;
+    if (adopted) { initial.snapshotId = adopted; adoptedBase = true; }
   }
   const hasRetainedRecoveredFiles = Array.isArray(input.workspace.metadata?.remoteWorkspaceRecoveredFiles)
     && input.workspace.metadata.remoteWorkspaceRecoveredFiles.length > 0;
@@ -705,7 +707,9 @@ export async function prepareRemoteWorkspace(input: {
   try {
     await measureRunPhase("workspace.remote.provision", () => provisionRemoteWorkspace({ db: input.db, companyId: input.workspace.companyId, workspaceId: input.workspace.id,
       runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned,
-      commands: [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand] }));
+      // An adopted base runs the provision command again: the saved archive leaves out what it installs (dependencies
+      // beside package.json, Python environments), so its outputs are made here, as on any first preparation.
+      commands: [!initial.snapshotId || adoptedBase ? input.provisionCommand : null, input.runtimeProvisionCommand] }));
     if (!initial.snapshotId) {
       // Nothing has written to the folder since this call made it: no repository, import, recovered file or provision command.
       const effective = input.source ?? initial.source, metadata = prepared.workspace.metadata ?? {};
@@ -738,15 +742,17 @@ export async function prepareRemoteWorkspace(input: {
  * can be named, so a record never opens another workspace's object.
  */
 async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; runId: string; epoch: number;
-  source: RemoteWorkspaceSource; provisionCommand?: string | null }): Promise<string | null> {
+  source: RemoteWorkspaceSource; provisionCommand?: string | null; environmentId: string | null }): Promise<string | null> {
   const { companyId, projectWorkspaceId } = input.workspace;
   if (!projectWorkspaceId) return null;
   const [owner] = await input.db.select({ metadata: projectWorkspaces.metadata }).from(projectWorkspaces)
     .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, companyId)));
   const baseSnapshotId = owner?.metadata?.[REMOTE_WORKSPACE_BASE_KEY];
   if (typeof baseSnapshotId !== "string") return null;
-  const [run] = await input.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+  const [run] = await input.db.select({ context: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId,
+    responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, input.runId)));
+  if (!run) return null;
   const retained = input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds;
   // A run that brings recovered files is prepared as before: those files are written after the restore.
   if ((Array.isArray(retained) && retained.length > 0) || typeof run?.context?.taskRetryRequestId === "string"
@@ -758,8 +764,14 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
     if (!current || current.epoch !== input.epoch || current.writerRunId !== input.runId || current.snapshotId !== null
       || current.dirty || current.location || workspace.projectWorkspaceId !== projectWorkspaceId) return null;
     const base = await adoptableRemoteWorkspaceBase(tx as unknown as Db, { companyId, projectWorkspaceId, baseSnapshotId,
-      source: input.source, provisionCommand: input.provisionCommand });
+      source: input.source, provisionCommand: input.provisionCommand, environmentId: input.environmentId });
     if (!base) return null;
+    // The base's files are the base workspace's: this run must be allowed to read that workspace's record and its source
+    // task, as a recovered copy from another workspace requires (remote-workspace-recovery-attachments.ts).
+    const readable = await assertExecutionWorkspaceRecordAccess(tx, { type: "agent", source: "agent_jwt", companyId,
+      agentId: run.agentId, runId: input.runId, onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId },
+    companyId, base.executionWorkspaceId).then(() => true, () => false);
+    if (!readable) return null;
     // The first version only: no record or save operation of this workspace may exist yet.
     const [earlier] = await tx.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
       eq(executionWorkspaceSnapshots.companyId, companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).limit(1);
