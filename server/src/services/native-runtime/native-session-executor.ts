@@ -9169,7 +9169,7 @@ function matchesNativeSessionContinuation(
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext }, targetKind) === currentDigest;
 }
 
-function matchesRemoteWarmExecution(
+export function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
