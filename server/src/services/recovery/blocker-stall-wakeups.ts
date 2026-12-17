@@ -30,7 +30,8 @@
  * its run could only fail the same way. It is woken once the hold settles.
  */
 import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues,
+import { activityLog, agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueAccessGrants, issueRecoveryActions,
+  issueRelations, issues,
   userCompanyPreferences, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
@@ -366,10 +367,17 @@ const OWNER_CHAIN_REFUSED_ACTION = "issue.blocker_stalled_owner_chain_wake_refus
  * Hand a spent recovery that nobody waits on to an agent in the owner chain, once
  * per stall. The recovery task is DETACHED from the stalled task (no parent: its
  * agent sees no ancestor) and NEUTRAL (no title, identifier or recovery details of
- * the stalled task, only its id in originId), so nothing of the stalled task
- * outlives the agent's access to it: the agent opens the stalled task by id and
- * the normal read check decides. It has no responsible person, so its runs act as
- * the agent alone, which is the actor the read check uses.
+ * the stalled task, only its id), so the agent opens the stalled task by id and
+ * the normal read check decides. It is a PRIVACY CHILD of the stalled task, so the
+ * read check hides it, live, from everyone who may not read a source made private
+ * later, and it leaves its agent once the agent may no longer read the source. It
+ * has no responsible person, so its runs act as the agent alone.
+ *
+ * The product's own routable block (the agent as the stalled task's unblock owner,
+ * with an issue_unblock_requested wake) cannot carry this hand-off: the spent
+ * restore's execution blocker parks every wake scoped to the stalled task
+ * (execution_reconciliation_required), and a wake with no task is refused for
+ * Runner agents. So the agent is woken on a task of its own.
  */
 /**
  * Whether the stalled task and every task above it are open to the whole company. The walk follows both
@@ -404,9 +412,31 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
     .from(issues)
     .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId)));
   if (!stalledIssue || RECOVERY_TASK_ORIGIN_KINDS.includes(stalledIssue.originKind)) return "skipped" as const;
+  const fingerprint = `${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:${stall.actionId}`;
+  // An agent that may no longer read the source loses this stall's recovery task: it is closed, unassigned and
+  // hidden, and the assignment grant a privatized tree gave it is revoked, so the privacy tree hides it from that
+  // agent too.
+  const [own] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId,
+    responsibleUserId: issues.responsibleUserId }).from(issues).where(and(eq(issues.companyId, stall.companyId),
+    eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery), eq(issues.originId, stall.issueId),
+    eq(issues.originFingerprint, fingerprint), isNull(issues.hiddenAt), notInArray(issues.status, TERMINAL_ISSUE_STATUSES)))
+    .limit(1);
+  if (own?.assigneeAgentId && !(await canRead(own.assigneeAgentId, own.responsibleUserId))) {
+    const now = new Date();
+    await db.update(issues).set({ status: "cancelled", cancelledAt: now, assigneeAgentId: null, hiddenAt: now, updatedAt: now })
+      .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, own.id)));
+    await db.update(issueAccessGrants).set({ revokedAt: now }).where(and(eq(issueAccessGrants.issueId, own.id),
+      eq(issueAccessGrants.subjectType, "agent"), eq(issueAccessGrants.subjectId, own.assigneeAgentId),
+      isNull(issueAccessGrants.revokedAt)));
+    await logActivity(db, {
+      companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
+      action: "issue.blocker_stalled_owner_chain_task_withdrawn", entityType: "issue", entityId: own.id,
+      agentId: own.assigneeAgentId, issueId: own.id, details: { recoveryActionId: stall.actionId },
+    });
+    return "withdrawn" as const;
+  }
   if (await stallHasAgentWaiter(db, stall)) return "skipped" as const;
   if (!(await stallIsOpenToCompany(db, stall))) return "skipped" as const;
-  const fingerprint = `${STALL_OWNER_CHAIN_ORIGIN_FINGERPRINT_PREFIX}:${stall.actionId}`;
   // One open recovery task per stalled task (issues_active_stranded_issue_recovery_uq). An open
   // one, from an earlier stall or the issue monitor, already holds it; only this stall's own
   // task is woken. A closed one for this very stall means it was handed over once already.
@@ -448,6 +478,9 @@ async function handStallToOwnerChain(db: Db, enqueueWakeup: BlockerStallWakeup, 
       if (isUniqueViolation(err, "issues_active_stranded_issue_recovery_uq")) return "already" as const;
       throw err;
     }
+    // In the source's privacy tree: hidden, at read time, wherever the source is.
+    await db.update(issues).set({ privacyParentIssueId: stall.issueId })
+      .where(and(eq(issues.companyId, stall.companyId), eq(issues.id, task!.id)));
     await logActivity(db, {
       companyId: stall.companyId, actorType: "system", actorId: "issue-blocker-stall",
       action: "issue.blocker_stalled_owner_chain_task", entityType: "issue", entityId: stall.issueId,
