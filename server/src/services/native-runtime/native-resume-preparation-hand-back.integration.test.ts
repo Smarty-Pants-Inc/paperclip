@@ -453,4 +453,39 @@ describe("a same-run retry whose preparation fails before provider work", () => 
       now: new Date(busy.nextAttemptAt!.getTime() + 1) })).toEqual([]);
     expect(((await readOwner()).failureDetail as Record<string, unknown>).restartOnlyRouting).toBe("predecessor_warm_owner_restart_only");
   }, 60_000);
+
+  // A retry past its first provider attempt that did no provider work of its own (it carries the predecessor's
+  // session) meets the predecessor's live warm owner. Its claim defers it under the claim's lock before any lease,
+  // keeps when it started waiting, and asks the owner to hand over; at the bound it is claimed, and its attempt's owner
+  // wait ends the run before any provider turn with the session kept.
+  it("defers an inherited retry past its first provider attempt on a live warm owner before leasing it, and ends the wait at the bound", async () => {
+    const { companyId, agentId, issueId, runId, execution, readOwner, waitedOn } = await handedBackWarmFollowUp();
+    await db.update(nativeRunFinalizations).set({ attempt: 1 }).where(eq(nativeRunFinalizations.runId, runId));
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-1", runIds: [runId] })).toEqual([]);
+    const first = await readOwner();
+    expect(first).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+    const wait = (first.failureDetail as Record<string, unknown>).waitingForOwner as Record<string, unknown>;
+    expect(wait).toMatchObject(waitedOn);
+    const since = Date.parse(String(wait.since));
+    expect(first.nextAttemptAt!.getTime()).toBeLessThanOrEqual(since + WARM_OWNER_HANDOVER_TIMEOUT_MS);
+    // Due again with the owner still live: deferred again, on the same clock.
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-2", runIds: [runId],
+      now: new Date(first.nextAttemptAt!.getTime() + 1) })).toEqual([]);
+    const second = await readOwner();
+    expect(((second.failureDetail as Record<string, unknown>).waitingForOwner as Record<string, unknown>).since).toBe(wait.since);
+    expect(second.leaseOwner).toBeNull();
+    // At the bound: claimed, and its attempt's owner wait ends the run, the session kept.
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000), failureDetail: {
+      ...(second.failureDetail as Record<string, unknown>), waitingForOwner: { ...waitedOn,
+        since: new Date(Date.now() - WARM_OWNER_HANDOVER_TIMEOUT_MS - 1_000).toISOString() } } })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    const [atBound] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper-3", runIds: [runId] });
+    expect(atBound, "claimed at the bound").toBeDefined();
+    const boundWait = await waitForWarmPredecessorOfSameRunRetry({ db, execution, leaseOwner: atBound!.leaseOwner })
+      .then(() => null, (error: unknown) => error) as NativeControllerRecoveryWaitingError;
+    expect(boundWait).toBeInstanceOf(NativeControllerRecoveryWaitingError);
+    await expect(deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId, leaseOwner: atBound!.leaseOwner,
+      retryAt: boundWait.retryAt, waitingForOwner: boundWait.owner })).rejects.toMatchObject({ name: "NativeWarmOwnerHandoverTimeoutError" });
+    expect(await readOwner()).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout", leaseOwner: null });
+  }, 60_000);
 });
