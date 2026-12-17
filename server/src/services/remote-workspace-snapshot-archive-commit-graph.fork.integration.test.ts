@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, remoteWorkspaceSaveCheckUnchecked, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { workspaceSaveCheckFeedback } from "./native-runtime/native-workspace-save-check.js";
 
 const execute = promisify(execFile);
@@ -201,14 +201,18 @@ describe.skipIf(process.platform === "win32")("the workspace save and a damaged 
     expect(feedback).toContain("rebase --abort");
   }, 60_000);
 
-  it("RED: a check whose budget ran out names, by a bounded hash, each repository it left unchecked, and reads as cut by its budget", async () => {
+  it("RED: a check whose budget ran out names each repository it left unchecked by its ordinal, never by its path or a hash of it", async () => {
     const workspace = await hungFirstRepository({ rebaseInB: false });
     const { stdout, check } = await finishCheck(workspace, { PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS: "3000" });
     process.stdout.write(`BUDGET_CUT_UNCHECKED ${stdout}\n`);
     expect(check).toBeNull();
-    const b = `repoHash=${(await import("node:crypto")).createHash("sha256").update("b").digest("hex").slice(0, 12)}`;
-    expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null, timedOut: true, unchecked: [b] });
+    expect(JSON.parse(stdout)).toMatchObject({ ok: false, refusal: null, timedOut: true, unchecked: [2], uncheckedCount: 1, repositories: 2 });
     expect(remoteWorkspaceSaveCheckTimedOut(stdout)).toBe(true);
+    // What the run's save-check event records: the count and the ordinal, and nothing derived from the name "b".
+    const recorded = remoteWorkspaceSaveCheckUnchecked(stdout);
+    expect(recorded).toBe("1 of 2 unchecked: #2");
+    const hashOfB = (await import("node:crypto")).createHash("sha256").update("b").digest("hex");
+    expect(stdout.includes(hashOfB.slice(0, 12))).toBe(false);
   }, 60_000);
 
   it("RED: a full clone whose commit-graph and multi-pack-index are damaged is saved without them, and the restored copy works with plain git", async () => {
