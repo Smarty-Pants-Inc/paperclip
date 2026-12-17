@@ -13,6 +13,7 @@ import { agents, applyPendingMigrations, companies, completionContracts, createD
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
+import { workspaceOperationService } from "../workspace-operations.js";
 import { markAdapterCopyBackFailure, recordRequiredWorkspaceRestoreFailure, terminalizeLegacyExecution,
   UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
 import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
@@ -154,7 +155,7 @@ describe("a stopped run's retained files are held for the right owner with the r
 
   /** A person's Stop that lands while an accepted result's copy-back is retrying: the run is cancelled, and the
    * coordinator reads native_retry_cancelled with the accepted result still on it. */
-  async function stoppedDuringCopyBackRetry(options: { transfer: "failed" | "none" | "succeeded" | "other_run" }) {
+  async function stoppedDuringCopyBackRetry(options: { transfer: "retry_failed" | "inline_failed" | "inline_failed_with_code" | "none" | "succeeded" | "other_run" }) {
     const f = await stoppedNativeRun({ status: "cancelled" });
     const contractId = randomUUID(), resultId = randomUUID();
     await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId: f.issueId, revision: 1,
@@ -167,18 +168,28 @@ describe("a stopped run's retained files are held for the right owner with the r
       canonicalSha256: resultId });
     await db.update(nativeRunFinalizations).set({ resultId, failureDetail: { originalFailureCode: "native_workspace_sync_out_failed",
       message: "native_workspace_sync_out_failed", recoveryOwner: { kind: "agent" } } }).where(eq(nativeRunFinalizations.runId, f.runId));
-    if (options.transfer !== "none") {
-      const other = options.transfer === "other_run" ? (await stoppedNativeRun()).runId : f.runId;
-      await db.insert(workspaceOperations).values({ companyId: f.companyId, heartbeatRunId: other, phase: "workspace_finalize",
-        status: options.transfer === "succeeded" ? "succeeded" : "failed",
-        metadata: { workspaceSync: { code: "workspace_sync_out_failed" } } } as never);
-    }
+    const finalize = async (runId: string, outcome: { status: "failed" | "succeeded"; metadata?: Record<string, unknown> }) =>
+      // The real writer the finalizer uses: the live row shape (owner stamp, observation, stderr) is its own.
+      workspaceOperationService(db).createRecorder({ companyId: f.companyId, heartbeatRunId: runId, issueId: f.issueId })
+        .recordOperation({ phase: "workspace_finalize", cwd: "/work",
+          metadata: { resumedFromOperationId: null, owningService: "native_workspace_finalizer", observation: "workspace_directory" },
+          run: async () => outcome.status === "failed"
+            ? { status: "failed", exitCode: 1, stderr: "Native workspace finalization target is unavailable.\n", metadata: outcome.metadata }
+            : { status: "succeeded", exitCode: 0, system: "Native workspace files were saved to durable storage.\n" } });
+    if (options.transfer === "retry_failed") await db.insert(workspaceOperations).values({ companyId: f.companyId, heartbeatRunId: f.runId,
+      phase: "workspace_finalize", status: "failed", metadata: { workspaceSync: { code: "workspace_sync_out_failed" } } } as never);
+    if (options.transfer === "inline_failed") await finalize(f.runId, { status: "failed" });
+    if (options.transfer === "inline_failed_with_code") await finalize(f.runId,
+      { status: "failed", metadata: { workspaceSync: { code: "workspace_sync_out_failed", cause: "remote_capture_failed" } } });
+    if (options.transfer === "succeeded") await finalize(f.runId, { status: "succeeded" });
+    if (options.transfer === "other_run") await finalize((await stoppedNativeRun()).runId, { status: "failed" });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     return { ...f, run: run! };
   }
 
-  it("a Stop during a real failed copy-back's retry keeps the saved-files sentence, and the Stop's board hold", async () => {
-    const f = await stoppedDuringCopyBackRetry({ transfer: "failed" });
+  it.each(["retry_failed", "inline_failed", "inline_failed_with_code"] as const)(
+    "a Stop during a real failed copy-back keeps the saved-files sentence, and the Stop's board hold (%s)", async transfer => {
+    const f = await stoppedDuringCopyBackRetry({ transfer });
     expect(await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true, requireCancelledStop: true })).toBeTruthy();
     const hold = await holdOf(f.issueId);
     expect(hold.nextAction).toBe(UNRESTORED_FILES_NEXT_ACTION);
