@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
@@ -49,6 +49,8 @@ const suite = process.platform === "linux" && !runnerdProblem && !localSandboxPi
 
 suite("a kept Pi session continued after its turn was cut before any result: what the resumed turn receives", () => {
   const environment = nativeRestartFixture();
+  // The Runner leaves read-only directories (its context mounts) in the session root; the fixture removes the root after the last case and cannot remove them as they are.
+  afterEach(() => { try { spawnSync("chmod", ["-R", "u+w", environment.current.runtimeRoot]); } catch { /* nothing to clean */ } });
 
   const scenario = async (withNotice: boolean) => {
     const { companyId, agentId, runtimeRoot } = environment.current;
