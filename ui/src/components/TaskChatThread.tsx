@@ -20,6 +20,7 @@ import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/t
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
+import { beaconRunStatus, beaconVisibilityState, claimPinnedMessageBeacon, isBeaconId, PINNED_MESSAGE_BEACON_AFTER_MS, pinnedMessageBeaconClaimed, sendPinnedMessageBeacon } from "@/lib/pinned-message-beacon";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
   ISSUE_DETAIL_CONTENT_PAINT_MARK,
@@ -2597,6 +2598,76 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [steeringSlotsByRun]);
 
   const visibleQueuedMessageQueue = queuedMessageQueue ?? emptyQueuedCommentQueue;
+
+  // A diagnostic, once per message per page load: a message whose visible pin is 15 s old while a run linked to it
+  // (by the run-history row or by the run's own snapshot) has drawn work. The clock starts when the pinned row is
+  // drawn and the check runs at its deadline, then again on every render after it (new work, a read), never on a
+  // poll. Ids and flags only; never the message text.
+  const beaconSocketConnected = useHasCompanyLiveConnection(companyId);
+  const pinnedSince = useRef(new Map<string, number>());
+  // The two links are read from separate sources and never from a value derived from both: the window is the
+  // run-history row (the issue's runs read); the snapshot is the run's own live context (live run, active run, or the
+  // live run this page kept while it settled).
+  const snapshotRequestsByRun = useMemo(() => {
+    const byRun = new Map<string, Set<string>>();
+    const add = (runId: string, ids: Array<string | null | undefined>) => {
+      for (const id of ids) if (id) byRun.set(runId, (byRun.get(runId) ?? new Set<string>()).add(id));
+    };
+    for (const run of [...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]) add(run.id, [run.contextWakeCommentId, run.contextCommentId]);
+    if (retainedSource) add(retainedSource.run.id, [retainedSource.requestId]);
+    return byRun;
+  }, [liveRuns, activeRun, retainedSource]);
+  // Runs after every commit, once the DOM shows what this render drew; its deadline timer is replaced each time.
+  useLayoutEffect(() => {
+    if (!isBeaconId(companyId) || !isBeaconId(issueId)) return;
+    const input = { pinnedInputIds, runs, deliveryPointsByRun, rawTranscriptByRun, nativeTranscriptByRun,
+      linkedRunMetaById, snapshotRequestsByRun, socketConnected: beaconSocketConnected };
+    let timer: number | undefined;
+    const check = () => {
+      const since = pinnedSince.current;
+      const now = Date.now();
+      let nextDue = Infinity;
+      // Only a pin this page drew: the message row in the pinned tail, not a computed id that no row shows.
+      const shown = new Set([...input.pinnedInputIds].filter(id => isBeaconId(id) &&
+        document.querySelector(`[data-pinned-input][data-thread-anchor="${id}"]`) !== null));
+      for (const id of [...since.keys()]) if (!shown.has(id)) since.delete(id);
+      for (const id of shown) {
+        if (!since.has(id)) since.set(id, now);
+        if (pinnedMessageBeaconClaimed(id)) continue;
+        const due = since.get(id)! + PINNED_MESSAGE_BEACON_AFTER_MS;
+        if (now < due) { nextDue = Math.min(nextDue, due); continue; }
+        const drewWork = (runId: string) => [input.rawTranscriptByRun.get(runId), input.nativeTranscriptByRun.get(runId)]
+          .some(entries => entries?.some(entry => !entry.steeringEvent && (entry.kind === "thinking" || entry.kind === "tool_call" ||
+            entry.kind === "tool_result" || entry.kind === "diff" || (entry.kind === "assistant" && Boolean(entry.text.trim())))));
+        const linked = input.runs.flatMap(run => {
+          const row = input.linkedRunMetaById.get(run.id);
+          const linkedByWindow = Boolean(row && (row.wakeCommentId === id || row.contextCommentId === id ||
+            row.wakeCommentIds?.includes(id) || row.firstTurnCommentIds?.includes(id)));
+          const linkedBySnapshot = Boolean(input.snapshotRequestsByRun.get(run.id)?.has(id));
+          return (linkedByWindow || linkedBySnapshot) && isBeaconId(run.id) ? [{ runId: run.id, linkedByWindow, linkedBySnapshot }] : [];
+        });
+        const hit = linked.find(candidate => drewWork(candidate.runId));
+        if (!hit || !claimPinnedMessageBeacon(id)) continue;
+        const row = input.linkedRunMetaById.get(hit.runId);
+        void sendPinnedMessageBeacon(companyId, issueId, {
+          commentId: id,
+          runId: hit.runId,
+          linkedByWindow: hit.linkedByWindow,
+          linkedBySnapshot: hit.linkedBySnapshot,
+          openingReadSeen: Boolean(input.deliveryPointsByRun.get(hit.runId)?.opening),
+          outputSeen: true,
+          windowRowStatus: beaconRunStatus(row?.status),
+          windowRowStartedAt: Boolean(row?.startedAt),
+          socketConnected: input.socketConnected,
+          visibilityState: beaconVisibilityState(),
+          secondsPinned: Math.min(86_400, Math.floor((now - since.get(id)!) / 1000)),
+        }).catch(() => {});
+      }
+      if (nextDue < Infinity) timer = window.setTimeout(check, nextDue - now);
+    };
+    check();
+    return () => window.clearTimeout(timer);
+  });
 
   // Reply ownership comes from the server's question map (also encoded in the
   // saved native key). Neither browser storage nor the order in which history,
