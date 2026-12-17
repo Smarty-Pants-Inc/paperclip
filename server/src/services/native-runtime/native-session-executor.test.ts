@@ -13781,6 +13781,20 @@ describe("native warm session supervision", () => {
       if (reason === "replaced-environment") expect(validation).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["canonical-edit", "managed agent files changed or environment replaced"],
+      ["replaced-environment", "managed agent files changed or environment replaced"],
+    ])("names a retirement before admission for %s in the run's preparation, with its reason", async (reason, why) => {
+      const f = await start(`managed-named-${reason}`);
+      // The close takes long enough to reach the run log (steps under 50 ms are not recorded).
+      f.close.mockImplementationOnce(() => new Promise<void>(resolve => setTimeout(resolve, 70)));
+      const runId = `managed-named-${reason}-two`;
+      const target = reason === "replaced-environment" ? { ...f.target, remoteCwd: "/different" } : f.target;
+      await preparationTiming.createRunPreparationTiming(runId)("instructions", () => f.reserve(async () => reason !== "canonical-edit", target));
+      const retire = preparationTiming.drainRunPreparationPhases(runId).find(phase => phase.name === "execution.warm_predecessor_retire");
+      expect(retire?.attributes).toEqual({ reason: why });
+    });
+
     it("retains failed containment for retry and forbids warm reuse until it succeeds", async () => {
       const f = await start("managed-stop-failure");
       f.close.mockRejectedValueOnce(new Error("containment failed"));
