@@ -93,7 +93,11 @@ async function runConfig(entry) {
     }
   }
   console.log(`::group::${entry.config} (${entry.mode})`);
-  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], env);
+  // Each config keeps its own HTML report: the reporter empties its folder at
+  // every finish, and the configs share tests/e2e/playwright-report. The
+  // environment value wins over a config's outputFolder.
+  const reportEnv = { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(ROOT, "tests/e2e/playwright-report", `native-${name}`) };
+  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
   console.log("::endgroup::");
   if (server) stopGroup(server);
   return { name, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };

@@ -240,6 +240,21 @@ jobs:
         working-directory: packages/paperclip-runner/runner
         run: cargo build --release -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
 
+      # The multi-user configs launch Playwright's own Chromium, not Chrome.
+      - name: Install Chromium headless shell
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if pnpm exec playwright install --with-deps --only-shell chromium; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Chromium headless shell installation failed after $attempt attempts." >&2
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+
       - name: Run native e2e configs
         env:
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
