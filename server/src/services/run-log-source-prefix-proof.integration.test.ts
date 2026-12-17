@@ -63,6 +63,8 @@ async function faultHop(target: string) {
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     faults,
     release,
+    /** Head reads held unanswered right now. */
+    held: () => held.size,
     close: () => new Promise<void>(resolve => { release(); server.closeAllConnections(); server.close(() => resolve()); }),
   };
 }
@@ -258,6 +260,55 @@ describe.skipIf(!endpoint)("the server's run log store and the proof a re-attach
     process.stdout.write(`PROOF_FAILURE ${fault} ${JSON.stringify(observed)}\n`);
     expect(observed).toEqual({ flushed: "published", a: "saved", b: "saved", c: "saved", sealedBytes: true,
       lines: ["line A", "line B", "line C"] });
+  }, 120_000);
+
+  // A full local cancel (Stop) of the run while its writer waits for the proof after a committed batch. The run's own output
+  // writer is begun by the run output with the run's signal, as an execution begins it.
+  it("RED: a Stop during the proof after a committed batch loses neither that batch nor the line queued behind it", async () => {
+    const run = await nativeRun();
+    const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.ids.runId));
+    const stop = new AbortController();
+    const output = createHeartbeatRunOutput(db, {
+      run: row!, runId: row!.id, issueId: null, runLogStore: store, identityRedactor: createAgentIdentityRedactor(),
+      secretKeys: new Set(), getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+      appendRunEvent: async () => undefined, assertWriterAuthority: async () => undefined, signal: stop.signal,
+    });
+    await output.begin(row!);
+    const handle = output.handle!;
+    let seq = handle.initialSequence ?? 0;
+    const line = async (chunk: string) => {
+      const { committed } = await store.enqueue!(handle, { stream: "stdout", chunk, ts: new Date().toISOString(), seq: ++seq,
+        preservesSourceCoverage: true });
+      return { receipt: committed.then(() => "saved", () => "lost") };
+    };
+    let observed: Record<string, unknown>;
+    hop.faults.holdHeadReads = true;
+    try {
+      const a = await line("line A of the batch being published\n");
+      const flushing = store.flush!(handle).then(() => "published", (error: Error) => `failed: ${error.name}`);
+      // The proof's head read is held: batch A is committed and the writer waits for the proof.
+      for (let waited = 0; hop.held() === 0; waited += 10) {
+        if (waited > 10_000) throw new Error("the proof after the batch never read the head");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      const b = await line("line B, queued behind that batch\n");
+      stop.abort(new Error("Stop"));
+      const c = await line("line C, written after the Stop\n").then(() => "admitted", () => "refused");
+      hop.faults.holdHeadReads = false;
+      hop.release();
+      const flushed = await flushing;
+      await store.flush!(handle).catch(() => undefined);
+      const summary = await store.finalize(handle).catch(() => null);
+      const content = (await store.read(handle)).content;
+      observed = { flushed, a: await a.receipt, b: await b.receipt, c, sealedBytes: typeof summary?.bytes === "number",
+        lines: ["line A", "line B", "line C"].filter(text => content.includes(text)) };
+    } finally {
+      hop.faults.holdHeadReads = false;
+      hop.release();
+    }
+    process.stdout.write(`PROOF_WAIT_STOP ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ flushed: "published", a: "saved", b: "saved", c: "refused", sealedBytes: true,
+      lines: ["line A", "line B"] });
   }, 120_000);
 
   it("RED: a refused proof write at the exporter's start and at a re-attached writer's re-read: the native export goes on", async () => {
