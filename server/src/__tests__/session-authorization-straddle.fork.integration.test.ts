@@ -243,13 +243,49 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
   });
 
-  it("control: a failed B whose recorded skill version is not A's does not vouch for A's session (A v0, failed B v1, C v2)", async () => {
+  // A(v0) completes, a failed B resolved v1 before selection and wrote the row, then only v2 is published and C arrives. The row's compatibility gate
+  // (the replay candidate, v1 to v2) matched; the selected source is A, whose complete change to C is v0 to v2. That change is proven against A's own
+  // record and authorized in place of the row's: the native gate still accepts the saved context only when the skill versions are all that changed.
+  it("keeps A's thread when a failed B recorded another version than A and C is newer (A v0, failed B v1, C v2): A's complete change is authorized", async () => {
     const f = await straddleFixture("v0");
     const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
       status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
     const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id);
     const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
     expect(prepared.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    const pair = nativePair({ connection: STANDING_TEXT, skill: "v0" }, { connection: STANDING_TEXT, skill: "v2" });
+    const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+
+    const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+
+    expect(authorized.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v0", to: "v2" }]);
+    expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
+  });
+
+  it("control: a selected source that recorded no skill versions proves nothing, so the failed B's replay is not used for it", async () => {
+    const f = await straddleFixture("v0");
+    await f.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.run.issue.id } }).where(eq(heartbeatRuns.id, f.saved.id));
+    const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
+    const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id);
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
+    expect(prepared.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    const pair = nativePair({ connection: STANDING_TEXT, skill: "v0" }, { connection: STANDING_TEXT, skill: "v2" });
+    const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
+
+    const authorized = await authorizationsForSelectedSource(prepared, source, pair.currentDigest);
+
+    expect(authorized.skillVersionsReplayed).toEqual([]);
+    expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBeNull();
+  });
+
+  it("control: the selected source's change must reach the version this run holds, or nothing is authorized (A v0, failed B v1, C v2, A's record is for another skill)", async () => {
+    const f = await straddleFixture("v0");
+    await f.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/other": "v0" } } }).where(eq(heartbeatRuns.id, f.saved.id));
+    const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.run.issue.id, skillVersions: { "company/c/hiring": "v1" } } }).returning();
+    const row = await f.republishedRow(STANDING_TEXT, "v1", failed!.id);
+    const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: false });
     const pair = nativePair({ connection: STANDING_TEXT, skill: "v0" }, { connection: STANDING_TEXT, skill: "v2" });
     const source = { id: f.saved.id, runnerProfileJson: { nativeExecutionInput: { runtimeContext: { aggregateDigest: pair.savedDigest } } } };
 
