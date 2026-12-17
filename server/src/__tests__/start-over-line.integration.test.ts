@@ -49,9 +49,9 @@ describe("the start-over line", () => {
     }
     return issue!;
   }
-  async function currentRun(issueId: string, nativeSession = randomUUID()) {
+  async function currentRun(issueId: string, nativeSession = randomUUID(), runnerProfileJson?: Record<string, unknown>) {
     const [run] = await db.insert(schema.heartbeatRuns).values({ ...native, companyId, agentId, issueId, nativeIssueId: issueId,
-      status: "running", nativeSessionId: nativeSession, createdAt: at(20) }).returning();
+      status: "running", nativeSessionId: nativeSession, createdAt: at(20), ...(runnerProfileJson ? { runnerProfileJson } : {}) }).returning();
     return run!;
   }
   const handoff = (issueId: string, runId: string, reason: string) => createNativeSessionHandoffLoader({
@@ -111,12 +111,34 @@ describe("the start-over line", () => {
   });
 
   it("5. a kept session that resumes gets no line", async () => {
-    const nativeSession = randomUUID();
-    const issue = await task(5, { status: "succeeded", piSession: randomUUID(), nativeSession });
-    // This run continues the same native session as the earlier one: nothing started over.
-    const run = await currentRun(issue.id, nativeSession);
+    const nativeSession = randomUUID(), piSession = randomUUID();
+    const issue = await task(5, { status: "succeeded", piSession, nativeSession });
+    // This run resumed the same Pi session as the earlier run: nothing started over.
+    const run = await currentRun(issue.id, nativeSession, { sessionCheckpoint: { providerSessionId: piSession } });
     const reason = startOverReason({ resetTaskSession: false, sessionResetReason: null, context: {}, hasTaskSession: true });
     const text = await handoff(issue.id, run.id, reason);
     expect(text).not.toContain("You started over");
+  });
+
+  it("6. a run that keeps its native session id but starts on a fresh box without the backup gets the line, with its recorded reason", async () => {
+    const nativeSession = randomUUID(), piSession = randomUUID();
+    const issue = await task(6, { status: "failed", piSession, nativeSession });
+    // The same Paperclip native session, a NEW Pi session on the fresh box, and the start-over recorded at lease time.
+    const run = await currentRun(issue.id, nativeSession, {
+      sessionCheckpoint: { providerSessionId: randomUUID() },
+      sessionContinuity: { freshWithPriorConversation: true, reason: "the previous box could not be resumed",
+        previousNativeSessionId: nativeSession, previousProviderSessionId: piSession } });
+    const reason = startOverReason({ resetTaskSession: false, sessionResetReason: null, context: {}, hasTaskSession: true });
+    expect(LINE.exec(await handoff(issue.id, run.id, reason) ?? "")?.slice(1))
+      .toEqual(["the previous box could not be resumed", piSession, "LIN-6"]);
+  });
+
+  it("7. the same fresh-box run before its new Pi session exists still gets the line", async () => {
+    const nativeSession = randomUUID(), piSession = randomUUID();
+    const issue = await task(7, { status: "failed", piSession, nativeSession });
+    const run = await currentRun(issue.id, nativeSession);
+    const reason = startOverReason({ resetTaskSession: false, sessionResetReason: null, context: {}, hasTaskSession: true });
+    expect(LINE.exec(await handoff(issue.id, run.id, reason) ?? "")?.slice(1))
+      .toEqual(["its saved conversation could not be resumed", piSession, "LIN-7"]);
   });
 });
