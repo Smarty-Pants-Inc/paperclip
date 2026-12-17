@@ -123,6 +123,8 @@ import { connectionIntentDeliveryService } from "./services/connection-intent-de
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
+import { setLiveRunDurableOwnership } from "./http/live-run-call-admission.js";
+import { nativeExecutionLeaseHeldByThisController } from "./services/native-runtime/native-execution-lease.js";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -1118,6 +1120,8 @@ async function startServerWithDatabaseTeardown(
     apiUrl: configuredApiUrl,
     httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
   });
+  // During a shutdown drain a live run's calls are admitted only while this controller still holds its lease.
+  setLiveRunDurableOwnership(runId => nativeExecutionLeaseHeldByThisController(db as any, runId));
   // Outlive reverse-proxy idle timeouts to avoid intermittent resets.
   server.keepAliveTimeout = 185000;
   server.headersTimeout = 186000;

@@ -921,3 +921,13 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
     if (owned.lost) throw owned.lost;
   } };
 }
+
+/** Whether this controller (its boot) still holds the run's execution lease, by the database clock. */
+export async function nativeExecutionLeaseHeldByThisController(db: Pick<Db, "select">, runId: string): Promise<boolean> {
+  const [held] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, currentControllerBootId()),
+    isNotNull(nativeRunFinalizations.leaseOwner),
+    sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`,
+  )).limit(1);
+  return Boolean(held);
+}
