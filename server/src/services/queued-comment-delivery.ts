@@ -197,6 +197,9 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
       and steered_run.status = 'succeeded'
+      /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
+         receipt of it is not a delivery, and the released wake must survive every delivered filter. */
+      and not coalesce(steered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
       and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
       and entered.event_type = 'item.started' and entered.source_event_id is not null
       and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
