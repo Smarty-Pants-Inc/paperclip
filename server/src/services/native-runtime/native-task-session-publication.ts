@@ -101,6 +101,11 @@ async function staleTaskSessionReplaceable(tx: Transaction, input: {
   // Within the saved session's identity only, and only the row this run's preparation read: another person's run that could not
   // have resumed it must never replace the writer's conversation.
   if (context.staleTakeover?.identityCompatible !== true || context.staleTakeover.lastRunId !== session.lastRunId) return false;
+  // A run with no managed AI identity (the environment's own authentication) has nothing to compare, so preparation calls it
+  // compatible; but a row it wrote carries no identity, and the writer's next managed run rejects that row
+  // (managed-ai-session-personal-use.ts): a row saved under a managed identity is never taken over by such a run.
+  if (session.sessionParamsJson?.paperclipAiCredentialIdentity != null
+    && context.sessionParamsJson?.paperclipAiCredentialIdentity == null) return false;
   const stored = configFingerprint(session.sessionParamsJson), current = configFingerprint(context.sessionParamsJson);
   if (!stored || !current || stored === current) return false;
   if ((issue.executionRunId && issue.executionRunId !== binding.runId) || issue.assigneeAgentId !== binding.agentId) return false;
