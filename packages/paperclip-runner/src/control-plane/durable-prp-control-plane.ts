@@ -83,6 +83,8 @@ const retirementCommandTypes = new Set([
 ]);
 const terminalToolResultOperations = new Set(["paperclip_finish", "paperclip_block"]);
 const terminalToolResultReserve = 16;
+/** A tool answer smaller than this is left as it is when the runner acknowledges it: compacting it would save nothing. */
+const COMPACT_TOOL_RESULT_MIN_BYTES = 1_024;
 const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
@@ -876,6 +878,30 @@ function sameJsonData(previous: unknown, current: unknown, depth: number): boole
     if (!sameJsonData((previous as Record<string, unknown>)[key], (current as Record<string, unknown>)[key], depth + 1)) return false;
   }
   return true;
+}
+
+/**
+ * When the runner acknowledges a semantic_tool.result, its answer body (up to ~510 KB) has done its work: nothing reads it again except the
+ * retained-session check of a finished run's terminal paperclip_finish / paperclip_block result. Every other answer is replaced by a marker
+ * with its digest and size, and the command keeps the digest of its whole payload so that a replay of the same call is still answered by
+ * the existing command and a different one still conflicts. Done at completion, so the journal, its checkpoint records and every file
+ * derived from them carry the same bytes.
+ */
+function compactAcknowledgedToolResult(command: DurableRecoveryCoreCommand): void {
+  if (command.type !== "semantic_tool.result" || command.status !== "completed") return;
+  const payload = command.payload;
+  if (typeof payload.operationId !== "string" || terminalToolResultOperations.has(payload.operationId)) return;
+  if (payload.payloadDigest !== undefined || !("result" in payload)) return;
+  const body = payload.result;
+  const bytes = Buffer.byteLength(JSON.stringify(body) ?? "null");
+  if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
+  command.payload = { ...payload, result: { compacted: true, digest: canonicalDigest(body), bytes }, payloadDigest: controllerDigest(payload) };
+}
+
+/** Whether a command queued again carries the payload an existing command was queued with, compacted or not. */
+function sameQueuedPayload(existing: Record<string, unknown>, next: Record<string, unknown>): boolean {
+  if (typeof existing.payloadDigest === "string") return controllerDigest(next) === existing.payloadDigest;
+  return controllerJson(existing) === controllerJson(next);
 }
 
 function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
@@ -4208,7 +4234,7 @@ export class DurablePrpControlPlane {
       && !(type === "run.attach" && isRecord(payload.paperclipNextAuthority)
         && isRecord(payload.paperclipNextAuthority.identity)
         && payload.paperclipNextAuthority.identity.runId === authorityRunId)
-      && !(prior && prior.status !== "pending" && prior.type === type && controllerJson(prior.payload) === controllerJson(payload))) {
+      && !(prior && prior.status !== "pending" && prior.type === type && sameQueuedPayload(prior.payload, payload))) {
       throw new Error("native_runner_source_attachment_pending");
     }
     const staged = this.#store.state.stagedRunAttachment;
@@ -4266,7 +4292,7 @@ export class DurablePrpControlPlane {
       if (existing !== undefined) {
         if (
           existing.type !== type ||
-          controllerJson(existing.payload) !== controllerJson(payload)
+          !sameQueuedPayload(existing.payload, payload)
         ) {
           throw new Error(
             "Durable PRP command replay conflicts with persisted state.",
@@ -5655,6 +5681,7 @@ export class DurablePrpControlPlane {
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
     command.status = status;
     command.result = structuredClone(result);
+    compactAcknowledgedToolResult(command);
     this.#store.save({ eventsUnchanged: true, headerUnchanged: true });
     if (turnStart) crashPoint("runner.turn_start.after_controller_journal_before_db_checkpoint");
     if (this.#isTerminalLifecycleCommand(command) && status === "completed") {
