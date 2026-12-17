@@ -11,6 +11,7 @@ import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "..
 import {
   READ_PREVIOUS_SESSION, callReadPreviousSession, previousSessionDefinition,
 } from "../services/native-runtime/previous-session-tool.js";
+import { createNativeSessionHandoffLoader } from "../services/native-runtime/native-session-handoff.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // read_previous_session: an agent whose kept conversation started over reads its OWN previous session. Real Postgres,
@@ -35,7 +36,8 @@ describe("read_previous_session", () => {
   const requests: Array<Record<string, unknown>> = [];
   let answer: (body: Record<string, unknown>) => { status: number; body: unknown };
   const ids = {} as Record<"company" | "otherCompany" | "agent" | "otherAgent" | "caller" | "previous" | "older" | "otherAgentRun"
-    | "otherCompanyRun" | "nativeSession" | "piSession" | "otherNativeSession" | "otherPiSession" | "fresh", string>;
+    | "otherCompanyRun" | "nativeSession" | "piSession" | "otherNativeSession" | "otherPiSession" | "kept" | "task" | "otherTask"
+    | "otherTaskRun", string>;
 
   const page = (sessionId: string): Page => ({
     sessionId, total: 6, from: 2, next: null, earlier: 0,
@@ -50,8 +52,10 @@ describe("read_previous_session", () => {
     ],
   });
 
-  const call = (runId: string, input: unknown, companyId = ids.company, agentId = ids.agent) =>
-    callReadPreviousSession(db, { companyId, agentId, runId }, input) as Promise<Record<string, unknown>>;
+  // The run's own actor, as the tool authority passes it (#privacyActor): the agent, for no person.
+  const call = (runId: string, input: unknown, companyId = ids.company, agentId = ids.agent, issueId = ids.task) =>
+    callReadPreviousSession(db, { companyId, agentId, runId, issueId },
+      { type: "agent", companyId, agentId, runId, source: "agent_jwt", onBehalfOfUserId: null } as never, input) as Promise<Record<string, unknown>>;
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "read-previous-session-"));
@@ -89,24 +93,30 @@ describe("read_previous_session", () => {
       { companyId: ids.company, name: "Reviewer", adapterType: "pi_local" }]).returning();
     ids.agent = agent!.id; ids.otherAgent = otherAgent!.id;
     const [stranger] = await db.insert(schema.agents).values({ companyId: ids.otherCompany, name: "Stranger", adapterType: "pi_local" }).returning();
+    const [task, otherTask] = await db.insert(schema.issues).values([
+      { companyId: ids.company, title: "Fix the release build", status: "in_progress", assigneeAgentId: ids.agent },
+      { companyId: ids.company, title: "Another task", status: "in_progress", assigneeAgentId: ids.agent }]).returning();
+    ids.task = task!.id; ids.otherTask = otherTask!.id;
     Object.assign(ids, { nativeSession: randomUUID(), piSession: randomUUID(), otherNativeSession: randomUUID(), otherPiSession: randomUUID() });
-    const native = { status: "succeeded", scopeKind: "company" as const, runtimeMode: "native", driverKind: "pi_rpc" };
+    const native = { status: "succeeded", scopeKind: "issue" as const, runtimeMode: "native", driverKind: "pi_rpc" };
+    const on = (issueId: string) => ({ issueId, nativeIssueId: issueId });
     const at = (minute: number) => new Date(Date.UTC(2026, 11, 17, 6, minute));
-    const [older, previous, caller, fresh, otherAgentRun, otherCompanyRun] = await db.insert(schema.heartbeatRuns).values([
-      // The previous session ran over two runs; the later one holds its tip.
-      { ...native, companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, sessionIdAfter: ids.piSession, createdAt: at(0) },
-      { ...native, companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, sessionIdAfter: ids.piSession, createdAt: at(10) },
-      // This run started over: its own fresh-session selection names the previous session.
-      { ...native, status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: randomUUID(), createdAt: at(20),
-        runnerProfileJson: { sessionContinuity: { freshWithPriorConversation: true, reason: "checkpoint_rejected",
-          previousNativeSessionId: ids.nativeSession, previousProviderSessionId: ids.piSession } } },
-      // A run that did not start over.
-      { ...native, status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: randomUUID(), createdAt: at(21) },
-      { ...native, companyId: ids.company, agentId: ids.otherAgent, nativeSessionId: ids.otherNativeSession, sessionIdAfter: ids.otherPiSession, createdAt: at(5) },
-      { ...native, companyId: ids.otherCompany, agentId: stranger!.id, nativeSessionId: randomUUID(), sessionIdAfter: randomUUID(), createdAt: at(5) },
+    const [older, previous, caller, kept, otherAgentRun, otherCompanyRun, otherTaskRun] = await db.insert(schema.heartbeatRuns).values([
+      // The previous session on the task ran over two runs; the later one holds its tip.
+      { ...native, ...on(ids.task), companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, sessionIdAfter: ids.piSession, createdAt: at(0) },
+      { ...native, ...on(ids.task), companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, sessionIdAfter: ids.piSession, createdAt: at(10) },
+      // This run started over on a new skill version: a reset with the task pointer kept, and NO fresh-session record
+      // (sessionContinuity) on the run. It still reads exactly the session its start-over line names.
+      { ...native, ...on(ids.task), status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: randomUUID(), createdAt: at(20) },
+      // A run that keeps the previous native session: nothing started over.
+      { ...native, ...on(ids.task), status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: ids.nativeSession, createdAt: at(21) },
+      { ...native, ...on(ids.task), companyId: ids.company, agentId: ids.otherAgent, nativeSessionId: ids.otherNativeSession, sessionIdAfter: ids.otherPiSession, createdAt: at(5) },
+      { ...native, scopeKind: "company" as const, companyId: ids.otherCompany, agentId: stranger!.id, nativeSessionId: randomUUID(), sessionIdAfter: randomUUID(), createdAt: at(5) },
+      // The agent's run on another task, with no earlier session there.
+      { ...native, ...on(ids.otherTask), status: "running", companyId: ids.company, agentId: ids.agent, nativeSessionId: randomUUID(), createdAt: at(22) },
     ]).returning();
-    Object.assign(ids, { older: older!.id, previous: previous!.id, caller: caller!.id, fresh: fresh!.id,
-      otherAgentRun: otherAgentRun!.id, otherCompanyRun: otherCompanyRun!.id });
+    Object.assign(ids, { older: older!.id, previous: previous!.id, caller: caller!.id, kept: kept!.id,
+      otherAgentRun: otherAgentRun!.id, otherCompanyRun: otherCompanyRun!.id, otherTaskRun: otherTaskRun!.id });
     // Real product writes: a value registered for the previous run, and an environment value of the previous session's
     // earlier run under the output registry.
     await createRunSecretRedactionRegistry(db).register(ids.company, ids.previous, PREVIOUS_RUN_VALUE);
@@ -144,6 +154,16 @@ describe("read_previous_session", () => {
       [2, "user", null], [3, "assistant", null], [4, "tool_call", "call_7"], [5, "tool_result", "call_7"]]);
   });
 
+  it("reads exactly the session the run's start-over line names (one rule for both)", async () => {
+    const line = await createNativeSessionHandoffLoader({ db, companyId: ids.company, issueId: ids.task, agentId: ids.agent,
+      before: new Date(Date.UTC(2026, 11, 17, 6, 20)), runId: ids.caller, startOverReason: "its saved conversation could not be resumed" })();
+    const named = /Your previous session ([0-9a-f-]{36}) on task/.exec(line ?? "")?.[1];
+    expect(named).toBe(ids.piSession);
+    const result = await call(ids.caller, { sessionId: named });
+    expect(result.outcome).toBeUndefined();
+    expect(result.sessionId).toBe(named);
+  });
+
   it("masks every registered value of the previous session's runs in the text, never an id", async () => {
     const result = await call(ids.caller, { sessionId: ids.piSession });
     const served = JSON.stringify(result);
@@ -176,19 +196,43 @@ describe("read_previous_session", () => {
     expect(requests).toMatchObject([{ runId: ids.previous, sessionId: ids.piSession, from: 0, limit: 2, signed: true }]);
   });
 
-  it("refuses another agent's session, another company's, and a run that did not start over, without asking the store", async () => {
-    for (const [runId, input, companyId] of [
-      [ids.caller, { sessionId: ids.otherPiSession }, ids.company],
-      [ids.caller, { sessionId: ids.otherNativeSession }, ids.company],
-      [ids.caller, { sessionId: randomUUID() }, ids.company],
-      [ids.caller, {}, ids.otherCompany],
-      [ids.fresh, {}, ids.company],
+  it("refuses another agent's session, another company's, another task's, and a run that kept its session, without asking the store", async () => {
+    for (const [runId, input, companyId, issueId] of [
+      [ids.caller, { sessionId: ids.otherPiSession }, ids.company, ids.task],
+      [ids.caller, { sessionId: ids.otherNativeSession }, ids.company, ids.task],
+      [ids.caller, { sessionId: randomUUID() }, ids.company, ids.task],
+      [ids.caller, {}, ids.otherCompany, ids.task],
+      [ids.otherTaskRun, { sessionId: ids.piSession }, ids.company, ids.otherTask],
+      [ids.kept, {}, ids.company, ids.task],
     ] as const) {
-      const result = await call(runId, input, companyId);
+      const result = await call(runId, input, companyId, ids.agent, issueId);
       expect(result).toMatchObject({ outcome: "failed", code: "read_previous_session_not_yours" });
       expect(String(result.message)).toMatch(/only the session this conversation started over from/);
     }
     expect(requests).toEqual([]);
+  });
+
+  it("withholds the session when the run's actor may not read its runs now", async () => {
+    // A person outside the company: no company read, so no run of the session is readable.
+    const result = await callReadPreviousSession(db, { companyId: ids.company, agentId: ids.agent, runId: ids.caller, issueId: ids.task },
+      { type: "board", userId: "outsider", isInstanceAdmin: false } as never, {}) as Record<string, unknown>;
+    expect(result).toMatchObject({ outcome: "failed", code: "read_previous_session_not_readable" });
+    expect(result).not.toHaveProperty("entries");
+    expect(requests).toEqual([]);
+  });
+
+  it("a page read from the end keeps the NEWEST entries when it is over the size bound", async () => {
+    const long = (index: number) => ({ index, kind: "tool_result", ts: "2026-12-17T06:12:00.000Z", text: `${index}:${"z".repeat(3_990)}`,
+      toolName: "bash", toolCallId: `call_${index}` });
+    answer = body => ({ status: 200, body: { ...page(String(body.sessionId)), total: 40, from: 20, next: null, earlier: 0,
+      entries: Array.from({ length: 20 }, (_, i) => long(20 + i)) } });
+    const result = await call(ids.caller, {});
+    const entries = result.entries as Array<{ index: number }>;
+    expect(entries.at(-1)!.index).toBe(39);
+    expect(entries.length).toBeLessThan(20);
+    expect(result.from).toBe(entries[0]!.index);
+    expect(result.next).toBeNull();
+    expect(result.earlier).toBe(Math.max(0, entries[0]!.index - 20));
   });
 
   it("fails closed when the store holds the session incompletely: an error that says so, and no entries", async () => {
@@ -209,6 +253,9 @@ describe("read_previous_session", () => {
 
   it("fails closed when the store cannot be read", async () => {
     answer = () => ({ status: 503, body: { code: "previous_session_unavailable" } });
+    expect(await call(ids.caller, {})).toMatchObject({ outcome: "failed", code: "read_previous_session_unavailable" });
+    // A service without the route enabled answers its own 404: unavailable, not "not stored".
+    answer = () => ({ status: 404, body: null });
     expect(await call(ids.caller, {})).toMatchObject({ outcome: "failed", code: "read_previous_session_unavailable" });
   });
 });

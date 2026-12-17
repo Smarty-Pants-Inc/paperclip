@@ -57,7 +57,7 @@ describe("the start-over line", () => {
   const handoff = (issueId: string, runId: string, reason: string) => createNativeSessionHandoffLoader({
     db, companyId, issueId, agentId, before: at(20), runId, startOverReason: reason })();
 
-  const LINE = /^## You started over\nYou started over at 2026-12-17T06:20:00\.000Z because (.+)\. Your previous session ([0-9a-f-]{36}) on task (LIN-\d+) is kept whole\. Before continuing, read the task's record and the end of that session with read_previous_session \(start from its end, not the whole session\), then pick up where it left off\.\n/;
+  const LINE = /^## You started over\nYou started over at 2026-12-17T06:20:00\.000Z because (.+)\. Your previous session ([0-9a-f-]{36}) on task (LIN-\d+) is kept whole\. Before continuing, read the task's record and the end of that session with read_previous_session \(start from its end, not the whole session\), then pick up where it left off\. If it cannot be read, continue from the task's record\.\n/;
 
   it("1. a fallback continuation after a cut run gets the line FIRST, with the old Pi id", async () => {
     const piSession = randomUUID();
