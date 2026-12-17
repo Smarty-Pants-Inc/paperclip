@@ -1267,7 +1267,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true },
+    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true },
     terminalStderrExcerpt?: string,
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,

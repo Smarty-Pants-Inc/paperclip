@@ -156,7 +156,7 @@ export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
   options: {
-    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup" }) => NativeSessionBackend;
+    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> }) => NativeSessionBackend;
     pluginWorkerManager?: PluginWorkerManager;
   };
   task: Pick<Selection["task"], "issueContext" | "context" | "executionContinuation"> & {
@@ -804,6 +804,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 nativeDispatchAtMs,
               }),
             );
+            let nativeRunnerEnvironment: Record<string, string> = {};
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
@@ -827,7 +828,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               backend:
                 stopCleanup
                   ? options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "stop_cleanup" })
-                  : options.nativeSessionBackendFactory?.(nativeExecution),
+                  // A test backend stands in for the Runner: it sees the environment the Runner is launched with.
+                  : options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "execution", runnerEnvironment: () => nativeRunnerEnvironment }),
               useRunnerd: agent.adapterType === "paperclip_runner",
               adapterType: agent.adapterType,
               sessionGoalControl,
@@ -884,7 +886,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
-              runnerEnvironment: {
+              runnerEnvironment: nativeRunnerEnvironment = {
                 ...configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys ?? []),
                 ...buildNativeProviderEnvironment(
                   adapterEnv,

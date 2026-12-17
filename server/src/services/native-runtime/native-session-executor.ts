@@ -16993,18 +16993,21 @@ async function executePaperclipNativeSessionAttempt(
       }
       if (error instanceof Error && (error as { beforeRunnerLaunch?: unknown }).beforeRunnerLaunch === true) {
         // The launch admission refused a changed configuration before any Runner was spawned: no provider
-        // work started. Give the claim back unsettled (no failure disposition), so the heartbeat parks the
-        // same wake and prepares it again with the current configuration.
+        // work started. A relaunch of a released warm Runner already claimed that cached owner: relinquish
+        // exactly this owner (its controller is retired, its settled checkpoint stays on disk) so a later
+        // message or Retry does not meet it busy. The coordinator claim is NOT given back here: the
+        // heartbeat gives it back and parks the same wake in one owner-checked step, so no other controller
+        // can take the run over in between.
         await stoppedLeaseRenewal;
-        await input.db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-          updatedAt: new Date() }).where(and(
-          eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-          eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-          eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-          eq(nativeRunFinalizations.attempt, attempt),
-          eq(nativeRunFinalizations.phase, "observed"),
-          isNull(nativeRunFinalizations.resultId),
-        ));
+        if (warmSessionId !== null) {
+          const owned = warmNativeSessions.get(warmSessionId);
+          if (owned?.ownerToken === warmSessionOwnerToken && owned.session !== existingWarmSession) {
+            if (owned.idleTimer !== null) clearTimeout(owned.idleTimer);
+            owned.idleTimer = null;
+            forgetWarmNativeSession(warmSessionId, owned);
+          }
+        }
+        (error as { claim?: { leaseOwner: string; attempt: number } }).claim = { leaseOwner, attempt };
         if (taskSettleScope) await trace.end(taskSettleScope, { outcome: "ok" });
         await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");

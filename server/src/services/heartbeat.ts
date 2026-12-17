@@ -877,7 +877,8 @@ export interface HeartbeatServiceOptions {
    */
   nativeSessionBackendFactory?: (
     execution: NativeExecutionInput,
-    context?: { recoveryPurpose: "execution" | "stop_cleanup" },
+    /** runnerEnvironment: the environment the Runner of this execution is launched with (read at launch). */
+    context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> },
   ) => NativeSessionBackend;
   /** Test seam for observing the native-session shutdown boundary before lease destruction. */
   closeWarmNativeSessionsForRun?: (input: {
@@ -2125,6 +2126,8 @@ export function heartbeatService(
     let legacyLocalAdapterEntered = false;
     let legacyPreparationFailedBeforeDispatch = false;
     let configurationSuperseded = false;
+    let configurationSupersessionClaimLost = false;
+    let configurationSupersessionClaimReleased = false;
     let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
     const initialAttempt = await loadInitialRunAttempt({
       db,
@@ -4593,15 +4596,22 @@ export function heartbeatService(
       if (outerErr instanceof ConfigurationSupersededFailure) {
         // Refused at the gate, or after it just before a fresh Runner was spawned: no provider work started.
         const beforeRunnerLaunch = outerErr.beforeRunnerLaunch;
-        configurationSuperseded = !legacyAdapterEntered && (!nativeDispatchStarted || beforeRunnerLaunch) && !nativeOwnershipHeld &&
-          !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && await parkConfigurationSupersession(db, run, { beforeRunnerLaunch });
+        // A refusal before the Runner launch still holds the executor's claim: give it back and park in one owner-checked step.
+        const claim = beforeRunnerLaunch ? outerErr.claim : undefined;
+        const parkable = !legacyAdapterEntered && (!nativeDispatchStarted || beforeRunnerLaunch) && !nativeOwnershipHeld &&
+          !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery;
+        const park = parkable || claim ? await parkConfigurationSupersession(db, run, { beforeRunnerLaunch, claim, refuse: !parkable }) : "refused";
+        configurationSuperseded = park === "parked";
+        // Another controller owns the run now: this loser detaches and writes no failure over it.
+        configurationSupersessionClaimLost = park === "claim_lost";
+        configurationSupersessionClaimReleased = claim !== undefined && park === "refused";
         if (!configurationSuperseded) outerErr = new ConfigurationIncompleteFailure(
           "Configuration changed before launch, but execution ownership no longer permits an automatic restart. Review the task before retrying.", {
             configurationIncomplete: { reason: "configuration_supersession_refused" },
           });
       }
       // A parked configuration supersession prepares the same wake again; it is not a failed attempt.
-      if (!configurationSuperseded && !nativeDispatchMayHaveStarted()) {
+      if (!configurationSuperseded && !configurationSupersessionClaimLost && !nativeDispatchMayHaveStarted()) {
         await budgets.markRunAttemptPreLeaseFailed(run.companyId, {
           agentId: run.agentId,
           projectId: readNonEmptyString(parseObject(run.contextSnapshot).projectId),
@@ -4609,7 +4619,9 @@ export function heartbeatService(
           triggerKind: "pre_lease_failed",
         }).catch(() => undefined);
       }
-      if (configurationSuperseded) {
+      if (configurationSupersessionClaimLost) {
+        logger.info({ runId: run.id }, "Configuration supersession found its claim taken over by another controller; detaching");
+      } else if (configurationSuperseded) {
         await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
           message: "Configuration changed before launch; preparing this wake again automatically.",
           payload: { code: "configuration_superseded", providerWorkStarted: false } });
@@ -4685,6 +4697,8 @@ export function heartbeatService(
           if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
+              // The claim was just given back: recovery may already own the run, so only a lapsed lease may be failed.
+              ...(configurationSupersessionClaimReleased ? { onlyWhileNativeLeaseLapsed: true as const } : {}),
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets,

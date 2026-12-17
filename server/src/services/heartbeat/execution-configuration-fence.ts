@@ -17,6 +17,8 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 export class ConfigurationSupersededFailure extends Error {
   /** Refused after the dispatch handoff, before any Runner was spawned with the consumed environment. */
   readonly beforeRunnerLaunch: boolean;
+  /** The executor's coordinator claim, still held: the heartbeat gives it back and parks in one owner-checked step. */
+  claim?: { leaseOwner: string; attempt: number };
   constructor(options: { beforeRunnerLaunch?: boolean } = {}) {
     super("Configuration changed before launch; preparing the same wake again.");
     this.beforeRunnerLaunch = options.beforeRunnerLaunch === true;
