@@ -101,7 +101,8 @@ import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
+import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -367,7 +368,25 @@ export async function prepareAndSelectHeartbeatRuntime(
   }));
 }
 
+/**
+ * Ours: a selection that refuses what it would send (an id or a key that holds a registered value) sends nothing, so the
+ * answers this run was woken to carry (its wake-fallback deliveries) were not sent either. They fail, bounded, and the
+ * person is told once (question-response-delivery.ts), rather than the answer being lost with no word. The refusal stands.
+ */
 export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
+  try {
+    return await selectHeartbeatRuntimeOnce(db, input);
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    const issueId = input.task.issueRef?.id;
+    if (issueId && (code === PROVIDER_INPUT_ID_HOLDS_VALUE || PROVIDER_INPUT_NOT_SENT_CODES.includes(code))) {
+      await failRefusedWakeAnswers(db, { companyId: input.agent.companyId, issueId, runId: input.run.id, errorCode: code });
+    }
+    throw error;
+  }
+}
+
+async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
   const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
   const { issueContext, context, acceptedPlanContinuationWake } = input.task;

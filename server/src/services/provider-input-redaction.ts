@@ -202,6 +202,9 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
     ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
       "hidden. It stays on its card. Send a shorter answer as a message."
+    : input.reason === PROVIDER_INPUT_ID_HOLDS_VALUE
+    ? "Your answer was not sent to the agent: its question or one of its choices is named with one of this task's secret " +
+      "values, which would reach the agent with it. It stays on its card. Send your answer as a message."
     : "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
       "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
       "once an admin has repaired the record.";
