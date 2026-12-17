@@ -2,7 +2,7 @@ import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
-import { PROVIDER_INPUT_UNMASKABLE, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
+import { PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1121,7 +1121,12 @@ export function questionResponseDeliveryService(
   }): Promise<QuestionResponseDeliveryOutcome> {
     const at = now();
     const noticePublications: ActivityPublication[] = [];
+    const tellsNotSent = input.status === "failed" && input.errorCode != null && PROVIDER_INPUT_NOT_SENT_CODES.includes(input.errorCode);
     const updated = await db.transaction(async (tx) => {
+      // The notice writes a comment, which locks the issue: take it FIRST, before the delivery row's run references,
+      // the order a Stop takes them (issue, then run), so the two never wait on each other.
+      if (tellsNotSent) await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, input.interaction.issueId), eq(issues.companyId, input.interaction.companyId))).for("update");
       await notifyChatRunMilestones(tx, { companyId: input.delivery.companyId, issueId: input.delivery.issueId });
       const row = await tx
         .update(issueQuestionResponseDeliveries)
@@ -1201,9 +1206,9 @@ export function questionResponseDeliveryService(
         },
       });
       // Ours: an answer that could not be masked is never sent; the person learns it was not, in this same commit.
-      if (input.status === "failed" && input.errorCode === PROVIDER_INPUT_UNMASKABLE) {
+      if (tellsNotSent) {
         await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.interaction.companyId,
-          issueId: input.interaction.issueId, interactionId: input.interaction.id }, noticePublications);
+          issueId: input.interaction.issueId, interactionId: input.interaction.id, reason: input.errorCode ?? undefined }, noticePublications);
       }
       return row;
     });
