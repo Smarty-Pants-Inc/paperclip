@@ -140,6 +140,25 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt).toBeNull();
   }, 60_000);
 
+  // A wake whose batch left a comment out keeps the full framing, which names the cut comment to fetch: the compact turn
+  // would carry the comment's text but not its file, which the wake input never looked up.
+  it("keeps the full framing when the wake's batch left out a comment that has a file", async () => {
+    const issue = await task();
+    const posted: Array<{ id: string; body: string }> = [];
+    for (let index = 0; index < 9; index += 1) {
+      const at = new Date(Date.now() - (9 - index) * 60_000);
+      const body = `Short note ${index}`;
+      posted.push({ id: (await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
+        body, createdAt: at, updatedAt: at }).returning())[0]!.id, body });
+    }
+    const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: `receipts/${randomUUID()}.txt`,
+      contentType: "text/plain", byteSize: 12, sha256: "c".repeat(64), originalFilename: "oldest.txt" }).returning();
+    await db.insert(issueAttachments).values({ companyId, issueId: issue.id, assetId: asset!.id, issueCommentId: posted[0]!.id });
+    const { wake, input } = await nextTurn(issue, { wakeReason: "issue_commented", wakeCommentIds: posted.map(comment => comment.id) }, posted);
+    expect((wake.commentWindow as { cutCount: number }).cutCount).toBeGreaterThan(0);
+    expect(input.continuationPrompt).toBeNull();
+  }, 60_000);
+
   // Paths that need the full framing for a reason keep it.
   it.each([
     ["an agent-instructions update", { agentInstructionsUpdate: "Your instructions changed." }],
