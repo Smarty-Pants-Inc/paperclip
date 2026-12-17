@@ -18,6 +18,7 @@ import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
 import { cn } from "../lib/utils";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
+import { CoordinatorOpenSidebarButton } from "./coordinator/OpenSidebarButton";
 
 type GlobalToolbarContext = { companyId: string | null; companyPrefix: string | null };
 
@@ -123,7 +124,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     );
   }
 
-  const menuButton = isMobile && (
+  const menuButton = isMobile && (coordinatorEnabled ? <CoordinatorOpenSidebarButton companyId={selectedCompanyId ?? null} onClick={toggleSidebar} /> : (
     <Button
       variant="ghost"
       size="icon-sm"
@@ -133,7 +134,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     >
       <Menu className="h-5 w-5" />
     </Button>
-  );
+  ));
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
   const isTaskTrail = Boolean(currentCrumb.identifier);
