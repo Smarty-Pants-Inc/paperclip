@@ -1,6 +1,7 @@
 import { and, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
+import { hasBoundRemoteStopReceipt } from "../remote-execution-termination.js";
 
 /** A result-less owner whose box the product stopped, judged for ONE stamped continuation of it. Every condition is typed evidence the keep rule and the builder already use
  * (native-session-resume.ts nativeRunLostItsBox / withLostBoxEvidence: the failure's own provider code `notification_transport_failed`, the coordinator's exact_checkpoint_resume
@@ -83,11 +84,52 @@ export async function readLostBoxClaim(db: ClaimDb, input: { companyId: string; 
     state: ["claimed", "copied", "dispatch_intent", "dispatch_consumed", "saved", "abandoned"].includes(String(claim?.state)) ? claim!.state as LostBoxClaimState : null };
 }
 
-/** True when an attempt recorded its intent to launch the settle's relaunch (the launch may have happened) or launched it, and never saved: the box may be half settled, and nothing may go on as if the original were untouched. */
+/**
+ * The settle's failure, recorded on the claim of the run that attempted it (its code and the time), for a settle that was dispatched (the intent committed or the launch recorded) and
+ * did not reach its saved state. Written by the one place that sees the failure of the attempt; it decides nothing by itself: it is half of the proof that lets the hold end
+ * (see lostBoxSettleIncomplete). Returns the number of claims it was written on.
+ */
+export async function recordLostBoxSettleFailure(db: ClaimDb, input: { companyId: string; runId: string; code: string; now?: Date }): Promise<number> {
+  const [run] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  const context = (run?.context ?? {}) as Record<string, unknown>;
+  if (context.keptSessionContinuation !== true || typeof context.retryOfRunId !== "string") return 0;
+  const rows = await db.update(environmentLeases).set({ metadata: sql`jsonb_set(coalesce(${environmentLeases.metadata}, '{}'::jsonb), '{lostBoxCustody}',
+    (${environmentLeases.metadata}->'lostBoxCustody') || ${JSON.stringify({ settleFailure: { code: input.code.slice(0, 300), at: (input.now ?? new Date()).toISOString() } })}::jsonb)` })
+    .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, context.retryOfRunId),
+      sql`${environmentLeases.metadata}->'lostBoxCustody'->>'claimedBy' = ${input.runId}`,
+      sql`${environmentLeases.metadata}->'lostBoxCustody'->>'state' in ('dispatch_intent', 'dispatch_consumed')`)).returning({ id: environmentLeases.id });
+  return rows.length;
+}
+
+/**
+ * True when an attempt recorded its intent to launch the settle's relaunch (the launch may have happened) or launched it, and never saved: the box may be half settled, and nothing may go
+ * on as if the original were untouched. It stops holding in ONE case, with a recorded reason: the settle's own failure was recorded AND the product re-stopped the settler's lease on the
+ * same box AFTER that failure (a bound stop receipt confirmed later than the failure): the settle-only Runner admits no business turn, nothing is running any more, and the original is kept
+ * in custody, so the ordinary recovery may run on the box as it stands. Never a rollback to 'copied': the one try stays spent.
+ */
 export async function lostBoxSettleIncomplete(db: ClaimDb, input: { companyId: string; ownerRunId: string }): Promise<boolean> {
-  const rows = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.heartbeatRunId, input.ownerRunId)));
-  return rows.some(row => ["dispatch_intent", "dispatch_consumed"].includes(String((row.metadata as { lostBoxCustody?: { state?: unknown } } | null)?.lostBoxCustody?.state)));
+  const rows = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.ownerRunId)));
+  let holding = false;
+  for (const row of rows) {
+    const claim = (row.metadata as { lostBoxCustody?: { state?: unknown; claimedBy?: unknown; settleFailure?: { at?: unknown } } } | null)?.lostBoxCustody;
+    if (!claim || !["dispatch_intent", "dispatch_consumed"].includes(String(claim.state))) continue;
+    const failedAt = Date.parse(String(claim.settleFailure?.at));
+    if (typeof claim.claimedBy === "string" && Number.isFinite(failedAt) && row.provider && row.providerLeaseId) {
+      const settlers = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, claim.claimedBy),
+        eq(environmentLeases.provider, row.provider), eq(environmentLeases.providerLeaseId, row.providerLeaseId)));
+      const restopped = settlers.map(lease => hasBoundRemoteStopReceipt(lease) ? Date.parse(String((lease.metadata as { remoteExecutionTermination?: { confirmedAt?: unknown } }).remoteExecutionTermination?.confirmedAt)) : Number.NaN)
+        .filter(at => Number.isFinite(at) && at > failedAt);
+      if (restopped.length > 0) {
+        const released = await db.update(environmentLeases).set({ metadata: sql`jsonb_set(coalesce(${environmentLeases.metadata}, '{}'::jsonb), '{lostBoxCustody}',
+          (${environmentLeases.metadata}->'lostBoxCustody') || ${JSON.stringify({ state: "abandoned", releasedBy: "settle_failed_box_restopped", at: new Date().toISOString(),
+            restoppedAt: new Date(Math.max(...restopped)).toISOString() })}::jsonb)` })
+          .where(and(eq(environmentLeases.id, row.id), sql`${environmentLeases.metadata}->'lostBoxCustody'->>'state' in ('dispatch_intent', 'dispatch_consumed')`)).returning({ id: environmentLeases.id });
+        if (released.length > 0) continue;
+      }
+    }
+    holding = true;
+  }
+  return holding;
 }
 
 /**

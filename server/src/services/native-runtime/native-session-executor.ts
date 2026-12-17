@@ -322,7 +322,7 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxOwnerAdmitted, readLostBoxClaim } from "./lost-box-owner.js";
+import { advanceLostBoxClaim, claimLostBoxCustody, isKeptContinuationCandidate, lostBoxOwnerAdmission, lostBoxOwnerAdmitted, lostBoxSettleIncomplete, readLostBoxClaim, recordLostBoxSettleFailure } from "./lost-box-owner.js";
 import { advanceLostBoxAttempt, captureLostBoxCustody, createLostBoxEventSink, lostBoxPiSessionStillHasPrefix, recordLostBoxEmptyDisposition, type LostBoxCustodyCapture } from "./lost-box-custody-capture.js";
 import { LOST_BOX_CUSTODY_ENTRY } from "./lost-box-custody.js";
 import { configuredLostBoxCustodyProvider, publishLostBoxCustodyObjects } from "./lost-box-custody-object.js";
@@ -9196,7 +9196,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // new run attaches the durable provider session to a fresh run authority. The undelivered outbox of the finalized failed run is not replayed.
   if (lostBoxOwner && state.lifecycle !== "suspended") {
     if (!lostBoxRunnerStateSettled(state, prior.runId, await lostBoxOutboxTerminalRunIds(input, state))) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
-    logger.warn({ priorRunId: prior.runId, lifecycle: String(state.lifecycle), outbox: (state.outbox as unknown[]).length },
+    // Harmless and expected for a product-stopped box (the settle, not this reader, handles its Runner): debug, so a take's log reads cleanly.
+    logger.debug({ priorRunId: prior.runId, lifecycle: String(state.lifecycle), outbox: (state.outbox as unknown[]).length },
       "a product-stopped box's Runner state was not adopted; its outbox is not replayed (lost_box_stopped)");
     recordLostBoxAdmission(input.execution.binding.runId, prior.runId);
     return;
@@ -12952,6 +12953,11 @@ async function executePaperclipNativeSessionWithinScope(
   const priorFlush = nativeRunRecoveryFlushers.get(runId);
   try {
     return await executePaperclipNativeSessionAttempt(input, prepareAfterClaim, cleanupOnly, ownDiagnosticLease, clippedChatWakeComment);
+  } catch (error) {
+    // A continuation that dispatched the settle of a stopped box's owner and then failed records WHY on its claim (best effort: when it cannot, the hold simply stays).
+    await recordLostBoxSettleFailure(input.db, { companyId: input.execution.binding.companyId, runId, code: error instanceof Error ? error.message : String(error) })
+      .catch(recordError => logger.warn({ err: recordError, runId }, "a failed lost-box settle's failure could not be recorded"));
+    throw error;
   } finally {
     const current = nativeRunRecoveryFlushers.get(runId);
     if (current !== undefined && current !== priorFlush) nativeRunRecoveryFlushers.delete(runId);
@@ -15029,6 +15035,10 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (remoteWarmRecovery && !releasedRecoveryUnavailable) {
       if (!recovered?.recovered || !recovered.session) {
+        // Why the recovery was not proven goes in the run's log (the cause was carried on the error and never printed): the next read does not need a visit to the box.
+        const why = recovered?.cause instanceof Error ? `${recovered.cause.name}: ${recovered.cause.message}` : recovered?.cause !== undefined ? String(recovered.cause)
+          : recovered && "reason" in recovered ? String((recovered as { reason?: unknown }).reason) : "no recovery was returned";
+        await input.onLog?.("stderr", `[paperclip-runner] The recovered warm session was not proven: ${redactSensitiveText(why).slice(0, 600)}\n`);
         throw new Error(
           "runner_state_identity_mismatch: remote_warm_session_unproven",
           recovered?.cause !== undefined ? { cause: recovered.cause } : undefined,
@@ -22837,7 +22847,8 @@ async function createRunnerdBackendWithinSessionClaim(
         const claimInput = { companyId: input.execution.binding.companyId, leaseId: leases[0]!.id, settlerRunId: input.execution.binding.runId };
         if (!await claimLostBoxCustody(input.db, claimInput)) {
           const existing = await readLostBoxClaim(input.db, claimInput);
-          if (existing.state === "dispatch_intent" || existing.state === "dispatch_consumed") throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched (or its launch begun) and never saved");
+          if ((existing.state === "dispatch_intent" || existing.state === "dispatch_consumed")
+            && await lostBoxSettleIncomplete(input.db, { companyId: input.execution.binding.companyId, ownerRunId: identity.runId })) throw new Error("lost_box_settle_incomplete: a settle of this run's box was dispatched (or its launch begun) and never saved");
           if (!(existing.claimedBy === input.execution.binding.runId && existing.state === "claimed")) return await refuse("lost_box_custody_claimed_elsewhere");
         }
         // What the server held locally before the warm restore replaced it was written down FIRST (persistLostBoxPreimagesFirst); a continuation that reaches here without it refuses.
