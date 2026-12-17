@@ -44,7 +44,28 @@ export async function providerInputRedactor(db: Db, input: {
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
   const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
-  return <T>(value: T): T => redactRegisteredSecretValues(value, values);
+  // Nothing registered: nothing to mask (the text is returned as it is).
+  if (values.length === 0) return <T>(value: T): T => value;
+  return <T>(value: T): T => maskProviderText(value, values);
+}
+
+/**
+ * Keys whose string values are identifiers, protocol values or receipts, never a person's text: an id, a kind, a status,
+ * a mode, a schema, a revision or digest, a time. They stay as they are even when a registered value contains one (the
+ * redaction masks a whole string that lies inside a longer value).
+ */
+const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|source|origin|priority|version|revision|sha256|digest|.*(?:Id|Ids|Kind|Type|Status|Mode|Schema|Revision|Version|Sha256|Digest|At))$/;
+
+/**
+ * Mask only text: every string except those at protocol keys (PROTOCOL_KEY), in place in a copy whose object keys and
+ * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
+ * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
+ */
+function maskProviderText<T>(value: T, values: string[], key?: string): T {
+  if (typeof value === "string") return key !== undefined && PROTOCOL_KEY.test(key) ? value : redactRegisteredSecretValues(value, values);
+  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, key)) as T;
+  if (value === null || typeof value !== "object" || value instanceof Date) return value;
+  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, maskProviderText(entry, values, entryKey)])) as T;
 }
 
 /**
