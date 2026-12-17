@@ -136,7 +136,7 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" sideOffset={4} className="composer-run-delivery-menu" data-testid="agent-chat-delivery-menu"
         aria-describedby={`${ids}-footer`}>
-        <DropdownMenuLabel id={`${ids}-label`} className="text-xs font-normal text-muted-foreground">{agent.name}'s default for this chat</DropdownMenuLabel>
+        <DropdownMenuLabel id={`${ids}-label`} className="text-xs font-normal text-muted-foreground">{agent.name}'s default for all chats</DropdownMenuLabel>
         <DropdownMenuRadioGroup aria-labelledby={`${ids}-label`} value={value}
           onValueChange={next => { const choice = next as AgentChatDelivery; if (choice !== value && !locked && !unavailable(choice)) save.mutate({ agentId: agent.id, value: choice }); }}>
           {DELIVERIES.map(choice => {
