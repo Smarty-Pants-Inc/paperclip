@@ -1,0 +1,218 @@
+import { and, eq, or, sql } from "drizzle-orm";
+import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+
+/**
+ * Ours: the masker for a person's input on its way to a provider: a wake's own comments, the messages a run's first turn
+ * takes, a goal-comment steer and a question's answers. It masks, as one set and longest first, every value registered for the issue's runs and for the
+ * live run, in BOTH registries (paperclipSecretRedactions, and paperclipOutputSecretRedactions: a run's resolved
+ * environment secrets). It throws when that cannot be done: no run and no issue, a malformed registry (read strictly, never
+ * as empty) or a failed decryption. Callers then send nothing and keep the input on its normal queued path, or fail the
+ * preparation of a wake rather than send an unmasked copy.
+ */
+export async function providerInputRedactor(db: Db, input: {
+  companyId: string;
+  /** The live run the text goes to, when known. */
+  runId?: string | null;
+  /** The run's issue, when known; otherwise read from the run. */
+  issueId?: string | null;
+}): Promise<(<T>(value: T) => T) & { values: string[] }> {
+  // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
+  // on the locks it holds.
+  const executor = db;
+  let issueId = input.issueId ?? null;
+  if (input.runId) {
+    const [run] = await executor.select({ contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
+      issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    // A run that is not (or no longer) there leaves the issue's runs; with no issue either, nothing can be masked.
+    if (!run && !issueId) throw new Error("provider_input_run_unavailable");
+    const context = (run?.contextSnapshot ?? {}) as Record<string, unknown>;
+    issueId ??= typeof context.issueId === "string" ? context.issueId
+      : typeof context.taskId === "string" ? context.taskId : run?.nativeIssueId ?? run?.issueId ?? null;
+  }
+  if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
+  // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
+  // issue only as their native issue or task), and the live run.
+  const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
+      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
+  )) : [];
+  const byRun = await registeredSecretValuesForRuns(db, input.companyId,
+    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
+  const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
+  // Nothing registered: nothing to mask (the text is returned as it is).
+  if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
+  return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
+}
+
+/** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
+export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
+
+/** Whether a protocol value or receipt that is never rewritten (a kind, a status, a revision) holds a registered value of
+ * eight or more characters. A shorter value is not looked for here: a receipt (a digest) can hold one by chance. */
+function holdsRegisteredValue(text: string, values: string[]) {
+  return text.length >= 8 && redactionForms(values).some(form => form.length >= 8 && text.includes(form));
+}
+
+/** Keys whose string values are ids. An id can carry data (a question or option id is free text), so it is checked for
+ * every registered value, whatever its length. */
+const ID_KEY = /^(?:id|ids|identifier|.*(?:Id|Ids))$/;
+/** A server-minted id: never derived from input, so only an eight-character value is looked for in it, as in a receipt. */
+const MINTED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A fixed protocol field name (a schema key, a wake key): written by the code, never data, so never checked. An agent that
+ * registers a value equal to one cannot block input. */
+const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** Objects keyed by data: a question response's answers, keyed by question id. */
+const DATA_KEYED = new Set(["answers"]);
+
+/** Whether an id or a data key that is never rewritten holds a registered value the ordinary masker would mask in text,
+ * whatever its length. */
+function dataHoldsRegisteredValue(text: string, values: string[]) {
+  if (MINTED_ID.test(text)) return holdsRegisteredValue(text, values);
+  return redactRegisteredSecretValues(text, values) !== text;
+}
+
+/**
+ * Keys whose string values are identifiers, protocol values or receipts, never a person's text: an id, a kind, a status,
+ * a mode, a schema, a revision or digest, a time. They stay as they are even when a registered value contains one (the
+ * redaction masks a whole string that lies inside a longer value).
+ */
+const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|source|origin|priority|version|revision|sha256|digest|.*(?:Id|Ids|Kind|Type|Status|Mode|Schema|Revision|Version|Sha256|Digest|At))$/;
+
+/**
+ * Mask only text: every string except those at protocol keys (PROTOCOL_KEY), in place in a copy whose object keys and
+ * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
+ * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
+ */
+function maskProviderText<T>(value: T, values: string[], key?: string): T {
+  if (typeof value === "string") {
+    if (key === undefined || !PROTOCOL_KEY.test(key)) return redactRegisteredSecretValues(value, values);
+    // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
+    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, key)) as T;
+  if (value === null || typeof value !== "object" || value instanceof Date) return value;
+  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
+    // A key that carries data (an answer's question id, or any key that is not a field name) is checked like an id.
+    if ((DATA_KEYED.has(key ?? "") || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
+      throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    return [entryKey, maskProviderText(entry, values, entryKey)];
+  })) as T;
+}
+
+/**
+ * A preview cut at a fixed length can end inside a value, leaving fewer of its first characters than the masker can
+ * recognise. Drop such a dangling start: up to seven final characters that begin a registered form.
+ */
+export function withoutDanglingValueStart(text: string, values: string[]) {
+  const forms = redactionForms(values);
+  for (let length = Math.min(7, text.length); length >= 1; length -= 1) {
+    const tail = text.slice(-length);
+    if (forms.some(form => form.length > length && form.startsWith(tail))) return text.slice(0, -length);
+  }
+  return text;
+}
+
+/** Drop a dangling value start from every clipped comment preview of a wake payload (bodyTruncated), in place. */
+function trimClippedPreviews(wake: unknown, values: string[]) {
+  const comments = wake && typeof wake === "object" ? (wake as { comments?: unknown }).comments : undefined;
+  if (!Array.isArray(comments) || values.length === 0) return;
+  for (const comment of comments) {
+    if (comment && typeof comment === "object" && (comment as { bodyTruncated?: unknown }).bodyTruncated === true
+      && typeof (comment as { body?: unknown }).body === "string") {
+      (comment as { body: string }).body = withoutDanglingValueStart((comment as { body: string }).body, values);
+    }
+  }
+}
+
+/**
+ * The fields of a heartbeat context that reach the provider as a person's or the task's text: the wake (its comment
+ * previews), the full wake comment (sent whole to a Pi chat when its preview was clipped), the issue, the case, and the
+ * task markdown. Masked with providerInputRedactor in place; a field that is absent stays absent.
+ */
+export const PROVIDER_CONTEXT_TEXT_KEYS = [
+  "paperclipWake", "paperclipWakeComment", "paperclipIssue", "paperclipCase", "paperclipTaskCommunicationGuidance",
+  "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact", "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact",
+] as const;
+
+export async function maskProviderContext(db: Db, scope: { companyId: string; runId?: string | null; issueId?: string | null },
+  context: Record<string, unknown>) {
+  const fields = Object.fromEntries(PROVIDER_CONTEXT_TEXT_KEYS.filter(key => context[key] !== undefined && context[key] !== null)
+    .map(key => [key, context[key]]));
+  if (Object.keys(fields).length === 0) return;
+  const masked = (await providerInputRedactor(db, scope))(fields);
+  for (const [key, value] of Object.entries(masked)) context[key] = value;
+}
+
+/**
+ * After the run's environment resolved and its values were registered: mask the provider-bound context again, and the
+ * wake copies the task context returned before that (the completion contract's requirements are built from them,
+ * runtime-selection.ts). Returns the masked copies.
+ */
+export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
+  scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
+  await maskProviderContext(db, scope, context);
+  const mask = await providerInputRedactor(db, scope);
+  const masked = mask(locals);
+  // A value new to this run can be cut by a clipped preview: drop its dangling start, so the preview stays a prefix of
+  // the masked full copy and carries none of the value.
+  trimClippedPreviews(context.paperclipWake, mask.values);
+  trimClippedPreviews((masked as { paperclipWakePayload?: unknown }).paperclipWakePayload, mask.values);
+  return masked;
+}
+
+/** The error a delivery records when a person's input could not be masked (an unreadable registry). */
+export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
+/** The error a delivery records when an answer, once masked, is longer than the provider takes: it is not sent. */
+export const PROVIDER_INPUT_MASKED_TOO_LONG = "provider_input_masked_too_long";
+/** The delivery errors after which the person is told, once, that the answer was not sent. */
+export const PROVIDER_INPUT_NOT_SENT_CODES: readonly string[] = [PROVIDER_INPUT_UNMASKABLE, PROVIDER_INPUT_MASKED_TOO_LONG];
+
+/** A log reason for a failed masking: one of this module's own codes, never an error's message text (it can quote input). */
+export function providerInputFailureCode(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  return [PROVIDER_INPUT_ID_HOLDS_VALUE, "provider_input_run_unavailable", "provider_input_scope_unavailable"].includes(message)
+    ? message : "provider_input_mask_failed";
+}
+
+/**
+ * Tell the person, once per question, that their answer was saved but not sent: it could not be checked for the task's
+ * secret values. Fixed text, written by code; it quotes nothing of the answer. Written in the caller's transaction (the
+ * one that records the delivery's terminal failure), so the failure and the notice commit together; the caller publishes
+ * the returned activity after its commit.
+ */
+export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
+  /** Why it was not sent: its values could not be read (the default), or the masked answer was too long. */
+  reason?: string }, publications: ActivityPublication[]) {
+  const key = `unmaskable-answer:${input.interactionId}`;
+  const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, key),
+  )).limit(1);
+  if (existing) return;
+  const { issueService } = await import("./issues.js");
+  const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
+    ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
+      "hidden. It stays on its card. Send a shorter answer as a message."
+    : "Your answer was not sent to the agent: this task's record of secret values could not be read, so the " +
+      "answer could not be checked for secrets before sending. It stays on its card. Send your answer again as a message " +
+      "once an admin has repaired the record.";
+  const notice = await issueService(tx).addComment(input.issueId, body, {}, {
+    authorType: "system", clientRequestId: key,
+    presentation: { kind: "system_notice", tone: "warning", title: "Answer not sent", detailsDefaultOpen: true, density: "compact" },
+  }, tx);
+  await logActivity(tx, {
+    companyId: input.companyId, actorType: "system", actorId: "question-response-delivery", action: "issue.comment_added",
+    entityType: "issue", entityId: input.issueId,
+    details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
+  }, publications);
+}
+
+/** A short, bounded reason for a log line: an error's own message (a code here), never its cause or parameters. */
+export function boundedErrorReason(error: unknown) {
+  return error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 160) : "unknown";
+}

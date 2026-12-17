@@ -1,7 +1,8 @@
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
+import { PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -27,7 +28,7 @@ import { unreadSteeredMessageIds, type PaperclipQuestionResponse } from "../vend
 import { isUniqueViolation } from "../db-errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -852,7 +853,8 @@ async function steer(tx: Store, target: Target, wake: typeof agentWakeupRequests
   if (!ids?.length) return message;
   const sealed = await seal(tx, target, { turnId, commentId });
   if (sealed.length !== ids.length) throw new Error("question_response_steer_binding_changed");
-  const safe = await createRunSecretRedactionRegistry(tx as Db).redactForIssue(target.companyId, target.issueId, sealed);
+  // Ours: the union of both registries of the issue's runs and the live run (provider-input-redaction.ts), read strictly.
+  const safe = (await providerInputRedactor(tx as Db, { companyId: target.companyId, issueId: target.issueId, runId: target.runId }))(sealed);
   return [message, ...safe.map(answer => answer.text)].join("\n\n");
 }
 
@@ -1118,7 +1120,13 @@ export function questionResponseDeliveryService(
     ordinaryFallback?: boolean;
   }): Promise<QuestionResponseDeliveryOutcome> {
     const at = now();
+    const noticePublications: ActivityPublication[] = [];
+    const tellsNotSent = input.status === "failed" && input.errorCode != null && PROVIDER_INPUT_NOT_SENT_CODES.includes(input.errorCode);
     const updated = await db.transaction(async (tx) => {
+      // The notice writes a comment, which locks the issue: take it FIRST, before the delivery row's run references,
+      // the order a Stop takes them (issue, then run), so the two never wait on each other.
+      if (tellsNotSent) await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, input.interaction.issueId), eq(issues.companyId, input.interaction.companyId))).for("update");
       await notifyChatRunMilestones(tx, { companyId: input.delivery.companyId, issueId: input.delivery.issueId });
       const row = await tx
         .update(issueQuestionResponseDeliveries)
@@ -1197,8 +1205,14 @@ export function questionResponseDeliveryService(
           errorCode: input.errorCode ?? null,
         },
       });
+      // Ours: an answer that could not be masked is never sent; the person learns it was not, in this same commit.
+      if (tellsNotSent) {
+        await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.interaction.companyId,
+          issueId: input.interaction.issueId, interactionId: input.interaction.id, reason: input.errorCode ?? undefined }, noticePublications);
+      }
       return row;
     });
+    for (const publication of noticePublications) publishActivity(publication);
 
     const persisted =
       updated ??

@@ -1,8 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import { agents, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
+import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
@@ -25,6 +26,9 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
   });
 }
 
+/** True when an active member of the company has this agent as their primary. Used to keep its name fixed. */
+export const isSomeonesPrimaryAgent = agentHasActivePrimaryOwner;
+
 /** Keep initialization sticky when the primary leaves or is terminated. */
 export async function clearPrimaryAgent(db: Db, companyId: string, agentId: string, userId?: string) {
   const rows = await db.update(userCompanyPreferences).set({
@@ -46,7 +50,8 @@ export function primaryAgentService(db: Db) {
   }
   return {
     get,
-    async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"]) {
+    /** `whileCurrent`: set only while the person's primary agent is still this one (the value a caller decided on). */
+    async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"], options: { whileCurrent?: string | null } = {}) {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
         // Same lock order as leave/termination: agent, then preference. A racing
@@ -54,13 +59,16 @@ export function primaryAgentService(db: Db) {
         const [agent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
         if (!agent) throw notFound("Agent not found");
-        if (agent.status === "terminated" || agent.status === "pending_approval") {
+        if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
           throw unprocessable("Choose an active, approved agent as your primary.");
         }
         await resourceMembershipService(txDb).updateAgent({ companyId, userId, agentId, state: "joined", actor });
         // Serialize personal changes even when they target different agents.
         await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
-        await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if (options.whileCurrent !== undefined && (locked?.primaryAgentId ?? null) !== options.whileCurrent) {
+          throw conflict("Your primary agent changed meanwhile. Reload and choose again.");
+        }
         await tx.insert(userCompanyPreferences).values({
           companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
         }).onConflictDoUpdate({

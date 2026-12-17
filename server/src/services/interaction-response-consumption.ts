@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 /** The exact resolved response returned to a live assignee run by its tools. */
 export const INTERACTION_RESPONSE_READ_EVENT = "interaction.response_read";
@@ -33,7 +34,9 @@ export function consumedInteractionResponseExists(companyId: string, issueId: st
           AND response_reply.author_user_id IS NULL
           AND response_reply.author_type IS DISTINCT FROM 'user'
           AND response_reply.deleted_at IS NULL AND length(btrim(response_reply.body)) > 0
-          AND response_reply.created_at >= response_read.created_at)
+          AND response_reply.created_at >= response_read.created_at
+          -- Prose shown beside a card is display only: it is no reply to the answer.
+          AND coalesce(response_reply.client_request_id, '') NOT LIKE ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'})
       ${runId ? sql`AND consuming_run.id = ${runId}` : sql``}
       ${agentId ? sql`AND consuming_run.agent_id = ${agentId}` : sql``})`;
 }
