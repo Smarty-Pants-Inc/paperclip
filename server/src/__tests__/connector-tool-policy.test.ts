@@ -210,7 +210,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(refreshed.catalog.find(tool => tool.toolName === "provider_added_honcho_tool")).toMatchObject({
       riskLevel: "write",
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: "new_write_tool",
     });
     expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
   });
@@ -363,7 +363,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: "new_write_tool",
     });
   });
 
@@ -467,7 +467,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
       status: "quarantined",
-      quarantineReason: "pending_review",
+      quarantineReason: "new_write_tool",
     });
   });
 });
