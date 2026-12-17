@@ -1,6 +1,7 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agentWakeupRequests, executionWorkspaces, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { conflict, notFound, unprocessable } from "../../errors.js";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { environmentService } from "../environments.js";
 import { saveRemoteWorkspace } from "../remote-workspaces.js";
@@ -13,12 +14,41 @@ import { saveRemoteWorkspace } from "../remote-workspaces.js";
  */
 export const WORKSPACE_BASE_PREPARATION_KEY = "workspaceBasePreparation";
 
-/** Whether a run is a base preparation: its OWN wake (never one coalesced into it) was asked for by a user, with the flag. */
-export async function isWorkspaceBasePreparationRun(db: Db, run: { companyId: string; wakeupRequestId: string | null }) {
+/**
+ * Whether a run is a base preparation: its OWN wake was asked for by a user, with the flag, and no other wake is bound to
+ * the run. A run that took other wakes too (merged or coalesced into it) runs them as usual: it never ends their work early.
+ */
+export async function isWorkspaceBasePreparationRun(db: Db, run: { id: string; companyId: string; wakeupRequestId: string | null }) {
   if (!run.wakeupRequestId) return false;
   const [wake] = await db.select({ actorType: agentWakeupRequests.requestedByActorType, payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId)));
-  return wake?.actorType === "user" && wake.payload?.[WORKSPACE_BASE_PREPARATION_KEY] === true;
+  if (wake?.actorType !== "user" || wake.payload?.[WORKSPACE_BASE_PREPARATION_KEY] !== true) return false;
+  const [other] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.runId, run.id), ne(agentWakeupRequests.id, run.wakeupRequestId))).limit(1);
+  return !other;
+}
+
+const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+const OPEN_WAKE_STATUSES = ["queued", "claimed", "deferred_issue_execution", "retrying", "scheduled_retry"];
+
+/**
+ * A base preparation starts its own run on an idle task: one with no run in progress or queued and no wake waiting for it.
+ * Otherwise it would be deferred or merged with other work, so it is refused (409) and the board asks again later.
+ */
+export async function assertWorkspaceBasePreparationTaskIdle(db: Db, issueId: string | null) {
+  if (!issueId) throw unprocessable("A workspace base preparation needs a task (payload.issueId).");
+  const [issue] = await db.select({ companyId: issues.companyId, executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issueId));
+  if (!issue) throw notFound("Task not found");
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+    notInArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES), or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`))).limit(1);
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), inArray(agentWakeupRequests.status, OPEN_WAKE_STATUSES),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`)).limit(1);
+  if (issue.executionRunId || run || wake) {
+    throw conflict("This task has work in progress or waiting. Ask for a workspace base preparation on a task with none.",
+      { code: "workspace_base_preparation_task_busy" });
+  }
 }
 
 /**

@@ -480,6 +480,9 @@ export async function prepareRemoteWorkspace(input: {
     // This preparation's own view of the authority, as the workspace row now holds it.
     if (adopted) { initial.snapshotId = adopted; adoptedBase = true; }
   }
+  // A base adopted by an earlier attempt whose provision command has not yet succeeded (its restore failed, say) runs it
+  // now: the adopted version records that until it does.
+  if (!adoptedBase && initial.snapshotId) adoptedBase = await baseProvisionPending(input.db, input.workspace.companyId, initial.snapshotId);
   const hasRetainedRecoveredFiles = Array.isArray(input.workspace.metadata?.remoteWorkspaceRecoveredFiles)
     && input.workspace.metadata.remoteWorkspaceRecoveredFiles.length > 0;
   let retiredOperationIds: ReadonlySet<string> = new Set();
@@ -710,6 +713,7 @@ export async function prepareRemoteWorkspace(input: {
       // An adopted base runs the provision command again: the saved archive leaves out what it installs (dependencies
       // beside package.json, Python environments), so its outputs are made here, as on any first preparation.
       commands: [!initial.snapshotId || adoptedBase ? input.provisionCommand : null, input.runtimeProvisionCommand] }));
+    if (adoptedBase && initial.snapshotId) await settleBaseProvision(input.db, input.workspace.companyId, initial.snapshotId);
     if (!initial.snapshotId) {
       // Nothing has written to the folder since this call made it: no repository, import, recovered file or provision command.
       const effective = input.source ?? initial.source, metadata = prepared.workspace.metadata ?? {};
@@ -741,6 +745,20 @@ export async function prepareRemoteWorkspace(input: {
  * identity (sealedAs); nothing is captured or copied. Only the marked base of THIS workspace's project workspace source
  * can be named, so a record never opens another workspace's object.
  */
+/** Whether a version adopted from a base still waits for its provision command (set at adoption, cleared once it ran). */
+async function baseProvisionPending(db: Db, companyId: string, snapshotId: string) {
+  const [row] = await db.select({ metadata: executionWorkspaceSnapshots.metadata }).from(executionWorkspaceSnapshots)
+    .where(and(eq(executionWorkspaceSnapshots.id, snapshotId), eq(executionWorkspaceSnapshots.companyId, companyId)));
+  return row?.metadata?.adoptedFrom !== undefined && row.metadata.provisionPending === true;
+}
+
+/** The adopted version's provision command succeeded in this preparation: later preparations restore it as saved. */
+async function settleBaseProvision(db: Db, companyId: string, snapshotId: string) {
+  await db.update(executionWorkspaceSnapshots).set({ metadata: sql`${executionWorkspaceSnapshots.metadata} - 'provisionPending'`, updatedAt: new Date() })
+    .where(and(eq(executionWorkspaceSnapshots.id, snapshotId), eq(executionWorkspaceSnapshots.companyId, companyId),
+      sql`${executionWorkspaceSnapshots.metadata} ? 'provisionPending'`));
+}
+
 async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; runId: string; epoch: number;
   source: RemoteWorkspaceSource; provisionCommand?: string | null; environmentId: string | null }): Promise<string | null> {
   const { companyId, projectWorkspaceId } = input.workspace;
@@ -787,7 +805,8 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
       sourceOperationId: operation!.id, sourceRunId: input.runId, parentSnapshotId: null, generation: 1, epoch: current.epoch,
       status: "committed", format: base.format, objectKey: base.objectKey, sha256: base.sha256, byteSize: base.byteSize,
       key: base.key, manifestDigest: base.manifestDigest, deleteAfter: null,
-      metadata: { adoptedFrom: base.id, sealedAs: { workspaceId: base.executionWorkspaceId, id: base.id, generation: base.generation } },
+      metadata: { adoptedFrom: base.id, sealedAs: { workspaceId: base.executionWorkspaceId, id: base.id, generation: base.generation },
+        provisionPending: true },
     }).returning();
     await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: { ...current, snapshotId: adopted!.id } },
       updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));

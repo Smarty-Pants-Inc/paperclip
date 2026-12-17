@@ -1,4 +1,5 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { REMOTE_WORKSPACE_BASE_KEY } from "../services/remote-workspace-base.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -788,7 +789,11 @@ export function projectRoutes(db: Db) {
         res.status(404).json({ error: "Project workspace not found" });
         return;
       }
-      const workspace = await svc.updateWorkspace(id, workspaceId, req.body, { actor: req.actor });
+      // Ours: naming a base takes the caller (remote-workspace-base.ts); any other update is the same call as before.
+      const namesBase = (req.body?.metadata as Record<string, unknown> | null | undefined)?.[REMOTE_WORKSPACE_BASE_KEY] !== undefined;
+      const workspace = namesBase
+        ? await svc.updateWorkspace(id, workspaceId, req.body, { actor: req.actor })
+        : await svc.updateWorkspace(id, workspaceId, req.body);
       if (!workspace) {
         res.status(422).json({ error: "Invalid project workspace payload" });
         return;
