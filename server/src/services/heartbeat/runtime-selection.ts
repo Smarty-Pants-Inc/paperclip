@@ -796,7 +796,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               : interactionId
                 ? [interactionId]
                 : [],
-          })), { companyId: agent.companyId, runId: run.id });
+          })), { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
       const runnerAdapterConfig = parseObject(agent.adapterConfig);
       const managedProfile =
         nativeRuntimeResolution.profile.backend ===
