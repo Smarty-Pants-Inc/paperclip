@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
-  executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces, workspaceOperations } from "@paperclipai/db";
+  executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
+  workspaceOperations } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
@@ -18,17 +19,21 @@ import type { StorageService } from "../storage/types.js";
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { projectService } from "./projects.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../__tests__/helpers/recovery-postgres.js";
 
 const exec = promisify(execFile);
+const BOARD = { type: "board", source: "local_implicit", userId: "local-board" } as const;
 const suite = recoveryPostgresSupport.supported ? describe : describe.skip;
 // The prepared folder a project's provision command makes (dependencies, built tools): the part worth not capturing again.
-const PROVISION = "mkdir -p deps && printf 'installed dependency\\n' > deps/lib.txt && printf 'built\\n' > built.txt";
+// Its dependencies go where installers put them (node_modules beside package.json), which a saved archive leaves out.
+const PROVISION = "mkdir -p deps && printf 'installed dependency\\n' > deps/lib.txt && printf 'built\\n' > built.txt"
+  + " && printf '{}' > package.json && mkdir -p node_modules/dep && printf 'module\\n' > node_modules/dep/index.js";
 
 suite("a new task's workspace and its project workspace's base, with real Postgres and filesystem execution", () => {
   let db: ReturnType<typeof createDb>, temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let root: string, storage: StorageService;
-  let ids: { company: string; agent: string; environment: string; project: string; source: string; other: string };
+  let ids: { company: string; agent: string; environment: string; project: string; source: string; other: string; agent2: string; environment2: string };
   beforeAll(async () => {
     temporary = await startRecoveryPostgres("remote-workspace-base-adoption-");
     await applyPendingMigrations(temporary.connectionString); db = createDb(temporary.connectionString);
@@ -40,10 +45,13 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     vi.stubEnv("DATABASE_URL", temporary.connectionString); vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pc-remote-workspace-base-")));
     storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(root, "objects"))), provider: "s3" };
-    ids = Object.fromEntries(["company", "agent", "environment", "project", "source", "other"].map(key => [key, randomUUID()])) as typeof ids;
+    ids = Object.fromEntries(["company", "agent", "environment", "project", "source", "other", "agent2", "environment2"]
+      .map(key => [key, randomUUID()])) as typeof ids;
     await db.insert(companies).values({ id: ids.company, name: "Workspace base proof", issuePrefix: `WB${ids.company.slice(0, 4).toUpperCase()}` });
-    await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "Native worker", adapterType: "paperclip_runner" });
-    await db.insert(environments).values({ id: ids.environment, name: `Base proof ${ids.environment}`, driver: "sandbox", config: {} });
+    await db.insert(agents).values([{ id: ids.agent, companyId: ids.company, name: "Native worker", adapterType: "paperclip_runner" },
+      { id: ids.agent2, companyId: ids.company, name: "Other worker", adapterType: "paperclip_runner" }]);
+    await db.insert(environments).values([{ id: ids.environment, name: `Base proof ${ids.environment}`, driver: "sandbox", config: {} },
+      { id: ids.environment2, name: `Base proof ${ids.environment2}`, driver: "sandbox", config: {} }]);
     await db.insert(projects).values({ id: ids.project, companyId: ids.company, name: "Main" });
     await db.insert(projectWorkspaces).values([
       { id: ids.source, companyId: ids.company, projectId: ids.project, name: "Main", repoUrl: "https://example.invalid/main.git", sourceType: "git_repo" },
@@ -84,15 +92,18 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
   }
 
   /** A task's run, prepared the way the run orchestrator prepares it, from a project workspace with its commands. */
-  async function task(name: string, options: { projectWorkspaceId?: string; provision?: string; runtimeProvision?: string } = {}) {
+  async function task(name: string, options: { projectWorkspaceId?: string; provision?: string; runtimeProvision?: string;
+    agentId?: string; environmentId?: string; privateTask?: boolean } = {}) {
     const run = randomUUID(), issue = randomUUID(), leaseId = randomUUID(), projectWorkspaceId = options.projectWorkspaceId ?? ids.source;
-    const provision = options.provision ?? PROVISION;
-    await db.insert(issues).values({ id: issue, companyId: ids.company, title: name, status: "in_progress", assigneeAgentId: ids.agent });
-    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: issue, runtimeMode: "native", status: "running" });
-    await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: run,
+    const provision = options.provision ?? PROVISION, agentId = options.agentId ?? ids.agent;
+    await db.insert(issues).values({ id: issue, companyId: ids.company, title: name, status: "in_progress", assigneeAgentId: agentId,
+      ...(options.privateTask ? { visibility: "private" } : {}) });
+    await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId, nativeIssueId: issue, runtimeMode: "native", status: "running" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: options.environmentId ?? ids.environment, heartbeatRunId: run,
       issueId: issue, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
-    const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: issue, runId: run, agentId: ids.agent,
-      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId, existingWorkspaceId: null, source: { kind: "empty" } });
+    const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: issue, runId: run, agentId,
+      environmentId: options.environmentId ?? ids.environment, projectId: ids.project, projectWorkspaceId, existingWorkspaceId: null,
+      source: { kind: "empty" } });
     // The workspace's own commands, as the realization records them (metadata.config).
     await db.update(executionWorkspaces).set({ metadata: { ...reserved.metadata, config: { provisionCommand: provision,
       ...(options.runtimeProvision ? { runtimeProvisionCommand: options.runtimeProvision } : {}) } } })
@@ -109,32 +120,86 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     return { run, workspaceId: reserved.id, prepared, sandbox, lease: lease as EnvironmentLease, captures: saves.length, first: first! };
   }
 
-  /** The base: a workspace prepared from the source the ordinary way, named on the project workspace through its update path. */
-  async function base() {
-    const prepared = await task("base");
-    await projectService(db).updateWorkspace(ids.project, ids.source, { metadata: { remoteWorkspaceBaseSnapshotId: prepared.first.id } });
+  /** A run that ends where it is: its writer released with nothing new to save (an unchanged final save), the run over. */
+  async function end(prepared: Awaited<ReturnType<typeof task>>) {
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, prepared.workspaceId));
+    await saveRemoteWorkspace({ db, storage, workspace: workspace!, runId: prepared.run, lease: prepared.lease, target: prepared.sandbox,
+      assertOwned: async () => undefined, boundary: "final" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, prepared.run));
+  }
+
+  /** The base: a clean preparation (prepared, its first save taken, no agent turn, ended), named through the update path. */
+  async function base(options: Parameters<typeof task>[1] = {}) {
+    const prepared = await task("base", options);
+    await end(prepared);
+    await projectService(db).updateWorkspace(ids.project, ids.source, { metadata: { remoteWorkspaceBaseSnapshotId: prepared.first.id } }, { actor: BOARD });
     return prepared;
   }
+  const mark = (snapshotId: string, actor: AuthorizationActor = BOARD) => projectService(db).updateWorkspace(ids.project, ids.source,
+    { metadata: { remoteWorkspaceBaseSnapshotId: snapshotId } }, { actor }).then(() => "accepted", (error: { status?: number }) => error.status);
 
   it("RED: a new task whose source and commands equal the base's starts from the base, and nothing is captured", async () => {
     const made = await base();
     expect(made.captures).toBe(1);
     const next = await task("next");
     const files = { built: await fs.readFile(path.join(next.prepared.remoteRoot, "built.txt"), "utf8").catch(() => null),
-      dependency: await fs.readFile(path.join(next.prepared.remoteRoot, "deps", "lib.txt"), "utf8").catch(() => null) };
+      dependency: await fs.readFile(path.join(next.prepared.remoteRoot, "deps", "lib.txt"), "utf8").catch(() => null),
+      // Not in the saved archive: the provision command ran again for the adopted workspace.
+      installed: await fs.readFile(path.join(next.prepared.remoteRoot, "node_modules", "dep", "index.js"), "utf8").catch(() => null) };
     const observed = { captures: next.captures, generation: next.first.generation, manifestDigest: next.first.manifestDigest,
       adoptedFrom: next.first.metadata?.adoptedFrom ?? null, reference: next.prepared.reference.state, files };
     process.stdout.write(`BASE_ADOPTION ${JSON.stringify(observed)}\n`);
     expect(observed).toEqual({ captures: 0, generation: 1, manifestDigest: made.first.manifestDigest, adoptedFrom: made.first.id,
-      reference: "prepared", files: { built: "built\n", dependency: "installed dependency\n" } });
+      reference: "prepared", files: { built: "built\n", dependency: "installed dependency\n", installed: "module\n" } });
   }, 120_000);
 
   it.each([
-    ["a runtime provision command", { runtimeProvision: "printf 'runtime\\n' > runtime.txt" }],
-    ["a different provision command", { provision: `${PROVISION} && printf 'more\\n' > more.txt` }],
-  ] as const)("guard: a new task with %s is prepared and captured as before", async (_name, options) => {
+    ["guard: a new task with a runtime provision command", { runtimeProvision: "printf 'runtime\\n' > runtime.txt" }],
+    ["guard: a new task with a different provision command than the base ran", { provision: `${PROVISION} && printf 'more\\n' > more.txt` }],
+    ["RED: a new task in another environment than the base's", { environmentId: "environment2" }],
+  ] as const)("%s is prepared and captured as before", async (_name, options) => {
     await base();
-    const next = await task("next", options);
+    const next = await task("next", { ...options, ...("environmentId" in options ? { environmentId: ids.environment2 } : {}) });
+    expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 1, adopted: null });
+  }, 120_000);
+
+  it("RED: a saved version an agent's run wrote is never a base: a final save, or the first version once a later one exists", async () => {
+    const worked = await task("worked");
+    await fs.writeFile(path.join(worked.prepared.remoteRoot, "agent-work.txt"), "the agent's own work\n");
+    await end(worked);
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, worked.workspaceId));
+    const final = readRemoteWorkspaceAuthority(workspace!.metadata)!.snapshotId!;
+    expect({ final: await mark(final), first: await mark(worked.first.id) }).toEqual({ final: 422, first: 422 });
+  }, 120_000);
+
+  it("RED: a preparation whose workspace holds a task repository is never a base", async () => {
+    const prepared = await task("with a task repository");
+    await end(prepared);
+    await db.insert(executionWorkspaceRepositories).values({ companyId: ids.company, executionWorkspaceId: prepared.workspaceId,
+      repositoryIdentity: "example.invalid/private", repoUrl: "https://example.invalid/private.git", relativePath: ".paperclip-repositories/private",
+      requestKey: randomUUID() });
+    expect(await mark(prepared.first.id)).toBe(422);
+  }, 120_000);
+
+  it("RED: a base prepared for a private task another agent cannot read is not adopted by that agent's task", async () => {
+    await base({ agentId: ids.agent2, privateTask: true });
+    const next = await task("next");
+    expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 1, adopted: null });
+  }, 120_000);
+
+  it("RED: only a caller who may read the base's workspace and its task names it as a base", async () => {
+    const prepared = await task("a private base", { agentId: ids.agent2, privateTask: true });
+    await end(prepared);
+    const agent = { type: "agent", source: "agent_jwt", companyId: ids.company, agentId: ids.agent } as const;
+    expect({ agent: await mark(prepared.first.id, agent), nobody: await projectService(db).updateWorkspace(ids.project, ids.source,
+      { metadata: { remoteWorkspaceBaseSnapshotId: prepared.first.id } }).then(() => "accepted", (error: { status?: number }) => error.status),
+    board: await mark(prepared.first.id) }).toEqual({ agent: 403, nobody: 403, board: "accepted" });
+  }, 120_000);
+
+  it("RED: with adoption switched off, a new task is prepared and captured as before", async () => {
+    await base();
+    vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_BASE_ADOPTION", "off");
+    const next = await task("next");
     expect({ captures: next.captures, adopted: next.first.metadata?.adoptedFrom ?? null }).toEqual({ captures: 1, adopted: null });
   }, 120_000);
 
@@ -149,9 +214,7 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
 
   it("RED: the update path refuses a base that is not a version of a workspace prepared from that project workspace", async () => {
     const other = await task("other", { projectWorkspaceId: ids.other });
-    const refused = await projectService(db).updateWorkspace(ids.project, ids.source,
-      { metadata: { remoteWorkspaceBaseSnapshotId: other.first.id } }).then(() => "accepted", (error: { status?: number }) => error.status);
-    expect(refused).toBe(422);
+    expect(await mark(other.first.id)).toBe(422);
   }, 120_000);
 
   it("RED: the base's object stays while any version names it, and goes once none does", async () => {
@@ -168,11 +231,12 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     await retention();
     const adoptedRow = (await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, next.first.id)))[0]!;
     const whileBaseLives = { adopted: adoptedRow.status, object: await exists() };
-    // The base workspace saves too: no version left names the base's object, and it goes.
-    await fs.writeFile(path.join(made.prepared.remoteRoot, "refresh.txt"), "a refreshed base\n");
-    const [baseWorkspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, made.workspaceId));
-    await saveRemoteWorkspace({ db, storage, workspace: baseWorkspace!, runId: made.run, lease: made.lease, target: made.sandbox,
-      assertOwned: async () => undefined, boundary: "final" });
+    // The base is refreshed: its version is superseded as a later save supersedes it (status and grace deadline), and no
+    // version left names its object, so it goes.
+    await db.update(executionWorkspaceSnapshots).set({ status: "superseded", deleteAfter: new Date() })
+      .where(eq(executionWorkspaceSnapshots.id, made.first.id));
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', 'null'::jsonb)` })
+      .where(eq(executionWorkspaces.id, made.workspaceId));
     await retention();
     const observed = { whileBaseLives, afterBoth: { object: await exists() } };
     process.stdout.write(`BASE_RETENTION ${JSON.stringify(observed)}\n`);
