@@ -8,6 +8,7 @@ import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint }
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import {
   createRemoteMcpToolFixture,
@@ -22,7 +23,9 @@ import {
 // install and finished under the new controller leaves the row republished in the NEW composition while its checkpoint still holds
 // the OLD one: the fingerprints are equal, no authorization was built, the native gate refused the saved context, and the session
 // restarted. The authorization is built whenever the run has a saved session, whatever the fingerprint comparison says; the native
-// gate still refuses a saved context that is not exactly the authorized composition.
+// gate still refuses a saved context that is not exactly the authorized composition. The extra reads happen only when the saved
+// native context's digest differs from this run's (a run whose saved context equals its own needs no authorization, and costs no
+// statement): preparation hands the native layer a function, authorizeSavedContext, that it calls with the two digests.
 const OMISSION_REASON = "Instructions were omitted because this connection is not available to this run's managed GitHub identity.";
 const STANDING_TEXT = "## Connection instructions\n\nThe following instructions apply to your authorized connections. Use the release checklist.";
 const block = (text: string) => ({ text, digest: createHash("sha256").update(text).digest("hex") });
@@ -118,7 +121,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
         },
       },
     };
-    return { source, current: current_ };
+    return { source, current: current_, savedDigest: prior.runtimeContext.aggregateDigest, currentDigest: current_.runtimeContext.aggregateDigest };
   }
   const resumes = (pair: ReturnType<typeof nativePair>, authorization: { allowPiConnectionNotice?: readonly { id: string; name: string; reason: string }[]; allowPiSkillVersionChange?: boolean }) =>
     rebindNativeSessionCheckpoint({ previousRun: pair.source as never, currentExecution: pair.current, ...authorization })?.sessionId ?? null;
@@ -132,10 +135,13 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
 
     expect(prepared.resetTaskSession).toBe(false);
     expect(prepared.taskResumeSessionId).toBe(f.sessionId);
-    expect(prepared.connectionNoticeReplayed).toEqual(f.omissions);
-    // The native gate, with the authorization preparation built: the saved context is exactly the standing block with the notice.
+    // The saved native context holds the notice block; this run's standing block does not: the digests differ.
     const pair = nativePair({ connection: `${STANDING_TEXT}\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
-    expect(resumes(pair, { allowPiConnectionNotice: prepared.connectionNoticeReplayed })).toBe("provider-thread-123");
+    expect(pair.savedDigest).not.toBe(pair.currentDigest);
+    const authorized = await prepared.authorizeSavedContext({ saved: pair.savedDigest, current: pair.currentDigest });
+    expect(authorized.connectionNoticeReplayed).toEqual(f.omissions);
+    // The native gate, with the authorization preparation built: the saved context is exactly the standing block with the notice.
+    expect(resumes(pair, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBe("provider-thread-123");
     expect(resumes(pair, {})).toBeNull();
   });
 
@@ -147,9 +153,11 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
 
     expect(prepared.resetTaskSession).toBe(false);
     expect(prepared.taskResumeSessionId).toBe(f.sessionId);
-    expect(prepared.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
     const pair = nativePair({ connection: STANDING_TEXT, skill: "v1" }, { connection: STANDING_TEXT, skill: "v2" });
-    expect(resumes(pair, { allowPiSkillVersionChange: prepared.skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
+    expect(pair.savedDigest).not.toBe(pair.currentDigest);
+    const authorized = await prepared.authorizeSavedContext({ saved: pair.savedDigest, current: pair.currentDigest });
+    expect(authorized.skillVersionsReplayed).toEqual([{ key: "company/c/hiring", from: "v1", to: "v2" }]);
+    expect(resumes(pair, { allowPiSkillVersionChange: authorized.skillVersionsReplayed.length > 0 })).toBe("provider-thread-123");
     expect(resumes(pair, {})).toBeNull();
   });
 
@@ -159,10 +167,12 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     const row = await f.republishedRow(STANDING_TEXT, "v1");
     const prepared = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
     const edited = nativePair({ connection: `${STANDING_TEXT} Also use the beta checklist.\n\n${notice()}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
-    expect(resumes(edited, { allowPiConnectionNotice: prepared.connectionNoticeReplayed })).toBeNull();
+    const authorized = await prepared.authorizeSavedContext({ saved: edited.savedDigest, current: edited.currentDigest });
+    expect(authorized.connectionNoticeReplayed).toEqual(f.omissions);
+    expect(resumes(edited, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBeNull();
     // A notice for another connection than this run's is not the composition of this run.
     const other = nativePair({ connection: `${STANDING_TEXT}\n\n${notice("GitHub gamma")}`, skill: "v1" }, { connection: STANDING_TEXT, skill: "v1" });
-    expect(resumes(other, { allowPiConnectionNotice: prepared.connectionNoticeReplayed })).toBeNull();
+    expect(resumes(other, { allowPiConnectionNotice: authorized.connectionNoticeReplayed })).toBeNull();
     // And a row that really differs from the run (the guidance changed after it was saved) still resets the task session.
     const stale = await f.prepare({ taskSession: row, standing: `${STANDING_TEXT} Also use the gamma checklist.`, skillVersion: "v1", omit: true });
     expect(stale.resetTaskSession).toBe(true);
@@ -174,10 +184,29 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
     const row = await f.republishedRow(STANDING_TEXT, "v1");
     const plain = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: false });
     expect(plain.resetTaskSession).toBe(false);
-    expect({ notice: plain.connectionNoticeReplayed, skills: plain.skillVersionsReplayed }).toEqual({ notice: [], skills: [] });
+    const none = await plain.authorizeSavedContext({ saved: "sha256:saved", current: "sha256:current" });
+    expect(none).toEqual({ connectionNoticeReplayed: [], skillVersionsReplayed: [] });
     // The named connection was renamed since the save: the id check refuses the legacy name, so nothing is authorized.
     await f.db.update(toolConnections).set({ name: "GitHub renamed" }).where(eq(toolConnections.id, f.omissions[0]!.id));
     const renamed = await f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v1", omit: true });
-    expect(renamed.connectionNoticeReplayed).toEqual([]);
+    expect((await renamed.authorizeSavedContext({ saved: "sha256:saved", current: "sha256:current" })).connectionNoticeReplayed).toEqual([]);
+  });
+
+  it("control: equal digests make no extra read; a difference reads the notice check (its connection and log statements) and the skill versions once", async () => {
+    const f = await straddleFixture("v1");
+    const row = await f.republishedRow(STANDING_TEXT, "v2");
+    const extra = (queries: Array<{ query: string }>) => ({
+      notice: queries.filter(({ query }) => /"tool_connections"|"activity_log"/.test(query)).length,
+      skills: queries.filter(({ query }) => /"context_snapshot"/.test(query) && /from "heartbeat_runs"/.test(query)).length,
+    });
+    const prepared = await captureClientQueries(f.db, () => f.prepare({ taskSession: row, standing: STANDING_TEXT, skillVersion: "v2", omit: true }));
+    // Preparation itself reads nothing for an authorization: the row's fingerprint equals the run's.
+    expect(extra(prepared.queries)).toEqual({ notice: 0, skills: 0 });
+    const same = await captureClientQueries(f.db, () => prepared.result.authorizeSavedContext({ saved: "sha256:same", current: "sha256:same" }));
+    expect(same.queries).toEqual([]);
+    expect(same.result).toEqual({ connectionNoticeReplayed: [], skillVersionsReplayed: [] });
+    const differ = await captureClientQueries(f.db, () => prepared.result.authorizeSavedContext({ saved: "sha256:saved", current: "sha256:current" }));
+    expect(extra(differ.queries)).toEqual({ notice: 2, skills: 1 });
+    expect(differ.result).toEqual({ connectionNoticeReplayed: f.omissions, skillVersionsReplayed: [{ key: "company/c/hiring", from: "v1", to: "v2" }] });
   });
 });
