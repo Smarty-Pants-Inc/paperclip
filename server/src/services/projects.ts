@@ -1,5 +1,6 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { markRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY } from "./remote-workspace-base.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
@@ -1296,6 +1297,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       projectId: string,
       workspaceId: string,
       data: UpdateWorkspaceInput,
+      // Ours: who asks, for a change that names a workspace base (remote-workspace-base.ts).
+      request: { actor?: AuthorizationActor } = {},
     ): Promise<ProjectWorkspace | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
       if (!await lockProjectRootMutation(tx, projectId)) return null;
@@ -1374,7 +1377,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         if (patch.metadata !== undefined && nextBase !== undefined && nextBase !== null
           && nextBase !== (existing.metadata as Record<string, unknown> | null | undefined)?.[REMOTE_WORKSPACE_BASE_KEY]) {
           await markRemoteWorkspaceBase(tx as unknown as Db, { companyId: existing.companyId, projectWorkspaceId: workspaceId,
-            snapshotId: typeof nextBase === "string" ? nextBase : "" });
+            snapshotId: typeof nextBase === "string" ? nextBase : "", actor: request.actor ?? null });
         }
         if (data.isPrimary === true) {
           await tx

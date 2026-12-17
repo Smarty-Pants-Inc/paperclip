@@ -275,6 +275,8 @@ export const wakeAgentSchema = z.object({
     })
     .strict()
     .optional(),
+  /** Ours, board only: prepare the task's workspace, save it and end, with no agent turn (a project workspace's base). */
+  workspaceBasePreparation: z.literal(true).optional(),
 });
 
 export type WakeAgent = z.infer<typeof wakeAgentSchema>;

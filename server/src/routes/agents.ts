@@ -7097,6 +7097,12 @@ export function agentRoutes(
     if (providerTraceRequested) {
       assertInstanceAdmin(req);
     }
+    // Ours: only the board asks for a workspace base preparation (heartbeat/workspace-base-preparation.ts).
+    const workspaceBasePreparation = req.body?.workspaceBasePreparation === true;
+    if (workspaceBasePreparation && req.actor.type !== "board") {
+      res.status(403).json({ error: "Only a board user can ask for a workspace base preparation" });
+      return;
+    }
     if (agent.orgChainHealth?.status === "invalid_org_chain") {
       res.status(409).json({
         error: agent.orgChainHealth?.repairGuidance ?? "Repair this agent's reporting chain before starting runs",
@@ -7136,6 +7142,7 @@ export function agentRoutes(
       requestedByActorType: req.actor.type === "agent" ? "agent" : "user",
       requestedByActorId: req.actor.type === "agent" ? req.actor.agentId ?? null : req.actor.userId ?? null,
       contextSnapshot,
+      ...(workspaceBasePreparation ? { workspaceBasePreparation: true } : {}),
     };
     if (typeof body.reason === "string" && body.reason.length > 0) {
       wakeOpts.reason = body.reason;

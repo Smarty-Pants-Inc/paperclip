@@ -783,7 +783,7 @@ export function projectRoutes(db: Db) {
         res.status(404).json({ error: "Project workspace not found" });
         return;
       }
-      const workspace = await svc.updateWorkspace(id, workspaceId, req.body);
+      const workspace = await svc.updateWorkspace(id, workspaceId, req.body, { actor: req.actor });
       if (!workspace) {
         res.status(422).json({ error: "Invalid project workspace payload" });
         return;
