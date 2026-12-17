@@ -177,6 +177,21 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     await expect(callTool(gateway, f, f.moved.id)).rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" });
   });
 
+  it.each([
+    ["a task moved from NO project into the project", "none"],
+    ["a task moved from another project into the project", "other"],
+  ] as const)("(2g) a required approval of the project the task moved INTO is asked before a global allow: %s", async (_label, from) => {
+    const f = from === "none" ? await admittedWithNoProject() : await movedTask();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow everywhere", policyType: "allow", priority: 10,
+      selectors: { toolName: "fixture:read_status" } });
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Approval in the moved-to project", policyType: "require_approval", priority: 100,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 409, message: "Tool action requires approval" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
   it("(2d) without the move, the same admitted-project allow still lets the call through (guard)", async () => {
     const f = await movedTask();
     await h.db.update(issues).set({ projectId: f.admitted.id }).where(eq(issues.id, f.issue.id));
