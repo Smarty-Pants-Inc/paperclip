@@ -1,4 +1,4 @@
-import type { Request } from "express";
+import { Router, type Request } from "express";
 import { eq, type SQL } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
@@ -89,3 +89,26 @@ export async function assertMayWriteConversation(db: Db, req: Request, issue: Ga
   if (!read.allowed) throw notFound("Issue not found");
   throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
 }
+
+/** POSTs under /issues/:id that only read, and the reader's own read and inbox state. */
+const READ_OR_OWN_STATE_PATHS = /^\/(read|inbox-archive|file-resources\/availability|tree-control\/preview)\/?$/i;
+
+/**
+ * One gate for every write under /issues/:id to a person's conversation with their primary agent (see
+ * assertMayWriteConversation), mounted on the API router before every router, so each router that serves an
+ * /issues/:id path, now or later, sits behind it. It is bound to the route parameter, and so matches paths the
+ * way Express matches the routes (in any letter case). The actors the rule always lets through are decided from
+ * the actor alone, with no read.
+ */
+export function primaryConversationWriteGate(db: Db) {
+  const router = Router();
+  router.use("/issues/:id", async (req, _res, next) => {
+    if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
+    if (READ_OR_OWN_STATE_PATHS.test(req.path)) return next();
+    if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
+    await assertMayWriteConversation(db, req, await gatedIssueByReference(db, req.params.id as string));
+    next();
+  });
+  return router;
+}
+

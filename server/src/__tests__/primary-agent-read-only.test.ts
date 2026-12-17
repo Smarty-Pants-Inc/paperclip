@@ -378,6 +378,31 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(row?.title, "the conversation is still there, as its owner left it").not.toMatch(/through/);
   });
 
+  it("(3f) refuses the same writes through every router that serves /issues/:id", async () => {
+    const agentId = await mainAgent(owner);
+    const chatId = await chatWith(owner, agentId);
+    const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) => fetch(`${server.apiUrl}/api${path}`, {
+      method, headers: { "Content-Type": "application/json", Cookie: cookies.get(member)!, Origin: server.apiUrl, ...headers },
+      body: JSON.stringify(body),
+    }).then(async response => {
+      if (process.env.DEBUG_RO) console.log(method, path.replace(/[0-9a-f-]{36}/g, ":id"), response.status, (await response.clone().text()).slice(0, 160));
+      return response.status;
+    });
+    const [before] = await server.db.select({ title: issues.title, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+      .from(issues).where(eq(issues.id, chatId));
+    expect.soft(await send("POST", `/issues/${chatId}/comments`, { text: "Through the headless channel" }), "comment as {text}").toBe(403);
+    expect.soft(await send("PATCH", `/issues/${chatId}`, { labels: {}, title: "Renamed through headless" }), "rename as {labels, title}").toBe(403);
+    expect.soft(await send("POST", `/issues/${chatId}/comments`, { body: "With an actor profile" }, { "x-paperclip-actor-profile": "member" }),
+      "comment with the actor-profile header").toBe(403);
+    expect.soft(await send("POST", `/issues/${chatId}/cancel`, {}), "cancel").toBe(403);
+    expect.soft(await send("POST", `/issues/${chatId}/assign`, { assigneeAgentId: await agent(admin) }), "assign").toBe(403);
+    expect.soft(await send("PUT", `/issues/${chatId}/workspace`, { selection: { kind: "task_directory" }, expectedBindingRevision: 0, requestKey: "member" }),
+      "choose its workspace").toBe(403);
+    const [after] = await server.db.select({ title: issues.title, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+      .from(issues).where(eq(issues.id, chatId));
+    expect(after, "the conversation is unchanged").toEqual(before);
+  });
+
   it("(3d) refuses another person pausing the owner's conversation with a hold, or releasing one; the owner may", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);

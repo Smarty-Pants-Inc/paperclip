@@ -425,7 +425,7 @@ import {
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
-import { assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -4041,19 +4041,8 @@ export function issueRoutes(
     next();
   });
 
-  // One gate for every write under /issues/:id to a person's chat with their primary agent (see
-  // assertMayWriteConversation). It is bound to the same route parameter, and so the same case-insensitive
-  // path matching, as the routes it guards. The reader's own read and inbox state stays theirs to change.
-  // It reads only the columns it decides on: an extra read through the issue service would be a second full
-  // issue load on every write.
-  router.use("/issues/:id", async (req, _res, next) => {
-    if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
-    if (/^\/(read|inbox-archive)\/?$/i.test(req.path)) return next();
-    // Decided from the actor alone first: the rule lets them through whatever the issue is.
-    if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
-    await assertMayWriteConversation(db, req, await gatedIssueByReference(db, req.params.id as string));
-    next();
-  });
+  // Writes under /issues/:id to a person's conversation with their primary agent are gated before every router:
+  // see primaryConversationWriteGate (routes/primary-agent-gates.ts), mounted in app.ts.
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
