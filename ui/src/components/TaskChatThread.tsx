@@ -172,7 +172,7 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { TaskChatQueuedMessages, queuedMessageSteersIntoLiveReply } from "@/components/task-chat/TaskChatQueuedMessages";
-import { agentChatDeliveryDefault } from "@/components/task-chat/agent-chat-delivery";
+import { agentChatDeliveryDefault, agentChatDeliveryNeedsExplicitSteer } from "@/components/task-chat/agent-chat-delivery";
 import { isRequestHeld } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
@@ -5127,6 +5127,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? null : statusLineHeldWords;
   // The working agent's own default for a message sent while it works (agent runtimeConfig.heartbeat.chatDelivery).
   const assigneeChatDelivery = agentChatDeliveryDefault(agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? ""));
+  const assigneeNeedsExplicitSteer = agentChatDeliveryNeedsExplicitSteer(agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? ""));
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
@@ -6576,7 +6577,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               offersSteer: props.chatSteeringDisposition === "available" ||
                                 (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog && !chatDeliveryHeld),
                               // The agent's own default for a plain Send while it works; Steer (or none saved) keeps today's choice.
-                              defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery } : undefined}
+                              defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery,
+                              // A saved default the page holds back would still apply on the server: Steer is posted explicitly.
+                              postSteer: assigneeNeedsExplicitSteer } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           resubmittedCommentIds={resubmittedCommentIds}
