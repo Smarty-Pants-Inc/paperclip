@@ -1,4 +1,5 @@
-import { useId, useState } from "react";
+import { useState } from "react";
+import { ChevronDown } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
@@ -6,11 +7,22 @@ import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
 import type { ChatSendMode } from "@/lib/composer-draft";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 /** What a plain Send does while the agent is working: the agent's default, saved in runtimeConfig.heartbeat. */
 export type AgentChatDelivery = ChatSendMode;
 
 const DELIVERIES: readonly AgentChatDelivery[] = ["steer", "queue", "interrupt"];
+
+/** The Send menu's names, so a default and a per-message pick read the same. */
+const DELIVERY_LABELS: Record<AgentChatDelivery, string> = { steer: "Steer", queue: "Queue", interrupt: "Interrupt" };
+const DELIVERY_DESCRIPTIONS: Record<AgentChatDelivery, string> = {
+  steer: "Joins the reply at its next step, or the next turn if it can't",
+  queue: "After the reply finishes",
+  interrupt: "Stop the reply and send now",
+};
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -88,23 +100,43 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
     },
   });
   const readOnly = problem?.readOnly === true;
-  const selectId = useId();
-  // Stacked (label above a full-width select, like Model): the label is too long to sit beside a select in the popover.
-  return <div className="mt-3 px-1 text-sm" data-testid="agent-chat-delivery-setting">
-    <label htmlFor={selectId} className="block text-muted-foreground">While it works, a new message</label>
-    <select id={selectId} aria-label="While it works, a new message" value={value} disabled={readOnly || save.isPending}
-      onChange={event => save.mutate(event.target.value as AgentChatDelivery)}
-      className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in, or next turn</option>
-      <option value="queue">Queue for after</option>
-      <option value="interrupt" disabled={!INTERRUPT_DEFAULT_ENABLED}>Interrupt and answer now</option>
-    </select>
-    {INTERRUPT_DEFAULT_ENABLED ? null
-      : <p className="mt-1 text-xs text-muted-foreground">Interrupt is available once it keeps the conversation.</p>}
-    <p className="mt-1 text-xs text-muted-foreground">
-      {problem ? problem.text : steerUnavailable && value === "steer"
-        ? `${agent.name}'s current reply can't take a steer, so a message waits for it to finish.`
-        : "Applies to every message into this chat; Interrupt stops a reply only for a person's message, others are steered in."}
-    </p>
+  const heldBack = value === "interrupt" && !INTERRUPT_DEFAULT_ENABLED;
+  // One quiet line, only when something is off: a refused save, a reply that can't take a steer, a held-back default.
+  const note = problem ? problem.text
+    : heldBack ? "Not available yet, so messages steer in."
+      : steerUnavailable && value === "steer" ? "Messages wait: this reply can't take a steer." : null;
+  // A row like Model's: the choice's meaning, its scope and the per-message override live in the menu, not on the popover.
+  return <div data-testid="agent-chat-delivery-setting">
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button type="button" aria-label={`While it works: ${DELIVERY_LABELS[value]}`} disabled={readOnly || save.isPending}
+          data-testid="agent-chat-delivery-trigger"
+          className="composer-run-setting-row hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent disabled:opacity-60 data-[state=open]:bg-accent">
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">While it works</span>
+          <span className="shrink-0 font-medium">{DELIVERY_LABELS[value]}</span>
+          <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" sideOffset={4} className="composer-run-delivery-menu" data-testid="agent-chat-delivery-menu">
+        <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">{agent.name}'s default for this chat</DropdownMenuLabel>
+        <DropdownMenuRadioGroup value={value} onValueChange={next => { if (next !== value) save.mutate(next as AgentChatDelivery); }}>
+          {DELIVERIES.map(choice => {
+            const unavailable = choice === "interrupt" ? !INTERRUPT_DEFAULT_ENABLED : choice === "steer" && steerUnavailable && value !== "steer";
+            return <DropdownMenuRadioItem key={choice} value={choice} disabled={unavailable} data-testid={`agent-chat-delivery-${choice}`}
+              className="items-start data-[disabled]:opacity-100 [&>span:first-child]:mt-1">
+              <span className="min-w-0">
+                <span className={unavailable ? "block text-muted-foreground" : "block"}>{DELIVERY_LABELS[choice]}</span>
+                <span className="block text-xs text-muted-foreground">{unavailable
+                  ? choice === "interrupt" ? "Not yet: it would start a new conversation" : "This reply can't take a steer"
+                  : DELIVERY_DESCRIPTIONS[choice]}</span>
+              </span>
+            </DropdownMenuRadioItem>;
+          })}
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <p className="px-2 py-1.5 text-xs text-muted-foreground">Only a person's message interrupts; others steer in. The Send menu still picks per message.</p>
+      </DropdownMenuContent>
+    </DropdownMenu>
+    {note ? <p role={problem ? "alert" : undefined} className={problem && !problem.readOnly ? "px-2 pb-1 text-xs text-destructive" : "px-2 pb-1 text-xs text-muted-foreground"}>{note}</p> : null}
   </div>;
 }
