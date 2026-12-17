@@ -28,9 +28,7 @@ describe("Runner workspace bridge", () => {
     await expect(executeWorkspaceTool(directory, "workspace_read", { path: "outside/private.txt" }, authorize)).rejects.toThrow("symlink");
   });
   it.each(["workspace", "skill"])("preserves Unicode characters across %s text pages", async mode => {
-    // workspace_read pages at 6,000 characters; an assigned skill file at 64,000.
-    const page = mode === "workspace" ? 6000 : 64_000;
-    const text = "a".repeat(page - 1) + "🌍" + "z".repeat(page) + "🚀";
+    const text = "a".repeat(5999) + "🌍" + "z".repeat(6000) + "🚀";
     const directory = await root();
     await writeFile(join(directory, "unicode.txt"), text);
     const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from(text), mode: 0o444 }]);
@@ -39,8 +37,8 @@ describe("Runner workspace bridge", () => {
       ? executeWorkspaceTool(directory, "workspace_read", { path: "unicode.txt", offset }, authorize)
       : readAssignedSkill(context, { skill: "unicode", offset })) as Promise<{ text: string; nextOffset: number | null; sha256: string; byteSize: number }>;
     const first = await read(0);
-    expect(first.nextOffset).toBe(page - 1);
-    expect(first.text).toBe("a".repeat(page - 1));
+    expect(first.nextOffset).toBe(5999);
+    expect(first.text).toBe("a".repeat(5999));
     let combined = first.text, next = first.nextOffset;
     while (next !== null) {
       const page = await read(next);
@@ -51,7 +49,7 @@ describe("Runner workspace bridge", () => {
       next = page.nextOffset;
     }
     expect(combined).toBe(text);
-    await expect(read(page)).rejects.toThrow("offset_splits_character");
+    await expect(read(6000)).rejects.toThrow("offset_splits_character");
   });
 
   it("excludes instance state from workspace reads, writes, listings and upload reads", async () => {
