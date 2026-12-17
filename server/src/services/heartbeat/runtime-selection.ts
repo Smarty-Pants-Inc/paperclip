@@ -109,6 +109,34 @@ type Agent = typeof agents.$inferSelect;
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & Parameters<typeof buildNativeExecutionInput>[0]["issue"];
 
+/**
+ * The previous turn a kept native session's next opening is measured against: its run, the task brief it carries
+ * (the saved canonical brief for external chat, whose native inputs use a neutral title).
+ */
+export function previousNativeTurn(
+  previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
+  input: { issueId: string; currentExternalChat: boolean },
+) {
+  try {
+    const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
+    const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
+    const githubReviewConfigurationKeys = previousWake?.githubReviewConfigurations.map((config) => config.key);
+    if (input.currentExternalChat || previousWake?.externalChatProvider) {
+      // External native inputs use a neutral task title. Compare the saved canonical brief so old provider text is
+      // not repeated as a change, while genuine edits still arrive.
+      const savedIssue = parseObject(parseObject(previousNativeRun.contextSnapshot).paperclipIssue);
+      if (savedIssue.id !== input.issueId || typeof savedIssue.title !== "string" ||
+        (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
+      return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description as string | null },
+        githubReviewConfigurationKeys, nativeExecutionInput: previousInput };
+    }
+    return { runId: previousNativeRun.id, task: previousInput.task, githubReviewConfigurationKeys, nativeExecutionInput: previousInput };
+  } catch {
+    // An invalid prior snapshot must use the fresh bootstrap.
+    return null;
+  }
+}
+
 export interface NativeLifecycleTelemetry {
   provider: string;
   harness: string;
@@ -1102,30 +1130,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
-              previousTurn: (() => {
-                if (!previousNativeRun || nativeReviewRequest) return null;
-                try {
-                  const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
-                  const previousTask = previousInput.task;
-                  const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
-                  const githubReviewConfigurationKeys = previousWake?.githubReviewConfigurations.map((config) => config.key);
-                  if (paperclipWakePayload?.externalChatProvider || previousWake?.externalChatProvider) {
-                    // External native inputs use a neutral task title. Compare
-                    // the saved canonical brief so old provider text is not
-                    // repeated as a change, while genuine edits still arrive.
-                    const savedIssue = parseObject(parseObject(previousNativeRun.contextSnapshot).paperclipIssue);
-                    if (savedIssue.id !== issueRef.id || typeof savedIssue.title !== "string" ||
-                      (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
-                    return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description },
-                      githubReviewConfigurationKeys, nativeExecutionInput: previousInput,
-                    };
-                  }
-                  return { runId: previousNativeRun.id, task: previousTask, githubReviewConfigurationKeys, nativeExecutionInput: previousInput };
-                } catch {
-                  // An invalid prior snapshot must use the fresh bootstrap.
-                  return null;
-                }
-              })(),
+              previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
+                issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
+              }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,
               workspace: {
