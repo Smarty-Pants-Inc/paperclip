@@ -157,4 +157,28 @@ const support = await getEmbeddedPostgresTestSupport();
     // Once only.
     expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([]);
   }, 60_000);
+
+  // The person discards the older message that was left in the wake: the message is deleted and the now-empty wake is cancelled, keeping its saved ids. The turn then fails before replying to the
+  // steered one: its owed turn must come back exactly once, and the deleted message must not.
+  it("a steered message comes back into a wake the person emptied by discarding the older message", async () => {
+    const f = await seedMessages({ reserveFirst: true });
+    await providerTook(f, f.second, 2);
+    expect((await drain(f.scope))[0]).toBe("refused");
+    expect(await acknowledged(f.runId, f.second)).toBe("acknowledged");
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.scope.companyId));
+    expect(queuedCommentIdsFromWakePayload(wake!.payload)).toEqual([f.first]);
+    // Discard of the older message: the comment is deleted and the empty wake cancelled with its payload kept.
+    await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.first));
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, wake!.id));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
+    const after = async () => {
+      const [row] = await db.select({ payload: agentWakeupRequests.payload, status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+      return { ids: queuedCommentIdsFromWakePayload(row!.payload), status: row!.status };
+    };
+    expect(await after()).toEqual({ ids: [f.second], status: "deferred_issue_execution" });
+    // A second end of the same run owes nothing more.
+    expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([]);
+    expect(await after()).toEqual({ ids: [f.second], status: "deferred_issue_execution" });
+  }, 60_000);
 });
