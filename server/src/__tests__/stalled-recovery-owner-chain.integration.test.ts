@@ -7,6 +7,8 @@ import {
   agents,
   agentWakeupRequests,
   authUsers,
+  channelAccessMembers,
+  channels,
   companies,
   companyMemberships,
   createDb,
@@ -22,6 +24,8 @@ import { attentionRoutes } from "../routes/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { issueService } from "../services/issues.js";
+import { handoffTask } from "../services/headless-task-workflows.js";
+import { ensureChannel } from "../services/headless-channel-write-helpers.js";
 import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 
@@ -73,10 +77,15 @@ suite("a spent saved-work recovery that nobody waits on", () => {
   }
 
   /** The worker's run failed and its saved files could not be restored; the real writer records the spent hold. */
-  async function spentRecovery(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert> = {}) {
+  async function spentRecovery(companyId: string, workerId: string, task: Partial<typeof issues.$inferInsert> = {},
+    options: { existing?: boolean } = {}) {
     const issueId = task.id ?? randomUUID(), runId = randomUUID();
-    await db.insert(issues).values({ id: issueId, companyId, title: "Ship the report", status: "blocked",
-      assigneeAgentId: workerId, createdByUserId: PERSON, statusVersion: 3, ...task });
+    if (options.existing) {
+      await db.update(issues).set({ status: "blocked", assigneeAgentId: workerId, statusVersion: 3 }).where(eq(issues.id, issueId));
+    } else {
+      await db.insert(issues).values({ id: issueId, companyId, title: "Ship the report", status: "blocked",
+        assigneeAgentId: workerId, createdByUserId: PERSON, statusVersion: 3, ...task });
+    }
     const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId,
       invocationSource: "assignment", issueId, status: "running", runtimeMode: "legacy",
       startedAt: new Date(Date.now() - 60_000), nextEventSeq: 1, contextSnapshot: { issueId } }).returning();
@@ -438,6 +447,107 @@ suite("a spent saved-work recovery that nobody waits on", () => {
 
     expect(await recoveryTasksFor(ids.lead!, spent.issueId)).toEqual([]);
     expect(await recoveryTasksFor(ids.director!, spent.issueId), "the next manager up holds it").toHaveLength(1);
+  }, 60_000);
+
+  /** The routes as a given actor sees them. */
+  const routesAs = (actor: Record<string, unknown>) => {
+    const instance = express();
+    instance.use(express.json());
+    instance.use((req, _res, next) => { (req as any).actor = actor; next(); });
+    instance.use("/api", issueRoutes(db, {} as never));
+    instance.use(errorHandler);
+    return instance;
+  };
+  const personIn = (companyId: string) =>
+    ({ type: "board", source: "session", userId: PERSON, companyIds: [companyId], isInstanceAdmin: false });
+  const trustedIn = (companyId: string) => ({ principalType: "local_trusted", companyId, companyName: "Owner chain",
+    companyPrefix: "OC", agentIdentityPolicy: "open_local_profiles", userId: null, agentId: null, agentName: null,
+    agentRole: null, actorProfile: null, scopes: null, isInstanceAdmin: true, responsibleUserId: null }) as never;
+  /** The person shares a task, and so everything private under it, with an agent. */
+  async function share(companyId: string, issueId: string, agentId: string) {
+    const res = await request(routesAs(personIn(companyId))).post(`/api/issues/${issueId}/access-grants`)
+      .send({ subjectType: "agent", subjectId: agentId });
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+  }
+
+  it("never opens a recovery task for a task whose source thread's channel was made private later", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const channelId = randomUUID(), threadId = randomUUID(), sourceId = randomUUID();
+    await db.insert(channels).values({ id: channelId, companyId, path: "planning", visibility: "open" });
+    await db.insert(channelAccessMembers).values({ companyId, channelId, subjectType: "user", subjectId: PERSON });
+    await db.insert(issues).values({ id: threadId, companyId, title: "Planning thread", status: "in_progress",
+      channelId, createdByUserId: PERSON, assigneeUserId: PERSON });
+    // The stalled task was started from the thread: it is under it for privacy only, not as a subtask.
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, privacyParentIssueId: threadId });
+    // Later the channel is made private: the thread in it is marked private, the task under it is not.
+    await ensureChannel(db, companyId, trustedIn(companyId), { path: "planning", visibility: "private" },
+      { allowUpdateExisting: true });
+    expect((await db.select().from(issues).where(eq(issues.id, sourceId)))[0]?.visibility).toBe("open");
+    await share(companyId, threadId, ids.lead!);
+
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private task").toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
+
+  it("never opens a recovery task for a task handed into a private channel", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const openChannel = randomUUID(), privateChannel = randomUUID(), sourceId = randomUUID();
+    await db.insert(channels).values([{ id: openChannel, companyId, path: "intake", visibility: "open" },
+      { id: privateChannel, companyId, path: "legal", visibility: "private", createdByUserId: PERSON }]);
+    await db.insert(channelAccessMembers).values({ companyId, channelId: privateChannel, subjectType: "agent",
+      subjectId: ids.lead! });
+    await db.insert(issues).values({ id: sourceId, companyId, title: "Ship the report", status: "todo",
+      channelId: openChannel, createdByUserId: PERSON });
+    // The documented hand-off moves the task into the private channel.
+    await handoffTask(db, sourceId, { ...(trustedIn(companyId) as object) } as never,
+      { assignee: ids.worker!, channel: "legal" });
+    const [moved] = await db.select().from(issues).where(eq(issues.id, sourceId));
+    expect(moved).toMatchObject({ channelId: privateChannel, visibility: "open" });
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId }, { existing: true });
+
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private channel's task").toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
+
+  it("never opens a recovery task for a task under a private task for privacy only", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const privateId = randomUUID(), sourceId = randomUUID();
+    await db.insert(issues).values({ id: privateId, companyId, title: "A person's private plan", status: "in_progress",
+      visibility: "private", privacyRootIssueId: privateId, responsibleUserId: PERSON, createdByUserId: PERSON,
+      assigneeUserId: PERSON });
+    const spent = await spentRecovery(companyId, ids.worker!, { id: sourceId, privacyParentIssueId: privateId });
+    await share(companyId, privateId, ids.lead!);
+
+    await sweep(companyId);
+
+    expect(await recoveryTasksFor(ids.lead!, spent.issueId), "no open row points at a private task").toEqual([]);
+    expect(await wakesFor(ids.lead!)).toEqual([]);
+  }, 60_000);
+
+  it("never lets a reviewer limited to the recovery task find its source by searching the Blocked view", async () => {
+    const { companyId, ids } = await company(["lead"]);
+    const spent = await spentRecovery(companyId, ids.worker!, { title: "Quarterly zebra review" });
+    await sweep(companyId);
+    const [task] = await recoveryTasksFor(ids.lead!, spent.issueId);
+    expect(task).toBeTruthy();
+    const [reviewer] = await db.insert(agents).values({ companyId, name: "Limited reviewer", role: "engineer",
+      status: "active", adapterType: "process", permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
+        trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: task!.id } } } })
+      .returning();
+    const app = routesAs({ type: "agent", agentId: reviewer!.id, companyId, source: "agent_key" });
+    const search = async (word: string) => {
+      const list = await request(app).get(`/api/companies/${companyId}/issues?attention=blocked&q=${word}`);
+      const count = await request(app).get(`/api/companies/${companyId}/issues/count?attention=blocked&q=${word}`);
+      expect([list.status, count.status], JSON.stringify([list.body, count.body])).toEqual([200, 200]);
+      return { ids: (list.body as Array<{ id: string }>).map((row) => row.id), count: count.body.count as number };
+    };
+    expect(await search("stalled"), "the reviewer finds the recovery task by its own title")
+      .toEqual({ ids: [task!.id], count: 1 });
+    expect(await search("zebra"), "a word only the source's title holds finds nothing").toEqual({ ids: [], count: 0 });
   }, 60_000);
 
   it("drops the person's bare-block card once an agent holds the stalled task's recovery task", async () => {
