@@ -1,7 +1,7 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
-import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 
 /**
  * Ours: the masker for a person's input on its way to a provider: a wake's own comments, the messages a run's first turn
@@ -17,7 +17,7 @@ export async function providerInputRedactor(db: Db, input: {
   runId?: string | null;
   /** The run's issue, when known; otherwise read from the run. */
   issueId?: string | null;
-}): Promise<<T>(value: T) => T> {
+}): Promise<(<T>(value: T) => T) & { values: string[] }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
   // on the locks it holds.
   const executor = db;
@@ -45,8 +45,16 @@ export async function providerInputRedactor(db: Db, input: {
     [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]);
   const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
-  if (values.length === 0) return <T>(value: T): T => value;
-  return <T>(value: T): T => maskProviderText(value, values);
+  if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
+  return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
+}
+
+/** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
+export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
+
+/** Whether a string that is never rewritten (an id, an object key) holds a registered value in any of its forms. */
+function holdsRegisteredValue(text: string, values: string[]) {
+  return text.length >= 8 && redactionForms(values).some(form => form.length >= 8 && text.includes(form));
 }
 
 /**
@@ -62,10 +70,43 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
 function maskProviderText<T>(value: T, values: string[], key?: string): T {
-  if (typeof value === "string") return key !== undefined && PROTOCOL_KEY.test(key) ? value : redactRegisteredSecretValues(value, values);
+  if (typeof value === "string") {
+    if (key === undefined || !PROTOCOL_KEY.test(key)) return redactRegisteredSecretValues(value, values);
+    // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
+    if (holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    return value;
+  }
   if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, key)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
-  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, maskProviderText(entry, values, entryKey)])) as T;
+  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
+    if (holdsRegisteredValue(entryKey, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    return [entryKey, maskProviderText(entry, values, entryKey)];
+  })) as T;
+}
+
+/**
+ * A preview cut at a fixed length can end inside a value, leaving fewer of its first characters than the masker can
+ * recognise. Drop such a dangling start: up to seven final characters that begin a registered form.
+ */
+export function withoutDanglingValueStart(text: string, values: string[]) {
+  const forms = redactionForms(values);
+  for (let length = Math.min(7, text.length); length >= 1; length -= 1) {
+    const tail = text.slice(-length);
+    if (forms.some(form => form.length > length && form.startsWith(tail))) return text.slice(0, -length);
+  }
+  return text;
+}
+
+/** Drop a dangling value start from every clipped comment preview of a wake payload (bodyTruncated), in place. */
+function trimClippedPreviews(wake: unknown, values: string[]) {
+  const comments = wake && typeof wake === "object" ? (wake as { comments?: unknown }).comments : undefined;
+  if (!Array.isArray(comments) || values.length === 0) return;
+  for (const comment of comments) {
+    if (comment && typeof comment === "object" && (comment as { bodyTruncated?: unknown }).bodyTruncated === true
+      && typeof (comment as { body?: unknown }).body === "string") {
+      (comment as { body: string }).body = withoutDanglingValueStart((comment as { body: string }).body, values);
+    }
+  }
 }
 
 /**
@@ -95,7 +136,13 @@ export async function maskProviderContext(db: Db, scope: { companyId: string; ru
 export async function maskProviderInputAfterEnvironment<Locals extends Record<string, unknown>>(db: Db,
   scope: { companyId: string; runId?: string | null; issueId?: string | null }, context: Record<string, unknown>, locals: Locals) {
   await maskProviderContext(db, scope, context);
-  return (await providerInputRedactor(db, scope))(locals);
+  const mask = await providerInputRedactor(db, scope);
+  const masked = mask(locals);
+  // A value new to this run can be cut by a clipped preview: drop its dangling start, so the preview stays a prefix of
+  // the masked full copy and carries none of the value.
+  trimClippedPreviews(context.paperclipWake, mask.values);
+  trimClippedPreviews((masked as { paperclipWakePayload?: unknown }).paperclipWakePayload, mask.values);
+  return masked;
 }
 
 /** The error a delivery records when a person's input could not be masked (an unreadable registry). */
