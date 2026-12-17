@@ -13,6 +13,7 @@ import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation
 import { issueService } from "../services/issues.js";
 import { managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave } from "../services/managed-ai-session-personal-use.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { findNativeSessionResumeRun } from "../services/native-runtime/native-session-resume.js";
 
 // What a continued conversation holds is whatever every run of its native session put in it: native resume selects the
 // newest checkpoint by session id, whichever run wrote it. Real Postgres, the real child-completion summary
@@ -101,7 +102,17 @@ async function company() {
       status: "todo", visibility: "private", privacyRootIssueId: id, responsibleUserId: carol, assigneeAgentId: agentId, ...extra });
     return id;
   };
-  return { companyId, agentId, shared, carol, dave, session, runtime, runOfS, tools, finish, saved, continues, privateTask };
+  /** The native layer saves a run's own checkpoint of the session as its turn runs (a stopped turn keeps it; it only never publishes the row). */
+  const checkpointed = (runId: string, at: Date) => db.update(heartbeatRuns).set({ createdAt: at,
+    runnerProfileJson: { sessionCheckpoint: { sessionId: session, driverKind: "pi_rpc", providerSessionId: `provider-${runId.slice(0, 8)}`,
+      identity: { companyId, issueId: shared, runId, agentId, sessionId: session } } } }).where(eq(heartbeatRuns.id, runId));
+  /** The run native resume selects for `runId` on the session (runtime-selection.ts findNativeSessionResumeRun: the newest run of the session with a checkpoint). */
+  const resumeSource = async (runId: string) => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    return (await findNativeSessionResumeRun(db, { companyId, agentId, issueId: shared, normalizedSessionId: session, currentRunId: runId,
+      beforeCreatedAt: run!.createdAt }))?.id ?? null;
+  };
+  return { companyId, agentId, shared, carol, dave, session, runtime, runOfS, tools, finish, saved, continues, privateTask, checkpointed, resumeSource };
 }
 
 describe("shared AI connection: the whole native session decides, not the task row", () => {
@@ -183,5 +194,44 @@ describe("shared AI connection: the whole native session decides, not the task r
     const observed = { sources: sources ?? [], daveContinues: await f.continues(row2, d, f.dave) };
     console.log("OBS clean-lineage", JSON.stringify(observed));
     expect(observed).toEqual({ sources: [], daveContinues: true });
+  }, 60_000);
+
+  /**
+   * carol writes the conversation; dave joins her clean session (this release lets him), his turn finds HIS private task Y, and he presses Stop. The row is
+   * never published, so it still names carol's identity, but his checkpoint is the session's newest, and the native session id is on his run before dispatch
+   * (runtime-selection.ts, persistedNativeSessionId). carol's next turn would resume HIS checkpoint.
+   */
+  async function daveJoinsAndStops(readsPrivate: boolean) {
+    const f = await company();
+    const marker = `joined-marker-${randomUUID().slice(0, 8)}`;
+    await f.privateTask(marker, { responsibleUserId: f.dave });
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const first = await f.runOfS(f.carol);
+    await f.checkpointed(first.id, new Date(Date.now() - 30 * 60_000));
+    await f.finish(first.id, "succeeded");
+    const row = await f.saved(first.id, c);
+    const daveMayJoin = await f.continues(row, d, f.dave);
+    const joined = await f.runOfS(f.dave);
+    await f.checkpointed(joined.id, new Date(Date.now() - 20 * 60_000));
+    const found = readsPrivate
+      ? (await f.tools(joined.id).execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: marker } }) as { tasks: Array<{ title?: string }> })
+        .tasks.some(task => task.title?.includes(marker))
+      : false;
+    await f.finish(joined.id, "cancelled");
+    const back = await f.runOfS(f.carol);
+    return { daveMayJoin, daveFoundY: found, resumesDavesTurn: await f.resumeSource(back.id) === joined.id, carolContinues: await f.continues(row, c, f.carol) };
+  }
+
+  it("RED: the writer carol, after dave joined her clean session, found his private task and was stopped before publishing, is refused", async () => {
+    const observed = await daveJoinsAndStops(true);
+    console.log("OBS writer-after-join", JSON.stringify(observed));
+    expect(observed).toEqual({ daveMayJoin: true, daveFoundY: true, resumesDavesTurn: true, carolContinues: false });
+  }, 60_000);
+
+  // What must still work: when dave's stopped turn in her session read nothing through his own permissions, carol keeps her conversation.
+  it("the writer carol keeps her conversation after dave's clean turn in it was stopped", async () => {
+    const observed = await daveJoinsAndStops(false);
+    console.log("OBS writer-after-clean-join", JSON.stringify(observed));
+    expect(observed).toEqual({ daveMayJoin: true, daveFoundY: false, resumesDavesTurn: true, carolContinues: true });
   }, 60_000);
 });

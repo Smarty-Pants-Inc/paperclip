@@ -1965,6 +1965,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )
                   .returning();
                 await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+                // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.
+                if (claimedRun && !lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
                 if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
                 confirmRunAdmissionStillOpen(claimedRun, run.agentId);
                 return claimedRun
@@ -2077,6 +2079,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 )
                 .returning();
               await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+              // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.
+              if (claimedRun && !lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
               if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
               return claimedRun
@@ -2171,6 +2175,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
+            // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.
+            if (claimedRun && !lockedRun.startedAt) await stampReadTrackedRun(claimTx as unknown as Db, { companyId: run.companyId, runId: run.id });
             await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
             if (localDispatch && claimedRun) await confirmSharedAdmission(claimTx);
             confirmRunAdmissionStillOpen(claimedRun, run.agentId);
@@ -2185,10 +2191,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           throw error;
         });
     if (!claimed) return null;
-    // Ours: the first claim of a run by this release (every path above: an ordinary claim, a native review's, a queued
-    // message's) stamps that its reads and prompts are counted from its start, before anything runs. A run that had
-    // started before (a retry, or recovery across the upgrade) is not stamped (managed-ai-session-personal-use.ts).
-    if (!run.startedAt && claimed.status === "running") await stampReadTrackedRun(db, { companyId: run.companyId, runId: run.id });
 
     publishLiveEvent({
       companyId: claimed.companyId,

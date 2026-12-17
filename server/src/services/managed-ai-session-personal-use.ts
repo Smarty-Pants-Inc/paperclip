@@ -222,12 +222,12 @@ export async function recordPromptSourcesBeyondTask(db: Db, input: {
  * included) are returned for the holder check.
  */
 export async function nativeSessionLineage(db: Db, input: { companyId: string; agentId: string; nativeSessionId: string })
-  : Promise<{ clean: boolean; runIds: Set<string>; persons: string[] }> {
+  : Promise<{ clean: boolean; runIds: Set<string>; persons: string[]; starters: string[] }> {
   const runs = await db.select({ id: heartbeatRuns.id, responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
   const runIds = new Set(runs.map(run => run.id));
-  if (runs.length === 0) return { clean: false, runIds, persons: [] };
+  if (runs.length === 0) return { clean: false, runIds, persons: [], starters: [] };
   const [untracked] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeSessionId, input.nativeSessionId),
@@ -246,7 +246,17 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
       eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
   const persons = [...new Set([...runs.map(run => run.responsibleUserId), ...contexts.map(context => context.userId)]
     .filter((person): person is string => typeof person === "string" && person.length > 0))];
-  return { clean: !untracked && !marked, runIds, persons };
+  // The people whose own turn ran the session (a run's first identity, not a Steer into it, which moves the run's
+  // responsible user); a run without identity records counts its responsible user.
+  const initial = await db.selectDistinct({ runId: runIdentityContexts.runId, userId: runIdentityContexts.responsibleUserId })
+    .from(runIdentityContexts)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId), eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
+    .where(and(eq(runIdentityContexts.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      eq(heartbeatRuns.nativeSessionId, input.nativeSessionId), sql`${runIdentityContexts.cause} <> 'steering'`));
+  const withIdentity = new Set(initial.map(row => row.runId));
+  const starters = [...new Set([...initial.map(row => row.userId), ...runs.filter(run => !withIdentity.has(run.id)).map(run => run.responsibleUserId)]
+    .filter((person): person is string => typeof person === "string" && person.length > 0))];
+  return { clean: !untracked && !marked, runIds, persons, starters };
 }
 
 /** Everyone a run was for: its responsible user and every identity context (a Steer adds one). */
@@ -358,7 +368,9 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
-  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) return { compatible: true, sharedGrantMigration: false };
+  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) {
+    return { compatible: await writerMayResume(db, input), sharedGrantMigration: false };
+  }
   if (!runtime.sharedIdentity || input.explicitResume || !input.responsibleUserId || input.portableTask !== false
     || input.readsCounted !== true) {
     return { compatible: false, sharedGrantMigration: false };
@@ -374,6 +386,24 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...record.persons, ...lineage.persons, input.responsibleUserId]);
   const allowed = held.size === 0;
   return { compatible: allowed, sharedGrantMigration: allowed };
+}
+
+/**
+ * The conversation's own writer (the row's stored identity is this person's) continues exactly as in the build before,
+ * unless another person's own turn joined the native session it resumes (only this release lets one, on the company's
+ * own account). The row's identity does not change when such a turn is stopped before it publishes, yet native resume
+ * selects that turn's newer checkpoint. Then the writer returns only on the same conditions as any other person: every
+ * run of the session stamped and unmarked, and no one it was for ever holding a personal credential. A Steer into a
+ * run is not another person's own turn (as before, the writer keeps such a conversation).
+ */
+async function writerMayResume(db: Db, input: { companyId: string; responsibleUserId: string | null;
+  managedAiRuntime: { sharedIdentity?: true }; agentId?: string; nativeSessionId?: string | null }): Promise<boolean> {
+  if (!input.managedAiRuntime.sharedIdentity || !input.agentId || !input.nativeSessionId || !isUuidLike(input.nativeSessionId)) return true;
+  const lineage = await nativeSessionLineage(db, { companyId: input.companyId, agentId: input.agentId, nativeSessionId: input.nativeSessionId });
+  if (lineage.starters.every(person => person === input.responsibleUserId)) return true;
+  if (!lineage.clean) return false;
+  const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...lineage.persons, input.responsibleUserId]);
+  return held.size === 0;
 }
 
 /**
