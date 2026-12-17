@@ -19,15 +19,8 @@ export const fileContinuesInstruction = (nextOffset: number, input: { versionId:
 export type SkillPage = { chars: number; bytes: number };
 /** 19 KiB through the end of the text field sits under a harness's 20 KiB cut of one result, which loses every field after the text. */
 export const SKILL_FILE_PAGE: SkillPage = { chars: SKILL_FILE_PAGE_CHARS, bytes: 19 * 1024 };
-/**
- * The serialized bytes a result spends before its escaped text content: its fields before the text, the comma, the `"text":` key
- * and the two quotes. Put every field that precedes `text` in `prefix`, with the longest values it can take (nextOffset, the
- * continue line), so the bound holds whichever page it turns out to be.
- */
-export function textFieldReserve(prefix: Record<string, unknown>): number {
-  const json = JSON.stringify(prefix);
-  return Buffer.byteLength(json.slice(0, -1)) + (json.length > 2 ? 1 : 0) + Buffer.byteLength('"text":') + 2;
-}
+/** Stub: reserves nothing yet. */
+export const itemReserve = (_item: Record<string, unknown>) => 0;
 /** The serialized bytes of one code point inside a JSON string (JSON.stringify's escapes). */
 function escapedBytes(code: number): number {
   if (code < 0x20) return code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6;
@@ -55,3 +48,4 @@ export function skillPageEnd(text: string, offset: number, page: SkillPage, rese
   }
   return end;
 }
+export const textFieldReserve = itemReserve;
