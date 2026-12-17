@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -13,6 +13,7 @@ import {
 } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
@@ -68,9 +69,15 @@ export async function waitForWarmPredecessorOfSameRunRetry(input: {
       leaseOwner: nativeRunFinalizations.leaseOwner, attempt: nativeRunFinalizations.attempt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
         eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
-    // Only this attempt's own claim counts, read past any later entry of another writer, and only for an unstarted
-    // retry: the owner wait admits no run past its first provider attempt, whose own recovery handles a live owner.
-    const claim = coordinator?.leaseOwner === input.leaseOwner && coordinator.attempt === 0 ? currentSameRunResumeClaim(coordinator) : null;
+    // Only this attempt's own claim counts, read past any later entry of another writer, and only for a retry the
+    // owner wait admits: an unstarted one, or one past its first provider attempt with no provider evidence and no
+    // checkpoint authority of its own (it carries its predecessor's session untouched).
+    const claim = coordinator?.leaseOwner === input.leaseOwner ? currentSameRunResumeClaim(coordinator) : null;
+    if (claim && coordinator!.attempt !== 0) {
+      const [authority] = await input.db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+        .where(and(eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(1);
+      if (authority || (await nativeSessionProviderEvidence(input.db, [binding.runId])).has(binding.runId)) return;
+    }
     const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
     if (!claim) return;
     // A retry that waited on an owner, or that has no provider session of its own yet (a bootstrap retry, or a
