@@ -60,6 +60,7 @@ import {
   githubReviewConclusion,
   githubReviewPathIsExcluded,
   githubReviewLineIsInPatch,
+  githubSavedReviewInstructions,
   validateGitHubReviewAssessment,
 } from "./chat-github-review-policy.js";
 import {
@@ -1092,12 +1093,20 @@ export function githubChatReviewService(
         throw conflict(
           "The PR head changed. Read current metadata before starting a review.",
         );
+      // Read with this call's scope: the configuration as saved now, which can
+      // be newer than the snapshot this request was admitted with.
+      const savedReviewInstructions = githubSavedReviewInstructions(
+        source.config.configuration,
+        source.config.revision,
+        source.repositoryId,
+      );
       const review = await reviewForHead(source, pull);
       return {
         reviewId: review.id,
         reviewedCommit: review.headSha,
         state: review.state,
         findingCategories: review.policySnapshot.findingCategories,
+        savedReviewInstructions,
       };
     }
     if (name === "submit_review") {
