@@ -4,7 +4,14 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { createDb, agents, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { createDb, agents, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues, projectWorkspaces, projects,
+  runIdentityContexts } from "@paperclipai/db";
+import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
+import { queryExecutionWorkspaceHolder, querySharedWorkspaceHolder } from "../services/heartbeat/retries.js";
+import { environmentService } from "../services/environments.js";
+import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { buildExecutionWorkspaceAdapterConfig } from "../services/execution-workspace-policy.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
@@ -294,5 +301,101 @@ describe("shared AI connection: the whole native session decides, not the task r
       body: `Private comment ${marker}` }).returning();
     await expect(promptedRun(f, { issueId: f.shared, taskId: f.shared, wakeReason: "issue_commented", wakeCommentId: comment!.id,
       wakeCommentIds: [comment!.id] })).rejects.toThrow("continuation_source_context_missing");
+  }, 60_000);
+
+  // A run's identity records as the dispatch writes them: an inherited dispatch identity first, then the person whose instruction it carries.
+  const identity = (companyId: string, runId: string, person: string, revision: number, correlationId: string) =>
+    db.insert(runIdentityContexts).values({ companyId, runId, revision, responsibleUserId: person, cause: "instruction", correlationId });
+
+  it("RED (same writer): carol writes, dave joins, searches his own private task and publishes; dave writes again and keeps his own conversation", async () => {
+    const f = await company();
+    const marker = `own-marker-${randomUUID().slice(0, 8)}`;
+    await f.privateTask(marker, { responsibleUserId: f.dave });
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const first = await f.runOfS(f.carol);
+    await f.finish(first.id, "succeeded");
+    const row = await f.saved(first.id, c);
+    const daveMayJoin = await f.continues(row, d, f.dave);
+    const joined = await f.runOfS(f.dave);
+    // His run inherits carol's dispatch identity, then takes his own instruction: two identities that are not Steers on one run.
+    await identity(f.companyId, joined.id, f.carol, 1, "dispatch");
+    await identity(f.companyId, joined.id, f.dave, 2, `message:${randomUUID()}`);
+    const found = (await f.tools(joined.id).execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: marker } }) as
+      { tasks: Array<{ title?: string }> }).tasks.some(task => task.title?.includes(marker));
+    await f.finish(joined.id, "succeeded");
+    const published = await f.saved(joined.id, d, row);
+    const observed = { daveMayJoin, daveFoundY: found, daveContinuesOwn: await f.continues(published, d, f.dave),
+      carolContinues: await f.continues(published, c, f.carol) };
+    console.log("OBS same-writer", JSON.stringify(observed));
+    expect(observed).toEqual({ daveMayJoin: true, daveFoundY: true, daveContinuesOwn: true, carolContinues: false });
+  }, 60_000);
+
+  /** carol's message on S, taken by her turn (its wake comment), which replies cleanly; then `change` happens to her message; then dave writes. */
+  async function changedAfterDelivery(change: "deleted" | "edited" | "none") {
+    const f = await company();
+    const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
+    const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.shared, authorType: "user", authorUserId: f.carol,
+      body: "Draft the notes; my home address is on file.", createdAt: new Date(Date.now() - 120_000), updatedAt: new Date(Date.now() - 120_000) }).returning();
+    const run = await f.runOfS(f.carol, { context: { issueId: f.shared, wakeReason: "issue_commented", wakeCommentId: message!.id, wakeCommentIds: [message!.id] } });
+    await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, run.id));
+    await f.finish(run.id, "succeeded");
+    const row = await f.saved(run.id, c);
+    if (change === "deleted") await db.update(issueComments).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(issueComments.id, message!.id));
+    if (change === "edited") await db.update(issueComments).set({ body: "Draft the notes.", updatedAt: new Date() }).where(eq(issueComments.id, message!.id));
+    return { daveContinues: await f.continues(row, d, f.dave), carolContinues: await f.continues(row, c, f.carol) };
+  }
+
+  it.each(["deleted", "edited"] as const)("RED: carol's message the session holds was %s after her clean turn; dave does not continue that session", async change => {
+    const observed = await changedAfterDelivery(change);
+    console.log(`OBS message-${change}`, JSON.stringify(observed));
+    expect(observed).toEqual({ daveContinues: false, carolContinues: true });
+  }, 60_000);
+
+  // What must still work: the same message, unchanged, still lets dave continue.
+  it("carol's message unchanged after her clean turn: dave continues", async () => {
+    const observed = await changedAfterDelivery("none");
+    console.log("OBS message-unchanged", JSON.stringify(observed));
+    expect(observed).toEqual({ daveContinues: true, carolContinues: true });
+  }, 60_000);
+
+  // S works in a shared project folder; while carol's turn of S is placed there, another task's run already holds that folder. Placement adds a
+  // note naming that run and task to the task prompt, after task preparation named the prompt's sections.
+  it("RED: the shared-folder note naming another task's run, added at placement, marks carol's run; dave is refused", async () => {
+    const f = await company();
+    const projectId = randomUUID(), projectWorkspaceId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId: f.companyId, name: "Workspace project", status: "in_progress" });
+    await db.insert(projectWorkspaces).values({ id: projectWorkspaceId, companyId: f.companyId, projectId, name: "Primary workspace",
+      cwd: "/workspaces/primary", isPrimary: true, sharedWorkspaceKey: `key-${projectWorkspaceId}` });
+    await db.update(issues).set({ projectId, projectWorkspaceId, executionWorkspaceSettings: { mode: "shared_workspace" } }).where(eq(issues.id, f.shared));
+    const otherTask = await f.privateTask(`holder-${randomUUID().slice(0, 8)}`, { projectId, projectWorkspaceId });
+    const [holder] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", startedAt: new Date(),
+      contextSnapshot: { issueId: otherTask } }).returning();
+    const run = await f.runOfS(f.carol);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.shared));
+    const context: Record<string, unknown> = { issueId: f.shared, paperclipTaskMarkdown: "# Shared task S", paperclipTaskMarkdownAssignment: "# Shared task S" };
+    const issueSettings = { mode: "shared_workspace" as const };
+    const selection: HeartbeatEnvironmentSelectionInput = {
+      run, agent: agent!, task: { issueRef: { ...issue!, executionWorkspaceId: null }, issueContext: issue!, issueId: f.shared,
+        executionProjectId: projectId, workspaceProjectContext: { hasWorkspace: true }, boundSourceWorkspace: null, hasSelectedWorkspaceSource: false,
+        taskWorkspaceIntent: null, responsibleUserId: f.carol, context, freshWorkspace: null },
+      policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} } as never,
+        requestedExecutionWorkspaceMode: "shared_workspace", isolatedWorkspacesEnabled: true, projectExecutionWorkspacePolicy: null,
+        issueExecutionWorkspaceSettings: issueSettings },
+      config: { config: agent!.adapterConfig as Record<string, unknown>, sourceWorkspaceConfig: buildExecutionWorkspaceAdapterConfig({
+        agentConfig: agent!.adapterConfig as Record<string, unknown>, projectPolicy: null, issueSettings, mode: "shared_workspace", legacyUseProjectWorkspace: null }),
+        issueAssigneeOverrides: null },
+      services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db), instanceSettings: instanceSettingsService(db),
+        findSharedWorkspaceHolder: input => querySharedWorkspaceHolder(db, input), findExecutionWorkspaceHolder: input => queryExecutionWorkspaceHolder(db, input) },
+    };
+    await selectHeartbeatEnvironment(db, selection);
+    // Runtime selection marks the run, before the prompt is built, with what the prompt carries beyond its own task.
+    await (await personalUse()).recordRunPromptSources?.(db as never, { companyId: f.companyId, runId: run.id, context } as never);
+    await f.finish(run.id, "succeeded");
+    const row = await f.saved(run.id, await f.runtime(f.carol));
+    const observed = { promptNamesHolder: String(context.paperclipTaskMarkdown).includes(holder!.id),
+      daveContinues: await f.continues(row, await f.runtime(f.dave), f.dave) };
+    console.log("OBS shared-folder-note", JSON.stringify(observed));
+    expect(observed).toEqual({ promptNamesHolder: true, daveContinues: false });
   }, 60_000);
 });

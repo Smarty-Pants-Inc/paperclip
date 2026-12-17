@@ -991,7 +991,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt
       // is built, so its conversation never continues for another person (managed-ai-session-personal-use.ts).
       await recordRunPromptSources(db, { companyId: agent.companyId, runId: run.id, context, projectRepositoryPaths,
-        nativeReview: Boolean(nativeReviewRequest) });
+        nativeReview: Boolean(nativeReviewRequest),
+        // Every other prompt-bearing input of the native execution below, under the same default-deny list.
+        otherInputs: {
+          communicationGuidance: context.paperclipTaskCommunicationGuidance,
+          turnContext: context.paperclipTurnContext,
+          caseContext: nativeReviewRequest ? null : context.paperclipCase,
+          planningContext: executionMode === "plan" ? pinnedPlanMarkdown : null,
+          interactionResponses,
+          swarmRequest: antigravitySwarm ? antigravitySwarm.request : null,
+          configuredSecretNames: input.config.configuredSecretNames ?? [],
+        } });
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),

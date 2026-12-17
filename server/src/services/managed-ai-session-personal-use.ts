@@ -1,6 +1,6 @@
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
-  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, issues, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
+  type Db, issueComments, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, issues, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
   toolConnectionAppSyncs, toolConnections,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -301,57 +301,112 @@ export async function recordPromptSourcesBeyondTask(db: Db, input: {
  */
 export async function recordRunPromptSources(db: Db, input: {
   companyId: string; runId: string; context: Record<string, unknown>; projectRepositoryPaths?: readonly string[]; nativeReview?: boolean;
+  /** The native execution's other prompt-bearing inputs, by name (default-deny: TASK_OWN_RUN_INPUTS). */
+  otherInputs?: Record<string, unknown>;
 }): Promise<string[]> {
   const sections = Array.isArray(input.context[PROMPT_SECTIONS_BEYOND_TASK_KEY])
     ? (input.context[PROMPT_SECTIONS_BEYOND_TASK_KEY] as unknown[]).filter((name): name is string => typeof name === "string") : [];
+  const inputs = Object.entries(input.otherInputs ?? {}).filter(([name, value]) => hasContent(value) && !TASK_OWN_RUN_INPUTS.has(name))
+    .map(([name]) => `runInput.${name}`);
   return recordPromptSourcesBeyondTask(db, { companyId: input.companyId, runId: input.runId, wake: input.context.paperclipWake,
     projectRepositoryPaths: input.projectRepositoryPaths,
-    otherSources: [...(input.nativeReview ? ["nativeReview"] : []), ...sections.map(name => `taskPrompt.${name}`)] });
+    otherSources: [...(input.nativeReview ? ["nativeReview"] : []), ...sections.map(name => `taskPrompt.${name}`), ...inputs] });
+}
+
+/**
+ * The native execution's other prompt-bearing inputs (runtime-selection.ts, beside the task prompt and the wake) that carry only the run's own
+ * task or settings, for anyone who runs it: the task's own chat communication guidance, its turn context (digests of its description and
+ * comments), its pinned plan, its interaction responses, a /swarm's verified request on it, and the configured secret NAMES (a personal secret
+ * makes its owner a holder). Every other input with content marks the run: a workflow case's context, and any input added later.
+ */
+export const TASK_OWN_RUN_INPUTS = new Set([
+  "communicationGuidance", "turnContext", "planningContext", "interactionResponses", "swarmRequest", "configuredSecretNames",
+]);
+
+/** One run of a native session: whose turn it was, everyone it was for, whether its reads were counted from its start and whether any marked it,
+ * and the messages it delivered into the session (with the revision delivered, when the turn recorded one). */
+export type LineageRun = { id: string; owner: string | null; persons: string[]; tracked: boolean; marked: boolean;
+  delivered: Array<{ id: string; revision: string | null }>; startedAt: Date | null };
+
+const recordOf = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/**
+ * The messages a run delivered into its session: its wake comments, its first-turn queued input, the messages its sent prompt delivered
+ * whole (with their revision), and the messages steered into its turn (a steered message counts like a comment).
+ */
+function deliveredMessages(run: typeof heartbeatRuns.$inferSelect,
+  firstTurnCommentIds: (run: typeof heartbeatRuns.$inferSelect) => readonly string[]): Array<{ id: string; revision: string | null }> {
+  const context = recordOf(run.contextSnapshot);
+  const delivered = new Map<string, string | null>();
+  const add = (id: unknown, revision: string | null = null) => {
+    if (typeof id === "string" && isUuidLike(id)) delivered.set(id, revision ?? delivered.get(id) ?? null);
+  };
+  for (const id of Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []) add(id);
+  add(context.wakeCommentId);
+  for (const id of firstTurnCommentIds(run)) add(id);
+  for (const [id, receipt] of Object.entries(recordOf(recordOf(run.resultJson).queuedSteeringAcknowledgements)))
+    if (recordOf(receipt).status === "acknowledged") add(id);
+  for (const [id, revision] of Object.entries(recordOf(recordOf(run.runnerProfileJson).nativeDeliveredContinuationMessages)))
+    add(id, typeof revision === "string" ? revision : null);
+  return [...delivered].map(([id, revision]) => ({ id, revision }));
 }
 
 /**
  * The conversation a native session holds is written by every run that ran it: all runs with its native session id,
  * stopped and unpublished ones included (native resume selects the newest checkpoint by that id, whichever run wrote
- * it). It may continue for another person only if each of those runs was stamped at its first claim, none of them read
- * through its person's own permissions or was given another task's content, and the people they were for (Steers
- * included) are returned for the holder check.
+ * it). For each run: whose turn it was (its latest identity that is not a Steer: the person its turn was for, an inherited
+ * dispatch identity before it notwithstanding; a run without identity records counts its responsible user), everyone it was
+ * for (Steers included), whether it was stamped at its first claim and whether anything marked it, and what it delivered.
+ * `clean`: every run stamped and unmarked.
  */
 export async function nativeSessionLineage(db: Db, input: { companyId: string; agentId: string; nativeSessionId: string })
-  : Promise<{ clean: boolean; runIds: Set<string>; persons: string[]; starters: string[] }> {
-  const runs = await db.select({ id: heartbeatRuns.id, responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+  : Promise<{ clean: boolean; runIds: Set<string>; persons: string[]; runs: LineageRun[] }> {
+  const rows = await db.select().from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
-  const runIds = new Set(runs.map(run => run.id));
-  if (runs.length === 0) return { clean: false, runIds, persons: [], starters: [] };
-  const [untracked] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-    eq(heartbeatRuns.nativeSessionId, input.nativeSessionId),
-    sql`not exists (select 1 from ${personReadTrackedRuns} where ${personReadTrackedRuns.companyId} = ${heartbeatRuns.companyId}
-      and ${personReadTrackedRuns.runId} = ${heartbeatRuns.id} and ${personReadTrackedRuns.trackingVersion} >= ${READ_TRACKING_VERSION})`,
-  )).limit(1);
-  const [marked] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-    eq(heartbeatRuns.nativeSessionId, input.nativeSessionId),
-    sql`exists (select 1 from ${personScopedReads} where ${personScopedReads.companyId} = ${heartbeatRuns.companyId}
-      and ${personScopedReads.runId} = ${heartbeatRuns.id})`,
-  )).limit(1);
-  const contexts = await db.selectDistinct({ userId: runIdentityContexts.responsibleUserId }).from(runIdentityContexts)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId), eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
-    .where(and(eq(runIdentityContexts.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-      eq(heartbeatRuns.nativeSessionId, input.nativeSessionId)));
-  const persons = [...new Set([...runs.map(run => run.responsibleUserId), ...contexts.map(context => context.userId)]
-    .filter((person): person is string => typeof person === "string" && person.length > 0))];
-  // The people whose own turn ran the session (a run's first identity, not a Steer into it, which moves the run's
-  // responsible user); a run without identity records counts its responsible user.
-  const initial = await db.selectDistinct({ runId: runIdentityContexts.runId, userId: runIdentityContexts.responsibleUserId })
-    .from(runIdentityContexts)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runIdentityContexts.runId), eq(heartbeatRuns.companyId, runIdentityContexts.companyId)))
-    .where(and(eq(runIdentityContexts.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-      eq(heartbeatRuns.nativeSessionId, input.nativeSessionId), sql`${runIdentityContexts.cause} <> 'steering'`));
-  const withIdentity = new Set(initial.map(row => row.runId));
-  const starters = [...new Set([...initial.map(row => row.userId), ...runs.filter(run => !withIdentity.has(run.id)).map(run => run.responsibleUserId)]
-    .filter((person): person is string => typeof person === "string" && person.length > 0))];
-  return { clean: !untracked && !marked, runIds, persons, starters };
+  const runIds = new Set(rows.map(run => run.id));
+  if (rows.length === 0) return { clean: false, runIds, persons: [], runs: [] };
+  const ids = [...runIds];
+  const tracked = new Set((await db.select({ runId: personReadTrackedRuns.runId }).from(personReadTrackedRuns).where(and(
+    eq(personReadTrackedRuns.companyId, input.companyId), inArray(personReadTrackedRuns.runId, ids),
+    sql`${personReadTrackedRuns.trackingVersion} >= ${READ_TRACKING_VERSION}`))).map(row => row.runId));
+  const marked = new Set((await db.select({ runId: personScopedReads.runId }).from(personScopedReads).where(and(
+    eq(personScopedReads.companyId, input.companyId), inArray(personScopedReads.runId, ids)))).map(row => row.runId));
+  const contexts = await db.select({ runId: runIdentityContexts.runId, userId: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause,
+    revision: runIdentityContexts.revision }).from(runIdentityContexts)
+    .where(and(eq(runIdentityContexts.companyId, input.companyId), inArray(runIdentityContexts.runId, ids)));
+  const isPerson = (person: unknown): person is string => typeof person === "string" && person.length > 0;
+  // Read lazily: the first-turn receipt module sits above this one in the import graph.
+  const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
+  const firstTurnCommentIds = (run: typeof heartbeatRuns.$inferSelect) => readFirstTurnQueuedInputReceipt(run)?.commentIds ?? [];
+  const runs: LineageRun[] = rows.map(run => {
+    const own = contexts.filter(context => context.runId === run.id);
+    const latest = own.filter(context => context.cause !== "steering").sort((a, b) => b.revision - a.revision)[0];
+    return { id: run.id, owner: latest ? latest.userId ?? null : run.responsibleUserId ?? null,
+      persons: [...new Set([run.responsibleUserId, ...own.map(context => context.userId)].filter(isPerson))],
+      tracked: tracked.has(run.id), marked: marked.has(run.id), delivered: run.startedAt ? deliveredMessages(run, firstTurnCommentIds) : [], startedAt: run.startedAt };
+  });
+  const persons = [...new Set(runs.flatMap(run => run.persons))];
+  return { clean: runs.every(run => run.tracked && !run.marked), runIds, persons, runs };
+}
+
+/**
+ * Whether every message these runs delivered into the session still exists, is not deleted, and is unedited since it was delivered (the revision
+ * the turn delivered, or, when the turn recorded none, the run's start). A conversation that holds a message its author has since deleted or
+ * changed never continues for anyone else: the other person would see words that are no longer there.
+ */
+export async function lineageMessagesUnchanged(db: Db, companyId: string, runs: readonly LineageRun[]): Promise<boolean> {
+  const wanted = runs.flatMap(run => run.delivered.map(message => ({ ...message, since: run.startedAt })));
+  if (wanted.length === 0) return true;
+  const rows = await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt, deletedAt: issueComments.deletedAt }).from(issueComments)
+    .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, [...new Set(wanted.map(message => message.id))])));
+  const byId = new Map(rows.map(row => [row.id, row]));
+  return wanted.every(message => {
+    const row = byId.get(message.id);
+    if (!row || row.deletedAt) return false;
+    const limit = message.revision ? Date.parse(message.revision) : message.since?.getTime() ?? 0;
+    return Number.isFinite(limit) && row.updatedAt.getTime() <= limit;
+  });
 }
 
 /** Everyone a run was for: its responsible user and every identity context (a Steer adds one). */
@@ -478,27 +533,31 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   if (!input.agentId || !input.nativeSessionId || !isUuidLike(input.nativeSessionId)) return { compatible: false, sharedGrantMigration: false };
   const lineage = await nativeSessionLineage(db, { companyId: input.companyId, agentId: input.agentId, nativeSessionId: input.nativeSessionId });
   if (!lineage.clean || !input.lastRunId || !lineage.runIds.has(input.lastRunId)) return { compatible: false, sharedGrantMigration: false };
+  // Every message the session holds is still there, unedited: a deleted or changed message never reaches another person.
+  if (!await lineageMessagesUnchanged(db, input.companyId, lineage.runs)) return { compatible: false, sharedGrantMigration: false };
   const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...record.persons, ...lineage.persons, input.responsibleUserId]);
   const allowed = held.size === 0;
   return { compatible: allowed, sharedGrantMigration: allowed };
 }
 
 /**
- * The conversation's own writer (the row's stored identity is this person's) continues exactly as in the build before,
- * unless another person's own turn joined the native session it resumes (only this release lets one, on the company's
- * own account). The row's identity does not change when such a turn is stopped before it publishes, yet native resume
- * selects that turn's newer checkpoint. Then the writer returns only on the same conditions as any other person: every
- * run of the session stamped and unmarked, and no one it was for ever holding a personal credential. A Steer into a
- * run is not another person's own turn (as before, the writer keeps such a conversation).
+ * The conversation's own writer (the row's stored identity is this person's) continues as in the build before: her own turns never stop her,
+ * whatever they read. Only when another person's own turn ran the native session it resumes (only this release lets one, on the company's own
+ * account) does she return on that turn's conditions: the row's identity does not change when such a turn is stopped before it publishes, yet
+ * native resume selects its newer checkpoint. Then every turn that is not hers must have been stamped at its first claim and never marked, no one
+ * those turns were for may ever have held a personal credential, and every message they delivered must still be there, unedited. A turn is hers by
+ * its latest identity that is not a Steer: a Steer into her own turn is not another person's own turn (as before, she keeps such a conversation).
  */
 async function writerMayResume(db: Db, input: { companyId: string; responsibleUserId: string | null;
   managedAiRuntime: { sharedIdentity?: true }; agentId?: string; nativeSessionId?: string | null }): Promise<boolean> {
   if (!input.managedAiRuntime.sharedIdentity || !input.agentId || !input.nativeSessionId || !isUuidLike(input.nativeSessionId)) return true;
   const lineage = await nativeSessionLineage(db, { companyId: input.companyId, agentId: input.agentId, nativeSessionId: input.nativeSessionId });
-  if (lineage.starters.every(person => person === input.responsibleUserId)) return true;
-  if (!lineage.clean) return false;
-  const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...lineage.persons, input.responsibleUserId]);
-  return held.size === 0;
+  const foreign = lineage.runs.filter(run => run.owner !== input.responsibleUserId);
+  if (foreign.length === 0) return true;
+  if (foreign.some(run => !run.tracked || run.marked)) return false;
+  const others = [...new Set(foreign.flatMap(run => run.persons))].filter(person => person !== input.responsibleUserId);
+  if ((await peopleWhoEverHeldPersonalCredentials(db, input.companyId, others)).size > 0) return false;
+  return lineageMessagesUnchanged(db, input.companyId, foreign);
 }
 
 /**
