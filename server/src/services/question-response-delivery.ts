@@ -433,6 +433,39 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
   return { actorType: "system" as const, actorId: "question-response-outbox" };
 }
 
+/**
+ * Ours: an answer that went to the agent by a wake (wake_fallback) is read and masked again by that wake's run, at its
+ * runtime selection. When the run refuses it there (a question or choice id that holds a registered value, or values that
+ * cannot be read), the answer was never sent. Every wake-fallback delivery that targets that run is then failed, bounded
+ * as a failed native delivery is, and the person is told once that the answer was not sent. Returns how many it failed.
+ */
+export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; issueId: string; runId: string; errorCode: string }) {
+  const publications: ActivityPublication[] = [];
+  const at = new Date();
+  const failed = await db.transaction(async (tx) => {
+    // The notice writes a comment, which locks the issue: take it first, as recordTerminal does.
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
+    const rows = await tx.update(issueQuestionResponseDeliveries).set({ status: "failed", lastErrorCode: input.errorCode,
+      acknowledgedAt: null, errorCount: sql`${issueQuestionResponseDeliveries.errorCount} + 1`, updatedAt: at })
+      .where(and(eq(issueQuestionResponseDeliveries.companyId, input.companyId), eq(issueQuestionResponseDeliveries.issueId, input.issueId),
+        eq(issueQuestionResponseDeliveries.targetRunId, input.runId), eq(issueQuestionResponseDeliveries.status, "fallback_queued"),
+        eq(issueQuestionResponseDeliveries.deliveryMode, "wake_fallback")))
+      .returning();
+    for (const row of rows) {
+      await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "question-response-delivery",
+        runId: input.runId, action: "issue.question_response_delivery_failed", entityType: "issue", entityId: input.issueId,
+        details: { deliveryId: row.id, interactionId: row.interactionId, targetRunId: input.runId, deliveryStatus: "failed",
+          deliveryMode: "wake_fallback", errorCode: input.errorCode } });
+      await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
+        interactionId: row.interactionId, reason: input.errorCode }, publications);
+    }
+    return rows.length;
+  });
+  for (const publication of publications) publishActivity(publication);
+  return failed;
+}
+
 export function questionResponseDeliveryService(
   db: Db,
   options: QuestionResponseDeliveryServiceOptions,
