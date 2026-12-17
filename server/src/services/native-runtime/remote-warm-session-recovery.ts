@@ -65,11 +65,12 @@ export async function waitForWarmPredecessorOfSameRunRetry(input: {
   try {
     const [coordinator] = await input.db.select({ recoveryHistory: nativeRunFinalizations.recoveryHistory,
       controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
-      leaseOwner: nativeRunFinalizations.leaseOwner })
+      leaseOwner: nativeRunFinalizations.leaseOwner, attempt: nativeRunFinalizations.attempt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
         eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
-    // Only this attempt's own claim counts, read past any later entry of another writer.
-    const claim = coordinator?.leaseOwner === input.leaseOwner ? currentSameRunResumeClaim(coordinator) : null;
+    // Only this attempt's own claim counts, read past any later entry of another writer, and only for an unstarted
+    // retry: the owner wait admits no run past its first provider attempt, whose own recovery handles a live owner.
+    const claim = coordinator?.leaseOwner === input.leaseOwner && coordinator.attempt === 0 ? currentSameRunResumeClaim(coordinator) : null;
     const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
     if (!claim) return;
     // A retry that waited on an owner, or that has no provider session of its own yet (a bootstrap retry, or a

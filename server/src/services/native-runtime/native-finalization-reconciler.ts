@@ -285,7 +285,8 @@ export async function claimNativeSessionResumptions(input: {
       // live warm owner itself, as every run of the session does (hand-over requested, and ended at the hand-over
       // bound with the session kept).
       const sameRunRetryExit = row.coordinator.failureCode === NATIVE_RESUME_PREPARATION_FAILED
-        || (row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && failureDetail[FROM_SAME_RUN_CLAIM_KEY] === true);
+        || (row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && failureDetail[FROM_SAME_RUN_CLAIM_KEY] === true
+          && row.coordinator.attempt === 0);
       if (
         !providerEvent
         && !sameRunRetryExit

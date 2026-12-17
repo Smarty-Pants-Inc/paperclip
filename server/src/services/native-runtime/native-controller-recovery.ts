@@ -302,10 +302,13 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
     // A same-run retry's claim cleared the coordinator's detail; what it carried from the wait it consumed (the warm
     // owner and since when, the recovery mode) goes back, so the next claim waits on the same owner on the same clock,
     // and the retry is never due past that wait's bound.
-    // Only a claim that waited on a named owner carries anything back; otherwise the run's own checkpoint decides.
+    // An unstarted retry (attempt 0) that waited on no named owner keeps its own checkpoint's mode and stays with the
+    // same-run dispatcher. A claim that waited on a named owner, or a retry past its first provider attempt, carries
+    // the claim's provenance back, so the next claim sees what this one saw and the existing recovery routes it.
     const claimed = sameRunClaimOwnerWait(owner);
-    const carried = claimed.waitingForOwner ? claimed : {};
-    const fromSameRunClaim = Boolean(input.leaseOwner?.includes(":resume:") && currentSameRunResumeClaim(owner));
+    const unstarted = owner.attempt === 0;
+    const carried = claimed.waitingForOwner || !unstarted ? claimed : {};
+    const fromSameRunClaim = unstarted && Boolean(input.leaseOwner?.includes(":resume:") && currentSameRunResumeClaim(owner));
     const dueAt = dueWithinOwnerWaitBound(input.retryAt, claimed.waitingForOwner, WARM_OWNER_HANDOVER_TIMEOUT_MS);
     deferredUntil(dueAt);
     await tx.update(nativeRunFinalizations).set({
