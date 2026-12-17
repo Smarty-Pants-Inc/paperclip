@@ -1131,7 +1131,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // never answered by archiving the session and opening a replacement.
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
-          || context.livenessContinuationReason === "native_agent_blocker_continuation");
+          || context.livenessContinuationReason === "native_agent_blocker_continuation"
+          // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
+          || context.livenessContinuationReason === "pi_tool_call_limit_reached");
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,

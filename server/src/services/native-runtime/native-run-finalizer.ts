@@ -2172,6 +2172,11 @@ export async function finalizeNativeRun(input: {
       toolReceiptLimitStopped,
       toolCallLimitStopped,
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
+      // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
+      // rule as the environment-blocker lane, read from the Runner's own list.
+      toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
+        && !isNativeEnvironmentBlocker({ reportedWorkDisposition: "blocked",
+          blocker: { owner: { kind: "system" }, reasonCode: (result.blocker as { reasonCode: string }).reasonCode } }),
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested

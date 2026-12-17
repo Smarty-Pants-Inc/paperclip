@@ -312,6 +312,8 @@ export function arbitrateNativeStatus(input: {
   toolCallLimitStopped?: boolean;
   /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
   toolCallLimitContinuationCount?: number;
+  /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
+  toolCallLimitBlockerNeedsPerson?: boolean;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -474,7 +476,7 @@ export function arbitrateNativeStatus(input: {
     && input.assessment.criterionAssessments.every(criterion => criterion.evidenceRefs.length > 0
       && criterion.evidenceRefs.every(evidence => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
   const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
-    ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId
+    ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId && !input.toolCallLimitBlockerNeedsPerson
       && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
       && ["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
     : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation

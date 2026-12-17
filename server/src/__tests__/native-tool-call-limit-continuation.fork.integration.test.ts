@@ -14,6 +14,7 @@ import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 
 const CAP = "pi_tool_call_limit_reached";
 type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
@@ -37,6 +38,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   // The agent's own block on the cap, as in the reported run: current_track, naming itself.
   const selfBlocker: Blocker = { owner: { kind: "agent", name: agentName }, scope: "current_track", reasonCode: "run_tool_call_limit_reached",
     unblockAction: "Continue the task in a new run: this run reached its tool-call limit." };
+  // The cap's refusal asks for this system-owned block (the pack's text).
+  const capBlocker: Blocker = { owner: { kind: "system", name: "Paperclip" }, scope: "task_wide", reasonCode: "run_tool_call_limit_reached",
+    unblockAction: "Continue this task in a new run." };
+  const credentialBlocker: Blocker = { owner: { kind: "system", name: "Paperclip" }, scope: "task_wide", reasonCode: "credential_missing",
+    unblockAction: "Connect the deploy account." };
   const personBlocker: Blocker = { owner: { kind: "user", name: "board" }, scope: "task_wide", reasonCode: "credential_missing",
     unblockAction: "Add the deploy credential to the company secrets." };
 
@@ -45,7 +51,9 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     /** The Runner's synthesized result for a turn that ended with a plain reply (provider_backend.rs terminal_events). */
     plainReply?: boolean;
     /** A low-risk contract whose agent claim completes the task (completionAuthority agent_claim_policy). */
-    claimPolicy?: boolean; }) {
+    claimPolicy?: boolean;
+    /** This run follows a resource wait (workspace_busy) in a chain that already spent this many cap continuations. */
+    capContinuationsBeforeWait?: number; }) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
@@ -61,7 +69,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", driverKind: "pi_rpc",
       nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId, completionContractId: contractId, completionContractSha256: contractSha256,
       contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: prior > 0 ? CAP : "issue_assigned" },
-      ...(prior > 0 ? { scheduledRetryReason: CAP, scheduledRetryAttempt: prior } : {}) });
+      ...(prior > 0 ? { scheduledRetryReason: CAP, scheduledRetryAttempt: prior } : {}),
+      ...(options.capContinuationsBeforeWait !== undefined ? { scheduledRetryReason: "workspace_busy", scheduledRetryAttempt: 1 } : {}) });
+    if (options.capContinuationsBeforeWait !== undefined) await db.update(heartbeatRuns).set({ contextSnapshot: {
+      issueId, taskId: issueId, taskKey: issueId, wakeReason: "workspace_busy", executionRetryAccounting: { version: 1, failureRetries: 0,
+        maxTurnContinuations: 0, toolCallLimitContinuations: options.capContinuationsBeforeWait } } }).where(eq(heartbeatRuns.id, runId));
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
       completionContractSha256: contractSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "tool-call-cap-test" });
@@ -99,7 +111,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const retries = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { decision: decision!, retries, issue: issue! };
+    return { decision: decision!, retries, issue: issue!, issueId };
   }
 
   it("turns the agent's own block on the cap into a continuation on the same session, not a board item", async () => {
@@ -151,6 +163,32 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const { decision, retries, issue } = await capRun({ claimPolicy: true });
     expect(decision.reasonCode).toBe("completion_claim_policy_accepted");
     expect(issue.status).toBe("done");
+    expect(retries).toHaveLength(0);
+  }, 120_000);
+
+  it("continues the cap's system-owned block once on the same session, and a person's later block stops that run", async () => {
+    const { decision, retries, issue, issueId } = await capRun({ blocker: capBlocker });
+    expect(decision).toMatchObject({ reasonCode: CAP, toStatus: "in_progress" });
+    expect(issue.status).toBe("in_progress");
+    expect(retries).toHaveLength(1);
+    expect(retries[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    expect(shouldResetTaskSessionForWake(retries[0]!.contextSnapshot as Record<string, unknown>)).toBe(false);
+    // A person blocks the task before the 5 s continuation starts: the scheduled run must not start.
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId, runId: retries[0]!.id,
+      retryReasonOverride: CAP, now: new Date() })).toMatchObject({ allowed: false, errorCode: "issue_blocked" });
+  }, 120_000);
+
+  it("waits for a person on a credential, permission, policy or budget block even after the cap", async () => {
+    const { decision, retries, issue } = await capRun({ blocker: credentialBlocker });
+    expect(decision.reasonCode).not.toBe(CAP);
+    expect(issue.status).toBe("blocked");
+    expect(retries).toHaveLength(0);
+  }, 120_000);
+
+  it("keeps the cap's continuation count across a resource wait", async () => {
+    const { decision, retries } = await capRun({ blocker: capBlocker, capContinuationsBeforeWait: 3 });
+    expect(decision.reasonCode).toBe("pi_tool_call_limit_continuation_exhausted");
     expect(retries).toHaveLength(0);
   }, 120_000);
 
