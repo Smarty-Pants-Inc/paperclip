@@ -3828,12 +3828,13 @@ export class DurablePrpControlPlane {
     if (typeof payload.operationId !== "string" || terminalToolResultOperations.has(payload.operationId)) return;
     if (payload.payloadDigest !== undefined || !("result" in payload)) return;
     try {
-      const body = JSON.stringify(payload.result);
-      const bytes = Buffer.byteLength(body ?? "null");
-      if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
-      const compacted = { compacted: true, digest: createHash("sha256").update(body ?? "null").digest("hex"), bytes };
+      // One serialization of the whole command gives its size and the whole record; one of the payload (keys in order) gives the digest
+      // that marks the answer and that a replay of the same call is compared by.
       const whole = JSON.stringify(command);
-      const view = { ...payload, result: compacted, payloadDigest: wireDigest(payload) };
+      const bytes = Buffer.byteLength(whole);
+      if (bytes < COMPACT_TOOL_RESULT_MIN_BYTES) return;
+      const digest = wireDigest(payload);
+      const view = { ...payload, result: { compacted: true, digest, bytes }, payloadDigest: digest };
       command.payload = view;
       this.#checkpointRecords.seedWhole("command:", command.controllerSeq, command, whole);
     } catch {

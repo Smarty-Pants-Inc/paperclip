@@ -540,8 +540,6 @@ describe("completed tool results", () => {
     return { command, input };
   }
 
-  /** The sha256 of a value's JSON, as the marker of a compacted answer carries it. */
-  const wireSha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
   /** `database` stands for the server's checkpoint rows; `loadable` is whether the persistence can read a record back; `failures.next` makes the next write fail. */
   async function withPlane<T>(answers: Record<string, unknown>, body: (core: DurablePrpControlPlane, runner: Runner, records: Map<string, string>, root: string,
@@ -576,7 +574,10 @@ describe("completed tool results", () => {
       await core.flushCheckpoint();
       const journaled = core.store.state.commands.find(entry => entry.commandId === command.commandId)!;
       expect(JSON.stringify(journaled).length).toBeLessThan(4_096);
-      expect(journaled.payload.result).toEqual({ compacted: true, digest: wireSha(result), bytes: JSON.stringify(result).length });
+      // The marker names the whole payload by its digest and the whole command by its size.
+      expect(journaled.payload.result).toMatchObject({ compacted: true, digest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect((journaled.payload.result as { bytes: number }).bytes).toBeGreaterThan(BIG);
+      expect(journaled.payload.payloadDigest).toBe((journaled.payload.result as { digest: string }).digest);
       expect(journaled.payload).toMatchObject({ callId: "call-big", operationId: "get_task_context", isError: false, inputDigest: sha({ args: { id: "call-big" } }) });
       expect(journaled.status).toBe("completed");
       // What the database holds, read back through the decoder the server uses: the command, completed, with its whole answer.
