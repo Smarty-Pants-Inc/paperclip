@@ -273,10 +273,30 @@ describe("an uncertain runner API call across a retry", () => {
       expect(relay.answer()).toMatch(/^HTTP\/1\.1 409 [\s\S]*"code":"runner_call_run_finished"/);
       // The request arrived (its marker is there), and the server recorded the refusal, not a route's result.
       expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toHaveLength(1);
+      if (state === "released") {
+        // The release was decided while the call had not arrived; it arrived after the release and was refused.
+        const at = async (action: string) => (await server.db.select({ createdAt: activityLog.createdAt }).from(activityLog).where(and(
+          eq(activityLog.runId, fixture.runId), eq(activityLog.action, action), sql`${activityLog.details}->>'callKey' = ${callKey("late-comment")}`)))[0]!.createdAt;
+        expect((await at("runner.api_released")).getTime()).toBeLessThan((await at("runner.api_received")).getTime());
+      }
       await vi.waitFor(async () => expect(await activity(fixture.runId, "runner.api_completed", "late-comment"))
         .toEqual([{ details: { callKey: callKey("late-comment"), status: 409 } }]), { timeout: 10_000, interval: 25 });
       expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(state === "released" ? ["Late note."] : []);
     } finally { await relay.close(); }
+  });
+
+  it("refuses a call only for a release recorded in the run's own company", async () => {
+    const fixture = await server.fixture();
+    const release = (companyId: string, callId: string) => server.db.insert(activityLog).values({ companyId, actorId: "system",
+      runId: fixture.runId, action: "runner.api_released", entityType: "heartbeat_run", entityId: fixture.runId, details: { callKey: callKey(callId) } });
+    // A release for one call key under another company, and one for another call key under the run's own company.
+    await release(fixture.foreignCompanyId, "foreign-release");
+    await release(fixture.companyId, "own-release");
+    const foreign = await comment(fixture.authority, "foreign-release", fixture.issueId, "After a release elsewhere.");
+    const own = await comment(fixture.authority, "own-release", fixture.issueId, "After a release here.");
+    expect({ foreign, own, comments: await commentsOn(fixture.authority, fixture.issueId) }).toEqual({
+      foreign: expect.objectContaining({ ok: true, status: 201 }), own: expect.objectContaining({ ok: false, status: 409 }),
+      comments: ["After a release elsewhere."] });
   });
 });
 

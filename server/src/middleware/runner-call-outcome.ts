@@ -39,7 +39,7 @@ export function runnerCallOutcomeMiddleware(db: Db): RequestHandler {
       await persistActivity(db, { companyId, actorType: "agent", actorId: agentId, agentId, runId,
         action: RUNNER_API_RECEIVED_ACTION, entityType: "heartbeat_run", entityId: runId, details: { callKey } });
       const [run] = await db.select({ finishedAt: heartbeatRuns.finishedAt, released: sql<boolean>`exists (select 1 from ${activityLog}
-        where ${activityLog.runId} = ${runId} and ${activityLog.action} = ${RUNNER_API_RELEASED_ACTION}
+        where ${activityLog.companyId} = ${companyId} and ${activityLog.runId} = ${runId} and ${activityLog.action} = ${RUNNER_API_RELEASED_ACTION}
         and ${activityLog.details}->>'callKey' = ${callKey})` }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
       finished = Boolean(run?.finishedAt || run?.released);
