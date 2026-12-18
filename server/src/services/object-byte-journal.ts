@@ -375,9 +375,18 @@ function cachedObject(key: string) {
 const READ_CACHE_ENTRY_OVERHEAD_BYTES = 256;
 const readCacheEntryCost = (key: string, bytes: Buffer) =>
   bytes.length + key.length * 2 + READ_CACHE_ENTRY_OVERHEAD_BYTES;
+// A Buffer smaller than half of Buffer.poolSize is usually a view on a shared pool slab (64 KB on Node 24), and so is a
+// subarray of a larger body. Caching such a view would keep the whole underlying memory alive, so the cache would hold
+// a multiple of what its budget counts. Keep a copy with memory of its own instead.
+function ownedBytes(bytes: Buffer) {
+  if (bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.length) return bytes;
+  const owned = Buffer.allocUnsafeSlow(bytes.length);
+  bytes.copy(owned);
+  return owned;
+}
 function cacheObject(key: string, bytes: Buffer) {
   if (bytes.length > READ_CACHE_MAX_OBJECT_BYTES || readCache.has(key)) return;
-  readCache.set(key, bytes);
+  readCache.set(key, ownedBytes(bytes));
   readCacheBytes += readCacheEntryCost(key, bytes);
   for (const [oldestKey, oldest] of readCache) {
     if (readCacheBytes <= READ_CACHE_MAX_BYTES) break;

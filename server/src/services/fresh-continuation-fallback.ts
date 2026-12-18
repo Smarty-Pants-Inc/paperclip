@@ -36,7 +36,8 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
+import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
@@ -156,7 +157,34 @@ const object = (value: unknown): Record<string, unknown> =>
 
 export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as const;
 
-async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
+/** `freshContinuation.session` when the continuation resumes the task's own session (see `nativeSessionUntouchedByRun`). */
+export const FRESH_CONTINUATION_SESSION_KEPT = "kept" as const;
+
+/** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
+export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined): boolean {
+  return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
+}
+
+/**
+ * A native run that failed only because a controller's lease or hand-over did not complete (`failedOnlyOnControllerLease`),
+ * before any provider turn: no turn of the task's session ran in it, so nothing in that session can be replayed.
+ */
+export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot">): Promise<boolean> {
+  if (run.runtimeMode !== "native" || !failedOnlyOnControllerLease(run)) return false;
+  return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
+}
+
+/** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
+export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
+  const [run] = await db.select({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
+    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
+}
+
+async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
+  sessionKept: boolean }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
@@ -171,7 +199,8 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
+    previousRunId: input.sourceRunId,
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
@@ -764,6 +793,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (hourlyBackoff) return hourlyBackoff;
     if (delivery === "saved_input") delivery = "recorded";
   }
+  // A run that ended only because a controller's lease or hand-over did not complete, before any provider turn,
+  // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
+  // same session instead of starting a fresh one.
+  const sessionKept = await nativeSessionUntouchedByRun(tx, run);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -783,6 +816,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
+    ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
@@ -810,7 +844,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
+  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
+    sourceRunId: run.id, sessionKept });
   if (delivery === "saved_input") {
     // The recovery hold these saved wakes waited on is settled here. The wait
     // stays as it was; it is marked due now, so the person's input resumes at

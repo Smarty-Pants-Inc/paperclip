@@ -17,6 +17,7 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
+import { assertAgySignInAllowed } from "./agy-sign-in.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
@@ -300,9 +301,17 @@ export async function prepareManagedAiRuntime(
   if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
   if (selectionResult.status === "rejected") throw selectionResult.reason;
   const selection = selectionResult.value;
+  const { routing, agyOsUser, agyEnvironmentId, agyPath } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+  const agySignIn = agyOsUser && agyEnvironmentId !== undefined ? { agyOsUser, agyEnvironmentId, agyPath } : undefined;
+  if (agySignIn) {
+    if (harness !== "antigravity_runtime" || selection.grant.kind !== "organization" || selection.grant.credentialSecretRefs.length) {
+      throw unprocessable("An agy-managed subscription cannot use stored credentials or another harness.");
+    }
+    assertAgySignInAllowed(input.companyId, agySignIn);
+  }
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
-  void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
-  const subscriptionFile =
+  if (!agySignIn) void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
+  const subscriptionFile = !agySignIn &&
     selection.attribution.method === "subscription" &&
     input.binding.provider !== "anthropic";
   let home: string | undefined;
@@ -310,9 +319,8 @@ export async function prepareManagedAiRuntime(
   let releasePluginAi: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
-    const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
     const isPluginManaged = routing?.kind === "plugin";
-    const noAuth = routing?.auth === "none";
+    const noAuth = Boolean(agySignIn) || routing?.auth === "none";
     if (!noAuth && !isPluginManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
@@ -461,7 +469,7 @@ export async function prepareManagedAiRuntime(
       }
       throw unprocessable("The AI credential changed during preparation; retry this execution");
     })();
-    const antigravitySubscription = harness === "antigravity_runtime" && selection.attribution.method === "subscription";
+    const antigravitySubscription = !agySignIn && harness === "antigravity_runtime" && selection.attribution.method === "subscription";
     const originalCredential = antigravitySubscription ? sanitizeAntigravityCredential(value) : value;
     home = await mkdtemp(
       path.join(
@@ -493,7 +501,7 @@ export async function prepareManagedAiRuntime(
         { mode: 0o600 },
       );
     if (!routing && subscriptionFile && !antigravitySubscription) await writeFile(authFile, value, { mode: 0o600 });
-    else if (!routing && !subscriptionFile) env[capability.envKey] = value;
+    else if (!routing && !subscriptionFile && !agySignIn) env[capability.envKey] = value;
     if (
       !routing && input.binding.provider === "openai" && harness === "codex_local" &&
       selection.attribution.method === "api_key"
@@ -524,7 +532,7 @@ export async function prepareManagedAiRuntime(
         security: { auth: { selectedType: "gemini-api-key" } },
       }), { mode: 0o600 });
     }
-    if (harness === "antigravity_runtime") {
+    if (harness === "antigravity_runtime" && !agySignIn) {
       // Native Antigravity reads this explicit auth selection beneath GEMINI_HOME.
       // The selected AI connection owns this disposable home, not a browser login.
       env.GEMINI_HOME = providerHome;
@@ -558,7 +566,7 @@ export async function prepareManagedAiRuntime(
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
-    if (attribution.method === "subscription") {
+    if (attribution.method === "subscription" && !agySignIn) {
       const subscription = {
         companyId: input.companyId, connectionId: selection.connection.id, grantId: selection.grant.id,
         provider: selection.attribution.provider, name: selection.connection.name,
@@ -569,7 +577,7 @@ export async function prepareManagedAiRuntime(
       void refreshSubscriptionConnection(db, subscription, attribution.subscriptionId);
     }
     const generation = createHash("sha256")
-      .update(originalCredential)
+      .update(agySignIn ? JSON.stringify(agySignIn) : originalCredential)
       .digest("hex")
       .slice(0, 16);
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
@@ -747,6 +755,7 @@ export async function prepareManagedAiRuntime(
     })().finally(() => { cleanupRunning = undefined; });
     return {
       sessionIdentity,
+      ...(agySignIn ? { agySignIn } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
@@ -772,7 +781,7 @@ export async function prepareManagedAiRuntime(
       // every surface; only the task-session decision may continue it for another person (managed-ai-session-personal-use.ts).
       ...(selection.grant.kind === "organization" ? { sharedIdentity: true as const } : {}),
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
-      ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
+      ...((antigravitySubscription || agySignIn) && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
       home,
       cleanup: cleanupRuntime,

@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -34,13 +36,13 @@ export function blockerAttentionActiveWakeStatusCondition() {
 }
 
 /**
- * Single-query pre-probe for blocked roots when `listBlockerAttention` is
+ * Pre-probe for blocked roots when `listBlockerAttention` is
  * called without preloaded company-wide run/wake facts. Identifies which
  * blocked roots actually have an unresolved explicit `blocks` relation (or a
  * `done` blocker with an execution workspace that may still be pending
  * finalize) or an open non-hidden child task. Roots with no edges only depend
- * on whether the root itself has a live run or active wake, avoiding extra BFS
- * and evidence round-trips.
+ * on whether the root has a live run, an active wake or a system-held native
+ * recovery. Only a stopped native run can need the batched hold lookup.
  */
 export async function probeBlockedRootsFastPath(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
@@ -50,7 +52,7 @@ export async function probeBlockedRootsFastPath(
   if (roots.length === 0) return new Map();
   const rootIds = roots.map((root) => root.id);
   const executionRunIds = roots.map((root) => root.executionRunId ?? "");
-  const rows = await dbOrTx.execute<BlockedRootProbeRow>(sql`
+  const rows = await dbOrTx.execute<BlockedRootProbeRow & { native_terminal: boolean }>(sql`
     with blocked_roots as (
       select
         root.id,
@@ -112,8 +114,26 @@ export async function probeBlockedRootsFastPath(
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
           )
         )
-      end as has_active_work
+      end as has_active_work,
+      not p.has_blocker_edge and exists (
+        select 1 from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and ${boundRunIssueIdSql()} = p.id::text
+          and ${heartbeatRuns.runtimeMode} = 'native'
+          and ${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
+      ) as native_terminal
     from probed p
   `);
-  return new Map(rows.map((row) => [row.id, row]));
+  const candidates = rows.filter(row => row.native_terminal && !row.has_active_work).map(row => row.id);
+  const byId = new Map(rows.map(row => [row.id, row]));
+  if (candidates.length) {
+    const held = await dbOrTx.execute<{ id: string }>(sql`
+      select ${issueRecoveryActions.sourceIssueId} as id from ${issueRecoveryActions}
+      where ${issueRecoveryActions.companyId} = ${companyId}
+        and ${issueRecoveryActions.sourceIssueId} = any(${sql.param(candidates)}::uuid[])
+        and ${systemHeldNativeTerminalHoldCondition()}
+    `);
+    for (const row of held) byId.get(row.id)!.has_active_work = true;
+  }
+  return byId;
 }
