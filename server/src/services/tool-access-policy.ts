@@ -2545,7 +2545,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const isDelegatedCaller = invocation?.actorType === "agent" && invocation.actorId === ctx.agentId
       && (delegated?.agentId === ctx.agentId || gatewayIssuer === ctx.agentId) && invocation.agentId !== ctx.agentId;
     const authorized = invocation && (
-      ((invocation.status === "executing" || (dispatched && ["succeeded", "failed", "timed_out", "completed"].includes(invocation.status)))
+      ((invocation.status === "executing" || (dispatched && (["succeeded", "failed", "timed_out", "completed"].includes(invocation.status)
+        || (ctx.providerType === "paperclip_plugin" && invocation.status === "authorized"))))
         && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
       || (!dispatched && invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
     )
@@ -2570,13 +2571,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   // A caller key alone never proves a replay. Resolve the exact operation before spending a new slot.
-  async function findDispatchedRequest(input: ToolAccessDecisionInput) {
+  async function findDispatchedRequest(input: ToolAccessDecisionInput, reserve?: (key: string) => Promise<void>) {
     if (!input.request.sideEffecting && !input.request.idempotencyKey) return null;
     const loaded = await loadContext(input);
     if (!loaded.ok) return null;
     const { ctx } = loaded;
     const key = scopedInvocationKey(input, ctx, ctx.argumentsHash).idempotencyKey;
-    return key ? (await boundInvocationReceipt(ctx, { key }, undefined, true))?.id ?? null : null;
+    if (!key) return null;
+    await reserve?.(sha256([input.companyId, key]));
+    return (await boundInvocationReceipt(ctx, { key }, undefined, true))?.id ?? null;
   }
 
   /** Revalidate claimed work and persist new rate charges before provider dispatch. */
