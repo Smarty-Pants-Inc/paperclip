@@ -1,13 +1,15 @@
 /**
  * The 1Password provider's service-account token never reaches a process the server starts, and never a log. The
  * server is started through its real entry point (`startServer`, in a child process of this test) with a harmless
- * marker as the token, never a real one. Through the real routes, the server still holds the token: the provider is
- * ready, and a vault health check hands the marker to the provider's worker, whose SDK refuses it. Then a board member
- * starts an execution workspace's runtime services through the real route: its provision command writes its whole
- * environment to a file and to its output, and its service writes its own environment to a file. Nothing is replaced.
+ * marker as the token, never a real one. First, before anything reads the provider's settings, a board member starts
+ * an execution workspace's runtime services through the real route; its provision command and its service each write
+ * only what this test checks (a few named variables, whether the token's setting is present, and whether any value
+ * equals the marker, compared by SHA-256), never their environment. So only the server's startup can have moved the
+ * token. Then, through the real routes, the server still holds the token: the provider is ready, and a vault health
+ * check hands the marker to the provider's worker, whose SDK refuses it. Nothing is replaced.
  */
 import { fork, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -75,11 +77,19 @@ describe("the 1Password provider's token and the processes the server starts", (
     // services have a provision command, as an operator would configure them.
     const db = createDb(database.connectionString);
     const node = JSON.stringify(process.execPath);
+    // Each child writes only the facts checked below. The marker is not in the commands: only its SHA-256 is.
+    const markerSha256 = createHash("sha256").update(MARKER, "utf8").digest("hex");
+    const facts = (file: string, names: string[]) => [
+      "const env = process.env;",
+      `const markerPresent = Object.values(env).some((value) => require('node:crypto').createHash('sha256').update(String(value), 'utf8').digest('hex') === ${JSON.stringify(markerSha256)});`,
+      `const named = Object.fromEntries(${JSON.stringify(names)}.map((name) => [name, env[name] ?? null]));`,
+      `require('node:fs').writeFileSync(${JSON.stringify(file)}, JSON.stringify({ ...named, tokenSettingPresent: 'PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN' in env, markerPresent }));`,
+    ].join(" ");
     const provision = `${node} -e ${JSON.stringify(
-      "require('node:fs').writeFileSync('provision-env.json', JSON.stringify(process.env)); process.stdout.write(JSON.stringify(process.env));",
+      `${facts("provision-facts.json", ["PAPERCLIP_WORKSPACE_CWD", "PAPERCLIP_COMPANY_ID"])} process.stdout.write('provision facts written');`,
     )}`;
     const service = `${node} -e ${JSON.stringify([
-      "require('node:fs').writeFileSync('service-env.json', JSON.stringify(process.env));",
+      facts("service-facts.json", ["PORT"]),
       "require('node:http').createServer((_req, res) => res.end('ok')).listen(Number(process.env.PORT), '127.0.0.1');",
     ].join(" "))}`;
     await db.insert(companies).values({ id: companyId, name: "Token boundary", issuePrefix: `T${companyId.replaceAll("-", "").slice(0, 7).toUpperCase()}` });
@@ -162,8 +172,34 @@ describe("the 1Password provider's token and the processes the server starts", (
     }
   }, 120_000);
 
-  it("is held by the server alone: the provider uses it, and no child process or log receives it", async () => {
-    // The server still holds the token after it left the environment: the provider is ready.
+  it("is held by the server alone: no child process or log receives it, and the provider still uses it", async () => {
+    // First, before any route reads the provider's settings: a board member starts the workspace's runtime services.
+    // The provision command runs first, then the service.
+    const started = await api("POST", `/execution-workspaces/${executionWorkspaceId}/runtime-services/start`, {});
+    expect(started.status, JSON.stringify(started.body)).toBe(200);
+    const provisionFacts = JSON.parse(await readFile(path.join(workspace, "provision-facts.json"), "utf8"));
+    const serviceFacts = JSON.parse(await readFile(path.join(workspace, "service-facts.json"), "utf8"));
+    // Each file is from the process the server started, with the environment the server gave it.
+    expect(provisionFacts).toEqual({
+      PAPERCLIP_WORKSPACE_CWD: workspace, PAPERCLIP_COMPANY_ID: companyId, tokenSettingPresent: false, markerPresent: false,
+    });
+    expect(serviceFacts).toMatchObject({ tokenSettingPresent: false, markerPresent: false });
+    expect(serviceFacts.PORT).toEqual(expect.any(String));
+
+    // The provision command's output, kept in the workspace operation's log and read back through its route.
+    const operations = await api("GET", `/execution-workspaces/${executionWorkspaceId}/workspace-operations`);
+    expect(operations.status, JSON.stringify(operations.body)).toBe(200);
+    const provisionOperation = (operations.body as any[]).find((operation) => operation.phase === "workspace_runtime_provision");
+    expect(provisionOperation, JSON.stringify(operations.body)).toBeTruthy();
+    const log = await api("GET", `/workspace-operations/${provisionOperation.id}/log`);
+    expect(log.status, JSON.stringify(log.body)).toBe(200);
+    expect(JSON.stringify(log.body)).toContain("provision facts written");
+    expect(JSON.stringify(log.body)).not.toContain(MARKER);
+
+    const stopped = await api("POST", `/execution-workspaces/${executionWorkspaceId}/runtime-services/stop`, {});
+    expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+
+    // Then: the server still holds the token after it left the environment. The provider is ready.
     const health = await api("GET", `/companies/${companyId}/secret-providers/health`);
     expect(health.status, JSON.stringify(health.body)).toBe(200);
     expect((health.body.providers as any[]).find((provider) => provider.provider === "onepassword")).toMatchObject({
@@ -183,34 +219,9 @@ describe("the 1Password provider's token and the processes the server starts", (
     });
     expect(JSON.stringify(vaultHealth.body)).not.toContain(MARKER);
 
-    // A board member starts the workspace's runtime services: the provision command runs first, then the service.
-    const started = await api("POST", `/execution-workspaces/${executionWorkspaceId}/runtime-services/start`, {});
-    expect(started.status, JSON.stringify(started.body)).toBe(200);
-    const provisionEnv = await readFile(path.join(workspace, "provision-env.json"), "utf8");
-    const serviceEnv = await readFile(path.join(workspace, "service-env.json"), "utf8");
-    // Each file is the environment the server gave that process.
-    expect(JSON.parse(provisionEnv)).toMatchObject({ PAPERCLIP_WORKSPACE_CWD: workspace, PAPERCLIP_COMPANY_ID: companyId });
-    expect(JSON.parse(serviceEnv)).toHaveProperty("PORT");
-    expect(provisionEnv).not.toContain(MARKER);
-    expect(serviceEnv).not.toContain(MARKER);
-
-    // The provision command's output, kept in the workspace operation's log and read back through its route.
-    const operations = await api("GET", `/execution-workspaces/${executionWorkspaceId}/workspace-operations`);
-    expect(operations.status, JSON.stringify(operations.body)).toBe(200);
-    const provisionOperation = (operations.body as any[]).find((operation) => operation.phase === "workspace_runtime_provision");
-    expect(provisionOperation, JSON.stringify(operations.body)).toBeTruthy();
-    const log = await api("GET", `/workspace-operations/${provisionOperation.id}/log`);
-    expect(log.status, JSON.stringify(log.body)).toBe(200);
-    expect(JSON.stringify(log.body)).toContain("PAPERCLIP_WORKSPACE_CWD");
-    expect(JSON.stringify(log.body)).not.toContain(MARKER);
-
-    const stopped = await api("POST", `/execution-workspaces/${executionWorkspaceId}/runtime-services/stop`, {});
-    expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
-
     // No log the server wrote holds it: its output, and every file under its home (its log files among them).
     expect(output).not.toContain(MARKER);
     for (const file of await filesUnder(home)) {
-      if (file.startsWith(workspace)) continue;
       const text = await readFile(file).then((buffer) => buffer.toString("latin1"), () => "");
       expect(text.includes(MARKER), file).toBe(false);
     }
