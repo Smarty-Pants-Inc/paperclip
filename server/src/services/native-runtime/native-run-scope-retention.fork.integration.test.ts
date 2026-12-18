@@ -102,6 +102,42 @@ describe("the database pool's sockets", () => {
 // A write made in a finished run's scope (a warm session's idle close, a transport's late acknowledgement: callbacks created while the run's
 // scope was active run in it) must not depend on whether the garbage collector has taken the trace yet.
 describe("a timing measured in a run's scope after the run finished", () => {
+  it.each([false, true])("keeps a late attach receipt out of the other run's trace (drop caller: %s)", async dropCaller => {
+    const { createNativeRunnerExecutionDriver, runAsCallingRun } = await import("./native-runner-execution-driver.js");
+    const callerId = "run-a", ownerId = "run-b";
+    const callerRows: string[] = [], ownerRows: string[] = [];
+    const traceFor = (runId: string, rows: string[]) => createNativeRunTrace({ runId,
+      onEvent: async event => { rows.push(String(event.payload?.span)); },
+    });
+    const owner = traceFor(ownerId, ownerRows);
+    const driver = createNativeRunnerExecutionDriver({
+      binding: { companyId: "company", runId: ownerId }, target: { kind: "local" }, trace: owner,
+    });
+    const record = (runId: string, name: string) => driver.recordAttachTiming!(runId, [{
+      name, parentName: "runner.transport.attach", startedAtMs: 1000, endedAtMs: 1001,
+    }]);
+    let caller: ReturnType<typeof traceFor> | undefined = traceFor(callerId, callerRows);
+    const ref = new WeakRef(caller);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const late = runAsCallingRun(callerId, caller, async () => {
+      record(callerId, "runner.attach.send");
+      await gate;
+      record(callerId, "runner.attach.result");
+    });
+    await caller.finish("ok");
+    if (dropCaller) { caller = undefined; await collect(); }
+    await runAsCallingRun(ownerId, owner, async () => {
+      release();
+      await late;
+      record(ownerId, "runner.attach.observe");
+    });
+    await owner.finish("ok");
+    expect(ref.deref()).toBe(caller);
+    expect(callerRows).toEqual(["runner.attach.send", "task.provider_session.measured"]);
+    expect(ownerRows).toEqual(["runner.attach.observe", "task.provider_session.measured"]);
+  });
+
   async function lateMeasurement(dropTrace: boolean) {
     const { runAsCallingRun, callingRun } = await import("./native-runner-execution-driver.js");
     const { measureCallingRunOperation } = await import("./runner-operation-timing.js");
