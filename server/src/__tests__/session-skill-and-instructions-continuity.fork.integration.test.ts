@@ -901,25 +901,21 @@ describe("the freshness decision compares every compatibility candidate with the
       compatibleChangedCategories: pi ? ["instructions"] : undefined, candidateConfigMetadata: candidates,
     });
 
-  it("keeps when a candidate differs from the saved session in the instructions alone, whatever else the current inputs differ in", () => {
+  it("keeps when a candidate differs from the saved session in the instructions alone, and only then", () => {
     const current = metadata("now", { instructions: "edited", adapterConfig: "equivalent-but-hashed-differently" });
     const decision = decide(current, [metadata("other", { instructions: "edited" })]);
     expect(decision.reset).toBe(false);
     expect(decision.keptChangedCategories).toEqual(["instructions"]);
     expect(decision.keptCandidateIndex).toBe(0);
-  });
-
-  it("never keeps when no candidate is within the instructions", () => {
-    const current = metadata("now", { instructions: "edited", adapterConfig: "changed" });
-    expect(decide(current, [metadata("c1", { instructions: "edited", adapterConfig: "changed" })]).reset).toBe(true);
-    expect(decide(current, [metadata("c2", { instructions: "edited", runtimeSkills: "added" })]).reset).toBe(true);
-    expect(decide(current, [metadata("c3", { adapterConfig: "x" })]).reset).toBe(true);
-    expect(decide(current, [metadata("c3b", { instructions: "edited", secrets: "other" })]).reset).toBe(true);
-  });
-
-  it("does not use a candidate of another fingerprint version", () => {
-    const current = metadata("now", { instructions: "edited", adapterConfig: "changed" });
+    // The same decision never keeps for a candidate outside the allowed category, or one of another fingerprint version (the negative half of
+    // the cell above: each is caught by loosening the candidate check).
+    const refused = metadata("now", { instructions: "edited", adapterConfig: "changed" });
+    expect(decide(refused, [metadata("c1", { instructions: "edited", adapterConfig: "changed" })]).reset).toBe(true);
+    expect(decide(refused, [metadata("c2", { instructions: "edited", runtimeSkills: "added" })]).reset).toBe(true);
+    expect(decide(refused, [metadata("c3", { adapterConfig: "x" })]).reset).toBe(true);
+    expect(decide(refused, [metadata("c3b", { instructions: "edited", secrets: "other" })]).reset).toBe(true);
+    const refusedAgain = metadata("now", { instructions: "edited", adapterConfig: "changed" });
     const other = { ...metadata("c5", { instructions: "edited" }), version: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION + 1 } as unknown as EffectiveRunSessionConfigMetadata;
-    expect(decide(current, [other]).reset).toBe(true);
+    expect(decide(refusedAgain, [other]).reset).toBe(true);
   });
 });
