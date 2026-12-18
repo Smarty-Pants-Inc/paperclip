@@ -20905,6 +20905,49 @@ const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
 type RetiredAttachCut = { archiveKey: string; archive: string; providerFile: string; provider: string; sessionHash: string; history: string };
 type RetiredAttachLaunchFence = <T>(start: (cut: RetiredAttachCut) => Promise<T>) => Promise<T>;
 
+async function retiredAttachSha256(path: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+/** Compare a verified predecessor directory with the resumed box. The rotation archive accounts for runner-state.json. */
+export async function retiredAttachDirectoryMatches(input: {
+  directory: NativeHarnessPersistenceDirectory;
+  backupRoot: string;
+  remoteDirectory: string;
+  runner: Pick<CommandManagedRuntimeRunner, "execute">;
+  cut: Pick<RetiredAttachCut, "providerFile" | "provider" | "sessionHash" | "history">;
+}) {
+  const { directory, cut } = input;
+  const expected: string[] = [];
+  const visit = async (current: string, relative: string): Promise<void> => {
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const path = resolve(current, entry.name), rel = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) await visit(path, rel);
+      else if (entry.isSymbolicLink()) expected.push(`link ${rel} ${await readlink(path)}`);
+      else if (entry.isFile()) {
+        if (directory.location === "runner" && rel === "./runner-state.json") continue;
+        expected.push(`${await retiredAttachSha256(path)}  ${rel}`);
+      } else throw new Error("runner_harness_backup_unsupported_entry");
+    }
+  };
+  await visit(resolve(input.backupRoot, directory.name), ".");
+  // The provider state and the Pi history are present as regular files with the receipt's digests.
+  if (directory.location === "runner" && (!expected.includes(`${cut.provider}  ./${cut.providerFile}`)
+    || !expected.includes(`${cut.history}  ./pi-sessions/${cut.sessionHash}/session.jsonl`))) return false;
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const pruned = directory.excludeEntries.length
+    ? `\\( ${directory.excludeEntries.map(entry => `-path ${quote(`./${entry}`)}`).join(" -o ")} \\) -prune -o ` : "";
+  const listed = await input.runner.execute({ command: "sh", args: ["-c",
+    `set -eu; cd -- "$1"; find . ${pruned}-type f -exec sha256sum -- {} + -o -type l `
+    + `-exec sh -c 'for l do printf "link %s %s\\n" "$l" "$(readlink -- "$l")"; done' sh {} + -o ! -type d -exec printf 'other %s\\n' {} +`,
+    "paperclip-runner-rotation-archive-compare", input.remoteDirectory], bypassSession: true, timeoutMs: 60_000 });
+  if (listed.exitCode !== 0 || listed.timedOut) return false;
+  const found = listed.stdout.split("\n").filter(line => line.length > 0).sort();
+  return found.length === expected.length && expected.sort().every((line, index) => line === found[index]);
+}
+
 // Run by the detached child after the stale-state fence, just before it starts the Runner: no live Runner state, the
 // one rotation archive with the predecessor's state, and the provider state and Pi history the receipt names.
 function retiredAttachCheck(cut: RetiredAttachCut): string {
@@ -24358,11 +24401,6 @@ async function createRunnerdBackendWithinSessionClaim(
   const ownRotationArchiveOfPredecessor = async (receipt: UnsentAttachProof): Promise<string | null> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) return null;
     const { companyId, issueId, runId } = input.execution.binding;
-    const sha256File = async (path: string) => {
-      const hash = createHash("sha256");
-      for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
-      return hash.digest("hex");
-    };
     const historyInput = { root: receipt.backupRoot, normalizedSessionId: receipt.identity.normalizedSessionId,
       providerSessionId: receipt.providerSessionId, signal: new AbortController().signal };
     try {
@@ -24387,8 +24425,8 @@ async function createRunnerdBackendWithinSessionClaim(
       const providerFile = runnerProviderStateFilename(input.execution);
       const sessionHash = createHash("sha256").update(receipt.identity.normalizedSessionId).digest("hex");
       const cut: RetiredAttachCut = { archiveKey, providerFile, sessionHash, history: receipt.history.sha256,
-        archive: await sha256File(resolve(receipt.backupRoot, "runner", "runner-state.json")),
-        provider: await sha256File(resolve(receipt.backupRoot, "runner", providerFile)) };
+        archive: await retiredAttachSha256(resolve(receipt.backupRoot, "runner", "runner-state.json")),
+        provider: await retiredAttachSha256(resolve(receipt.backupRoot, "runner", providerFile)) };
       const epochs = posix.join(remoteSessionRoot, "authority-epochs");
       const archive = posix.join(epochs, `epoch-${archiveKey}`, "runner-state.json");
       const located = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
@@ -24400,33 +24438,8 @@ async function createRunnerdBackendWithinSessionClaim(
       // Every other saved file, byte for byte, and nothing else: provider state, Pi history and Runner files.
       for (const directory of persistenceProfile.directories) {
         const remoteDirectory = remotePersistencePath(directory);
-        if (!remoteDirectory) return null;
-        const expected: string[] = [];
-        const visit = async (current: string, relative: string): Promise<void> => {
-          for (const entry of await readdir(current, { withFileTypes: true })) {
-            const path = resolve(current, entry.name), rel = `${relative}/${entry.name}`;
-            if (entry.isDirectory()) await visit(path, rel);
-            else if (entry.isSymbolicLink()) expected.push(`link ${rel} ${await readlink(path)}`);
-            else if (entry.isFile()) {
-              if (directory.location === "runner" && rel === "./runner-state.json") continue;
-              expected.push(`${await sha256File(path)}  ${rel}`);
-            } else throw new Error("runner_harness_backup_unsupported_entry");
-          }
-        };
-        await visit(resolve(receipt.backupRoot, directory.name), ".");
-        // The provider state and the Pi history are present as regular files with the receipt's digests.
-        if (directory.location === "runner" && (!expected.includes(`${cut.provider}  ./${providerFile}`)
-          || !expected.includes(`${cut.history}  ./pi-sessions/${sessionHash}/session.jsonl`))) return null;
-        const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-        const pruned = directory.excludeEntries.length
-          ? `\\( ${directory.excludeEntries.map(entry => `-path ${quote(`./${entry}`)}`).join(" -o ")} \\) -prune -o ` : "";
-        const listed = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
-          `set -eu; cd -- "$1"; find . ${pruned}-type f -exec sha256sum -- {} + -o -type l `
-          + `-exec sh -c 'for l do printf "link %s %s\\n" "$l" "$(readlink -- "$l")"; done' sh {} + -o ! -type d -exec printf 'other %s\\n' {} +`,
-          "paperclip-runner-rotation-archive-compare", remoteDirectory], bypassSession: true, timeoutMs: 60_000 });
-        if (listed.exitCode !== 0 || listed.timedOut) return null;
-        const found = listed.stdout.split("\n").filter(line => line.length > 0).sort();
-        if (found.length !== expected.length || expected.sort().some((line, index) => line !== found[index])) return null;
+        if (!remoteDirectory || !await retiredAttachDirectoryMatches({ directory, backupRoot: receipt.backupRoot,
+          remoteDirectory, runner: remoteCommandRunner, cut })) return null;
       }
       // At launch: one transaction holds the claim's coordinator row, then the scope's publication lock, recomputes the
       // receipt and requires it unchanged; the detached child then rechecks the box just before it starts the Runner.
