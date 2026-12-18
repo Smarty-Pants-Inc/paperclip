@@ -289,7 +289,7 @@ import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./code
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
-import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
+import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, runAsCallingRun, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 import {
@@ -15144,7 +15144,7 @@ async function executePaperclipNativeSessionAttempt(
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
-        const runExecution = () => nativeRunnerRegistrationTrace.run({ runId: input.execution.binding.runId, trace }, async () => {
+        const runExecution = () => runAsCallingRun(input.execution.binding.runId, trace, async () => {
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;

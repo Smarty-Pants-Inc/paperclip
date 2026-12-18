@@ -66,3 +66,32 @@ describe("handles that outlive the run that creates them", () => {
     }
   }, 60_000);
 });
+
+// A socket of the database pool is created by whichever query first needs a connection. That is often a run's, and the socket keeps the async
+// scope it was created in for as long as it is connected (the pool keeps it open for its idle time).
+describe("the database pool's sockets", () => {
+  it("keep nothing of the run whose query opened them", async () => {
+    const { createDb } = await import("@paperclipai/db");
+    const { startEmbeddedPostgresTestDatabase } = await import("../../__tests__/helpers/embedded-postgres.js");
+    const { runAsCallingRun } = await import("./native-runner-execution-driver.js");
+    const database = await startEmbeddedPostgresTestDatabase("run-scope-pool-socket-");
+    const db = createDb(database.connectionString);
+    let held: WeakRef<object> | undefined;
+    try {
+      await (async () => {
+        const trace = createNativeRunTrace({ runId: "00000000-0000-4000-8000-0000000005a2" });
+        held = new WeakRef(trace);
+        // The first statement of the pool, issued inside the run's scope: its socket is created there.
+        await runAsCallingRun("00000000-0000-4000-8000-0000000005a2", trace, async () => { await db.$client`select 1`; });
+        await trace.finish("ok");
+      })();
+      await collect();
+      // The pool is still connected: the socket is alive, the run's trace must not be reachable through it.
+      expect(await db.$client`select 2 as two`).toHaveLength(1);
+      expect(held!.deref()).toBeUndefined();
+    } finally {
+      await db.$client.end({ timeout: 1 });
+      await database.cleanup();
+    }
+  }, 120_000);
+});

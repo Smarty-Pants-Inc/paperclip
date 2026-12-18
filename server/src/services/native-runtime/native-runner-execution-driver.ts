@@ -46,6 +46,10 @@ export interface NativeRunnerExecutionDriverInput {
 // A held Runner outlives the run that constructed its driver. Pass the calling
 // run's trace across attach without changing Runner protocol or route ownership.
 export const nativeRunnerRegistrationTrace = new AsyncLocalStorage<{ runId: string; trace: NativeRunTrace }>();
+/** Runs `work` as the calling run: what it starts, and what it attaches, can write timings to that run's trace. */
+export function runAsCallingRun<T>(runId: string, trace: NativeRunTrace, work: () => T): T {
+  return nativeRunnerRegistrationTrace.run({ runId, trace }, work);
+}
 const deferredRegistrationRows = new Set([
   "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
   "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate",
