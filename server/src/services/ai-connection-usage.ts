@@ -6,6 +6,7 @@ import {
   type AiConnectionUsageOverage,
 } from "@paperclipai/shared";
 import { parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
+import type { Db } from "@paperclipai/db";
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
@@ -46,7 +47,7 @@ function limit(input: Partial<AiConnectionUsageLimit> & Pick<AiConnectionUsageLi
     ...input,
     // Provider percentages are percentages, including values below 1 and above 100.
     usedPercent,
-    remainingPercent: usedPercent == null ? null : Math.max(0, 100 - usedPercent),
+    remainingPercent: input.remainingPercent ?? (usedPercent == null ? null : Math.max(0, 100 - usedPercent)),
     limitReached: input.limitReached ?? (usedPercent != null ? usedPercent >= 100
       : input.used != null && input.limit != null ? input.used >= input.limit : null),
   };
@@ -315,6 +316,50 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
+/** agy reports remaining fractions per model group, not account-wide usage.
+ * A bucket with no count or fraction is still a window, not a zero balance. */
+export function parseAgyUsage(stdout: string): Observation {
+  if (Buffer.byteLength(stdout) > 256 * 1024) throw new ProbeFailure("invalid_response");
+  let body: ObjectValue;
+  try { body = object(JSON.parse(stdout)); }
+  catch { throw new ProbeFailure("invalid_response"); }
+  const command = object(body.command);
+  const groups = object(command.data).groups;
+  if (body.status !== "SUCCESS" || command.name !== "usage" || !Array.isArray(groups)) {
+    throw new ProbeFailure("invalid_response");
+  }
+  const limits: AiConnectionUsageLimit[] = [];
+  for (const rawGroup of groups) {
+    const group = object(rawGroup);
+    const scope = string(group.name);
+    if (!scope || !Array.isArray(group.buckets)) continue;
+    for (const rawBucket of group.buckets) {
+      const bucket = object(rawBucket);
+      const id = string(bucket.id);
+      if (!id || (bucket.window !== "5h" && bucket.window !== "weekly")) continue;
+      const weekly = bucket.window === "weekly";
+      const fraction = number(bucket.remaining_fraction);
+      const remaining = number(bucket.remaining_amount);
+      const resetsAt = timestamp(bucket.reset_time);
+      if ((fraction != null && fraction > 1) || (fraction == null && bucket.remaining_fraction != null)
+        || (remaining == null && bucket.remaining_amount != null)) throw new ProbeFailure("invalid_response");
+      limits.push(limit({
+        id, scope, label: `${scope} · ${weekly ? "Weekly limit" : "5 hour limit"}`,
+        windowDurationSeconds: weekly ? 604800 : 18000,
+        // Unstarted windows can carry the Unix epoch rather than a reset.
+        resetsAt: resetsAt && Date.parse(resetsAt) > 0 ? resetsAt : null,
+        usedPercent: fraction == null ? null : 100 - fraction * 100,
+        remainingPercent: fraction == null ? null : fraction * 100,
+        remaining, unit: remaining == null ? "percent" : null,
+        limitReached: fraction != null ? fraction === 0 : remaining == null ? null : remaining === 0,
+        allowed: bucket.disabled === true ? false : null,
+      }));
+    }
+  }
+  if (!limits.length) throw new ProbeFailure("invalid_response");
+  return { source: "agy_usage", planType: null, overage: null, limits };
+}
+
 const probes = { openai: codex, anthropic: claude, xai: grok, openrouter };
 const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   unsupported: "This provider does not expose usage limits through this sign-in method.",
@@ -329,19 +374,30 @@ const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
 export async function probeAiConnectionUsage(
   metadata: AiConnectionMetadata,
   credential: string,
-  options: { request?: typeof fetch } = {},
+  options: { request?: typeof fetch; db?: Db; companyId?: string } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
-  const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
-  if (metadata.provider === "google" || metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+  const { provider, method, agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  const base = { provider, method, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
+  if (provider === "github" || !supportsAiConnectionUsage(provider, method, agyOsUser)
+    || (provider === "google" && (metadata.routing || metadata.usePaidCredits !== false))) {
     return { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported };
   }
   try {
-    const observation = await probes[metadata.provider](credential, options.request ?? fetch);
+    if (provider === "google") {
+      if (!options.db || !options.companyId || !agyOsUser || agyEnvironmentId === undefined) {
+        throw new ProbeFailure("connection_unavailable");
+      }
+      const { readAgyUsage } = await import("./agy-usage.js");
+      const stdout = await readAgyUsage(options.db, options.companyId, { agyOsUser, agyEnvironmentId, agyPath });
+      return { ...base, ...parseAgyUsage(stdout), status: "ok", checkedAt: new Date().toISOString() };
+    }
+    const observation = await probes[provider](credential, options.request ?? fetch);
     if (!observation.limits.some((entry) => entry.usedPercent != null || entry.used != null || entry.limit != null || entry.limitReached != null || entry.allowed != null)
       && !Object.values(observation.overage ?? {}).some((value) => typeof value === "number" || typeof value === "boolean")) throw new ProbeFailure("invalid_response");
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };
   } catch (error) {
     const errorCode = error instanceof ProbeFailure ? error.code : "provider_unavailable";
-    return { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode] };
+    const unavailable = errorCode === "authentication_required" || errorCode === "permission_denied" || errorCode === "connection_unavailable";
+    return { ...base, status: unavailable ? "unavailable" : "error", errorCode, message: messages[errorCode] };
   }
 }

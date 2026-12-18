@@ -304,6 +304,7 @@ does not establish usage access. This probe cannot add scopes to a stored token.
 | Codex subscription | `GET https://chatgpt.com/backend-api/wham/usage` with stored access token and account ID | Primary/secondary windows, additional feature/model limits, provider admission, workspace spend control, credit balance |
 | Claude subscription | `GET https://api.anthropic.com/api/oauth/usage`, with stored OAuth token and `anthropic-beta: oauth-2025-04-20` | Legacy and structured session/weekly/scoped windows, monthly extra usage, structured spend when legacy extra usage is absent |
 | Grok subscription | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with stored token and `x-xai-token-auth: xai-grok-cli` | Included-plan utilization/period when reported, separately reported on-demand allowance and prepaid balance in USD cents |
+| Google subscription with agy-owned sign-in | `agy usage --json` as the account's OS user | Five-hour and weekly limits by model group, remaining fraction or count, reset time and explicit disablement |
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
@@ -321,6 +322,19 @@ as the legacy included-allowance fallback. The official
 [Grok commands](https://docs.x.ai/build/modes-and-commands) describe its usage screen.
 OpenRouter documents its
 [key limits endpoint](https://openrouter.ai/docs/api/reference/limits).
+
+Google checks require the operator-assigned user and execution environment.
+Both local and SSH checks use that user's Google-installed CLI (1.5.31 or
+later), at the approved absolute `agyPath` or `~/.local/bin/agy` by default.
+SSH checks run the helper from the selected environment's provider pack. Its matching, verified copy must already be
+cached or preinstalled on the host; the probe does not install a pack or
+start a task. The pack's Node executable runs `dist/cli/agy-usage.js`.
+A missing or mismatched target does not fall back to the controller's login.
+Neither path opens a Google credential. Legacy Google sign-ins and API keys
+remain unsupported. The [CLI quota command](https://antigravity.google/docs/cli/commands/usage/)
+reports separate model groups. An unstarted window's epoch reset is not a
+scheduled reset, and [omitted counts and fractions](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28)
+are not exhaustion (both references read 2026-12-18).
 
 Unknown values are `null`, never assumed zero. A present Grok `Cent` message `{}`
 means zero under its documented proto3 encoding; an absent message or omitted
