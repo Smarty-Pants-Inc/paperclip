@@ -33,6 +33,7 @@ import {
   companies,
   companyMemberships,
   completionContracts,
+  environmentLeases,
   closeRegisteredClients,
   createDb,
   subscribeDatabaseWork,
@@ -101,6 +102,10 @@ import { resolveExternalChatQuestionResponse } from "./external-chat-question-re
 import { listExternalReviewWaits } from "./external-review-wait.js";
 import { materializeExternalChatQuestionResponseInput } from "./external-chat-question-response-input.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
+import { selectHeartbeatRuntime } from "../heartbeat/runtime-selection.js";
+import { toEnvironmentLease } from "../environments.js";
+import { resolveHeartbeatNativeRuntimeMode } from "./runtime-mode.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import * as nativeInteractionBridge from "./native-interaction-bridge.js";
 import { defaultGitHubReviewPolicy, type AskUserQuestionsInteraction } from "@paperclipai/shared";
@@ -575,18 +580,63 @@ describe("an external-chat continuation whose answer the run withheld", () => {
       },
     );
     fixture.context.paperclipExternalChatExecutionBound = true;
-    fixture.context.paperclipWake = await buildPaperclipWakePayload({
+    const wake = await buildPaperclipWakePayload({
       db,
       companyId: fixture.companyId,
       agentId: fixture.agentId,
       runId: fixture.runId,
       contextSnapshot: fixture.context,
     });
+    fixture.context.paperclipWake = wake;
     await db
       .update(heartbeatRuns)
       .set({ contextSnapshot: fixture.context })
       .where(eq(heartbeatRuns.id, fixture.runId));
+    return wake;
   }
+
+  it.each([true, false])("runtime selection preserves the verified GitHub contract (withheld: %s)", async withheld => {
+    const f = await seedBoardAnsweredTurn();
+    const paperclipWakePayload = await attestAnswer(f);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId }).returning();
+    // Selection materializes read-only instruction bundles. Keep them in this test's private home.
+    const home = createIsolatedTestHome();
+    const previous = process.env.PAPERCLIP_HOME;
+    try {
+      process.env.PAPERCLIP_HOME = home.home;
+      if (withheld) await createRunSecretRedactionRegistry(db).register(f.companyId, f.runId, "cobalt");
+      const selected = await selectHeartbeatRuntime(db, {
+        run: run!, agent: agent!, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run!, enabled: true,
+          runtimeConfig: {}, adapterConfig: agent!.adapterConfig, agent: agent!, issue: issue!, target: null, workspaceId: null }),
+        task: { issueRef: issue!, issueContext: null, context: f.context, executionContinuation: null,
+          safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload, acceptedPlanContinuationWake: false },
+        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null,
+          isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
+        workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home.home, repoUrl: null, repoRef: null, branchName: null },
+          executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease!) } },
+        config: { runtimeConfig: {}, runtimeSkillEntries: [], runScopedMentionedSkillKeys: [], instructionCopy: null, agentIdentity: undefined,
+          issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+        recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
+        onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
+      });
+      if (!selected.selected || !selected.nativeExecution) throw new Error("native execution missing");
+      const { task, interactionResponses } = selected.nativeExecution;
+      const [delivery] = await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, f.responseDeliveryId));
+      expect({ title: task.title, description: task.description, github: task.prompt.includes("GitHub publication uses"),
+        accepted: task.prompt.includes("accepted answer delivery"), authoritative: task.prompt.includes("The answer below is authoritative"),
+        omitted: /answer was withheld/i.test(task.prompt), responses: interactionResponses.length, status: delivery?.status }).toEqual({
+        title: "External chat follow-up", description: null, github: true, accepted: !withheld, authoritative: !withheld,
+        omitted: withheld, responses: withheld ? 0 : 1, status: withheld ? "failed" : "fallback_queued",
+      });
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previous;
+      home.cleanup();
+    }
+  }, 60_000);
 
   it.each(["github", "telegram"] as const)("a withheld %s answer keeps the verified channel contract without claiming delivery", async provider => {
     const f = provider === "github" ? await seedBoardAnsweredTurn() : await seedAnsweredChatTurn(provider);
