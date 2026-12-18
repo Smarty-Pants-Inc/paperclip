@@ -9,7 +9,7 @@ export interface LifecycleAgent {
   lifecycleHolds?: readonly string[];
   lifecycleRequiredPluginIds: string[] | null;
   lifecycleError: string | null;
-  lifecycleOperation: AgentLifecycleOperation | null;
+  lifecycleOperation: (AgentLifecycleOperation & { unavailablePasses?: number }) | null;
 }
 
 export interface LifecycleStore {

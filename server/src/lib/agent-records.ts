@@ -453,7 +453,7 @@ export function agentRecordQueries(db: Db) {
     if (row.lifecycleState !== "verifying" || row.pauseReason || !row.lifecycleError || !operation?.retryAt
       // Older workers recorded only environment outages and did not persist the code.
       || ("failureCode" in operation && operation.failureCode !== "test_environment_unavailable")
-      || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
+      || !("unavailablePasses" in operation) || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
       return detail;
     }
     // A claim keeps the old retryAt. Expose its presentation state, not the lease or private operation.
