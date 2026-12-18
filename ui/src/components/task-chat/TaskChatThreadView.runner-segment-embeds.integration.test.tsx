@@ -29,7 +29,8 @@ function makeTurn(overrides: Partial<TaskChatTurnItem> & { id: string }): TaskCh
 }
 
 function reply(id: string, sourceRunId: string): TaskChatItem {
-  return { id, kind: "message", author: "agent", authorName: "Coder", text: `Reply ${id}`, sourceRunId };
+  // Plain text: an id such as "msg-1" in the text would be drawn as a task link, which needs the app's providers.
+  return { id, kind: "message", author: "agent", authorName: "Coder", text: "The agent's reply.", sourceRunId };
 }
 
 describe("plugin embeds when a runner segment and a reply bubble share a run", () => {
