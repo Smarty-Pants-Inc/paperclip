@@ -1,3 +1,4 @@
+import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -77,7 +78,7 @@ import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/o
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
-import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { firstTurnTakesAllQueuedComments, queuedWakeJoinsFirstTurn, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
@@ -421,9 +422,11 @@ import {
 } from "../services/issue-hierarchy.js";
 import {
   authorizationDeniedDetails,
+  authorizationService,
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -3933,6 +3936,13 @@ export function issueRoutes(
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    // Ours: the steered text is masked like every other live-provider copy of a person's input (provider-input-redaction.ts).
+    prepareText: async ({ companyId, issueId, text }) => {
+      const [current] = await db.select({ executionRunId: issueRows.executionRunId }).from(issueRows)
+        .where(and(eq(issueRows.id, issueId), eq(issueRows.companyId, companyId)));
+      const masked = (await providerInputRedactor(db, { companyId, issueId, runId: current?.executionRunId ?? null }))(text);
+      return typeof masked === "string" ? masked : null;
+    },
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",
@@ -4038,6 +4048,9 @@ export function issueRoutes(
     }
     next();
   });
+
+  // Writes under /issues/:id to a person's conversation with their primary agent are gated before every router:
+  // see primaryConversationWriteGate (routes/primary-agent-gates.ts), mounted in app.ts.
 
   const taskWatchdogFactory: TaskWatchdogServiceFactory | undefined =
     Object.prototype.hasOwnProperty.call(serviceIndex, "taskWatchdogService")
@@ -9003,7 +9016,10 @@ export function issueRoutes(
         skipLivenessBackfill: true,
         precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
       }),
-      issueThreadInteractionService(db).listForIssue(issue.id, issue),
+      // An agent's read withholds an answer the person's Stop held, as its prompt does.
+      req.actor.type === "agent"
+        ? issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
+        : issueThreadInteractionService(db).listForIssue(issue.id, issue),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
       presencePromise,
     ]);
@@ -13536,6 +13552,7 @@ export function issueRoutes(
         return;
       }
       if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      await assertMayWriteConversation(db, req, issue);
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -13631,6 +13648,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -19203,7 +19221,8 @@ export function issueRoutes(
         savedIntent = pendingInterrupt;
       }
       if (locked.activeRun && !input.issue.conversationAgentId && input.issue.executionRunId === locked.activeRun.id &&
-          deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+          await queuedWakeJoinsFirstTurn(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+            wake: locked.wake, run: locked.activeRun }) &&
           await firstTurnTakesAllQueuedComments(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
             responsibleUserId: locked.activeRun.responsibleUserId,
             commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
@@ -19433,7 +19452,8 @@ export function issueRoutes(
           throw conflict("A targeted interrupt is already in progress", { code: "queued_comment_already_dispatching" });
         }
         if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
-            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+            await queuedWakeJoinsFirstTurn(tx, { companyId: issue.companyId, issueId: issue.id,
+              wake: locked.wake, run: locked.activeRun }) &&
             await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
               responsibleUserId: locked.activeRun.responsibleUserId,
               commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
@@ -19712,8 +19732,10 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const interactions =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
+    const interactions = req.actor.type === "agent"
+      ? await issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
+      : await issueThreadInteractionService(db).listForIssue(issue.id, issue);
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
       const { agentId, runId } = req.actor;
       // A close without finish must not retire an answer the response never delivered.
@@ -21240,6 +21262,9 @@ export function issueRoutes(
         res.json(existing ? (await withConversationReadState(db, companyId, req.actor.userId, [existing]))[0] : null);
         return;
       }
+      // A new chat would let its messages wake the agent: not for another person's primary agent.
+      const denial = await authorizationService(db).decidePrimaryAgentControl({ actor: req.actor, action: "agent:wake", companyId, agentId: agent.id });
+      if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
       const issue = await svc.create(companyId, {
         title: `Chat with ${agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
@@ -22884,6 +22909,7 @@ export function issueRoutes(
       return;
     }
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 

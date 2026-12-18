@@ -342,9 +342,21 @@ test("16-shard AWS partitioning stays complete, segregated, and balanced under 8
     heaviest <= bound,
     `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds the balance bound (${Math.round(bound)}ms)`,
   );
+  // The fork runs e2e on 4 hosted shards; the 85 s ceiling is upstream's budget for 16 AWS shards, which the fork does
+  // not run, so the fork's own specs are not counted against it.
+  const upstreamSpecs = specs.filter((file) => !/\.fork\.spec\.ts$/.test(file));
+  const upstreamShards = partitionE2eShards(upstreamSpecs, TARGET_AWS_SHARD_COUNT, durations, {
+    parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP_4W,
+  });
+  const heaviestUpstream = Math.max(
+    ...upstreamShards.map((shard) => {
+      const sum = shard.files.reduce((total, file) => total + (durations[file] ?? fallbackWeight), 0);
+      return shard.mode === "parallel" ? sum / EFFECTIVE_PARALLEL_SPEEDUP_4W : sum;
+    }),
+  );
   assert.ok(
-    heaviest <= 85_000,
-    `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds 85s Phase 5 ceiling`,
+    heaviestUpstream <= 85_000,
+    `heaviest 16-shard bucket ${Math.round(heaviestUpstream)}ms exceeds 85s Phase 5 ceiling`,
   );
 });
 

@@ -23,6 +23,19 @@ export function formatAnswerDuration(ms: number | null): string | null {
   return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
 }
 
+/**
+ * How far a live clock trails the browser's time. The saved "Worked for" ends at the answer's own completion on the
+ * server, which the browser sees a moment later (0.35-0.81 s in a scripted hour), so a live clock on the browser's
+ * time could show one second more than the saved number that replaces it.
+ */
+export const TASK_CHAT_LIVE_CLOCK_TRAIL_MS = 1000;
+
+/** A running clock's elapsed time, trailing the browser by TASK_CHAT_LIVE_CLOCK_TRAIL_MS, never below zero. */
+export function taskChatLiveElapsed(startedAtMs: number | null | undefined, now = Date.now()): number | null {
+  return startedAtMs == null || !Number.isFinite(startedAtMs) ? null
+    : Math.max(0, now - startedAtMs - TASK_CHAT_LIVE_CLOCK_TRAIL_MS);
+}
+
 export function taskChatAnswerElapsed(clock: ReturnType<typeof taskChatAnswerClock>, now = Date.now()): number | null {
   return clock.startedAtMs == null || !Number.isFinite(clock.startedAtMs) ? null
     : Math.max(0, (clock.finishedAtMs ?? now) - clock.startedAtMs);

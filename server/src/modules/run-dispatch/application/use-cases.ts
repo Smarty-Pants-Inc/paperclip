@@ -66,7 +66,7 @@ export function createDispatchResolvedInteractionIfCurrent(deps: { writer: RunDi
     recoveryLeaseOwner?: string;
     enforceContinuationOwnership?: boolean;
     configurationFence?: DispatchResolvedInteractionInput<T>["configurationFence"];
-    dispatch: (markDispatchStarted: () => void) => Promise<T>;
+    dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>;
     now?: Date;
   }) => deps.writer.dispatchResolvedInteractionIfCurrent({
     ...input,

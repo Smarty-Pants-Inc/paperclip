@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
+import { Inbox, Boxes, MessageCircle, CircleCheck, Compass, Folder, History, LayoutDashboard, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
@@ -20,7 +20,7 @@ import {
 } from "@/lib/coordinator-recents";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
-import { agentRouteRef, projectRouteRef } from "@/lib/utils";
+import { agentRouteRef, cn, projectRouteRef } from "@/lib/utils";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -38,6 +38,8 @@ import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigat
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
+import { SidebarPrimaryAgents, useOtherPrimaryAgents } from "./SidebarPrimaryAgents";
+import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 
 const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
@@ -65,11 +67,14 @@ export function buildPinnedNavigationItems(
   destinations: readonly { to: string; label: string; icon: LucideIcon }[],
   tasks: readonly IssueSummary[] = [],
   projects: readonly Project[] = [],
+  /** Agents already shown in the agents section: a pin of one of them is not repeated. */
+  excludeAgentIds: ReadonlySet<string> = new Set(),
 ): PinnedNavigationItem[] {
   if (!pins.length) return [];
   const keys = new Set(pins);
   const items = new Map<string, PinnedNavigationItem>(destinations.map(item => [item.to, { key: item.to, to: item.to, label: item.label, icon: <item.icon className="size-4" /> }]));
   for (const agent of agents) {
+    if (excludeAgentIds.has(agent.id)) continue;
     const key = agentChatPinKey(agent.companyId, agent.id);
     if (keys.has(key)) items.set(key, { key, to: `/chats/${encodeURIComponent(agentRouteRef(agent))}`, label: agent.name, icon: <AgentAvatar agent={agent} size={16} /> });
   }
@@ -130,7 +135,6 @@ function RecentNavigationList({ children }: { children: ReactNode }) {
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
-  const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
@@ -156,8 +160,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [experimental?.enableCases, responsibilitiesHome]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
+  const [appsOpen, setAppsOpen] = useState(true);
+  const [smartiesOpen, setSmartiesOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
-  const { entries: recentTasks, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  const { entries: recentTasks, pinnedTasks, settled: recentTasksSettled } = useRecentTasks({ companyId, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
   // Warm opens only while the Recents list is on screen.
   const location = useLocation();
@@ -169,8 +175,16 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
+  // Chats the person has not read, by agent: the same data and the same open-chat-counts-as-read rule as the chat list.
+  const unreadChatAgentIds = useMemo(() => new Set(chatList.flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : [])), [chatList]);
+  const primaryPresentation = usePrimaryAgentPresentation(companyId);
+  const ownPrimaryAgentId = primaryPresentation?.primaryAgentId ?? null;
+  const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
+  // Every agent shown in the primary-agents section stays out of Recents and out of the pins.
+  const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess]);
+    pinnedTasks, session.isSuccess ? projectList : undefined, new Set(primaryAgentIdsShown)),
+    [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, primaryAgentIdsShown]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -181,6 +195,18 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     if (!project) return;
     setProjectVisits(previous => recordProjectRecentVisit(previous, scope, project));
   }, [location.pathname, projectList, scope]);
+  // An unread chat is marked once: on the person's own row in the agents section, else on its pin, else in Recents.
+  // Another person's main agent has a read-only row that opens its details, never this person's chat, so that row
+  // is never marked; as every agent shown in the agents section also stays out of the pins and Recents, such a chat
+  // is counted in the link below.
+  const ownRowMarks = Boolean(primaryPresentation?.primaryAgent) && smartiesOpen;
+  const pinnedItems = useMemo(() => orderedPins.map(item => {
+    const agentId = item.key.startsWith(`agent-chat:${companyId}:`) ? item.key.slice(`agent-chat:${companyId}:`.length) : null;
+    return agentId && !item.project && !item.task && unreadChatAgentIds.has(agentId) && !(ownRowMarks && agentId === ownPrimaryAgentId)
+      ? { ...item, unreadChat: true } : item;
+  }), [orderedPins, companyId, unreadChatAgentIds, ownRowMarks, ownPrimaryAgentId]);
+  const pinnedChatAgentIds = useMemo(() => new Set(pinnedItems.flatMap(item => item.key.startsWith(`agent-chat:${companyId}:`)
+    ? [item.key.slice(`agent-chat:${companyId}:`.length)] : [])), [pinnedItems, companyId]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
@@ -188,7 +214,18 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projects: projectList,
     projectVisits,
     scope,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope]);
+    excludeAgentIds: primaryAgentIdsShown,
+  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, primaryAgentIdsShown]);
+  // The unread chats that no row marks (a digest from another person's main agent, or a mark inside a collapsed
+  // section) are counted once, as a link to the person's chat list.
+  const recentsMark = session.isSuccess && recentTasksSettled && recentsOpen;
+  const unreadWithoutMark = useMemo(() => {
+    const marked = new Set<string>();
+    if (ownRowMarks && ownPrimaryAgentId) marked.add(ownPrimaryAgentId);
+    if (appsOpen) for (const item of pinnedItems) if ("unreadChat" in item && item.unreadChat) marked.add(item.key.slice(`agent-chat:${companyId}:`.length));
+    if (recentsMark) for (const item of recents) if (item.kind === "chat" && !(appsOpen && pinnedChatAgentIds.has(item.agent.id))) marked.add(item.agent.id);
+    return chatList.filter(chat => chat.isUnreadForMe && !(chat.conversationAgentId && marked.has(chat.conversationAgentId))).length;
+  }, [ownRowMarks, ownPrimaryAgentId, appsOpen, pinnedItems, pinnedChatAgentIds, recentsMark, recents, chatList, companyId]);
   const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
@@ -199,18 +236,24 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
+      <SidebarPrimaryAgents companyId={companyId} userId={userId} agents={agentList} unreadAgentIds={unreadChatAgentIds}
+        open={smartiesOpen} onOpenChange={setSmartiesOpen} />
+      {unreadWithoutMark > 0 && <div className="design-sidebar-primary">
+        <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to="/chats" icon={MessageCircle} label={`${unreadWithoutMark} unread chats`} />
+      </div>}
+      <SidebarSection label="Smarts" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
       <div className="design-sidebar-primary">
         {newTaskButton}
-        <div className="design-sidebar-primary my-2">
+        <div className="design-sidebar-primary">
           {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
-          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+          {/* No "Chat" entry: a person's own chat opens from their row in the Smarties section; /chats stays reachable by URL. */}
           <div className="group/coordinator-new relative">
             <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" linkHandlers={tasksPrefetchHandlers} />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
               className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
           </div>
           <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
-          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
+          {pinnedItems.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={pinnedItems} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
         </div>
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
@@ -227,14 +270,17 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           </FlyoutContent>
         </Flyout>
       </div>
+      </SidebarSection>
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
-      {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
+      {session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList>
         {recents.map(item => item.kind === "task"
           ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
           : item.kind === "chat"
             ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
-                <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={16} />} />
+                <SidebarNavItem className={cn("design-sidebar-item", unreadChatAgentIds.has(item.agent.id) && "font-semibold !text-foreground")}
+                  to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={16} />}
+                  badge={unreadChatAgentIds.has(item.agent.id) && !(appsOpen && pinnedChatAgentIds.has(item.agent.id)) ? 1 : undefined} badgeLabel="unread chats" />
               </RecentPinRow>
             : <SidebarProjectTasks key={`${scope}:${item.id}`} project={item.project} userId={userId}
                 renderTask={task => <RecentTaskPinRow task={task} pins={pinnedNavigation} />}

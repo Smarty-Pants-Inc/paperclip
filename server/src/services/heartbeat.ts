@@ -291,7 +291,7 @@ export { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
 
 import { decisionModelService } from "./decision-models.js";
 import { TASK_QUESTION_GUIDANCE } from "./issue-question-context.js";
-import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretOutputForms } from "./agent-identity-redaction.js";
 
 
 import {
@@ -582,7 +582,8 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
@@ -3106,14 +3107,14 @@ export function heartbeatService(
       await db.update(heartbeatRuns).set({
         usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
       }).where(eq(heartbeatRuns.id, run.id));
-      const {
-        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-      } = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+      const preparedTaskContext = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
         run, agent,
         task: { issueRef, issueContext, context, taskSession },
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
+      const { continuationSummary, executionContinuation, pinnedSkillTest } = preparedTaskContext;
+      let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskContext;
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
@@ -3168,6 +3169,17 @@ export function heartbeatService(
         onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
       }));
       if (!executionConfiguration.prepared) return;
+      // Ours: the task's text was masked before this run's environment resolved. Register the values it resolved to
+      // (as runtime-execution.ts does again before dispatch) and mask the provider-bound context and the wake copies
+      // once more, so a value new to this run is masked in the wake, the full wake comment, the task markdown and the
+      // completion contract built from the wake's comments.
+      if (issueRef) {
+        await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
+          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,
+          { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }));
+      }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
         resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
@@ -3356,7 +3368,7 @@ export function heartbeatService(
         );
       }
       const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
-        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
         reservation: { id: string; reused: boolean },
       ): Promise<
         { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
@@ -3418,7 +3430,7 @@ export function heartbeatService(
         return { dispatched: false };
       };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
-        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
       ) => {
         const relinquished = async () => runOptions.nativeLeaseOwner !== undefined && await nativeRecoveryClaimRelinquished({
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
@@ -3431,10 +3443,10 @@ export function heartbeatService(
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false, superseded = false;
         try {
-          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted) => {
+          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted, answers) => {
             entered = true;
             dispatchGateEntered = true;
-            return dispatch(markDispatchStarted);
+            return dispatch(markDispatchStarted, answers);
           }, reservation);
         } catch (error) {
           superseded = error instanceof ConfigurationSupersededFailure;

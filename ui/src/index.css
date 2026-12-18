@@ -994,6 +994,11 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --mobile-nav-glass: color-mix(in srgb, var(--background) 80%, transparent);
   --mobile-nav-filter: blur(20px) saturate(1.35);
   --mobile-nav-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent), 0 4px 18px oklch(0 0 0 / 13%);
+  --mobile-badge-font: 9px;
+  --mobile-badge-line: 12px;
+  --mobile-badge-padding: 3px;
+  --mobile-badge-width: 16px;
+  --mobile-badge-radius: 8px;
 }
 .dark { --mobile-nav-glass: color-mix(in srgb, var(--muted) 82%, transparent); }
 @media (max-width: 767px) {
@@ -1026,6 +1031,16 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
     line-height: var(--mobile-tab-line);
   }
   .mobile-tab-active { background: var(--mobile-tab-active); }
+  .mobile-tab-badge {
+    font-size: var(--mobile-badge-font);
+    line-height: var(--mobile-badge-line);
+    padding: 0 var(--mobile-badge-padding);
+    min-width: var(--mobile-badge-width);
+    border-radius: var(--mobile-badge-radius);
+    background: var(--foreground);
+    color: var(--background);
+    text-align: center;
+  }
   .mobile-bottom-nav[data-visible="false"] {
     transform: translateY(calc(100% + var(--mobile-nav-bottom)));
     transition-duration: var(--motion-mobile-nav-exit);
@@ -2051,7 +2066,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   min-height: calc(var(--task-chat-answer-footer-height) - var(--task-chat-status-space, 0px));
 }
 
-/* Approved status line: one 32px row immediately above the composer. */
+/* Approved status line: one 32px row, the reply's live state, at the top of the composer stack (above the queued
+   strip, which stays fused to the composer). Its inset matches the strip's (mx-3), so the two share edges. */
 .task-chat-status-line {
   display: flex;
   align-items: center;
@@ -2059,24 +2075,28 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   height: var(--task-chat-status-height, calc(var(--spacing) * 8));
   min-height: var(--task-chat-status-height, calc(var(--spacing) * 8));
   min-width: 0;
-  padding-inline: calc(var(--spacing) * 4);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  color: var(--foreground);
+  padding-inline: calc(var(--spacing) * 3);
+  /* One ink, weight and size for the words and the clock: a quiet line, a step under the thread's text. */
+  --task-chat-status-ink: var(--foreground);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+  color: var(--task-chat-status-ink);
 }
-.task-chat-status-label { font-weight: 500; white-space: nowrap; }
+.dark .task-chat-status-line { --task-chat-status-ink: var(--muted-foreground); }
+.task-chat-status-label { font-weight: inherit; white-space: nowrap; }
+.task-chat-status-clock { color: inherit; font-weight: inherit; font-size: inherit; }
 .task-chat-status-shimmer {
-  --status-shimmer-highlight: oklch(0.5 0 0);
-  background: linear-gradient(90deg, var(--foreground) 0%, var(--foreground) 38%, var(--status-shimmer-highlight) 50%, var(--foreground) 62%, var(--foreground) 100%);
+  --status-shimmer-highlight: oklch(0.38 0 0);
+  background: linear-gradient(90deg, var(--task-chat-status-ink) 0%, var(--task-chat-status-ink) 38%, var(--status-shimmer-highlight) 50%, var(--task-chat-status-ink) 62%, var(--task-chat-status-ink) 100%);
   background-size: 200% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   animation: shimmer-text-slide var(--motion-conversation-tool-shimmer) linear infinite;
 }
-@media (max-width: 767px) {
-  .task-chat-status-line { padding-inline: calc(var(--spacing) * 3); }
-}
+/* Light words are near-black, so their band is a darker grey there; dark mode keeps its band. */
+.dark .task-chat-status-shimmer { --status-shimmer-highlight: oklch(0.5 0 0); }
 @media (prefers-reduced-motion: reduce) {
   .task-chat-status-shimmer { animation: none; background: none; -webkit-text-fill-color: currentColor; }
 }
@@ -4759,6 +4779,10 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
 }
 .conversation-stream-word {
   animation: conversation-word-in var(--motion-conversation-word-fade) var(--motion-ease-in-out) both;
+}
+/* A task chat answer fades only the words it marks as new: a word's span mounted again stays in full ink. */
+[data-stream-words="counted"] .conversation-stream-word:not([data-revealed]) {
+  animation: none;
 }
 @media (prefers-reduced-motion: reduce) {
   .conversation-handoff-activity { transition: none; }

@@ -248,6 +248,27 @@ export function activityService(db: Db) {
             'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
             'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
           ) end,
+        -- The saved reply and the final event it came from (ids only). It stays after the comment is
+        -- deleted, so the thread still knows which final that comment carried.
+        'presentationSource', case
+          when (${heartbeatRuns.resultJson} -> 'presentationDecision') @>
+              '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}') = 'string'
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}') = 'string'
+          then jsonb_build_object(
+            'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
+          )
+          -- A reused reply has no source event of its own; the resolver recorded the final it holds.
+          when (${heartbeatRuns.resultJson} -> 'presentationDecision') @>
+              '{"schema":"paperclip.run_presentation_decision.v1","commentAction":"reuse"}'::jsonb
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}') = 'string'
+            and ${heartbeatRuns.resultJson} #> '{presentationHeldFinal,commentId}' = ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}'
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationHeldFinal,sourceEventId}') = 'string'
+          then jsonb_build_object(
+            'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationHeldFinal,sourceEventId}'
+          ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'

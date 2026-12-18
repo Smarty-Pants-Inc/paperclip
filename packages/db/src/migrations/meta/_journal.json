@@ -3774,6 +3774,13 @@
       "when": 1797339776102,
       "tag": "0541_run_compaction_index",
       "breakpoints": true
+    },
+    {
+      "idx": 542,
+      "version": "7",
+      "when": 1797429235140,
+      "tag": "0542_stiff_living_mummy",
+      "breakpoints": true
     }
   ]
 }

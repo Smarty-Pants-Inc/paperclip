@@ -201,6 +201,11 @@ export interface ResolvedHeartbeatRunResponse {
   /** The text as chosen, before masking: compare it, never the masked text, with comments already posted. */
   sourceText?: string | null;
   decision: RunPresentationDecision;
+  /**
+   * A reused comment that holds the run's final answer as whole lines, and that final's source event (ids only).
+   * The resolver proves the pair; a reader matches the saved reply to its final by it, not by text.
+   */
+  heldFinal?: { commentId: string; sourceEventId: string };
 }
 
 export interface CompletedFinalAgentMessageCandidate {
@@ -554,6 +559,8 @@ function chooseHeartbeatRunResponse(input: {
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
+  /** A person's chat reads the model's final prose as the reply even when the run owns a pending card or ends yielded with its turn unfinished (the card stays the action). */
+  chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
@@ -746,7 +753,10 @@ function chooseHeartbeatRunResponse(input: {
 
   const existingText = readCommentText(input.existingComment?.body);
   if (input.nativeConversationFinalResponse) {
-    if (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished)) return {
+    // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
+    // card to present it. Without the flag, and for a task, the upstream rule holds.
+    const finalProse = input.chatProseBesideCard === true && explicitProviderFinal && !!finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+    if (!finalProse && (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished))) return {
       text: null,
       decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_conversation_response"] }),
     };
@@ -780,6 +790,10 @@ function chooseHeartbeatRunResponse(input: {
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
     .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
+  // The final this reused comment holds, as whole lines (the rule above): readers pair the two by this.
+  const finalSourceEventId = readCommentText(input.finalAgentMessage?.sourceEventId);
+  const heldFinal = (commentId: string, text: string) => explicitProviderFinal && finalAgentText && finalSourceEventId &&
+    holdsWholeLines(text, finalAgentText) ? { heldFinal: { commentId, sourceEventId: finalSourceEventId } } : {};
   if (answerComment && answerText) {
     return {
       text: answerText,
@@ -788,6 +802,7 @@ function chooseHeartbeatRunResponse(input: {
         commentId: answerComment.id,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
+      ...heldFinal(answerComment.id, answerText),
     };
   }
   if (input.existingComment && existingText && !finalOutsideExisting) {
@@ -798,6 +813,7 @@ function chooseHeartbeatRunResponse(input: {
         commentId: input.existingComment.id,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
+      ...heldFinal(input.existingComment.id, existingText),
     };
   }
 

@@ -25,6 +25,7 @@ import {
   logActivity,
 } from "../services/index.js";
 import { assertBoard, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertMayWriteConversation } from "./primary-agent-gates.js";
 
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -155,6 +156,8 @@ export function issueTreeControlRoutes(
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
     if (!(await assertIssueReadAllowed(req, res, root))) return;
+    // A hold on a person's chat with their primary agent stops that agent there: theirs to place.
+    await assertMayWriteConversation(db, req, root);
 
     const actor = getActorInfo(req);
     const actorInput = {
@@ -466,6 +469,7 @@ export function issueTreeControlRoutes(
       );
       if (!root) return;
       if (!(await assertIssueReadAllowed(req, res, root))) return;
+      await assertMayWriteConversation(db, req, root);
 
       const holdId = req.params.holdId as string;
       if (!isUuidLike(holdId)) {
@@ -545,10 +549,14 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped) {
+            const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id);
+            if (owed?.turnStopped) {
               turnStopMembers.push(issue.id);
               continue;
             }
+            const interruptedRunId = owed?.interruptedRunId ?? member.activeRunId ?? null;
+            // Overlapping pauses: the run is resumed from the pause that stopped it, not from whichever was released last.
+            const resumeHoldId = owed?.holdId ?? hold.id;
             await heartbeat.wakeup(issue.assigneeAgentId, {
               source: "assignment",
               triggerDetail: "system",
@@ -556,7 +564,8 @@ export function issueTreeControlRoutes(
               payload: {
                 issueId: issue.id,
                 rootIssueId: root.id,
-                holdId: hold.id,
+                holdId: resumeHoldId,
+                ...(interruptedRunId ? { interruptedRunId } : {}),
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
@@ -566,7 +575,8 @@ export function issueTreeControlRoutes(
                 wakeReason: "issue_tree_resumed",
                 source: "issue.tree_resume",
                 rootIssueId: root.id,
-                holdId: hold.id,
+                holdId: resumeHoldId,
+                ...(interruptedRunId ? { interruptedRunId } : {}),
               },
             });
           } catch (error) {

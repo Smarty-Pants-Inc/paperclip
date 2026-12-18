@@ -8,6 +8,7 @@ import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failu
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
+import { answerCustody, heldAndNotSettled } from "../question-response-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
@@ -2166,7 +2167,7 @@ export function recoveryService(
         and(
           eq(issueThreadInteractions.companyId, companyId),
           eq(issueThreadInteractions.issueId, issueId),
-          inArray(issueThreadInteractions.status, ["accepted", "answered"]),
+          inArray(issueThreadInteractions.status, ["accepted", "answered"]), sql`not ${heldAndNotSettled}`,
           inArray(issueThreadInteractions.continuationPolicy, [
             "wake_assignee",
             "wake_assignee_on_accept",
@@ -3121,6 +3122,8 @@ export function recoveryService(
         })
         .returning()
         .then((rows) => rows[0]!);
+      if (input.latestRun) await answerCustody.inherit(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+        agentId: input.agentId, runId: scheduledRun.id }, input.latestRun.id);
       await tx
         .update(agentWakeupRequests)
         .set({ runId: scheduledRun.id, updatedAt: now })
@@ -3710,6 +3713,8 @@ export function recoveryService(
               })
               .returning()
               .then((rows) => rows[0]!);
+            if (input.latestRun) await answerCustody.inherit(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+              agentId, runId: run.id }, input.latestRun.id);
             await tx
               .update(agentWakeupRequests)
               .set({ runId: run.id, updatedAt: now })
@@ -5140,7 +5145,7 @@ export function recoveryService(
             .catch((err) => logger.warn({ err, runId: lastRun.id }, "Pi selection notice repair deferred"));
         }
         if (lastRun?.status === "succeeded" || lastRun?.errorCode === "pi_model_provider_required") {
-          if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
+          if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id, { cardWaitNotice: true })) {
             const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
             if (current) Object.assign(issue, current);
           }

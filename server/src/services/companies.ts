@@ -10,6 +10,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { deleteCompany } from "./company-deletion.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -86,7 +87,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       .where(and(
         eq(agentWakeupRequests.companyId, id),
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
-        isNull(agentWakeupRequests.runId),
+        isNull(agentWakeupRequests.runId), notStopHeldAnswer,
       ));
 
     return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };

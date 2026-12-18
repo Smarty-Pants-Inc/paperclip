@@ -3,6 +3,7 @@ import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAu
 import { RunnerReasoningDisplay, useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { useTaskChatExpansion } from "./expansion-state";
+import { useTaskChatReaderAway } from "./reader-position";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
@@ -25,6 +26,7 @@ import type {
 import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice, type TaskChatRunClock } from "./TaskChatAnswerFooter";
+import { taskChatLiveElapsed } from "./answer-clock";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -102,13 +104,11 @@ function RunnerTurnStatus({
   const currentRunId = useTaskChatSessionRun();
   const clockInDock = !terminal && !!runId && clockRunId === runId;
   useSecondTick(!terminal && !clockInDock && startedAtMs != null);
+  // A running clock trails the browser (answer-clock.ts), so its end never steps back.
   const elapsedMs =
     startedAtMs == null
       ? null
-      : Math.max(
-          0,
-          (terminal ? (finishedAtMs ?? Date.now()) : Date.now()) - startedAtMs,
-        );
+      : terminal ? Math.max(0, (finishedAtMs ?? Date.now()) - startedAtMs) : taskChatLiveElapsed(startedAtMs);
   const elapsed = formatCompactDuration(elapsedMs);
 
   const failed = terminalStatusFailed(status);
@@ -223,13 +223,20 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
+  // How many of this answer's words have faded in. A word's span can mount again (its Markdown is rebuilt when a
+  // renderer input changes); a word already shown keeps full ink, and only words past this count fade.
+  const shownWords = useRef({ id: item.id, count: 0 });
   useLayoutEffect(() => {
+    if (shownWords.current.id !== item.id) shownWords.current = { id: item.id, count: 0 };
     if (!streaming) {
       nextWordAt.current = 0;
       return;
     }
-    const words = reply.current?.querySelectorAll<HTMLElement>(".conversation-stream-word:not([data-revealed])");
-    if (!words?.length) return;
+    const all = reply.current?.querySelectorAll<HTMLElement>(".conversation-stream-word");
+    if (!all) return;
+    const words = [...all].slice(Math.min(shownWords.current.count, all.length));
+    shownWords.current.count = all.length;
+    if (!words.length) return;
 
     // Continue across transport batches, compressing a burst into at most one fade of queued starts.
     const now = performance.now();
@@ -241,14 +248,14 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
       word.style.animationDelay = `${delay + index * step}ms`;
     });
     nextWordAt.current = now + delay + words.length * step;
-  }, [streaming, item.text]);
+  }, [streaming, item.id, item.text]);
   if (hideBubble) return <>{before}</>;
   return (
     // The answer's own anchor keeps the reader's line when work is drawn above
     // it or the reply moves into another segment of the same turn.
     <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId} data-thread-anchor-moves="">
       {before}
-      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
+      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined} data-stream-words="counted">
         <MarkdownWordStreaming.Provider value={streaming}>
           <TaskChatBubble
             item={{ ...item, timestamp: item.timestamp ?? formatTaskChatTimestamp(item.atMs) }}
@@ -275,6 +282,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponseAnchorIds,
@@ -318,6 +326,8 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
+  unsavedNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -440,6 +450,16 @@ function RunnerTurnContent({
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
+  // A turn can write several answers, and each was readable. An earlier one
+  // that no saved comment carries stays as prose when the turn settles,
+  // instead of being skipped as the answer and drawn nowhere. It changes
+  // channel only in the settled rows, after the prose dedupe: that dedupe is
+  // for progress that repeats the answer, never for an answer the agent wrote.
+  const unsavedFinals = new Set(terminal ? unsavedNativeFinalIds : undefined);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
+  const unsavedFinalsAsProse = (items: readonly TaskChatItem[]) => unsavedFinals.size === 0 ? items : items.map(item =>
+    item.kind === "message" && item.channel === "final" && unsavedFinals.has(item.id) &&
+      turnItems.findIndex(candidate => candidate.id === item.id) < answerPosition ? { ...item, channel: "progress" as const } : item);
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
   const latestItem = timelineItems.at(-1);
@@ -465,16 +485,15 @@ function RunnerTurnContent({
   const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
+    unsavedFinalsAsProse(omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text)),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
   // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
   const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff" || row.kind === "task_created");
-  const completedDisclosure = !failed && !personStopped && !carriesTaskCards && Boolean(response || savedResponses?.length);
-  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
-  const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
-    row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
+  // Only a real final answer folds the work rows. Streaming prose is drawn (as the answer's shell) but is not
+  // the end of the work, so it must not fold what is above it.
+  const finalAnswered = !failed && !personStopped && !carriesTaskCards && Boolean(final || savedResponses?.length);
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
   // work from the same disclosure as an answered run's.
   // Once the person opens it, the read work stays under this fold (the read settled: no message), so
@@ -482,7 +501,22 @@ function RunnerTurnContent({
   const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
     !carriesTaskCards && Boolean(workHistory?.label) &&
     (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
-  const workDisclosure = completedDisclosure || failedWorkDisclosure;
+  // A reader who has scrolled away from the end of a running reply keeps its work rows drawn: folding them
+  // would make the thread shorter under the text they are reading. The fold waits until they are back at
+  // the end (the scroller is following again). A turn first drawn after it ended, or read by a reader at the
+  // end, folds at once, as before.
+  const foldWanted = finalAnswered || failedWorkDisclosure;
+  const readerAway = useTaskChatReaderAway();
+  const foldState = useRef({ drawnRunning: false, folded: false });
+  if (!terminal) foldState.current.drawnRunning = true;
+  if (!foldWanted) foldState.current.folded = false;
+  const keepWorkDrawn = foldWanted && foldState.current.drawnRunning && !foldState.current.folded && readerAway;
+  if (foldWanted && !keepWorkDrawn) foldState.current.folded = true;
+  const completedDisclosure = finalAnswered && !keepWorkDrawn;
+  const workDisclosure = foldWanted && !keepWorkDrawn;
+  const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
+  const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
+    row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
@@ -641,6 +675,9 @@ function RunnerTurnContent({
       ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
+    // A person's Stop ends at the press, but its reply is authored after it: placed by the press time, the line
+    // would sort above the reply it ends. It stays under its own reply; its time and length still come from the press.
+    placedWithAnswer={personStopped && Boolean(response)}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
   if (response) {

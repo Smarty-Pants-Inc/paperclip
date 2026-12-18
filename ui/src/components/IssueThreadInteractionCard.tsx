@@ -239,7 +239,19 @@ function statusLabel(status: IssueThreadInteraction["status"]) {
 function compactDecisionNote(interaction: IssueThreadInteraction, prompts: ReadonlyArray<string | null | undefined>): string | null {
   const note = interaction.summary?.trim();
   if (!note) return null;
-  return prompts.some(text => text?.trim() === note) ? null : note;
+  return prompts.some(text => sameAsk(text, note)) ? null : note;
+}
+
+/**
+ * Whether two lines of a decision card ask the same thing, so the card draws it once: compared trimmed, without a
+ * leading "Decision:", "Question:" or "Q:" label, case-folded, with whitespace collapsed and trailing ?.! dropped.
+ */
+function sameAsk(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a == null || b == null) return false;
+  const key = (text: string) => text.trim().replace(/^(?:decision|question|q)\s*:\s*/i, "")
+    .replace(/\s+/g, " ").replace(/[?.!]+$/, "").trim().toLowerCase();
+  const left = key(a);
+  return left.length > 0 && left === key(b);
 }
 
 function CompactDecisionNote({ note }: { note: string | null }) {
@@ -1334,10 +1346,18 @@ function AskUserQuestionsCard({
   // questions in its panel, numbered when there are several (PAP-775).
   const questionSet = interaction.payload.questionSet;
   const onlyPrompt = (questionSet ? questionSet.questions : questions).length === 1
-    ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt) ?? null
+    ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt)?.trim() || null
     : null;
-  const compactAsk = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? onlyPrompt ?? "Answer these questions";
-  const promptStated = compactAsk === onlyPrompt;
+  // With one question whose title is the same ask, the question is the heading and the panel does not repeat it. A
+  // title that differs in any word or symbol ("€500" against "$500") heads the card above the question, as does the
+  // title of a card with several questions: no word comparison can prove that a different title adds nothing.
+  const title = questionSet?.title ?? interaction.payload.title ?? interaction.title ?? null;
+  const promptStated = onlyPrompt != null && (title == null || sameAsk(title, onlyPrompt));
+  const compactAsk = (promptStated ? onlyPrompt : title ?? onlyPrompt) ?? "Answer these questions";
+  // The note is dropped only when it repeats text the card draws: a question's header is never drawn here.
+  const drawnTexts = questionSet
+    ? [questionSet.description, ...questionSet.questions.flatMap(entry => [entry.prompt, entry.helpText])]
+    : questions.flatMap(entry => [entry.prompt, entry.helpText]);
 
   return (
     <div className="space-y-4">
@@ -1353,7 +1373,7 @@ function AskUserQuestionsCard({
         </span>
       </div> : interaction.status === "pending" ? <div className="space-y-3">
         <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
-        <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, questionSet?.description, ...questions.flatMap(entry => [entry.prompt, entry.helpText])])} />
+        <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, ...drawnTexts])} />
       </div> : null}
 
       {interaction.status === "pending" && (interaction.payload.questionSet || isOnboardingWelcomeChoice(interaction)) ? (
@@ -1372,11 +1392,11 @@ function AskUserQuestionsCard({
         <div ref={legacyPanel} className="space-y-4">
           {compact ? <DecisionPanel>{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
-              <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only")}>
-                <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
+              <div className="text-(length:--text-compact) leading-5">
+                <div id={`${interaction.id}-${question.id}-prompt`} className={cn("font-medium text-foreground", promptStated && "sr-only")}>
                   {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
                 </div>
-                <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span>
+                <span aria-hidden className="text-muted-foreground">{promptStated ? "" : " · "}{question.required ? "Required" : "Optional"}</span>
               </div>
               {question.helpText ? <span className="text-xs leading-4.5 text-muted-foreground">{question.helpText}</span> : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
@@ -1646,6 +1666,12 @@ function AskUserQuestionsCard({
               </div>
             );
           })}
+
+          {interaction.result?.reason ? (
+            <p className="text-sm text-muted-foreground">
+              {interaction.result.reason}
+            </p>
+          ) : null}
 
           {interaction.result?.summaryMarkdown ? (
             <div className="rounded-2xl border border-emerald-300/60 bg-emerald-50/85 p-4">
