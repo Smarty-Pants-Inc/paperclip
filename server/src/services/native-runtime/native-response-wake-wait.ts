@@ -69,10 +69,15 @@ export async function hasCommittedNativeResponseWakeWait(
     )
     .limit(1);
   if (!wait?.runStartedAt) return false;
+  return !await hasUnansweredInputSinceStart(db, binding, wait.runStartedAt, wait.runResult);
+}
+
+export async function hasUnansweredInputSinceStart(db: Db, binding: Pick<Binding, "companyId" | "issueId">,
+  startedAt: Date, runResult: unknown): Promise<boolean> {
   // Seam 0240: a message this run already received (a steer it acknowledged) is not a newer, unanswered one.
-  const received = Object.keys(((wait.runResult as Record<string, unknown> | null)?.queuedSteeringAcknowledgements ?? {}) as object)
+  const received = Object.keys(((runResult as Record<string, unknown> | null)?.queuedSteeringAcknowledgements ?? {}) as object)
     // Seam 0247: a message a person's Stop returned to his box is not unanswered either, even before a browser restores it.
-    .concat(((wait.runResult as { personStop?: { returned?: unknown } } | null)?.personStop?.returned as string[] | undefined) ?? [])
+    .concat(((runResult as { personStop?: { returned?: unknown } } | null)?.personStop?.returned as string[] | undefined) ?? [])
     .filter(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id)));
   const [unanswered] = await db
     .select({ id: issueComments.id })
@@ -84,12 +89,12 @@ export async function hasCommittedNativeResponseWakeWait(
         eq(issueComments.authorType, "user"),
         isNull(issueComments.createdByRunId),
         isNull(issueComments.deletedAt),
-        sql`${issueComments.createdAt} > ${wait.runStartedAt.toISOString()}::timestamptz`,
+        sql`${issueComments.createdAt} > ${startedAt.toISOString()}::timestamptz`,
         received.length ? notInArray(issueComments.id, received) : undefined,
       ),
     )
     .limit(1);
-  return !unanswered;
+  return Boolean(unanswered);
 }
 
 export async function hasCommittedNativeConversationTurnWait(
