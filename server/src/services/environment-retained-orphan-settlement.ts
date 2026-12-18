@@ -46,9 +46,24 @@ function taskMovedToAnotherWorkspace() {
       and bound.execution_workspace_id = ${environmentLeases.executionWorkspaceId})`);
 }
 
+/** The lease's saved conversation was restored on another sandbox, which took
+ * it out of reuse (`supersedeReusableSandboxLease`). When that sandbox is in
+ * another environment, no later acquisition of this lease's environment and
+ * workspace ever meets the row to clean it up, so the settle must. */
+function restoredElsewhere() {
+  // The key is SUPERSEDED_REUSABLE_SANDBOX_KEY (environment-lease-handoff.ts).
+  return sql`coalesce(${environmentLeases.metadata}#>>'{reusableSandboxLeaseSuperseded,reason}' = 'harness_backup_restored_elsewhere', false)`;
+}
+
+/** No turn can pick the sandbox again: its task moved, or its conversation was restored elsewhere. */
+function neverReusedAgain() {
+  return or(taskMovedToAnotherWorkspace(), restoredElsewhere());
+}
+
 /**
  * A warm sandbox kept running for reuse (`retained` after a keep-running
- * release) whose task moved to another workspace. Its idle timer lived in the
+ * release) whose task moved to another workspace, or whose conversation was
+ * restored on another sandbox. Its idle timer lived in the
  * process that kept it, so after a restart nothing else would ever stop it.
  * The settle stops it through the stop-only contract; once the provider
  * confirms the stop, it is an abandoned warm sandbox and is destroyed.
@@ -57,7 +72,7 @@ export function supersededRunningWarmSandboxCondition() {
   return and(eq(environmentLeases.status, "retained"), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
     eq(environmentLeases.cleanupStatus, "success"), sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null`, sql`${environmentLeases.providerLeaseId} is not null`,
-    newestRowForSandbox(), taskMovedToAnotherWorkspace());
+    newestRowForSandbox(), neverReusedAgain());
 }
 
 /**
@@ -79,7 +94,7 @@ export function abandonedWarmSandboxCondition() {
     sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,leaseId}' = ${environmentLeases.id}::text`,
     sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`,
     newestRowForSandbox(),
-    or(eq(environmentLeases.status, "failed"), and(eq(environmentLeases.status, "released"), taskMovedToAnotherWorkspace())));
+    or(eq(environmentLeases.status, "failed"), and(eq(environmentLeases.status, "released"), neverReusedAgain())));
 }
 
 function orphanedRunSandboxCondition() {
