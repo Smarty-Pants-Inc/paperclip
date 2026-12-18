@@ -758,6 +758,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let expected_canonical_task_context_file =
         argument(&args, "--expected-canonical-task-context-file");
     let emit_tool_call = args.iter().any(|value| value == "--emit-tool-call");
+    let finish_after_tool_burst = args
+        .iter()
+        .any(|value| value == "--finish-after-tool-burst");
+    let mut tool_burst_answers = 0_u64;
+    let mut tool_burst_finish_succeeded = false;
     let tool_burst_count = argument(&args, "--tool-burst-count")
         .map(|value| value.parse::<u64>())
         .transpose()?
@@ -1194,6 +1199,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 call_log.as_deref(),
                 &format!("{id}:success={success}:retryable={retryable}"),
             )?;
+            // The burst ends with paperclip_finish. Like Codex, the turn completes only once
+            // every call in the burst has its answer.
+            if finish_after_tool_burst {
+                tool_burst_answers += 1;
+                if id == format!("tool-burst-{tool_burst_count}") {
+                    tool_burst_finish_succeeded = success;
+                }
+                if tool_burst_answers == tool_burst_count + 1 && state.active_turn_id.is_some() {
+                    finish_turn(
+                        &state_path,
+                        &mut state,
+                        if tool_burst_finish_succeeded {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                    )?;
+                }
+            }
             continue;
         }
         if message.get("method").is_none() && message.get("id") == Some(&json!("tool-request-1")) {
