@@ -26,6 +26,7 @@ const COUNTED_ELSEWHERE: Record<string, string> = {
   chat_slack_registrations: `the company's Slack app registration: secret_ids ${BY_ITS_OWN_SCOPE}; created_by_user_id is who set it up`,
   company_secret_versions: `the stored values of a secret: secret_id ${BY_ITS_OWN_SCOPE}; created_by_user_id is who wrote the version`,
   company_secret_proposals: "a proposed value: approval moves it into a company_secrets row (created_secret_id), which counts by its own scope, and clears it here (secret-proposals.ts); no run reads it",
+  company_secret_binding_approval_requirements: `an admin's mark that agents' bindings of a company secret wait for a person, with no secret material: secret_id ${BY_ITS_OWN_SCOPE}; created_by_user_id is the admin who marked it`,
   routine_triggers: `a trigger's secret: secret_id ${BY_ITS_OWN_SCOPE}; the user ids are who made or changed the trigger`,
   tailscale_connections: `secret_id ${BY_ITS_OWN_SCOPE}; created_by_user_id is who connected it`,
   environment_custom_image_setup_sessions: "the setup session's reference to its connection's secret, read by the environment setup routes (routes/environments.ts), not by an agent run",
