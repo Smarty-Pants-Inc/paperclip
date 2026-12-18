@@ -44,6 +44,15 @@ function pinOf(row: CustodyDebt, value: unknown) {
   return { sandboxId, snapshotId, generation, completedAt, stoppedAt, stopOperationId, requestedAt };
 }
 
+// Only validated, bound identifiers and digests may enter a notice. Never display the service response.
+class ConflictingPrefix extends Error {
+  constructor(readonly sessionId: string, readonly offset: number, first: string, second: string) {
+    super("custody_conflicting_prefix");
+    this.hashes = [first, second].sort();
+  }
+  readonly hashes: string[];
+}
+
 function sessionsOf(row: CustodyDebt, value: unknown) {
   if (!Array.isArray(value) || !value.length || value.length > 256) return invalid();
   const runs = row.evidence.runs as Array<{ agentId: string; sessionIds: string[]; runId: string }>;
@@ -57,8 +66,12 @@ function sessionsOf(row: CustodyDebt, value: unknown) {
     ids.add(sessionId);
     // For a given session, a prefix has exactly one digest, including cuts shorter than the final snapshot.
     const prefixes = new Map([[0, createHash("sha256").digest("hex")], [bytes, sha256]]);
-    if (prefixes.has(end) && prefixes.get(end) !== throughSha256) return invalid();
-    prefixes.set(end, throughSha256);
+    const remember = (offset: number, hash: string) => {
+      const prior = prefixes.get(offset);
+      if (prior && prior !== hash) throw new ConflictingPrefix(sessionId, offset, prior, hash);
+      prefixes.set(offset, hash);
+    };
+    remember(end, throughSha256);
     const imported = bytes > end || unreferenced === true;
     if (imported && (!token(receiptVersionId) || !token(payloadVersionId))) return invalid();
     return { sessionId, agentId, bytes, end, throughSha256, sha256, ...(end ? { archiveVersionId } : {}),
@@ -66,9 +79,8 @@ function sessionsOf(row: CustodyDebt, value: unknown) {
       reservations: reservations.map(item => {
         const cut = object(item);
         if (!runs.some(r => r.runId === cut.runId && r.agentId === agentId) || !size(cut.part) || !cut.part ||
-          !size(cut.end) || cut.end > bytes || !sha(cut.throughSha256) ||
-          prefixes.has(cut.end) && prefixes.get(cut.end) !== cut.throughSha256) return invalid();
-        prefixes.set(cut.end, cut.throughSha256);
+          !size(cut.end) || cut.end > bytes || !sha(cut.throughSha256)) return invalid();
+        remember(cut.end, cut.throughSha256);
         return { runId: cut.runId, part: cut.part, end: cut.end, throughSha256: cut.throughSha256 };
       }) };
   });
@@ -134,7 +146,12 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
     return;
   }
   const observation = provisional && inspect ? await inspect(claimed).catch(() => undefined) : undefined;
-  const outcome = provisional ? held("box_not_live") : await askHistory(claimed).catch(() => held("custody_verification_failed"));
+  const outcome = provisional ? held("box_not_live") : await askHistory(claimed).catch(error => {
+    if (!(error instanceof ConflictingPrefix)) return held("custody_verification_failed");
+    const refused = held("custody_conflicting_prefix");
+    refused.patch.conflict = { sessionId: error.sessionId, offset: error.offset, hashes: error.hashes };
+    return refused;
+  });
   await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, claimed.leaseId),
@@ -175,6 +192,14 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
     const delay = failures ? Math.min(retryPolicy.maximum, retryPolicy.initial * 2 ** Math.min(5, failures - 1)) : next.waitMs ?? 30_000;
     const untilPage = (escalated ? Infinity : needsPerson ? retryPolicy.escalation : retryPolicy.activeBudget) - age;
     const wait = Math.min(untilPage, needsPerson ? retryPolicy.slow : delay);
+    if (lease?.heartbeatRunId && next.patch.conflict && !isDeepStrictEqual(evidence.conflict, next.patch.conflict)) {
+      const { sessionId, offset, hashes } = next.patch.conflict as Pick<ConflictingPrefix, "sessionId" | "offset" | "hashes">;
+      const [run] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
+      if (run) await appendHeartbeatRunEvent(tx, { companyId: lease.companyId, agentId: run.agentId, runId: lease.heartbeatRunId,
+        eventType: "lifecycle", level: "warn", stream: "system",
+        message: `Pi custody needs a person. Stream ${sessionId} has conflicting SHA-256 hashes at byte ${offset}: ${hashes.join(" and ")}. The sandbox stays held.` });
+    }
     if (needsPerson && (!evidence.needsPerson || escalated && !evidence.escalated)) {
       const message = escalated ? "Pi custody has been open for seven days. Keep the sandbox and escalate recovery."
         : "Pi custody needs a person. Keep the sandbox and check its saved history before release.";
