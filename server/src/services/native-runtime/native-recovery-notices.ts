@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNotNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, not, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import type { NativeRecoveryNoticeScope } from "../native-recovery-notice-notifications.js";
@@ -64,6 +64,14 @@ function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
     sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}::text`,
     or(and(not(inArray(issueRecoveryActions.cause, workspaceExportFailureCauses)),
       sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`),
+      // Escalation removes the wake. Only the finalizer's own failure evidence
+      // can replace it; other watchdogs (especially workspace exports) stay open.
+      and(isNull(issueRecoveryActions.wakePolicy),
+        sql`jsonb_typeof(${issueRecoveryActions.evidence}->'coordinatorAttempt') = 'number'`,
+        or(eq(issueRecoveryActions.cause, "native_finalization_retry_exhausted"),
+          and(eq(issueRecoveryActions.status, "escalated"),
+            inArray(issueRecoveryActions.cause, ["side_effect_planning_failed", "status_cas_exhausted", "native_finalization_invalid"]),
+            sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = ${issueRecoveryActions.cause}`))),
       eq(issueRecoveryActions.cause, "native_workspace_finalization_owner_unverified"),
       recoveredExportNotice(runId), completedExportRetryNotice(runId)),
   );
