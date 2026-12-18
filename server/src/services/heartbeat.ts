@@ -608,7 +608,7 @@ import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
-import { isWorkspaceBasePreparationContext, isWorkspaceBasePreparationRun, saveWorkspaceBasePreparation } from "./heartbeat/workspace-base-preparation.js";
+import { isWorkspaceBasePreparationContext, isWorkspaceBasePreparationRun, noRecordedStopSql, saveWorkspaceBasePreparation } from "./heartbeat/workspace-base-preparation.js";
 
 import {
   clearHeartbeatRunRuntimeStatus,
@@ -3451,9 +3451,13 @@ export function heartbeatService(
       if (await isWorkspaceBasePreparationRun(db, run)) {
         const prepared = await saveWorkspaceBasePreparation(db, { run, workspaceId: persistedExecutionWorkspace?.id,
           target: executionTarget, assertOwned: () => controllerLease.assertOwned() });
-        // Only from running, as a normal completion writes it: a Stop that committed during the save keeps the run's end.
+        // Only from running, and only while no Stop is recorded on the run: a Stop records its request (startup or
+        // execution cancellation, its actor) before it cancels, so success is never written over a Stop in that gap.
+        // The condition is part of the status write itself, so the run's row lock decides between the two.
         const ended = await setRunStatusIfRunning(run.id, "succeeded", { finishedAt: new Date(),
-          resultJson: { workspaceBasePreparation: prepared }, issueCommentStatus: "not_applicable" });
+          resultJson: { workspaceBasePreparation: prepared }, issueCommentStatus: "not_applicable" }, undefined,
+        { writeCondition: noRecordedStopSql() });
+        // The Stop owns the run's end, and settles it.
         if (!ended.updated) return;
         await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
         await releaseIssueExecutionAndPromote((await getRun(run.id))!, { suppressImmediateRecovery: true });
