@@ -1,6 +1,6 @@
 /**
  * A follow-up run B fails before its Runner ever authenticates, on its own box, with a
- * three-part controller checkpoint whose only pending command is run.attach. Its previous
+ * controller checkpoint whose only pending command is run.attach. Its previous
  * owner retired B's Runner and a successor recorded that Runner's exit (process_exit).
  * Restart recovery then claims B as reattach_remote_runner carrying that retirement.
  * The executor's leaveRetiredRunner turns the claim into resume_dead_runner. Before the fix,
@@ -62,7 +62,7 @@ type Observation = {
   retiredCommandMatches: boolean;
   historyCommandMatches: boolean;
   ownCheckpointParts: number;
-  /** The product's own never-authenticated proof (it needs four or more parts). */
+  /** The bootstrap proof needs at least four parts besides the separately stored attach template. */
   productProvesNeverAuthenticated: boolean;
   /** B's controller journal as migration found it (live root or its quarantined copy). */
   journal: { owner: string; connections: unknown; acked: unknown; committed: number | null; commands: string[] } | null;
@@ -239,7 +239,8 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     const claim = dispositions.find(d => d.runId === b) as Record<string, any> | undefined;
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, b));
     const history = Array.isArray(coordinator?.recoveryHistory) ? coordinator!.recoveryHistory.at(-1) as Record<string, unknown> : undefined;
-    const parts = await db.$client.unsafe(`select count(*)::int as n from native_runner_checkpoints where company_id=$1 and run_id=$2`, [companyId, b]);
+    const parts = await db.$client.unsafe(`select count(*)::int as n from native_runner_checkpoints
+      where company_id=$1 and run_id=$2 and part <> 'run-attach-template'`, [companyId, b]);
 
     // A condition of the proof made false at migration time (the claim itself is unchanged).
     if (c.breaks === "stopMark") {
@@ -332,7 +333,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.retiredCommandMatches).toBe(true);
     expect(o.historyCommandMatches).toBe(true);
     // B never authenticated: its journal holds one pending run.attach and no connection, ack or committed event.
-    // With three parts the product's own never-authenticated proof cannot see that (it needs four or more).
+    // Like nativeRunnerNeverAuthenticated, count the header, cursor and command, not the separate attach template.
     expect(o.ownCheckpointParts).toBe(3);
     expect(o.productProvesNeverAuthenticated).toBe(false);
     expect(o.journal).toMatchObject({ owner: "B", committed: 0, commands: ["run.attach:pending"] });
