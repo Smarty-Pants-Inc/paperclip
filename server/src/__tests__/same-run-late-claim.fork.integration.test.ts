@@ -35,7 +35,9 @@ for (const slot of ["free", "busy"] as const) describeEmbeddedPostgres(`workspac
     const workspace = await leasedTaskWorkspace(db, targets, { companyId, agentId, issueId, runId });
     const sandbox = workspace.environmentRuntime.getDriver("sandbox")!;
     const runtime = environmentRuntimeService(db, { drivers: [workspace.environmentRuntime.getDriver("local")!, {
-      ...sandbox, execute: input => targets.get(input.lease.id)!.runner!.execute(input),
+      ...sandbox,
+      execute: ({ lease, command, args, cwd, env, stdin, timeoutMs }) =>
+        targets.get(lease.id)!.runner!.execute({ command, args, cwd, env, stdin, timeoutMs }),
     }] });
     const source = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
     const owner = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
