@@ -15,7 +15,7 @@ import type {
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
-import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { nativeSessionWorkRecorded } from "../execution-blocker.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -370,9 +370,9 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
   if (run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return false;
   const [evidence] = await db.select({
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot,
-    sessionIdAfter: heartbeatRuns.sessionIdAfter, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
+    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
-    providerWorkStarted: sql<unknown>`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}'`,
+    sessionWork: nativeSessionWorkRecorded(),
     personStop: sql<boolean | null>`${heartbeatRuns.resultJson}->>'cancelledByActorType' = 'user' or
       (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'operator' and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user')`,
     phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
@@ -380,14 +380,6 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     processStart: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and ${heartbeatRunEvents.eventType} in (${sql.join(OWN_PROCESS_START_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
-    committedTurn: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
-      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
-        and (${heartbeatRunEvents.eventType} in ('turn.accepted', 'turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'
-          or ${heartbeatRunEvents.eventType} like 'tool.%'))`,
-    controllerCheckpoint: sql<boolean>`exists (select 1 from ${nativeRunnerCheckpoints}
-      where ${nativeRunnerCheckpoints.companyId} = ${heartbeatRuns.companyId} and ${nativeRunnerCheckpoints.runId} = ${heartbeatRuns.id})`,
-    result: sql<boolean>`exists (select 1 from ${nativeRunResults}
-      where ${nativeRunResults.companyId} = ${heartbeatRuns.companyId} and ${nativeRunResults.runId} = ${heartbeatRuns.id})`,
   }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
     eq(nativeRunFinalizations.issueId, input.issueId),
@@ -395,16 +387,14 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId))).limit(1);
   if (!evidence || !failedOnlyOnControllerLease(evidence)) return false;
   const checkpoint = record(evidence.profile?.sessionCheckpoint);
-  if (evidence.personStop || evidence.sessionIdAfter !== null || evidence.processPid !== null || evidence.processGroupId !== null
-    || evidence.processStartedAt !== null || evidence.processStart || evidence.committedTurn || evidence.controllerCheckpoint
-    || evidence.result || evidence.resultId !== null || evidence.providerWorkStarted === true
+  if (evidence.personStop || evidence.sessionWork || evidence.processPid !== null || evidence.processGroupId !== null
+    || evidence.processStartedAt !== null || evidence.processStart || evidence.resultId !== null
     || evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null
     || evidence.failureCode === NATIVE_PROVIDER_TERMINAL_FAILED
     || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
     || checkpoint.activeTurnId != null
     || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
-  if (await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
-  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id);
+  return true;
 }
 
 /** Ordinary inherited followers can start a process/controller without a turn. */

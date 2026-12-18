@@ -6,7 +6,7 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, statusDecisions, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -274,6 +274,25 @@ const anyType = (eventType: SQL, types: readonly string[]) =>
 export function providerTurnWorkEventCondition(eventType: SQL, sourceEventId: SQL) {
   return sql`((${sourceEventId} is not null and not ${anyType(eventType, PROVIDER_STARTUP_EVENT_TYPES)})
     or ${anyType(eventType, SERVER_TURN_WORK_EVENT_TYPES)} or ${anyPrefix(eventType, SERVER_TURN_WORK_EVENT_PREFIXES)})`;
+}
+
+/** A controller-only failure may be passed over only if this run left no session evidence.
+ * Opening a session or an app can touch it even without a turn. Unknown Runner events count
+ * as work; server-only operations such as a lease hand-off do not. Correlated to heartbeatRuns. */
+export function nativeSessionWorkRecorded() {
+  return sql<boolean>`(${heartbeatRuns.sessionIdAfter} is not null
+    or coalesce(${heartbeatRuns.resultJson}#>>'{executionRecovery,providerWorkStarted}', 'false') <> 'false'
+    or exists (select 1 from ${heartbeatRunEvents} work
+      where work.company_id = ${heartbeatRuns.companyId} and work.run_id = ${heartbeatRuns.id}
+        and (${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)}
+          or ${anyPrefix(sql`work.event_type`, ["session.", "runtime_request.", "mcp_app."])}
+          or work.event_type in ('harness.ready', 'usage.reported', 'context.compacted')))
+    or exists (select 1 from ${nativeRunnerCheckpoints} journal
+      where journal.company_id = ${heartbeatRuns.companyId} and journal.run_id = ${heartbeatRuns.id})
+    or exists (select 1 from ${nativeHarnessBackups} backup
+      where backup.company_id = ${heartbeatRuns.companyId} and backup.run_id = ${heartbeatRuns.id})
+    or exists (select 1 from ${nativeRunResults} result
+      where result.company_id = ${heartbeatRuns.companyId} and result.run_id = ${heartbeatRuns.id}))`;
 }
 
 /**

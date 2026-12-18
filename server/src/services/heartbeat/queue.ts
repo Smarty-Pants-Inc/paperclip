@@ -176,6 +176,7 @@ import {
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import { personMessageKeepsSession } from "../native-runtime/person-message-keeps-session.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -3465,7 +3466,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
       // An automatic Retry of a run that ended on a controller interruption before any provider turn resumes the
       // task's session: nothing ran in it. A person's own Retry, and every other source, starts a fresh session.
-      if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId }))
+      if (!retry.initiatedBy || !issueId || !await nativeSessionUntouchedBySourceRun(db,
+        { companyId: receipt.companyId, runId: retry.sourceRunId, issueId, agentId }))
         enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -3475,9 +3477,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     let agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
-    if (!personRetryQuestionSource && issueId && opts.requestedByActorType === "user" && opts.requestedByActorId) {
-      const sourceRunId = await savedInputContinuationSource(db, { companyId: agent.companyId, issueId, context: enrichedContextSnapshot });
-      if (sourceRunId) personRetryQuestionSource = { sourceRunId, userId: opts.requestedByActorId, unstopped: true };
+    const savedSource = issueId && !personRetryQuestionSource
+      ? await savedInputContinuationSource(db, { companyId: agent.companyId, issueId, context: enrichedContextSnapshot }) : null;
+    if (savedSource && opts.requestedByActorType === "user" && opts.requestedByActorId) {
+      personRetryQuestionSource = { sourceRunId: savedSource, userId: opts.requestedByActorId, unstopped: true };
     }
     if (issueId && await hasAutomaticInteractionDeliveryHold(db, {
       companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
@@ -4813,6 +4816,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
           if (continuationToDeliver)
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
+          const mayKeepSession = (sourceRunId: string) => personMessageKeepsSession(tx as unknown as Db, {
+            companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId,
+            actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
+          });
+          // A message may itself deliver the recorded continuation, or return from the deferred queue.
+          // Neither path needs an explicit continuation, so recheck here under the task lock.
+          const messageSource = continuationToDeliver?.sourceRunId ?? savedSource;
+          if (messageSource && enrichedContextSnapshot.forceFreshSession !== true && !await mayKeepSession(messageSource))
+            enrichedContextSnapshot.forceFreshSession = true;
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
@@ -5942,9 +5954,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A person's message after a run that failed on a controller's lease or hand-over before any provider work
             // resumes the task's untouched session (personMessageKeepsSession); a reset the wake itself asked for stays.
             explicitContinuationKeepsSession = enrichedContextSnapshot.forceFreshSession !== true
-              && await (await import("../native-runtime/person-message-keeps-session.js")).personMessageKeepsSession(tx as unknown as Db,
-                { companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                  sourceRunId: explicitContinuation.previousRunId });
+              && await mayKeepSession(explicitContinuation.previousRunId);
             if (!explicitContinuationKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
