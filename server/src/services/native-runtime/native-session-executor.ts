@@ -10679,12 +10679,18 @@ export function nativeSessionRecoveryProjection(input: {
    * board's, as it was.
    */
   sessionKeptOnContinuation?: boolean;
+  /**
+   * The run just before this one on its saved session ended with the same crash (`nativeProviderCrashFollowsCrash`):
+   * the system had its one automatic resume of this crash, so this one is the board's, before any replacement.
+   */
+  repeatedCrash?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
   // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
   // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
   // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
-  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
+  const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true
+    && input.repeatedCrash !== true;
   return {
     exhausted,
     issueStatus:
@@ -11151,6 +11157,22 @@ const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
  * is a provider start failure of any kind (signal, timeout, exit): the kinds
  * share one count, and each run records its own (providerCrash.kind). */
 export const NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT = 2;
+
+/**
+ * The run just before this one on its saved session (by creation) also ended with a provider start crash. The system
+ * continues one crash of a chain by itself; a crash that follows a crash goes to the board, whatever carried the run.
+ */
+export async function nativeProviderCrashFollowsCrash(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
+  const [run] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  if (!run?.sessionId) return false;
+  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, run.sessionId),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
+      where source.company_id = ${input.companyId} and source.id = ${input.runId})`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return previous?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED;
+}
 
 /** Crashes in a row, newest run first, that the runs before this one on the
  * same saved session recorded for this sandbox. Any other ending, or a crash
@@ -16215,6 +16237,9 @@ async function executePaperclipNativeSessionAttempt(
         failureCode,
         agentId: input.execution.binding.agentId,
         sessionKeptOnContinuation: input.execution.provider.kind === "pi_rpc",
+        repeatedCrash: phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+          && input.execution.provider.kind === "pi_rpc" && await nativeProviderCrashFollowsCrash(input.db, {
+            companyId: input.execution.binding.companyId, runId: input.execution.binding.runId }),
       });
       const { exhausted } = recoveryProjection;
       const integrityFailure =
