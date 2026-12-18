@@ -1666,13 +1666,28 @@ function createSecretService(db: Db | DbTransaction) {
       .then((rows) => rows[0] ?? null);
   }
 
+  /**
+   * A provider vault named for this company's secret. A 1Password provider vault is only ever read with the company in
+   * the query, so another company's is never read. For the other providers another company's row is still read, so
+   * their "same company" refusal stays as it was.
+   */
+  async function getProviderConfigForCompany(companyId: string, id: string) {
+    const own = await getCompanyProviderConfig(companyId, id);
+    if (own) return own;
+    return db
+      .select()
+      .from(companySecretProviderConfigs)
+      .where(and(eq(companySecretProviderConfigs.id, id), ne(companySecretProviderConfigs.provider, ONEPASSWORD_PROVIDER_ID)))
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function assertProviderConfigForSecret(
     companyId: string,
     provider: SecretProvider,
     providerConfigId: string | null | undefined,
   ) {
     if (!providerConfigId) return null;
-    const providerConfig = await getProviderConfigById(providerConfigId);
+    const providerConfig = await getProviderConfigForCompany(companyId, providerConfigId);
     if (!providerConfig) throw notFound("Provider vault not found");
     assertSelectableProviderConfig(providerConfig, companyId, provider);
     return providerConfig;
@@ -3919,7 +3934,7 @@ function createSecretService(db: Db | DbTransaction) {
   }
 
   async function getRemoteImportProviderConfig(companyId: string, providerConfigId: string) {
-    const providerConfig = await getProviderConfigById(providerConfigId);
+    const providerConfig = await getProviderConfigForCompany(companyId, providerConfigId);
     if (!providerConfig) throw notFound("Provider vault not found");
     const provider = providerConfig.provider as SecretProvider;
     assertSelectableProviderConfig(providerConfig, companyId, provider);
@@ -4411,7 +4426,7 @@ function createSecretService(db: Db | DbTransaction) {
     await options.beforeDelete?.(secret);
     await retireTailscaleSecret(db, secret.companyId, secretId);
     const providerConfig = secret.providerConfigId
-      ? await getProviderConfigById(secret.providerConfigId)
+      ? await getProviderConfigForCompany(secret.companyId, secret.providerConfigId)
       : null;
     const providerRuntimeConfig =
       providerConfig && providerConfig.status !== "disabled" && providerConfig.status !== "coming_soon"

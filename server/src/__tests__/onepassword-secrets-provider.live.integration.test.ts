@@ -19,7 +19,9 @@
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { createClient, ItemCategory, ItemFieldType, type Client } from "@1password/sdk";
+import {
+  AuthExpiredError, createClient, DesktopSessionExpiredError, ItemCategory, ItemFieldType, RateLimitExceededError, type Client,
+} from "@1password/sdk";
 import { companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -39,6 +41,22 @@ const SAFE_CODES = ["not_found", "invalid_request", "throttled", "access_denied"
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 type Reply = { status: number; body: any };
+
+/**
+ * A setup or cleanup step that calls the 1Password SDK directly. Its error is never shown, nor passed on as a cause:
+ * only the step's name and, when the error is one of the SDK's own error classes, that class's name.
+ */
+async function sdkStep<T>(step: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    const kind = error instanceof RateLimitExceededError ? "RateLimitExceededError"
+      : error instanceof AuthExpiredError ? "AuthExpiredError"
+        : error instanceof DesktopSessionExpiredError ? "DesktopSessionExpiredError"
+          : "an error";
+    throw new Error(`The live test's 1Password step "${step}" failed with ${kind}.`);
+  }
+}
 
 /** A failure message holds only a reply's safe code, checked against the fixed list; never its text. */
 function codeOf(reply: Reply): string {
@@ -89,13 +107,14 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     server = await startRunnerApiTestServer({ authPublicBaseUrl: "https://paperclip.fixture.invalid", humanSessions: true });
     process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = join(server.root, "master.key");
 
-    client = await createClient({ auth: token, integrationName: "Paperclip provider live test", integrationVersion: "1.0.0" });
+    client = await sdkStep("sign in", () =>
+      createClient({ auth: token, integrationName: "Paperclip provider live test", integrationVersion: "1.0.0" }));
     const make = async (title: string, category: ItemCategory, fields: Array<{ id: string; title: string; value: string; sectionId?: string }>,
       sections: Array<{ id: string; title: string }> = []) => {
-      const item = await client.items.create({
+      const item = await sdkStep(`create the ${title} item`, () => client.items.create({
         vaultId, category, title: `${runTag} ${title}`, sections,
         fields: fields.map((field) => ({ ...field, fieldType: ItemFieldType.Concealed })),
-      });
+      }));
       created.push(item.id);
       return item.id;
     };
@@ -110,7 +129,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     ]);
     ids.large = await make("large field", ItemCategory.SecureNote, [{ id: "large", title: "large", value: values.large }]);
     ids.archived = await make("archived", ItemCategory.Login, [{ id: "password", title: "password", value: values.plain }]);
-    await client.items.archive(vaultId, ids.archived);
+    await sdkStep("archive the archived item", () => client.items.archive(vaultId, ids.archived));
     ids.refused = await make("refused", ItemCategory.Login, [{ id: "password", title: "password", value: values.plain }]);
     ids.login = await make("listed", ItemCategory.Login, [{ id: "password", title: "password", value: values.login }]);
 
@@ -150,10 +169,14 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
 
   afterAll(async () => {
     try {
+      // At most the six items this run made. A failed archive is reported by its step and class name only.
+      const failures: string[] = [];
       for (const itemId of created) {
-        if (itemId === ids.archived) continue;
-        await client?.items.archive(vaultId, itemId).catch(() => undefined);
+        if (itemId === ids.archived || !client) continue;
+        await sdkStep("archive an item this run made", () => client.items.archive(vaultId, itemId))
+          .catch((error: Error) => { failures.push(error.message); });
       }
+      if (failures.length) console.warn(`[live] ${failures.length} item(s) not archived: ${failures[0]}`);
     } finally {
       try { await server?.close(); }
       finally {

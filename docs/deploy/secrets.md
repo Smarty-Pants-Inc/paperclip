@@ -393,14 +393,15 @@ redaction registry for as long as the run record exists. Turning a provider
 vault off, refusing the item or unlinking the secret does not remove it, and run
 records are never rewritten. It is read only to mask.
 
-**Server settings.** All three are deployment settings; none is a company
-secret or a vault config field.
+**Server settings.** All are deployment settings; none is a company secret or
+a vault config field. The first three are required.
 
 | Variable | Meaning |
 |---|---|
 | `PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN` | The service account token. Never stored in Paperclip. |
 | `PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS` | Comma-separated `<companyId>:<vaultId>` pairs: the one vault each company may use. |
 | `PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS` | Comma-separated 26-character item ids that are never served, such as the server's own keys. |
+| `PAPERCLIP_SECRETS_ONEPASSWORD_RUN_READS_PER_HOUR` | Optional. The hourly ceiling on each company's runtime reads (see Budget). Default 2,000. |
 
 The provider is ready only when the token is present, the mapping parses and
 maps at least one company, and the refused list is present and parses. An absent refused list is not an empty
@@ -465,15 +466,21 @@ compared by SHA-256 so that neither is shown.
 
 **Import.** A ready 1Password vault lists its items for import (board only). The
 default field is `credential` for API Credential items and `password` for
-Password and Login items; any other field is linked by its ids. A vault's
+Password and Login items; any other field is linked by its ids. An imported
+secret's name and key are built from the field's ids, so the import dialog shows
+them without letting them be edited; only a description can be added. A vault's
 listing is kept for sixty seconds and shared by requests made at the same time, so
 paging and searching reuse one read.
 
 **Budget.** Each company has an hourly budget of 1Password reads for board work:
 at most 20 listings, and at most 300 reads in all for listing, verifying links
-and imports, and health checks. Past it, these are refused with `throttled`
-before any call. Reads for a run's secrets are not counted: a pointer is read on
-every use. The budget is kept in memory by each server process.
+and imports, and health checks. Runtime reads (a run's or an agent's read of a
+pointer, which is read on every use) have their own bounds: an hourly ceiling of
+2,000 reads per company, counted per reference (set another with
+`PAPERCLIP_SECRETS_ONEPASSWORD_RUN_READS_PER_HOUR`), and at most 16 of a
+company's reads in flight at once. Past any of these, a read is refused with
+`throttled` before any call. The budgets are kept in memory by each server
+process.
 
 **Tests.** `server/src/__tests__/onepassword-secrets-provider.integration.test.ts`
 drives the server's routes and database, with nothing replaced, for what needs no

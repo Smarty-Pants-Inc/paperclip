@@ -1,10 +1,10 @@
 /**
  * The `onepassword` secrets provider through the server's real HTTP routes and a real database, for everything that
  * needs no call to 1Password: readiness, the company-to-vault mapping, the refused items, `latest` only, link only and
- * company scope only, and the hourly budget of board reads. Nothing is replaced. The provider's token here is a synthetic
- * fixture string that no 1Password account accepts, so each refusal below is the server's own, made before any call;
- * where a case reaches the provider's worker (listing, for the budget), the SDK refuses the fixture token before any
- * network request. The calls themselves are proved by `onepassword-secrets-provider.live.integration.test.ts` against a
+ * company scope only, the hourly budget of board reads and the hourly ceiling on runtime reads. Nothing is replaced.
+ * The provider's token here is a synthetic fixture string that no 1Password account accepts, so each refusal below is
+ * the server's own, made before any call; where a case reaches the provider's worker (listing and agent reads, for the
+ * budgets), the SDK refuses the fixture token before any network request. The calls themselves are proved by `onepassword-secrets-provider.live.integration.test.ts` against a
  * real account.
  */
 import { createHash, randomUUID } from "node:crypto";
@@ -23,8 +23,10 @@ const SETTINGS = {
   vaults: "PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS",
   denied: "PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS",
 } as const;
+const RUN_READS_PER_HOUR = "PAPERCLIP_SECRETS_ONEPASSWORD_RUN_READS_PER_HOUR";
 const SAVED_ENV = [
-  "PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_SECRETS_MASTER_KEY_FILE", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", ...Object.values(SETTINGS),
+  "PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_SECRETS_MASTER_KEY_FILE", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", RUN_READS_PER_HOUR,
+  ...Object.values(SETTINGS),
 ] as const;
 
 const VAULT = "v".repeat(26);
@@ -50,6 +52,7 @@ const REFUSALS = {
   vaultNotReady: "A 1Password secret needs this company's 1Password provider vault, in the ready state.",
   tokenRefused: "1Password denied this read. Check the provider's service account and its vault access.",
   budget: "This company has used its hourly budget of 1Password reads for listing, linking and health checks. Try again later.",
+  runBudget: "This company has reached its limit of 1Password reads for runs. Try again later.",
 };
 
 type Reply = { status: number; body: any };
@@ -346,6 +349,41 @@ describe("onepassword secrets provider through the real routes", () => {
     expect(await f.listed()).toEqual([]);
   });
 
+  it("never reads another company's 1Password vault by its id: an import, a link and a removal that name it", async () => {
+    const f = await company();
+    f.ready({ vaults: `${f.companyId}:${VAULT},${f.foreignCompanyId}:${OTHER_VAULT}` });
+    const [foreignVault] = await server.db.insert(companySecretProviderConfigs).values({
+      companyId: f.foreignCompanyId, provider: "onepassword", displayName: "Another company's vault", status: "ready",
+      config: { vaultId: OTHER_VAULT },
+    }).returning();
+    const unknownVaultId = randomUUID();
+    const foreignRef = ref(ITEM, "credential", OTHER_VAULT);
+    // An import that names the other company's vault gets the reply an id naming no vault gets: it does not show that the
+    // vault exists, and it is refused before any call (a call would reach the worker, where the SDK refuses the fixture
+    // token with `access_denied`).
+    const preview = (providerConfigId: string) =>
+      f.board("POST", `/companies/${f.companyId}/secrets/remote-import/preview`, { providerConfigId });
+    const commit = (providerConfigId: string) =>
+      f.board("POST", `/companies/${f.companyId}/secrets/remote-import`, { providerConfigId, secrets: [{ externalRef: foreignRef }] });
+    for (const send of [preview, commit]) {
+      const foreign = await send(foreignVault!.id);
+      const unknown = await send(unknownVaultId);
+      expect(unknown.status, JSON.stringify(unknown.body)).toBe(404);
+      expect({ status: foreign.status, body: foreign.body }).toEqual({ status: unknown.status, body: unknown.body });
+    }
+    // A link that names it is refused before any call, as a missing vault is.
+    expectRefusal(await f.link(foreignVault!.id, foreignRef), 503, "provider_unavailable", REFUSALS.vaultNotReady);
+    expect(await f.listed()).toEqual([]);
+    // A pointer of this company whose row names the other company's vault (no route writes one, so it is written straight
+    // into the database) is removed without that vault being read or used: unlinking never calls 1Password.
+    const pointer = await f.linkedEarlier(foreignVault!.id);
+    const removed = await f.board("DELETE", `/secrets/${pointer.id}`);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(await f.listed()).toEqual([]);
+    const [kept] = await server.db.select().from(companySecretProviderConfigs).where(eq(companySecretProviderConfigs.id, foreignVault!.id));
+    expect(kept).toMatchObject({ companyId: f.foreignCompanyId, status: "ready", config: { vaultId: OTHER_VAULT } });
+  });
+
   it("bounds a company's listings: the hourly budget is refused before any call once used", async () => {
     const f = await company();
     f.ready();
@@ -357,6 +395,28 @@ describe("onepassword secrets provider through the real routes", () => {
       expectRefusal(await preview(), 403, "access_denied", REFUSALS.tokenRefused);
     }
     expectRefusal(await preview(), 429, "throttled", REFUSALS.budget);
+  }, 180_000);
+
+  it("bounds a company's runtime reads: past the hourly ceiling an agent's read is refused before any call", async () => {
+    const f = await company();
+    f.ready();
+    const vault = await f.createVault();
+    expect(vault.status, JSON.stringify(vault.body)).toBe(201);
+    const pointer = await f.linkedEarlier(vault.body.id);
+    expect((await f.bindToAgent(pointer.id)).status).toBe(200);
+    // The operator's ceiling, set low here; it is read on every runtime read.
+    process.env[RUN_READS_PER_HOUR] = "2";
+    try {
+      const read = () => f.agent("POST", `/agents/me/secrets/${encodeURIComponent(pointer.key)}/value`);
+      // Each of the first two reaches the worker, where the SDK refuses the fixture token before any network request.
+      for (let i = 0; i < 2; i += 1) expectRefusal(await read(), 403, "access_denied", REFUSALS.tokenRefused);
+      expectRefusal(await read(), 429, "throttled", REFUSALS.runBudget);
+    } finally {
+      delete process.env[RUN_READS_PER_HOUR];
+    }
+    const events = await f.board("GET", `/secrets/${pointer.id}/access-events`);
+    expect((events.body as Array<{ errorCode: string | null }>).map((event) => event.errorCode).sort())
+      .toEqual(["access_denied", "access_denied", "throttled"]);
   }, 180_000);
 
   it("is company scope only: a user's own secret is never a 1Password pointer", async () => {

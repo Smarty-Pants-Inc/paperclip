@@ -9,7 +9,7 @@ import type {
 } from "./types.js";
 import { SecretProviderClientError } from "./types.js";
 import { callOnePasswordProviderWorker, onePasswordProviderError } from "./onepassword/client.js";
-import { onePasswordListingOnce, takeOnePasswordBoardRead } from "./onepassword/call-budget.js";
+import { onePasswordListingOnce, takeOnePasswordBoardRead, takeOnePasswordRunReads } from "./onepassword/call-budget.js";
 import type { OnePasswordSafeCode, OnePasswordVerifyResult } from "./onepassword/operations.js";
 import {
   formatOnePasswordReference,
@@ -170,7 +170,10 @@ export async function resolveOnePasswordReferences(input: {
   if (!settings) return [];
   const mapped = mappedOnePasswordVault(settings, input.companyId);
   const stored = parsed.map((entry) => formatOnePasswordReference(entry.ids));
-  const { results } = await callOnePasswordProviderWorker({ operation, references: stored }, { signal: input.signal });
+  // Runtime reads are bounded per company too: an hourly ceiling and a limit in flight, refused before any call.
+  const release = takeOnePasswordRunReads(input.companyId, stored.length);
+  const { results } = await callOnePasswordProviderWorker({ operation, references: stored }, { signal: input.signal })
+    .finally(release);
   return parsed.map((entry, index): OnePasswordResolution => {
     const result = results[index];
     if (!result || result.reference !== stored[index]) {
