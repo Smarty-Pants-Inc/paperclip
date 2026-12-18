@@ -3766,6 +3766,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const issueId = conversation ? conversation.issue?.id : routeIssueId;
   const isAgentChatRoute = Boolean(conversation);
   const persistedAgentChat = Boolean(conversation?.issue);
+  // A chat that opened with no saved task already shows its composer. The first upload or
+  // send saves the task, and a task saved just now cannot be paused, so that composer stays.
+  const [openedUnsavedChat] = useState(() => Boolean(conversation && !conversation.issue));
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
@@ -10100,7 +10103,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   // Whether the task is paused decides between the composer and "Task is paused."; the
                   // composer waits for that answer (or its error) instead of drawing first. Only the
                   // composer waits: a preloaded conversation still draws on its first frame.
-                  composerPausePending={!!issueId && treeControlState === undefined && !treeControlStateError}
+                  composerPausePending={!openedUnsavedChat && !!issueId && treeControlState === undefined && !treeControlStateError}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
