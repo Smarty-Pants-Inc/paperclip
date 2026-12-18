@@ -3,9 +3,9 @@ import request from "supertest";
 import { execFileSync } from "node:child_process";
 import { rmSync, mkdirSync, writeFileSync, cpSync, readFileSync, existsSync, mkdtempSync } from "node:fs";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityLog, applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import type { PluginRecord } from "@paperclipai/shared";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { pluginLoader, type PluginRuntimeServices } from "../services/plugin-loader.js";
@@ -47,8 +47,18 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     db = createDb(database.connectionString);
     peer = createDb(database.connectionString);
   }, 90_000);
+  const companiesBeforeTest = new Set<string>();
+  beforeEach(async () => {
+    companiesBeforeTest.clear();
+    for (const row of await db.select({ id: companies.id }).from(companies)) companiesBeforeTest.add(row.id);
+  });
   afterEach(async () => {
-    await db.delete(activityLog);
+    // Delete only the activity of companies this test created. A database given by
+    // PAPERCLIP_BUNDLED_PLUGIN_TEST_DATABASE_URL may hold run and session activity.
+    const created = (await db.select({ id: companies.id }).from(companies))
+      .map((row) => row.id)
+      .filter((id) => !companiesBeforeTest.has(id));
+    if (created.length > 0) await db.delete(activityLog).where(inArray(activityLog.companyId, created));
     await db.delete(plugins);
     await db.delete(companies);
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
