@@ -6,7 +6,8 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { steerCommittedQueuedComment } from "../modules/wake-queue/index.js";
-import { conversationOwedInputs } from "../services/conversation-owed-input.js";
+import { readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { conversationOwedInputs, unansweredHandedInputs } from "../services/conversation-owed-input.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { steeredOpeningNote } from "../services/queued-comment-steering.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -80,6 +81,59 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
   }, 60_000);
 
+  // Replay the provider ACK through the real worker. A single final may name either input, both, or neither.
+  it.each(["KIWI", "ALPHA", "both", "omitted", "empty", "malformed", "progress"])(
+    "only a named final retires an input when ALPHA opens and KIWI joins: %s", async attribution => {
+      const f = await seed();
+      const event = { companyId: f.companyId, runId: f.runId, agentId: f.agentId };
+      await db.insert(heartbeatRunEvents).values({ ...event, seq: 2, eventType: "item.completed", sourceEventId: `ack-${f.kiwiId}`,
+        payload: { prpEvent: { turnId: "turn-1", itemId: `item:steer:${f.kiwiId}`, payload: { kind: "steering_acknowledgement" } } } });
+      expect(await steerCommittedQueuedComment(db, f.scope)).toMatchObject({ turnId: "turn-1" });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      expect(wake?.status).toBe("cancelled");
+      const both = [f.alphaId, f.kiwiId];
+      const answers = attribution === "omitted" ? undefined : attribution === "empty" ? [] : attribution === "malformed" ? f.kiwiId
+        : attribution === "KIWI" ? [f.kiwiId] : attribution === "ALPHA" ? [f.alphaId] : both;
+      const sourceEventId = `${f.runId}:4`;
+      await db.insert(heartbeatRunEvents).values([
+        { ...event, seq: 3, eventType: "item.started", sourceEventId: `${f.runId}:3`,
+          payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${f.kiwiId}`, payload: { kind: "userMessage" } } } },
+        { ...event, seq: 4, eventType: "item.completed", sourceEventId,
+          payload: { prpEvent: { turnId: "turn-1", itemId: "turn-1:final", payload: { kind: "agentMessage", channel: "final", answers } } } },
+      ]);
+      const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+        authorAgentId: f.agentId, createdByRunId: f.runId, body: attribution, createdAt: new Date(Date.now() + 1) }).returning();
+      const evidence = { presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id, sourceEventId },
+        ...(attribution === "progress" ? { semanticToolReceipts: { r: { operationId: "report_progress", result: { commentId: reply!.id } } } } : {}) };
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(),
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(evidence)}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+      const expected = attribution === "KIWI" ? [f.alphaId] : attribution === "ALPHA" ? [f.kiwiId] : attribution === "both" ? [] : both;
+      expect(await unansweredHandedInputs(db, f.companyId, f.issueId, both)).toEqual(expected);
+      const visible = await conversationOwedInputs(db, f.companyId, [f.issueId]);
+      expect(visible.get(f.issueId)?.commentId).toBe(expected.at(-1));
+      if (attribution === "progress") {
+        expect(await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId })).toContain("an earlier message");
+      }
+    }, 60_000);
+
+  it("holds a second steer on the board and at delivery until a receipt names the first", async () => {
+    const f = await seed();
+    const first = randomUUID();
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+      [first]: { status: "acknowledged", turnId: "turn-1", queueId: randomUUID(), acknowledgedAt: new Date().toISOString(), afterEventSeq: 2 } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run!,
+      actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null } });
+    expect(board.entries.find(entry => entry.comment.id === f.kiwiId)?.automaticHold).toBe("next_run");
+    expect(board.steeringDisposition).toBe("unsupported");
+    expect(await attempt(f.scope)).toBe("not_sent");
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
+      "turn-1:final-1": { commentId: randomUUID(), questionCommentIds: [first] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
+  }, 60_000);
+
   // (b) No active turn at the save: nothing is sent. Its turn starts; the next tool boundary retries and sends it.
   it("sends a steer that had no active turn at the save once a tool boundary retries it", async () => {
     const f = await seed({ activeTurn: false });
@@ -146,18 +200,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await steeredOpeningNote(db, { companyId: own.companyId, runId: own.runId, messageId: own.alphaId })).toBeNull();
   }, 60_000);
 
-  // What the person sees in shape 2 (one steered message, one reply from the run after it): the chat shows the reply and
-  // owes him nothing. The reply publisher cannot attribute the opening (it needs two finals), so it falls back to the
-  // one reply, and the chat's owed-input read looks only at the newest message, the steered one the run received. The
-  // opening ALPHA is therefore neither shown unanswered nor credited by a receipt (D2 would add only the receipt).
+  // The combined reply names both inputs. Its prose or its timestamp alone is not evidence of that.
   it("shows nothing owed once the run's one reply follows the steered message (what the person sees)", async () => {
     const f = await seed();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
       [f.kiwiId]: { status: "acknowledged", turnId: "turn-1", afterEventSeq: 2 } } } }).where(eq(heartbeatRuns.id, f.runId));
     const owedBefore = await conversationOwedInputs(db, f.companyId, [f.issueId]);
     expect(owedBefore.get(f.issueId)).toMatchObject({ commentId: f.kiwiId });
-    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
-      authorAgentId: f.agentId, createdByRunId: f.runId, body: "KIWI-and-ALPHA-answer", createdAt: new Date() });
+    const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.agentId, createdByRunId: f.runId, body: "KIWI-and-ALPHA-answer", createdAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ continuousReplies: {
+      final: { commentId: reply!.id, questionCommentIds: [f.alphaId, f.kiwiId] } } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
     const owedAfter = await conversationOwedInputs(db, f.companyId, [f.issueId]);
     process.stdout.write(`SHAPE2_OWED ${JSON.stringify({ before: owedBefore.get(f.issueId)?.commentId === f.kiwiId, after: owedAfter.size })}\n`);
     expect(owedAfter.size).toBe(0);
