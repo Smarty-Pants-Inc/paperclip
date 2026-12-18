@@ -121,6 +121,7 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
     sql`(exists (select 1 from ${heartbeatRuns} delivered_run
       where delivered_run.company_id = ${companyId} and delivered_run.agent_id = ${input.agentId}
         and delivered_run.status = 'succeeded'
+        and not coalesce(delivered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and (delivered_run.native_issue_id = ${issueId} or delivered_run.context_snapshot->>'issueId' = ${issueId})
         and delivered_run.started_at > ${issueComments.createdAt}
         and delivered_run.started_at >= ${issueComments.updatedAt}
@@ -210,6 +211,8 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
       eq(heartbeatRuns.status, "succeeded"),
+      // A message the run's end released back to its wake was not delivered by this run.
+      sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? ${issueComments.id}::text, false)`,
       sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
       input.conversationSessionGeneration != null
         ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${input.conversationSessionGeneration}::integer)` : undefined,
@@ -226,6 +229,9 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
       and steered_run.status = 'succeeded'
+      /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
+         receipt of it is not a delivery, and the released wake must survive every delivered filter. */
+      and not coalesce(steered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
       and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
       and entered.event_type = 'item.started' and entered.source_event_id is not null
       and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
@@ -425,6 +431,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
+        and not coalesce(first_turn_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'runId' = first_turn_run.id::text
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->'commentIds' ? ${issueComments.id}::text
