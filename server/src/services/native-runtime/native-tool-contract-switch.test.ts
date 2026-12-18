@@ -163,13 +163,22 @@ describe("script tool authority with the switch off", () => {
 describe("script tool switched on", () => {
   it("serves the upstream contract that declares the tool", () => {
     vi.stubEnv(SWITCH, "true");
-    // paperclip.native-tool-contract.v21 with runPaperclipScript and the tool entry.
+    // paperclip.native-tool-contract.v22 with runPaperclipScript and the tool entry: with the
+    // switch on, the payload is upstream's own (it rotates v21 away). The instance's Code Mode
+    // setting is part of it: off (the default) ...
     expect(nativeToolContractFingerprintForTarget("local", "codex"))
-      .toBe("sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445");
+      .toBe("sha256:efad6313e3b5d741b91584216f895eea34926672c6ea7566a02b9aeab62fce6d");
     expect(nativeToolContractFingerprintForTarget("remote", "pi_rpc"))
-      .toBe("sha256:b99df4feb7e7ee8e789e3ea1ebd56778cb545f400f1e37f2c44b4f71a8c19686");
+      .toBe("sha256:5d10f98727e540c5b23b2de1ab5f7cab66be99c061dd25553d6846c315fd5392");
     expect(nativeToolContractFingerprintForTarget("remote", "opencode"))
-      .toBe("sha256:810b71b61d28abd9f18b80acdcc5cdb06b01f486dcf0cffa05eb522310dbdae1");
+      .toBe("sha256:e83b8737d41ec7de6e2a48cda0a73b3bf37112656fc51fcc7d8b0b575260562e");
+    // ... and on.
+    expect(nativeToolContractFingerprintForTarget("local", "codex", { codeModeEnabled: true }))
+      .toBe("sha256:05af992f799edb066e7a265ae2928cea1a8196ba10757b2977cc74650b41a8fd");
+    expect(nativeToolContractFingerprintForTarget("remote", "pi_rpc", { codeModeEnabled: true }))
+      .toBe("sha256:9fc65df6282b0fa51a1d68a299af71e4eb86a997603f149d7cab71ae88cfd51c");
+    expect(nativeToolContractFingerprintForTarget("remote", "opencode", { codeModeEnabled: true }))
+      .toBe("sha256:c57bf9b6605689f655212a5830ca068b7d9f33e5c430c3ecf479fff8cfccfbf0");
     // A checkpoint kept under the earlier contract is then refreshed, as upstream does.
     expect(rebindNativeSessionCheckpoint({
       previousRun: previousRun(EARLIER_REMOTE, execution(previousRunId)),

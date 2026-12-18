@@ -8,7 +8,7 @@ import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
-import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
+import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
@@ -139,15 +139,15 @@ function hasRequestedStopMark(run: Run): boolean {
     || REQUESTED_STOP_CONTEXT_MARKS.some(mark => isMarked(context?.[mark]));
 }
 
-/** A native run that ended cancelled although nobody asked it to stop: its own cancellation record says no Stop was
- * requested (the runner lost the provider session, or the provider or transport ended the turn), and it carries no
- * requested stop's mark. */
-function isUnrequestedNativeCancellation(run: Run): boolean {
+function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || hasRequestedStopMark(run)) return false;
+  // A graceful drain can hand an accepted result to the next finalizer. It projects
+  // the cancelled terminal without the executor's cancellation receipt. Only the
+  // unconsumed handoff explains an absent receipt; never override a recorded Stop.
+  if (run.resultJson?.cancellation === undefined) return suspendedByCleanDrain(coordinator);
   const cancellation = readRunCancellation(run.resultJson);
-  return run.runtimeMode === "native" && run.status === "cancelled" && cancellation?.expected === false
-    && ["unknown", "provider", "transport"].includes(cancellation.source)
-    && ["system", "provider"].includes(cancellation.initiator.type)
-    && !hasRequestedStopMark(run);
+  return cancellation?.expected === false && ["unknown", "provider", "transport"].includes(cancellation.source)
+    && ["system", "provider"].includes(cancellation.initiator.type);
 }
 
 function processStopped(pid: number): boolean {
@@ -640,7 +640,7 @@ export async function admitExplicitNativeContinuation(input: {
     // that records the cancellation. Its board hold never settles by itself, so a person's Retry of this run, or their
     // own message written after it ended, starts a new turn under the stop proofs below, as after a failed run.
     // A Stop someone asked for keeps its own rules above, and a chat task continues only for its own person.
-    const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run)
+    const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run, coordinator)
       && canActorRetryConversation(task, actorId)
       && (taskRetry?.sourceRunId === run.id
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));

@@ -43,6 +43,8 @@ import {
 } from "./native-runtime/native-run-payload-too-large.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
 import {
+  GITHUB_REVIEW_REQUESTER_MISMATCH,
+  GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
@@ -300,6 +302,8 @@ const retryWaitMessages: Record<string, string> = {
   // fresh attempt under the clicker's access, so Retry stays available.
   retry_authority_denied: "Retry could not start with the requesting user's access. Press Retry to start it with yours.",
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
+  github_review_requester_mismatch: GITHUB_REVIEW_REQUESTER_MISMATCH,
+  github_review_source_unavailable: GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   // An edited saved message can never be replayed; only new input continues.
   retry_source_changed: "Retry cannot continue because its saved message changed. Send a new message to continue from saved work.",
 };
@@ -325,6 +329,8 @@ const admissionWaitMessages: Record<string, string> = {
   "budget.blocked": "Waiting for the budget to allow new work. The task starts automatically when it does.",
   [UNPRICED_USAGE_WAIT]: "Waiting because recorded usage has no price. Check Costs, or allow unpriced usage in the budget policy.",
 };
+
+const SAVED_COMMITS_NOT_RESTORED_MESSAGE = "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.";
 
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
@@ -439,6 +445,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
+  if (run.status === "failed" && run.resultJson?.savedCommitsNotRestored === true) base.workspaceFailure = { message: SAVED_COMMITS_NOT_RESTORED_MESSAGE };
   if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
@@ -1492,6 +1499,8 @@ export async function taskRetryRefusal(db: Pick<Db, "select">, companyId: string
   const shown = presentation?.retryWait?.reason === wake.reason ? presentation : null;
   // A quarantined session that is still cleaning up is a refusal only while
   // the task view hides Retry for it; every other reason has a fixed verdict.
-  if (heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
+  // Decline this person's click without removing Retry for the review owner.
+  if (wake.reason !== "github_review_requester_mismatch" &&
+      heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
   return { reason: wake.reason, message: shown?.retryWait?.message ?? taskRetryWaitMessage(wake.reason) };
 }

@@ -48,8 +48,8 @@ export interface AiConnectionUsage {
   message?: string;
 }
 
-export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod): boolean {
+export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod, agyOsUser?: string): boolean {
   return method === "subscription"
-    ? provider === "openai" || provider === "anthropic" || provider === "xai"
+    ? provider === "openai" || provider === "anthropic" || provider === "xai" || (provider === "google" && !!agyOsUser)
     : provider === "openrouter";
 }

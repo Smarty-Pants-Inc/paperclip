@@ -143,6 +143,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.adapterConfig !== undefined || normalizedPatch.adapterType !== undefined) {
+    const fallback = normalizedPatch.runtimeConfig?.quotaFallbackAgentId;
+    if (fallback != null) {
+      const { quotaFallbackAgent } = await import("./quota-fallback.js");
+      await quotaFallbackAgent(db, existing.companyId, fallback);
+    }
     await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
   }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
