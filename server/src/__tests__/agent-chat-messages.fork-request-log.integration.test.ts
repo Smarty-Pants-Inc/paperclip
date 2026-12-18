@@ -18,6 +18,7 @@ import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
 import { createHttpLogger } from "../middleware/logger.js";
 import { agentChatMessageRoutes } from "../routes/agent-chat-messages.js";
 import { boardChatRoutes } from "../routes/board-chat.js";
+import { CHAT_MESSAGE_CONTENTION_MESSAGE } from "../services/agent-chat-messages.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
@@ -58,8 +59,8 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     return { response, logs, text: lines.join("") };
   }
 
-  // The database refuses this one comment insert with the given SQLSTATE.
-  // Nothing else changes.
+  // The database refuses this one comment insert with the given SQLSTATE, as a
+  // deadlock victim (40P01) or another failure would. Nothing else changes.
   async function failCommentInsert(body: string, sqlState: string) {
     await server.db.execute(sql.raw(`create or replace function fork_chat_log_fault() returns trigger language plpgsql as $$
       begin
@@ -73,7 +74,24 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
       for each row execute function fork_chat_log_fault()`);
   }
 
-  it("keeps the message out of the log when the comment insert fails (500)", async () => {
+  it("keeps the message out of the log when every attempt rolls back (503, delivery unconfirmed)", async () => {
+    const f = await fixture();
+    const canary = `private-chat-canary-${randomUUID()}`;
+    await failCommentInsert(canary, "40P01");
+    const { response, logs, text } = await sendOverHttp(
+      { type: "agent", companyId: f.companyId, agentId: f.agentId, runId: f.runId },
+      { body: canary, idempotencyKey: `key-${randomUUID()}` },
+    );
+    // The agent's answer is unchanged by this fix.
+    expect(response.status).toBe(503);
+    expect(response.body).toMatchObject({ error: CHAT_MESSAGE_CONTENTION_MESSAGE, code: "chat_message_unconfirmed" });
+    const failed = logs.filter(log => (log.res as { statusCode?: number } | undefined)?.statusCode === 503);
+    expect(failed).toHaveLength(1);
+    expect(failed[0].reqBody).toBe("[REDACTED]");
+    expect(text).not.toContain(canary);
+  });
+
+  it("keeps the message out of the log when the comment insert fails for another reason (500)", async () => {
     const f = await fixture();
     const canary = `private-chat-canary-${randomUUID()}`;
     await failCommentInsert(canary, "P0001");
