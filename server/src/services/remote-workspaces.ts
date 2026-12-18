@@ -1,6 +1,8 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, initialRecipe, inspectInitialRepositories, newInitialRecipe,
+  pinnedInitialSource, recipeOwnsSource, sealInitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -438,6 +440,7 @@ export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
+  deferInitialSave?: boolean;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
 }) {
   const target = requireRemoteWorkspaceTarget(input.target);
@@ -449,6 +452,11 @@ export async function prepareRemoteWorkspace(input: {
   if (!initial || initial.writerRunId !== input.runId || !input.lease.environmentId || !input.lease.providerLeaseId
     || input.lease.companyId !== input.workspace.companyId || input.lease.heartbeatRunId !== input.runId) throw new Error("remote_workspace_binding_mismatch");
   await input.assertOwned?.();
+  const commands = [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand];
+  const priorRecipe = initial.snapshotId ? null : initialRecipe(input.workspace);
+  const recovering = priorRecipe?.sealedAt && priorRecipe.epoch !== initial.epoch ? priorRecipe : null;
+  const source = input.source ?? initial.source;
+  const checkout = recovering ? pinnedInitialSource(recovering, source, commands) : source;
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
   if (initial.location && !sameAllocation && initial.dirty) {
@@ -544,12 +552,13 @@ export async function prepareRemoteWorkspace(input: {
       }
     } else {
       try {
-        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: initial.source,
+        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: recovering ? checkout : initial.source,
           preparationIdentity,
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
           resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) })) === true;
       } catch (error) {
+        if (recovering) throw new Error(INITIAL_SOURCE_UNAVAILABLE, { cause: error });
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
           && !initial.dirty && !initial.location) {
           const [latest] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
@@ -564,7 +573,7 @@ export async function prepareRemoteWorkspace(input: {
       }
     }
   }
-  const sourceRepositories = (input.source ?? initial.source).repositories ?? [];
+  const sourceRepositories = checkout.repositories ?? [];
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
@@ -576,7 +585,10 @@ export async function prepareRemoteWorkspace(input: {
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
           savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth });
+          resolveGitAuth }).catch(error => {
+            if (recovering) throw new Error(INITIAL_SOURCE_UNAVAILABLE, { cause: error });
+            throw error;
+          });
       }
     });
   }
@@ -629,8 +641,14 @@ export async function prepareRemoteWorkspace(input: {
       remoteRoot, target, recoveredFiles, retiredOperationIds, assertOwned: input.assertOwned, storage: input.storage }));
   }
   await input.assertOwned?.();
+  const eligible = input.deferInitialSave && target.transport === "sandbox" && initial.epoch === 1 && !initial.location
+    && !initial.snapshotId && !priorRecipe && !migration && !recoveredFiles.length && !input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds
+    && input.workspace.metadata?.workspaceFilesUnavailable === undefined;
+  const checked = eligible || recovering ? await inspectInitialRepositories(target, remoteRoot, source) : null;
+  if (recovering && (!checked || checked.some(repo => !recovering.repositories.some(pin =>
+    pin.path === repo.path && pin.repoUrl === repo.repoUrl && pin.commit === repo.commit)))) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
   const prepared = await measureRunPhase("workspace.remote.commit", () => input.db.transaction(async tx => {
-    await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
+    const taskId = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== initial.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_authority_changed");
@@ -655,8 +673,12 @@ export async function prepareRemoteWorkspace(input: {
       || (lease.executionWorkspaceId && lease.executionWorkspaceId !== workspace.id)) throw new Error("remote_workspace_lease_changed");
     const [savedLease] = await tx.update(environmentLeases).set({ metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id }, updatedAt: new Date() })
       .where(eq(environmentLeases.id, lease.id)).returning();
+    const recipe = eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
+      && workspace.status === "active" && workspace.mode === "isolated_workspace" && !workspace.metadata?.[INITIAL_RECIPE]
+      ? newInitialRecipe(workspace, taskId, authority, checked, commands) : null;
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
+        ...(recipe ? { [INITIAL_RECIPE]: recipe } : {}),
         // A live copy names the run it is shown to; the next preparation retires
         // it once that run has succeeded. Retired records stay so a sandbox
         // restored from an older save is cleaned up too.
@@ -694,8 +716,13 @@ export async function prepareRemoteWorkspace(input: {
   try {
     await measureRunPhase("workspace.remote.provision", () => provisionRemoteWorkspace({ db: input.db, companyId: input.workspace.companyId, workspaceId: input.workspace.id,
       runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned,
-      commands: [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand] }));
+      commands }));
     if (!initial.snapshotId) {
+      const pending = initialRecipe(prepared.workspace);
+      if (pending && !pending.sealedAt && recipeOwnsSource(pending, readRemoteWorkspaceAuthority(prepared.workspace.metadata)!)) {
+        await input.assertOwned?.();
+        prepared.workspace = await sealInitialRecipe(input.db, pending);
+      }
       // Nothing has written to the folder since this call made it: no repository, import, recovered file or provision command.
       const effective = input.source ?? initial.source, metadata = prepared.workspace.metadata ?? {};
       const seed = createdStandardFolder && recoveredFiles.length === 0 && effective.kind === "empty" && !effective.repositories?.length

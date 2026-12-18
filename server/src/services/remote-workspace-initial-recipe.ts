@@ -1,0 +1,156 @@
+import { createHash } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { executionWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
+import {
+  readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource,
+} from "@paperclipai/shared";
+import type { RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+
+// A reconstruction recipe is not a snapshot. In particular, it never makes an unsaved writer clean.
+const head = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const recipeSchema = z.object({
+  schema: z.literal("paperclip.remote-workspace-initial-recipe.v1"),
+  companyId: z.string().uuid(), workspaceId: z.string().uuid(), issueId: z.string().uuid(), runId: z.string().uuid(),
+  epoch: z.number().int().positive(), location: remoteWorkspaceAuthoritySchema.shape.location.unwrap(),
+  createdAt: z.string().datetime(), sealedAt: z.string().datetime().nullable(), seedId: z.null(),
+  repositories: z.array(z.object({ path: z.string(), repoUrl: z.string(), commit: head, clean: z.literal(true) })).min(1),
+  provisions: z.array(z.object({ index: z.number().int(), digest: z.string().regex(/^[a-f0-9]{64}$/), exitCode: z.literal(0).nullable() })),
+  publication: z.object({ snapshotId: z.string().uuid(), state: z.enum(["pre_turn", "first_boundary"]) }).optional(),
+}).strict();
+export type InitialRecipe = z.infer<typeof recipeSchema>;
+type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "companyId" | "id" | "metadata">;
+type Commands = readonly (string | null | undefined)[];
+export const INITIAL_RECIPE = "remoteWorkspaceInitialRecipe";
+export const INITIAL_SOURCE_UNAVAILABLE = "remote_workspace_initial_source_unavailable";
+
+function networkOrigin(url: string) {
+  try {
+    const parsed = new URL(url);
+    // Never persist an authorization parameter as part of the receipt.
+    return ["https:", "http:", "git:", "ssh:"].includes(parsed.protocol) && !!parsed.hostname
+      && !parsed.password && (!parsed.username || parsed.protocol === "ssh:") && !parsed.search && !parsed.hash;
+  } catch { return false; }
+}
+
+function provisions(commands: Commands) {
+  return commands.flatMap((command, index) => command?.trim()
+    ? [{ index, digest: createHash("sha256").update(command).digest("hex"), exitCode: null }] : []);
+}
+
+function repositories(source: RemoteWorkspaceSource) {
+  return [
+    ...(source.kind === "git" ? [{ path: ".", repoUrl: source.repoUrl }] : []),
+    ...(source.repositories ?? []).map(repo => ({ path: repo.relativePath, repoUrl: repo.repoUrl })),
+  ];
+}
+
+export function initialRecipe(workspace: Workspace): InitialRecipe | null {
+  const raw = workspace.metadata?.[INITIAL_RECIPE];
+  if (raw === undefined) return null;
+  const read = recipeSchema.safeParse(raw);
+  if (!read.success || read.data.companyId !== workspace.companyId || read.data.workspaceId !== workspace.id) {
+    throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  }
+  return read.data;
+}
+
+export function recipeOwnsSource(recipe: InitialRecipe, authority: RemoteWorkspaceAuthority) {
+  const location = authority.location;
+  return recipe.epoch === authority.epoch && recipe.runId === authority.writerRunId && !!location
+    && recipe.location.leaseId === location.leaseId && recipe.location.providerLeaseId === location.providerLeaseId
+    && recipe.location.environmentId === location.environmentId && recipe.location.remoteCwd === location.remoteCwd;
+}
+
+// Run once in the sandbox, not one RPC per file. Only return object IDs. Never read credentials or run a fetch here.
+const INSPECT = String.raw`
+const fs = require('node:fs/promises'), path = require('node:path');
+const exec = require('node:util').promisify(require('node:child_process').execFile);
+(async () => {
+  const [root, spec] = process.argv.slice(1);
+  const expected = JSON.parse(spec), heads = [];
+  if (!path.isAbsolute(root) || await fs.realpath(root) !== root) throw Error();
+  for (const entry of expected) {
+    const cwd = path.resolve(root, entry.path);
+    if ((cwd !== root && !cwd.startsWith(root + '/')) || await fs.realpath(cwd) !== cwd ||
+        !(await fs.lstat(path.join(cwd,'.git'))).isDirectory()) throw Error();
+    const git = async (...args) => (await exec('git', ['--no-optional-locks', ...args], { cwd, timeout: 30000,
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' }
+    })).stdout.trim();
+    const commit = await git('rev-parse', '--verify', 'HEAD^{commit}');
+    if (await git('remote', 'get-url', 'origin') !== entry.repoUrl ||
+        !(await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/')) ||
+        await git('status', '--porcelain=v1', '--untracked-files=normal')) throw Error();
+    heads.push(commit);
+  }
+  process.stdout.write(JSON.stringify(heads));
+})().catch(() => { process.exitCode = 1; });`;
+
+export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource) {
+  const expected = repositories(source);
+  if (!expected.length || expected.some(repo => !networkOrigin(repo.repoUrl))) return null;
+  try {
+    const result = await target.runner!.execute({ command: "node", args: ["-e", INSPECT, root, JSON.stringify(expected)],
+      cwd: target.remoteCwd, env: { NODE_OPTIONS: "", NODE_PATH: "" }, timeoutMs: 60_000, bypassSession: true });
+    if (result.timedOut || result.exitCode !== 0) return null;
+    const heads = z.array(head).length(expected.length).parse(JSON.parse(result.stdout));
+    return expected.map((repo, i) => ({ ...repo, commit: heads[i]!, clean: true as const }));
+  } catch { return null; } // No positive proof: take the original synchronous save.
+}
+
+export function newInitialRecipe(workspace: Workspace, issueId: string, authority: RemoteWorkspaceAuthority,
+  checked: InitialRecipe["repositories"], commands: Commands): InitialRecipe {
+  return recipeSchema.parse({ schema: "paperclip.remote-workspace-initial-recipe.v1", companyId: workspace.companyId,
+    workspaceId: workspace.id, issueId, epoch: authority.epoch, runId: authority.writerRunId, location: authority.location,
+    repositories: checked, provisions: provisions(commands), seedId: null, createdAt: new Date().toISOString(), sealedAt: null });
+}
+
+/** The prepared transaction opens the receipt. Only confirmed provisioning under the same writer can seal it. */
+export async function sealInitialRecipe(db: Db, expected: InitialRecipe) {
+  return db.transaction(async tx => {
+    const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, expected.companyId),
+      eq(executionWorkspaces.id, expected.workspaceId))).for("update");
+    const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+    const current = workspace && initialRecipe(workspace);
+    if (!workspace || !authority?.dirty || authority.snapshotId || !current || !recipeOwnsSource(current, authority)
+      || current.createdAt !== expected.createdAt || current.runId !== expected.runId || current.epoch !== expected.epoch) {
+      throw new Error("remote_workspace_authority_changed");
+    }
+    if (current.sealedAt) return workspace;
+    if (current.provisions.length) {
+      const journal = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.companyId, current.companyId),
+        eq(workspaceOperations.executionWorkspaceId, workspace.id), eq(workspaceOperations.heartbeatRunId, current.runId),
+        eq(workspaceOperations.phase, "remote_workspace_provision")));
+      for (const item of current.provisions) {
+        const row = journal.find(row => row.metadata?.epoch === current.epoch && row.metadata.index === item.index);
+        if (row?.status !== "succeeded" || row.metadata?.commandSha256 !== item.digest || row.metadata.uncertain !== false) {
+          throw new Error("remote_workspace_provision_unverified");
+        }
+        item.exitCode = 0;
+      }
+    }
+    current.sealedAt = new Date().toISOString();
+    const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, [INITIAL_RECIPE]: current },
+      updatedAt: new Date() }).where(and(eq(executionWorkspaces.companyId, current.companyId), eq(executionWorkspaces.id, workspace.id))).returning();
+    return saved!;
+  });
+}
+
+/** Resolve only paths the current task is still authorized to use. The checkout's ref, not just its object-existence check, is pinned. */
+export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspaceSource, commands: Commands): RemoteWorkspaceSource {
+  const requested = provisions(commands);
+  if (!recipe.sealedAt || recipe.publication || requested.length !== recipe.provisions.length ||
+    recipe.provisions.some((p, i) => p.exitCode !== 0 || requested[i]?.index !== p.index || requested[i]?.digest !== p.digest) ||
+    repositories(source).length !== recipe.repositories.length) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  const pin = (path: string, repoUrl: string) => {
+    const match = recipe.repositories.find(repo => repo.path === path && repo.repoUrl === repoUrl);
+    if (!match || !networkOrigin(repoUrl)) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+    return match.commit;
+  };
+  const nested = source.repositories?.map(repo => {
+    const commit = pin(repo.relativePath, repo.repoUrl);
+    return { ...repo, ref: commit, pinnedCommit: commit };
+  });
+  return source.kind === "git" ? { ...source, branchMode: "create", ref: pin(".", source.repoUrl), repositories: nested }
+    : { ...source, repositories: nested };
+}
