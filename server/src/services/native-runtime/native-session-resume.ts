@@ -907,25 +907,48 @@ export function piSkillVersionsOnlyChanged(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
-  if (previous.skills.length !== current.skills.length) return false;
+  const replayed = replayedSkillVersions(previous, current);
+  return replayed !== null && replayed.changed && canonicalNativeRuntimeContextDigest({
+    ...previous, skills: replayed.skills, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+  }) === current.aggregateDigest;
+}
+
+/** The saved skills with the current version of each one whose version changed; null when anything else about the skills differs. */
+function replayedSkillVersions(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot) {
+  if (previous.skills.length !== current.skills.length) return null;
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
   let changed = false;
   const skills: NativeRuntimeContextSnapshot["skills"] = [];
   for (const skill of previous.skills) {
     const next = currentByKey.get(skill.key);
-    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return false;
+    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return null;
     if (skill.versionId === null) { skills.push(skill); continue; }
     // An unchanged immutable version must keep its exact bytes.
     if (next.versionId === skill.versionId) {
-      if (next.bundle.digest !== skill.bundle.digest) return false;
+      if (next.bundle.digest !== skill.bundle.digest) return null;
       skills.push(skill);
       continue;
     }
     changed = true;
     skills.push(next);
   }
-  return changed && canonicalNativeRuntimeContextDigest({
-    ...previous, skills, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+  return { changed, skills };
+}
+
+/**
+ * Fork (pi_rpc): a skill version bump together with an edit of the agent's instructions. Each reaches a resumed Pi session at its next
+ * launch (the skill lease, the instructions text), and each is accepted alone under its own authority. Together they are accepted when
+ * both changed and everything else about the runtime context still matches. The caller applies it only under both authorities.
+ */
+export function piSkillVersionsAndInstructionsChanged(
+  previous: NativeRuntimeContextSnapshot,
+  current: NativeRuntimeContextSnapshot,
+  toolRefreshOnResume?: boolean,
+): boolean {
+  if (JSON.stringify(previous.instructions) === JSON.stringify(current.instructions)) return false;
+  const replayed = replayedSkillVersions(previous, current);
+  return replayed !== null && replayed.changed && canonicalNativeRuntimeContextDigest({
+    ...previous, skills: replayed.skills, instructions: current.instructions, ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
   }) === current.aggregateDigest;
 }
 
@@ -980,7 +1003,9 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
     (allowPiSkillVersionChange === true && pi &&
       piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
     (allowPiInstructionChange === true && pi &&
-      piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume));
+      piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
+    (allowPiSkillVersionChange === true && allowPiInstructionChange === true && pi &&
+      piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume));
   if (matches(previous)) return true;
   // The previous composition of this run's connection instructions, then every other rule on the rest as before.
   const moved = pi && allowPiConnectionNotice?.length

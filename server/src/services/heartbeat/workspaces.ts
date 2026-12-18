@@ -2122,7 +2122,11 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+/** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
+const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
@@ -2170,7 +2174,18 @@ export type EffectiveRunSessionConfigMetadata = {
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
+  /**
+   * Fork (pi_rpc): the carried categories a Compact now run kept but could not deliver. Never part of any fingerprint; saved with the row,
+   * and read back by the next run, which then tells the conversation (see attachPaperclipSessionMetadataToSessionParams).
+   */
+  noticeOwed?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /**
+   * The carried categories this run's turn is to tell the conversation about (a kept instructions edit, owed ones included). Never saved
+   * by a run that delivers them; a Compact now run saves them as owed, and so does a run that fails (see sessionConfigMetadataOwingNotice).
+   */
+  noticeCarried?: ReadonlyArray<SessionNoticeOwedCategory>;
 };
+export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
 type TaskSessionConfigFreshnessDecision = {
   reset: boolean;
@@ -2178,6 +2193,11 @@ type TaskSessionConfigFreshnessDecision = {
   changedCategories: EffectiveRunSessionConfigCategory[];
   /** Changed categories the caller allowed the saved session to carry forward. */
   keptChangedCategories: EffectiveRunSessionConfigCategory[];
+  /**
+   * When the session was kept only by comparing it with a compatibility candidate (see `candidateConfigMetadata`), the
+   * index of that candidate; otherwise absent.
+   */
+  keptCandidateIndex?: number;
   storedFingerprint: string | null;
   nextFingerprint: string | null;
 };
@@ -2494,6 +2514,23 @@ export function readConfigFingerprintFromSessionParams(
       sessionParams[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY],
     ),
   };
+}
+
+/**
+ * Fork (pi_rpc): the carried categories an earlier Compact now run owed to this conversation. Its maintenance turn sends no text, so it
+ * could not tell the conversation what changed, yet it saved the row (and its native checkpoint) under the current configuration. The row
+ * therefore says so explicitly, and the next task turn tells the conversation, whichever way the configuration has moved since.
+ */
+export function sessionConfigMetadataOwingNotice(metadata: EffectiveRunSessionConfigMetadata): EffectiveRunSessionConfigMetadata {
+  return { ...metadata, noticeOwed: metadata.noticeCarried };
+}
+
+export function readSessionNoticeOwed(
+  sessionParams: Record<string, unknown> | null | undefined,
+): SessionNoticeOwedCategory[] {
+  const raw = sessionParams?.[SESSION_NOTICE_OWED_KEY];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((value): value is SessionNoticeOwedCategory => value === "instructions" || value === "connectionInstructions");
 }
 
 function describeEffectiveRunConfigCategories(
@@ -3245,6 +3282,9 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
+    // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next[SESSION_NOTICE_OWED_KEY];
+    if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }
   return next;
 }
@@ -3299,6 +3339,14 @@ export function resolveTaskSessionConfigFreshness(input: {
    * recorded a fingerprint for every category, so the change is known exactly.
    */
   compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
+  /**
+   * Every compatibility candidate (the current inputs with an equivalence put back: the saved run's skill versions, an
+   * earlier hashing, a retained managed bundle path, in any combination). Used only with `compatibleChangedCategories`:
+   * when the current inputs differ from the saved session in more than the allowed categories, the session is still
+   * kept if some candidate differs from it in the allowed categories alone. A candidate that differs from the saved
+   * session in any other category never keeps it.
+   */
+  candidateConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3330,6 +3378,7 @@ export function resolveTaskSessionConfigFreshness(input: {
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   let keptChangedCategories: EffectiveRunSessionConfigCategory[] = [];
+  let keptCandidateIndex: number | undefined;
   if (input.configMetadata) {
     if (!storedConfig && !input.preserveLegacySessionWithoutConfigMetadata) {
       changedCategories = [...input.configMetadata.categories];
@@ -3366,9 +3415,29 @@ export function resolveTaskSessionConfigFreshness(input: {
       ) {
         keptChangedCategories = changedCategories;
       } else {
-        reasons.push(
-          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
-        );
+        // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill
+        // version bump: the candidate already carries the saved equivalence, so against it only the allowed category differs.
+        const replayed = allowed.length > 0 && storedEveryCategory
+          ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
+              index,
+              categories: candidate.version === storedConfig.version
+                ? changedEffectiveRunSessionConfigCategories({
+                    previous: storedConfig.categoryFingerprints,
+                    next: candidate.categoryFingerprints,
+                  })
+                : [],
+            })).find(({ categories }) => categories.length > 0
+              && categories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length
+              && categories.every((category) => allowed.includes(category)))
+          : undefined;
+        if (replayed) {
+          keptChangedCategories = replayed.categories;
+          keptCandidateIndex = replayed.index;
+        } else {
+          reasons.push(
+            `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+          );
+        }
       }
     }
   }
@@ -3380,6 +3449,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     reasons,
     changedCategories,
     keptChangedCategories,
+    ...(keptCandidateIndex !== undefined ? { keptCandidateIndex } : {}),
     storedFingerprint: storedConfig?.fingerprint ?? null,
     nextFingerprint: input.configMetadata?.fingerprint ?? null,
   };

@@ -102,6 +102,7 @@ import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerI
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { sendableInteractionResponses } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -140,6 +141,11 @@ export interface HeartbeatRuntimeSelectionInput {
     instructionsReplayed?: boolean;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
     connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
+    authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
+      connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
+      skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+    }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -189,6 +195,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   toolRefreshOnResume?: boolean;
   /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
+  allowPiInstructionChange?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
@@ -418,6 +426,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
+  let allowPiInstructionRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -1049,7 +1058,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // The native skill-version exception needs the fingerprint's own authorization:
       // replayed skills for exactly the saved task session. A legacy retry source or a
       // preassigned native id never receives it.
-      const replayed = input.session.skillVersionsReplayed ?? [];
+      // A run live across an install can leave a row the fingerprint accepts and a checkpoint it does not account for: when the saved
+      // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
+      const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
+      const replayed = authorized.skillVersionsReplayed;
+      const noticeReplayed = authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
@@ -1060,9 +1073,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      allowPiInstructionRecovery = allowPiInstructionChange ? true : undefined;
       // The same authority for a session saved while this run's availability notice was in its connection instructions.
-      allowPiConnectionNotice = (input.session.connectionNoticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
-        && requestedNativeSessionId === taskResumeSessionId ? input.session.connectionNoticeReplayed : undefined;
+      allowPiConnectionNotice = (noticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId ? noticeReplayed : undefined;
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
@@ -1433,8 +1447,25 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
-    getNativeFreshSessionHandoff, nativeWorkspaceSync };
+    allowPiInstructionChange: allowPiInstructionRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
+
+/**
+ * The selection's authorizations for a kept Pi session, as the runtime execution takes them (warm recovery reuses them). One object built
+ * by one function: the heartbeat hands it over whole, so no authorization is dropped by a hand-written copy.
+ */
+export function resumeAuthorizationsFor(selection: {
+  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  allowPiInstructionChange?: boolean;
+}) {
+  return {
+    allowPiConnectionNotice: selection.allowPiConnectionNotice,
+    allowPiInstructionChange: selection.allowPiInstructionChange,
+  };
+}
+
+/** What the heartbeat's handoff must carry whole: its caller proves it by type (`satisfies`), so a dropped spread is a compile error. */
+export type ResumeAuthorizations = ReturnType<typeof resumeAuthorizationsFor>;
 
 /**
  * The note that carries an edited instruction entry into a kept Pi conversation.
@@ -1442,7 +1473,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
  * the change and gives the whole current entry. Null when the entry cannot be read:
  * then the session is not kept and a fresh one starts with the current text.
  */
-async function readAgentInstructionsUpdateNotice(
+export async function readAgentInstructionsUpdateNotice(
   db: Db,
   agent: Parameters<ReturnType<typeof agentInstructionsService>["readFile"]>[0],
   runtimeConfig: Record<string, unknown>,
