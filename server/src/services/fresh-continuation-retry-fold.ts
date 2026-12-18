@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
-import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, keptProviderCrash, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -158,7 +158,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
     sessionKept: freshContinuationKeepsSession(record.evidence),
-    ...(keptProviderCrash(record.evidence) ? { requireSameSession: true } : {}) };
+    ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
 
 export function undeliveredContinuationContext(continuation: UndeliveredContinuation, context: Record<string, unknown>) {

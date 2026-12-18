@@ -174,8 +174,9 @@ export function freshContinuationKeepsSession(evidence: Record<string, unknown> 
   return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
 }
 
-export function keptProviderCrash(evidence: Record<string, unknown>): boolean {
-  return freshContinuationKeepsSession(evidence) && object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
+/** A missing keep is a refusal, never permission to start fresh. Only readKeptPiCrash proves the keep. */
+export function requiresCrashResume(evidence: Record<string, unknown>): boolean {
+  return evidence.crashSession !== undefined || object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
 /**
@@ -773,6 +774,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const providerCrash = crash && owned.includes(crash);
   if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash)
     return { kind: "person_owned", reason: run.errorCode };
+  if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
   if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
   if (providerCrash && !await retryKeepsSession(tx, { companyId, issueId: issue.id, agentId: run.agentId,
     adapterType: "paperclip_runner", sourceRunId: run.id })) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };

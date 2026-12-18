@@ -25,11 +25,11 @@ export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string };
 /** The watchdog records the exact three identities only on the first crash of a saved Pi session.
  * A second failure consumes no more attempts, even with a different sandbox (or none). */
 export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
-  const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, context: heartbeatRuns.contextSnapshot,
+  const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'` }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.driverKind, "pi_rpc")));
-  if (!run?.nativeSessionId || run.context?.requireSameSession === true) return null;
+  if (!run?.nativeSessionId) return null;
   const checkpoint = run.checkpoint as Partial<CrashSession> & { identity?: Partial<RunBinding> & { sessionId?: string } } | null;
   const identity = checkpoint?.identity;
   if (!identity || identity.runId !== binding.runId || identity.companyId !== binding.companyId
@@ -37,7 +37,8 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
     || typeof checkpoint?.sessionId !== "string" || !checkpoint.sessionId
     || typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId) return null;
   const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
       where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
