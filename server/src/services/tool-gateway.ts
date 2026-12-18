@@ -40,7 +40,7 @@ import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
 import { createConnectionToolDefinitionResolver } from "./connectors/paperclip-defined-tools.js";
-import { composeConnectionInstructions } from "./connection-instructions.js";
+import { composeConnectionInstructions, type ConnectionInstructionOmission } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import {
@@ -13180,7 +13180,14 @@ export function createToolGatewayService(
     },
 
     /** Standing instructions keep discovery policy and require the run's grant. */
-    async resolveConnectionInstructionsForRun(binding: { companyId: string; agentId: string; runId: string }) {
+    /**
+     * The run's standing connection instructions. A connection whose guidance the run's identity cannot use is not in
+     * them (they identify the session): it is added to `unavailable`, for the turn's notice.
+     */
+    async resolveConnectionInstructionsForRun(
+      binding: { companyId: string; agentId: string; runId: string },
+      unavailable?: ConnectionInstructionOmission[],
+    ) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
@@ -13242,10 +13249,10 @@ export function createToolGatewayService(
       const sources: Parameters<typeof composeConnectionInstructions>[0] = grantResults.flatMap(
         (entry) => entry && "source" in entry && entry.source ? [entry.source] : [],
       );
-      const omissions: Array<{ id: string; name: string; reason: string }> = grantResults.flatMap(
+      unavailable?.push(...grantResults.flatMap(
         (entry) => entry && "omission" in entry && entry.omission ? [entry.omission] : [],
-      );
-      return composeConnectionInstructions(sources, omissions);
+      ));
+      return composeConnectionInstructions(sources);
     },
 
     /**

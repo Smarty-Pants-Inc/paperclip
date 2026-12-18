@@ -15,6 +15,11 @@ type AutomaticGoalCommentSteeringPorts = {
     commandId: string;
   }): { runId: string; completion: Promise<unknown> } | null;
   reportCommandFailure(details: { err: unknown; issueId: string; commentId: string; runId: string }): void;
+  /**
+   * Ours: the text the live runner receives, masked with the issue's and the live run's registered secret values. Null
+   * when it cannot be masked: nothing is sent, and the comment takes its boundary wake as it does on any refusal.
+   */
+  prepareText?(input: { companyId: string; issueId: string; agentId: string; text: string }): Promise<string | null>;
 };
 
 /** True only when the live runner acknowledges delivery of this saved comment. */
@@ -33,12 +38,16 @@ export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSt
     const goal = await ports.readGoal(issue.companyId, issue.id, agentId);
     if (goal?.goal?.status !== "active" || !goal.workingNow) return false;
 
+    const text = ports.prepareText
+      ? await ports.prepareText({ companyId: issue.companyId, issueId: issue.id, agentId, text: comment.body }).catch(() => null)
+      : comment.body;
+    if (text === null) return false;
     const command = ports.queueCommand({
       companyId: issue.companyId,
       issueId: issue.id,
       agentId,
       type: "turn.steer",
-      payload: { text: comment.body },
+      payload: { text },
       commandId: `goal_comment_${comment.id}`,
     });
     if (!command) return false;
