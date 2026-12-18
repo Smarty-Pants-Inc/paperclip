@@ -3,7 +3,7 @@ import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
-import { providerInputRedactor } from "../provider-input-redaction.js";
+import { maskProviderCredentials, providerInputRedactor, providerTextPrefix } from "../provider-input-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
@@ -43,7 +43,8 @@ export function renderNativeSessionHandoff(input: {
   const add = (entry: HandoffEntry) => {
     const clipped = entry.body.length > ENTRY_MAX_CHARS;
     // Preserve both the start and latest direction in exceptionally long messages.
-    const body = clipped ? `${entry.body.slice(0, 2_900)}\n[content omitted]\n${entry.body.slice(-900)}` : entry.body;
+    const tail = /[\uDC00-\uDFFF]/.test(entry.body.at(-900) ?? "") ? 899 : 900;
+    const body = clipped ? `${providerTextPrefix(entry.body, 2_900)}\n[content omitted]\n${entry.body.slice(-tail)}` : entry.body;
     const { id, ...modelEntry } = modelFacingObject(entry);
     const retrievable = entry.kind !== "run_summary" && entry.kind !== "agent_reply";
     const entryTruncated = entry.truncated === true || clipped;
@@ -179,8 +180,9 @@ export async function buildNativeSessionHandoff(input: {
   };
   // Text the next model reads, masked as the run's events are and then cut on a code-point boundary.
   const mask = await providerInputRedactor(db, { companyId, issueId });
-  const maskedExcerpt = (body: string) => {
-    const masked = redactNativeReplyText(mask(body));
+  const maskedExcerpt = (body: string, summary = false) => {
+    const text = maskProviderCredentials(body, mask, redactNativeReplyText);
+    const masked = summary ? withoutLegacyRunLines(text) : text;
     const points = Array.from(masked);
     const truncated = points.length > ENTRY_MAX_CHARS;
     return { truncated, body: truncated ? `${points.slice(0, 2900).join("")}\n[content omitted]\n${points.slice(-900).join("")}` : masked };
@@ -204,8 +206,8 @@ export async function buildNativeSessionHandoff(input: {
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
   }
   for (const row of savedDocuments.slice(0, 3)) {
-    const body = row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? withoutLegacyRunLines(mask(row.body)) : row.body;
-    entries.push({ ...redactQuarantinedBodyForHigherTrust({ ...row, ...maskedExcerpt(body) }), kind: "document",
+    const excerpt = maskedExcerpt(row.body, row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY);
+    entries.push({ ...redactQuarantinedBodyForHigherTrust({ ...row, ...excerpt }), kind: "document",
       ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
     });
   }

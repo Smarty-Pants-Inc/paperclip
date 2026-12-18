@@ -113,7 +113,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { providerExcerpt, providerInputRedactor, type ProviderExcerptInput } from "../provider-input-redaction.js";
+import { maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, type ProviderExcerptInput } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -840,11 +840,11 @@ export interface WakeupOptions {
   executionWaitRequestId?: string;
 }
 
-function sanitizeAgentSessionMessageText(value: unknown): string | null {
+function sanitizeAgentSessionMessageText(value: unknown, mask: (text: string) => string): string | null {
   const text = readNonEmptyString(value);
   if (!text) return null;
-  const redacted = redactSensitiveText(text).slice(
-    0,
+  const redacted = providerTextPrefix(
+    maskProviderCredentials(text, mask, redactSensitiveText),
     readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_SESSION_MESSAGE_CHARS", 12_000),
   );
   return redacted.trim().length > 0 ? redacted : null;
@@ -2470,7 +2470,7 @@ export async function buildPaperclipWakePayload(input: {
   );
   // Session messages have their own, larger cut. Rebuild them from the original fields, not the bounded strings.
   const sessionMessage = (mask: <T>(value: T) => T) => {
-    const sanitize = (value: unknown) => typeof value === "string" ? sanitizeAgentSessionMessageText(mask(value)) : null;
+    const sanitize = (value: unknown) => sanitizeAgentSessionMessageText(value, mask);
     const text = sanitize(agentMessage.text);
     if (!text) return null;
     return {
@@ -2483,7 +2483,7 @@ export async function buildPaperclipWakePayload(input: {
           const result = parseObject(value);
           const { actionRequestId } = mask({ actionRequestId: readNonEmptyString(result.actionRequestId) });
           return {
-            actionRequestId: sanitizeAgentSessionMessageText(actionRequestId) ?? "",
+            actionRequestId: sanitize(actionRequestId) ?? "",
             toolName: sanitize(result.toolName) ?? "",
             resultSummary: sanitize(result.resultSummary) ?? "",
             error: sanitize(result.error),
@@ -2579,14 +2579,11 @@ export async function buildPaperclipWakePayload(input: {
         : sanitizeQuarantinedCommentForHigherTrust(row);
     const source = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
     const fullBody = maskForProvider(source);
-    const body =
-      fullBody.length > allowedBodyChars
-        ? fullBody.slice(0, allowedBodyChars)
-        : fullBody;
+    const body = providerTextPrefix(fullBody, allowedBodyChars);
     const bodyTruncated = body.length < fullBody.length;
     if (bodyTruncated) {
       truncated = true;
-      commentCuts.set(row.id, mask => mask(source).slice(0, allowedBodyChars));
+      commentCuts.set(row.id, mask => providerTextPrefix(mask(source), allowedBodyChars));
     }
     remainingBodyChars -= body.length;
 
@@ -2740,8 +2737,7 @@ export async function buildPaperclipWakePayload(input: {
       continue;
     }
     const excerpt = (text: string) => {
-      const cut = limit > 0 && /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit;
-      return text.length > limit ? `${text.slice(0, cut)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : text;
+      return text.length > limit ? `${providerTextPrefix(text, limit)}\n(Truncated here. Read comment ${row.id} on the task for the rest.)` : text;
     };
     comment.body = excerpt(full);
     if (full.length > limit) commentCuts.set(row.id, mask => excerpt(mask(source)));

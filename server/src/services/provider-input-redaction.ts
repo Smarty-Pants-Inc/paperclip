@@ -1,5 +1,6 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
@@ -54,6 +55,33 @@ export async function providerInputRedactor(db: Db, input: {
   return Object.assign(<T>(value: T): T => maskProviderText(value, values), { values });
 }
 
+/** Both detectors must see the original. A marker inside a URL password can otherwise hide its remaining bytes
+ * from the shape detector; masking the password first can likewise break a longer registered match. */
+export function maskProviderCredentials(source: string, mask: (text: string) => string, redact: (text: string) => string) {
+  const registered = mask(source);
+  const shaped = redact(source);
+  if (registered === source) return shaped;
+  if (shaped === source || registered === shaped) return registered;
+  const combined = mask(shaped);
+  if (combined === redact(registered)) return combined;
+
+  // Overlapping substitutions disagree. Keep only the unchanged edges outside both masks. Never guess which
+  // part of a credential a marker replaced, including when the source itself contains a marker.
+  const first = Math.min(registered.indexOf(REDACTED_EVENT_VALUE), shaped.indexOf(REDACTED_EVENT_VALUE));
+  const trailing = (text: string) => text.length - text.lastIndexOf(REDACTED_EVENT_VALUE) - REDACTED_EVENT_VALUE.length;
+  const last = source.length - Math.min(trailing(registered), trailing(shaped));
+  if (first < 0 || last <= first) return REDACTED_EVENT_VALUE;
+  const prefix = source.slice(0, first), suffix = source.slice(last);
+  if (![registered, shaped].every(text => text.startsWith(prefix) && text.endsWith(suffix))) return REDACTED_EVENT_VALUE;
+  return prefix + REDACTED_EVENT_VALUE + suffix;
+}
+
+/** The budget is in UTF-16 units. Never send half a character to the JSONB writer. */
+export function providerTextPrefix(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  return text.slice(0, /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit);
+}
+
 export type ProviderExcerptInput = {
   maskForProvider?: (text: string) => string;
   providerExcerpts?: Array<(mask: <T>(value: T) => T) => void>;
@@ -64,9 +92,9 @@ export function providerExcerpt(input: ProviderExcerptInput, source: string, lim
   const full = input.maskForProvider?.(source) ?? source;
   const truncated = full.length > limit;
   return {
-    text: full.slice(0, limit), truncated,
+    text: providerTextPrefix(full, limit), truncated,
     refresh(write: (text: string) => void) {
-      if (truncated) input.providerExcerpts?.push(mask => write(mask(source).slice(0, limit)));
+      if (truncated) input.providerExcerpts?.push(mask => write(providerTextPrefix(mask(source), limit)));
     },
   };
 }
