@@ -184,7 +184,9 @@ function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox
 /** The server-checked text of a refused Git setting: the repository's path and the setting's key or file. */
 function refusedGitSetting(action: IssueRecoveryAction): string | null {
   const refusal = asObject(asObject(action.evidence.systemRecovery).failure).refusal;
-  return typeof refusal === "string" && refusal.startsWith("remote_workspace_archive_unsupported_git_setting") ? refusal : null;
+  // Cached actions from older servers can still carry a hash of the repository path.
+  return typeof refusal === "string" && refusal.startsWith("remote_workspace_archive_unsupported_git_setting")
+    && !refusal.includes("repoHash=") ? refusal : null;
 }
 
 function isControllerStopRequired(action: IssueRecoveryAction, issueId: string, companyId: string) {
@@ -430,6 +432,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // Git state the save refuses again continues from the last saved state.
   // Its note names Retry, so this panel offers no separate control for it.
   const userActionSaveRest = userActionWorkspaceSaveRestCause(current ?? action);
+  const gitRefusal = userActionSaveRest === "unsupported_git_setting" ? refusedGitSetting(current ?? action) : null;
   // A verified source makes this panel the governed recovery path. Otherwise the
   // task's own Retry (renewed, re-verified recovery) remains the next action.
   const ownsRecoveryControl = canMutate && !userActionSaveRest && (sourceLoading || Boolean(current && verified && !saved));
@@ -459,7 +462,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
           + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : userActionSaveRest === "unsupported_git_setting" && !waiting
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
-          + (refusedGitSetting(current ?? action) ? ` (${refusedGitSetting(current ?? action)})` : "")
+          + (gitRefusal ? ` (${gitRefusal})` : "")
           + ", so the save cannot finish." + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."

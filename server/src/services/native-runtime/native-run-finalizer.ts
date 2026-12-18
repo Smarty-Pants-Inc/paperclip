@@ -3,7 +3,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import { isWorkspaceGitOperationInProgress, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE,
+  workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -341,9 +342,13 @@ async function claimCoordinator(input: {
  * closed grammar.
  */
 export function readWorkspaceFailureCause(value: unknown): string | null {
-  return typeof value === "string" && value.length <= 1024
-    && (/^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value)
-      || workspaceGitSettingRefusal(value) === value) ? value : null;
+  if (typeof value !== "string" || value.length > 1024) return null;
+  // Git refusals must pass the archive grammar. The generic diagnostic grammar
+  // would also accept a legacy repository hash.
+  if (value.startsWith(REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE)) {
+    return workspaceGitSettingRefusal(value) === value ? value : null;
+  }
+  return /^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value) ? value : null;
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,

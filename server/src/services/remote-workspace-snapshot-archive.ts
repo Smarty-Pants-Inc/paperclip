@@ -72,9 +72,11 @@ export async function workspaceArchive(input: {
   let repositoryOrder: string[] = [];
   const repositoryField = (repo: string) => {
     const relative = repositoryNames.get(repo) ?? (path.relative(captureRoot, repo).split(path.sep).join("/") || ".");
-    return relative.length <= 256 && /^(?:\.|[A-Za-z0-9._@+-]{1,128}(?:\/[A-Za-z0-9._@+-]{1,128}){0,31})$/u.test(relative)
-      && !relative.split("/").includes("..")
-      ? `repo=${relative}` : `repo=#${repositoryOrder.indexOf(relative) + 1} of ${repositoryOrder.length}`;
+    if (relative.length <= 256 && /^(?:\.|[A-Za-z0-9._@+-]{1,128}(?:\/[A-Za-z0-9._@+-]{1,128}){0,31})$/u.test(relative)
+      && !relative.split("/").includes("..")) return `repo=${relative}`;
+    // The walk can refuse a damaged .git before it has established the repository order.
+    const index = repositoryOrder.indexOf(relative);
+    return index < 0 ? null : `repo=#${index + 1} of ${repositoryOrder.length}`;
   };
   const settingName = (key: string) => {
     const parts = /^([a-z0-9-]{1,32})\.(?:(.+)\.)?([a-z0-9-]{1,32})$/iu.exec(key);

@@ -27,6 +27,8 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { proveControllerInstance } from "../controller-instance-lease.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { createSystemRecovery, exhaustedSystemRecoveryAction } from "../system-recovery-state.js";
+import { readWorkspaceFailureCause } from "./native-run-finalizer.js";
 import { nativeSha256 } from "./canonical.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
@@ -160,6 +162,33 @@ describe("shutdown close workspace recovery", () => {
     await temporary?.cleanup();
     if (workspaceRoot) await fs.rm(workspaceRoot, { recursive: true, force: true });
     vi.unstubAllEnvs();
+  });
+
+  it.each(["repoHash=0123456789ab", "repo=#2 of 3"])("projects a saved refusal without rewriting its evidence: %s", async repository => {
+    const { issueId, runId } = await seedRun({ executionWorkspaceId: randomUUID(), title: "Refused workspace save" });
+    const refusal = `remote_workspace_archive_unsupported_git_setting: ${repository} key=remote.origin.partialclonefilter reason=filter_without_promisor`;
+    const systemRecovery = { ...createSystemRecovery(runId), state: "exhausted" as const, failure: {
+      code: "export_interrupted" as const, retryClass: "user_action_required" as const, evidenceFingerprint: runId,
+      cause: { label: "unsupported_git_setting", code: null, status: null }, refusal,
+    } };
+    const message = exhaustedSystemRecoveryAction(systemRecovery);
+    const evidence = { runId, systemRecovery, workspaceRecovery: { status: "blocked", message } };
+    const hold = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog" as const,
+      cause: "native_workspace_sync_out_retry_exhausted", fingerprint: runId, nextAction: message };
+    const [row] = await db.insert(issueRecoveryActions).values({ ...hold, ownerType: "board", status: "active", evidence }).returning();
+    const service = issueRecoveryActionService(db);
+    const action = await service.getActiveForIssue(companyId, issueId);
+    // A preserving write must merge the original row, not write the display copy back to it.
+    const refreshed = await service.upsertSourceScoped({ ...hold, preserveExistingOwner: true });
+    const [stored] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, row!.id));
+    expect(stored!.evidence).toEqual(evidence);
+    expect(action?.nextAction).toContain("Retry");
+    const legacy = repository.startsWith("repoHash");
+    for (const view of [action, refreshed]) {
+      expect.soft(JSON.stringify(view)).not.toMatch(/repoHash|0123456789ab/);
+      if (!legacy) expect(view?.evidence).toEqual(evidence);
+    }
+    expect(readWorkspaceFailureCause(refusal)).toBe(legacy ? null : refusal);
   });
 
   async function seedAbandonedCopyback() {

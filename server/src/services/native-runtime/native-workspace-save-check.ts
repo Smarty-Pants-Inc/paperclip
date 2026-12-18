@@ -163,8 +163,8 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
       repair = `A remote URL in ${where} holds a credential, a user name, a query or a fragment. Set it without them: git -C ${repo} remote set-url [--push] <remote> <url>.`;
       break;
     case "invalid_git_repository":
-      repair = `${where[0]!.toUpperCase()}${where.slice(1)} is damaged, for example a removed worktree's .git file. Run git worktree prune in its main repository and remove the stale .git entry`
-        + (root ? `.${keepRoot}` : ", or remove the directory.");
+      repair = `Git history could not be read for ${where}. Check the .git entry and its object store. `
+        + "Repair a broken worktree link or restore missing Git data from a trusted copy. Keep the repository and its files.";
       break;
     case "unsafe_git_link":
       repair = `${repoPath ? `In ${where}, the .git entry or a file in the repository's Git directory` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;
