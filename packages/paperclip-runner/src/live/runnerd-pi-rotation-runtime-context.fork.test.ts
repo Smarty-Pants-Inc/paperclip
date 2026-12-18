@@ -94,7 +94,8 @@ async function piSession(...proxyOptions: string[]) {
 // The fixture delays the reply to thread/resume, where the Pi proxy reads the saved
 // history before starting Pi. The actual Runner, startup deadline and run.attach are live.
 it.each(["slow read", "silent", "stop"])("a settled Pi session during run.attach: %s", async scenario => {
-  const session = await piSession("--thread-resume-delay-ms", scenario === "slow read" ? "26000" : "70000");
+  const session = await piSession("--thread-resume-delay-ms", scenario === "silent" ? "70000" : "26000",
+    ...(scenario === "stop" ? ["--stall-first-thread-resume-ms", "70000"] : []));
   const first = session.open("first", session.contexts.first);
   let next: ReturnType<typeof session.open> | undefined;
   try {
@@ -105,11 +106,17 @@ it.each(["slow read", "silent", "stop"])("a settled Pi session during run.attach
     next = session.open("second", session.contexts.first);
     const resume = next.transport.request("thread/read", { threadId: thread.id });
     if (scenario === "stop") {
-      const stopped = expect(resume).rejects.toThrow(/transport closed while waiting for run.attach/);
-      await vi.waitFor(async () => expect(await session.count("thread/resume")).toBe(1), { timeout: 15_000 });
+      // The fixture writes this marker only after the slow read, beyond the old deadline.
+      // A failed or completed attach before that point is not a Stop during the extension.
+      let settled = false;
+      const outcome = resume.catch((error: unknown) => error).finally(() => { settled = true; });
+      await vi.waitFor(async () => {
+        if (!settled) expect(await readFile(join(session.root, "fake-thread-resume-stalled"), "utf8")).toBe("stalled");
+      }, { timeout: 45_000, interval: 100 });
+      if (settled) throw new Error("run.attach ended before Stop", { cause: await outcome });
       const closing = next.transport.close("stop during resume").catch(() => undefined);
       // Admission must stop without waiting for the provider deadline. Process cleanup has its own grace.
-      expect(await withTimeout(stopped, 2_000)).not.toBe("timeout");
+      expect(await withTimeout(outcome, 2_000)).toMatchObject({ message: expect.stringContaining("transport closed while waiting for run.attach") });
       await closing;
       expect(next.evidence().runnerExited).toBe(true);
     } else if (scenario === "silent") {
