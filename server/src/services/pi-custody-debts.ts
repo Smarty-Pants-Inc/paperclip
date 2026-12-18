@@ -114,6 +114,16 @@ export function stoppedProof(value: unknown, lease: Identity) {
     ? { stopOperationId: v.stopOperationId, dispatchedAt: v.dispatchedAt } : null;
 }
 
+/** A reservation can be consumed without transferring ownership. Carry the pending request, never the proof,
+ * across every new epoch of this exact lease and run. Settlement still checks the task version and file holds. */
+function pendingRetirement(previous: CustodyDebt | undefined, lease: CustodyLease | undefined) {
+  const request = previous?.evidence.terminalDestroy as { runId?: unknown; issueId?: unknown } | undefined;
+  if (!previous || !lease || !request || previous.companyId !== lease.companyId || previous.leaseId !== lease.id ||
+      previous.provider !== lease.provider || previous.providerLeaseId !== lease.providerLeaseId ||
+      request.runId !== lease.heartbeatRunId || request.issueId !== lease.issueId) return {};
+  return { terminalDestroy: request };
+}
+
 /** Caller owns the exact lease FOR UPDATE. A missing receipt (including an already stopped box) is never authority.
  * Opening the hold commits even when the requested retirement or handoff is refused. */
 export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
@@ -162,7 +172,8 @@ export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
   const epoch = randomUUID();
   await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!, providerLeaseId: lease.providerLeaseId!,
     leaseId: lease.id, epoch, ...(provisional ? { dueAt: new Date(Date.now() + 5 * 60_000) } : {}),
-    evidence: { ...facts, ...proof, ...supervision, ...(provisional ? { provisional: true, reservation: options.reserve } : {}) } });
+    evidence: { ...facts, ...proof, ...supervision, ...pendingRetirement(latest, lease),
+      ...(provisional ? { provisional: true, reservation: options.reserve } : {}) } });
   await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId ?? undefined });
   return !provisional;
 }
@@ -246,14 +257,14 @@ export async function fencePiCandidate(db: Db, input: { companyId: string; envir
       sql`(${piCustodyDebts.status} = 'open' or ${piCustodyDebts.evidence} ? 'reservation')`))
     .orderBy(desc(environmentLeases.acquiredAt), desc(piCustodyDebts.createdAt)).limit(1);
   if (!debt) return null;
-  // Older versions could have already established another machine. The exception permits that exact successor
-  // only, never a new allocation. Neither acquisition nor its command path can use the still-held disk.
+  // Older versions could have already established another machine. Only that exact successor can proceed.
+  // A released successor must still reserve its own cold proof; this exception never authorizes allocation.
   const [successor] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, input.companyId)))
     .where(and(scope, sql`${environmentLeases.providerLeaseId} <> ${debt.box}`,
       sql`${environmentLeases.acquiredAt} > (select prior.acquired_at from environment_leases prior where prior.id = ${debt.leaseId})`,
       sql`${heartbeatRuns.agentId} = ${input.agentId} and ${environmentLeases.issueId} is not distinct from ${input.issueId}::uuid`,
-      sql`(${environmentLeases.status} = 'retained' or (${environmentLeases.status} = 'active' and ${heartbeatRuns.status} = 'running'
+      sql`(${environmentLeases.status} in ('retained', 'released') or (${environmentLeases.status} = 'active' and ${heartbeatRuns.status} = 'running'
         and ${heartbeatRuns.id} = ${input.heartbeatRunId ?? null}::uuid))`, sql`not ${piCustodyHeldSql()}`))
     .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.id)).limit(1);
   if (!successor) throw piCustodyPending(debt.epoch);
@@ -342,13 +353,8 @@ export async function settlePiResumeFailure(db: Db, leaseId: string, reservation
     if (noSend) return null;
     const matched = lease && lease.companyId === companyId && lease.provider === provider && lease.providerLeaseId === providerLeaseId;
     const facts = matched ? await piBoxFacts(tx, lease) : { unknown: true, runs: [], runIds: [] };
-    // A lost reply spends the pin but is not a handoff. Preserve only the pending request of the same run;
-    // the next stop, proof and terminal-version/unsaved-files checks are all required again.
-    const request = history.terminalDestroy as { runId?: unknown; issueId?: unknown } | undefined;
-    const carry = matched && request && request.runId === lease.heartbeatRunId && request.issueId === lease.issueId;
     const [next] = await tx.insert(piCustodyDebts).values({ companyId, provider, providerLeaseId, leaseId,
-      evidence: { ...facts, reason: "custody_resume_unconfirmed", uncertainResume: true,
-        ...(carry ? { terminalDestroy: request } : {}) } }).returning();
+      evidence: { ...facts, ...pendingRetirement(latest, lease), reason: "custody_resume_unconfirmed", uncertainResume: true } }).returning();
     return next!.epoch;
   });
 }
