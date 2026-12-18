@@ -1840,16 +1840,25 @@ function createSecretService(db: Db | DbTransaction) {
       let credentialIsProviderToken: boolean | null = null;
       if (ref) {
         try {
-          const value = (await resolveSecretValueInternal(companyId, ref.secretId, "latest", {
-            accessContext: {
-              consumerType: "system",
-              consumerId: "onepassword-provider-health",
-              actorType: "system",
-              actorId: null,
-              configPath: ref.configPath,
-            },
-          })).value;
-          credentialIsProviderToken = isOnePasswordProviderToken(value);
+          // The credential's secret is read with the company in the query, so another company's secret, and its
+          // versions, are never loaded. Only a secret of this company is resolved and compared.
+          const owned = await db
+            .select()
+            .from(companySecrets)
+            .where(and(eq(companySecrets.id, ref.secretId), eq(companySecrets.companyId, companyId)))
+            .then((rows) => rows[0] ?? null);
+          if (owned) {
+            const value = (await resolveSecretValueInternal(companyId, owned.id, "latest", {
+              accessContext: {
+                consumerType: "system",
+                consumerId: "onepassword-provider-health",
+                actorType: "system",
+                actorId: null,
+                configPath: ref.configPath,
+              },
+            }, false, { secret: owned, secretLoaded: true })).value;
+            credentialIsProviderToken = isOnePasswordProviderToken(value);
+          }
         } catch {
           credentialIsProviderToken = null;
         }

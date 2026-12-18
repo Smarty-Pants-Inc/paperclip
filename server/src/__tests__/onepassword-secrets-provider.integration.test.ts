@@ -10,8 +10,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
-  companyMemberships, companySecretProviderConfigs, companySecrets, companySecretVersions, principalPermissionGrants, toolApplications,
-  toolConnections,
+  companyMemberships, companySecretProviderConfigs, companySecrets, companySecretVersions, principalPermissionGrants, secretAccessEvents,
+  toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -240,6 +240,37 @@ describe("onepassword secrets provider through the real routes", () => {
     const text = JSON.stringify(health.body);
     expect(text).not.toContain(FIXTURE_TOKEN);
     expect(text).not.toContain(sha256(FIXTURE_TOKEN));
+  });
+
+  it("per-vault health never reads a 1Password connection's credential that names another company's secret", async () => {
+    const f = await company();
+    f.ready();
+    const vault = await f.createVault();
+    expect(vault.status).toBe(201);
+    // Another company's secret, named by this company's 1Password connection as its credential. Nothing in the
+    // product writes such a row, so it is written straight into the database.
+    const [foreignSecret] = await server.db.insert(companySecrets).values({
+      companyId: f.foreignCompanyId, scope: "company", provider: "local_encrypted", status: "active", managedMode: "paperclip_managed",
+      name: "Another company's credential", key: "another-company-credential", latestVersion: 1,
+    }).returning();
+    await server.db.insert(companySecretVersions).values({
+      secretId: foreignSecret!.id, version: 1, status: "current", material: { scheme: "fixture" }, valueSha256: sha256("fixture"),
+      fingerprintSha256: sha256("fixture"),
+    });
+    const [application] = await server.db.insert(toolApplications).values({ companyId: f.companyId, name: "1Password", type: "rest_api" }).returning();
+    await server.db.insert(toolConnections).values({
+      companyId: f.companyId, applicationId: application!.id, name: "Names another company's secret", uid: randomUUID(), transport: "rest_api",
+      authKind: "api_key", status: "active", enabled: true,
+      config: { sourceTemplateKey: "1password", connectionMethodKey: "service-account", url: "https://my.1password.com/" },
+      credentialSecretRefs: [{ secretId: foreignSecret!.id, configPath: "credentials.authorization" }],
+    });
+    const health = await f.board("POST", `/secret-provider-configs/${vault.body.id}/health`);
+    expect(health.status, JSON.stringify(health.body)).toBe(200);
+    expect(health.body.details.onePassword.connections).toEqual([
+      expect.objectContaining({ name: "Names another company's secret", credentialIsProviderToken: null }),
+    ]);
+    // The other company's secret was not resolved: no access record, under either company.
+    expect(await server.db.select().from(secretAccessEvents).where(eq(secretAccessEvents.secretId, foreignSecret!.id))).toEqual([]);
   });
 
   it("is link only: it refuses values, rotations, relinks and renames, and keeps the pointer as it was", async () => {
