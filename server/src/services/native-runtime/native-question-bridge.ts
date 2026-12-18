@@ -409,6 +409,7 @@ export async function requestNativeQuestionRunCancellation(
   db: NativeQuestionMutationDb,
   interaction: NativeQuestionAuthorizationIdentity,
   cause: NativeQuestionCancellationCause,
+  options?: { onlyIfPending: boolean },
 ): Promise<string | null> {
   const run = await authorizedNativeRun(db, interaction);
   if (!run || !["queued", "running"].includes(run.status)) return null;
@@ -437,6 +438,15 @@ export async function requestNativeQuestionRunCancellation(
     eq(heartbeatRuns.nativeIssueId, interaction.issueId),
     eq(heartbeatRuns.runtimeMode, "native"),
     inArray(heartbeatRuns.status, ["queued", "running"]),
+    // Do not interrupt a turn that has already moved past the refused request, or replace an existing Stop.
+    options?.onlyIfPending ? sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null
+      and (select ${heartbeatRunEvents.eventType} from ${heartbeatRunEvents}
+        where ${heartbeatRunEvents.companyId} = ${interaction.companyId} and ${heartbeatRunEvents.runId} = ${run.id}
+          and ${heartbeatRunEvents.eventType} in ('runtime_request.created', 'runtime_request.resolved',
+            'runtime_request.cancelled', 'runtime_request.expired')
+          and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,request,requestId}',
+            ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,requestId}') = ${run.requestId}
+        order by ${heartbeatRunEvents.seq} desc limit 1) = 'runtime_request.created'` : undefined,
   )).returning({ id: heartbeatRuns.id }).then((rows) => rows[0]?.id ?? null);
 }
 

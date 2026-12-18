@@ -655,6 +655,12 @@ export function questionResponseDeliveryService(
       });
       // Ours: an answer that could not be masked is never sent; the person learns it was not, in this same commit.
       if (tellsNotSent) {
+        // A plain message cannot resolve a provider's open question. Release the waiting run through the same
+        // durable cancellation path as a withdrawn question, atomically with the refusal. Never invent an answer.
+        const { requestNativeQuestionRunCancellation } = await import("./native-runtime/native-question-bridge.js");
+        await requestNativeQuestionRunCancellation(tx, input.interaction, {
+          kind: "interaction_cancelled", interactionId: input.interaction.id,
+        }, { onlyIfPending: true });
         await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.interaction.companyId,
           issueId: input.interaction.issueId, interactionId: input.interaction.id, reason: input.errorCode ?? undefined }, noticePublications);
       }
