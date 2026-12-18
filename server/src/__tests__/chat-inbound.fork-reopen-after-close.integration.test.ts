@@ -36,11 +36,13 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
   async function savedThenClosed(closeAs: "cancelled" | "done",
-    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy") {
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" |
+      "lost-receipt" | "failed-post" | "shared-busy" | "shared-posted") {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
     const automatic = providerCase === "review" || providerCase === "same-head";
-    const thread = makeThread({ channelId: "paperclipai/paperclip", id: automatic
+    const shared = providerCase === "shared-busy" || providerCase === "shared-posted";
+    const thread = makeThread({ channelId: "paperclipai/paperclip", id: automatic || shared
       ? "github:paperclipai/paperclip:427" : "github:paperclipai/paperclip:issue:427" }).thread;
     const say = (id: string, text: string) => h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id,
       provider: "github", thread, trigger: "mention",
@@ -112,6 +114,14 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         expect(await reopen()).toBe(202);
         await waitForReview(2);
       }
+    } else if (providerCase === "lost-receipt" || providerCase === "failed-post") {
+      f.setSupplementalProviderFetch(async (input, init) => {
+        if (init?.method !== "POST" || !String(init.body).includes("Work is paused")) return undefined;
+        f.setSupplementalProviderFetch(null);
+        if (providerCase === "lost-receipt") await f.providerFetch(input, init);
+        throw new Error("connection closed before receiving the response");
+      });
+      await followUp();
     } else if (providerCase === "posting") {
       const posting = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
@@ -148,11 +158,19 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const responses = githubResponseCommentService(db, f.providerFetch);
     const response = async () => (await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
       eq(chatActions.deliveryId, source!.deliveryId!), eq(chatActions.kind, "github_response_comment"))))[0];
-    if (providerCase === "paused" || providerCase === "late-version") {
+    if (shared || providerCase === "paused" || providerCase === "late-version") {
       await responses.tryAcknowledge(source!.deliveryId!);
       const ack = await response();
       expect(ack?.result?.final).toBe(false);
       expect(f.responseComments.get(Number(ack!.result!.id))?.body).toContain("Work is paused");
+    }
+    if (shared) {
+      const newer = () => say("42703", "one more question on this pull request");
+      if (providerCase === "shared-busy") {
+        await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
+          repositoryId: "97531", number: 427 }, f.providerFetch, newer);
+      } else await newer();
+      await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(2);
     }
     // The same person closes the task on the board.
     const board = express(); board.use(express.json());
@@ -325,6 +343,42 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(actions[1]).toMatchObject({ status: "processed", result: { code: "superseded" },
         payload: { admitted: false, reason: "identity_revoked" } });
       expect(s.writes).toHaveLength(1);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it.each(["lost-receipt", "failed-post"] as const)("reconciles a pause POST before retiring its missing receipt: %s", async outcome => {
+    const s = await savedThenClosed("cancelled", outcome);
+    try {
+      expect(await s.response()).toMatchObject({ status: "failed", result: { retryable: true, code: "acknowledgement_unconfirmed" } });
+      expect((await s.response())?.result?.id).toBeUndefined();
+      const accepted = outcome === "lost-receipt";
+      expect(s.f.responseWrites).toHaveLength(accepted ? 1 : 0);
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      await s.responses.processPending();
+      await s.responses.processPending();
+      expect(await s.response()).toMatchObject({ status: "processed", result: { final: true } });
+      expect(s.f.responseWrites.map(write => write.method)).toEqual(accepted ? ["POST", "PATCH"] : []);
+      if (accepted) {
+        const id = s.f.responseWrites[0]!.id;
+        expect(s.f.responseWrites[1]!.id).toBe(id);
+        expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it.each(["shared-busy", "shared-posted"] as const)("closes only the visible PR pause with a newer request: %s", async outcome => {
+    const s = await savedThenClosed("cancelled", outcome);
+    try {
+      const before = s.f.responseWrites.slice();
+      expect(before.map(write => write.method)).toEqual(outcome === "shared-busy" ? ["POST"] : ["POST", "PATCH"]);
+      const id = before[0]!.id;
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect((await s.saved()).map(row => row.status)).toEqual(["skipped", "skipped"]);
+      await s.responses.processPending();
+      await s.responses.processPending();
+      expect(s.f.responseComments.get(id)?.body).toContain("stopped before completing");
+      expect(s.f.responseWrites.slice(before.length)).toMatchObject([{ method: "PATCH", id }]);
+      expect(await s.response()).toMatchObject({ status: "processed", result: { final: true } });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
