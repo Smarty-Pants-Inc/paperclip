@@ -1,3 +1,4 @@
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { isContextCompactionRun } from "./context-compaction.js";
@@ -445,6 +446,14 @@ export async function settleConversationTurn(
                   and reply.deleted_at is null
                 where answering_run.id = ${run.id} and answering_run.company_id = ${run.companyId}
                   and receipt.value->'questionCommentIds' ? ${issueComments.id}::text)`,
+              // As at the run's end, a presented final can also answer a steered message, but only if its answer list names it.
+              sql`not exists (select 1 from ${heartbeatRuns} acked_run
+                cross join lateral jsonb_each(case when jsonb_typeof(acked_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                  then acked_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                where acked_run.id = ${run.id} and acked_run.company_id = ${run.companyId}
+                  and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged'
+                  and ${steeredReplyCoversSql({ companyId: sql`acked_run.company_id`, issueId: sql`${issueId}::uuid`, runId: sql`acked_run.id`,
+                    agentId: sql`${issue.conversationAgentId}::uuid`, commentId: sql`${issueComments.id}::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})`,
             ),
           )
           .limit(1)

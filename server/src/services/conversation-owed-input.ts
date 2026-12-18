@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -51,7 +52,9 @@ function runReceived(id: ReturnType<typeof sql> | null) {
     : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
   const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
   const steered = id
-    ? sql`coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)`
+    ? sql`(coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)
+        /* A message the run's end released back to its wake was not answered by this run: it is still owed. */
+        and not coalesce(${result}->'steeredWakeReleases' ? (${id}), false))`
     : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
         and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
   return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
@@ -76,8 +79,8 @@ function personRequestedAfter() {
  * published answers and explicitly returned Stop inputs retire the obligation.
  * Ordinary person comments have a null generation; generated session context
  * has a generation and must not be mistaken for new input. Select the newest
- * eligible person comment before checking its receipts: settling that input
- * must not revive older unmapped comments. */
+ * eligible person comment and only its explicitly linked opening before checking
+ * receipts: settling the steer must not revive unrelated older comments. */
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
@@ -85,7 +88,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
       'id', person.id, 'createdAt', person.created_at,
       'awaitingFirstWake', person.client_request_id is not null and not exists (select 1 from agent_wakeup_requests w
         where w.company_id = person.company_id and w.idempotency_key = 'conversation-comment:' || person.id::text))
-      from (select person.* from issue_comments person
+      from (with eligible as not materialized (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
         and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
@@ -95,7 +98,16 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
           (select boundary.created_at, boundary.id from issue_comments boundary
             where boundary.company_id = issues.company_id and boundary.id = issues.conversation_boundary_comment_id))
-      order by person.created_at desc, person.id desc limit 1) person
+      ), newest as (select * from eligible order by created_at desc, id desc limit 1)
+      select * from newest
+      ${only ? sql`` : sql`union all
+      select opening.* from newest
+      join heartbeat_runs joined on joined.company_id = newest.company_id and joined.agent_id = issues.conversation_agent_id
+        and coalesce(joined.native_issue_id::text, joined.issue_id::text, joined.context_snapshot->>'issueId') = newest.issue_id::text
+        and joined.result_json->'queuedSteeringAcknowledgements'->(newest.id::text)->>'status' = 'acknowledged'
+        and (joined.context_snapshot->>'conversationSessionGeneration' is null
+          or joined.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
+      join eligible opening on opening.id::text = joined.context_snapshot->>'wakeCommentId' and opening.id <> newest.id`}) person
       where not exists (select 1 from issue_comments reply left join heartbeat_runs answer_run
           on answer_run.company_id = reply.company_id and answer_run.id = coalesce(reply.created_by_run_id, reply.derived_created_by_run_id)
           where reply.company_id = person.company_id and reply.issue_id = person.issue_id
@@ -106,12 +118,34 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
               answer_run.context_snapshot->>'taskId') = reply.issue_id::text
-            and (case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
+            and (case
+              -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
+              -- own reply from before the first ACK, unless that reply has its own exact attribution.
+              when answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
+                and reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
+                  from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                  where ack.value->>'status' = 'acknowledged')
+                and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
+                    then answer_run.result_json->'continuousReplies' else '{}'::jsonb end) receipt
+                  where receipt.value->>'commentId' = reply.id::text) then true
+              when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
                 and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
               exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
               else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
+                -- A reply after a steer cannot be credited to every message that run received.
+                -- An opening already answered before the steer keeps its original credit.
+                and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                  where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
+                    or (answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                      and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))
+                  and not ${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
+                    runId: sql`answer_run.id`, agentId: sql`issues.conversation_agent_id`, commentId: sql`ack.key`,
+                    answerId: sql`person.id::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})
                 and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
                   or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
@@ -126,7 +160,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text
             and coalesce(stopped.context_snapshot->>'conversationSessionGeneration', issues.conversation_session_generation::text) = issues.conversation_session_generation::text
             and coalesce(stopped.result_json#>'{personStop,returned}', '[]'::jsonb) ? person.id::text)
-      )` }).from(issues).where(and(
+      order by person.created_at desc, person.id desc limit 1)` }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, issueIds),
     sql`${issues.conversationAgentId} is not null`, sql`${issues.status} not in ('done', 'cancelled')`,
   ));
