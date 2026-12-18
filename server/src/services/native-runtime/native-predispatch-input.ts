@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
+import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
@@ -223,6 +224,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
  * False keeps the run resumable: no other provider has Pi's passive handback contract. */
 export async function parkRefusedWaiterInput(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
   issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  // The heartbeat fast path skips prepareConversationTurn on ordinary tasks.
+  // Do not end a wait on the strength of an input receipt that path never takes.
+  if (!isConversation(issue)) return false;
   const [agent] = await tx.select({ provider: sql<string>`${agents.adapterConfig}->>'provider'` }).from(agents)
     .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))).limit(1);
   if (agent?.provider !== "pi_rpc") return false;

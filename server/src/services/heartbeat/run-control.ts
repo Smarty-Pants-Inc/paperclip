@@ -1044,7 +1044,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       })
       .catch((err) => {
         logger.warn(
-          { err, runId: input.runId },
+          { reason: classifyRunStopFailure(err).reason, runId: input.runId, companyId: input.companyId },
           "failed to release environment leases for heartbeat run",
         );
         return null;
@@ -1052,7 +1052,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     for (const releaseError of releaseResult?.errors ?? []) {
       logger.warn(
         {
-          err: releaseError.error,
+          reason: classifyRunStopFailure(releaseError.error).reason,
+          companyId: input.companyId,
           leaseId: releaseError.leaseId,
           runId: input.runId,
         },
@@ -1363,14 +1364,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (ownerLive) break;
       // Re-enter ordinary admission with the original user's authority. It
       // atomically adopts the deferred comments and still applies every gate.
-      await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
+      const replay: WakeupOptions = { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
         reason, payload, contextSnapshot: context,
         requestedByActorType: "user", requestedByActorId,
         queuedCommentRequestId: wake.id,
-        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id, undefined,
-        // A stop receipt clears the resource hold, not a board block. Use the same
-        // locked admission check as the resolved-hold worker, even after a cleanup retry.
-        refusedWaiter ? { waiterRunId: run.id } : undefined);
+        idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` };
+      // A stop receipt clears the resource hold, not a board block. Only refused
+      // waiters need the extra admission context; keep ordinary Stop replay unchanged.
+      if (refusedWaiter) await enqueueWakeup(run.agentId, replay, wake.id, undefined, { waiterRunId: run.id });
+      else await enqueueWakeup(run.agentId, replay, wake.id);
       break;
     }
   }

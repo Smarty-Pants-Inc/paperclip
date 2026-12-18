@@ -181,7 +181,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../native-runtime/native-recovery-wait-codes.js";
-import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "../native-runtime/native-session-resumption-statuses.js";
+import { referencesRefusedWaiter, waiterTaskUnavailable } from "../native-runtime/refused-waiter-admission.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -1705,6 +1705,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
+        status: issues.status,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
@@ -1718,6 +1719,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      // Admission can precede an operator re-block. Keep this reply queued, not cancelled.
+      if (owner && issueId && waiterTaskUnavailable(owner, run.agentId, run.id)
+        && await referencesRefusedWaiter(tx, run.companyId, issueId, context.previousRunId)) {
+        return declined("refused_waiter_task_unavailable");
+      }
       if (ownsIssue && ["native_safe_replacement", "native_provider_overloaded"].includes(run.scheduledRetryReason ?? "") &&
           owner.checkoutRunId && owner.checkoutRunId !== run.id) {
         return declined("issue_checked_out_by_another_run", owner.checkoutRunId);
@@ -5096,8 +5102,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return deferred;
           };
           // A settled recovery hold is not permission to override a separate board decision.
-          const waiterBlocked = !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)
-            || issue.assigneeAgentId !== agentId || !!issue.executionRunId || !!issue.checkoutRunId;
+          const waiterBlocked = waiterTaskUnavailable(issue, agentId);
           if (admission?.waiterRunId && waiterBlocked) return { kind: "deferred" as const };
           const explicitContinuationRunId = randomUUID();
           const recovery = await prepareRecovery({
@@ -5118,16 +5123,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
           };
-          // A first comment arriving directly has no replay wrapper. Save it under
-          // the same locked check if this waiter's hold is still blocking admission.
-          if (waiterBlocked && wakeCommentId && opts.requestedByActorType === "user" && executionBlocker?.runId) {
-            const [waiter] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-              eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.issueId, issue.id),
-              eq(nativeRunFinalizations.runId, executionBlocker.runId),
-              sql`${nativeRunFinalizations.failureDetail}->>'originalFailureCode' = ${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}`,
-              sql`${nativeRunFinalizations.failureDetail} ? 'refusedBy'`,
-            )).limit(1);
-            if (waiter) return executionWaitRequestId ? { kind: "deferred" as const } : deferBlockedExecution(continuationHold());
+          // Before the hold exists the task still names the waiter. Save a direct
+          // comment here too; neither the timeout nor cleanup unblocks a task.
+          if (waiterBlocked && wakeCommentId && opts.requestedByActorType === "user"
+            && await referencesRefusedWaiter(tx, issue.companyId, issue.id, executionBlocker?.runId,
+              issue.executionRunId, issue.checkoutRunId)) {
+            return executionWaitRequestId ? { kind: "deferred" as const } : deferBlockedExecution(continuationHold());
           }
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
