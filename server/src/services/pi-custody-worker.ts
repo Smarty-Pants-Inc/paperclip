@@ -98,13 +98,16 @@ async function askHistory(row: CustodyDebt): Promise<Outcome> {
 
 /** No network under a lease lock. The deadline on a claim can expire; the debt cannot. A worker that lost the
  * epoch, lease, run set, owner, or dispatch while waiting may not publish even a valid History response. */
-async function processDebt(db: Db, row: CustodyDebt) {
+type Inspect = (row: CustodyDebt) => Promise<{ providerLeaseId?: string | null; state: string } | undefined>;
+async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
   const attempt = randomUUID();
   const [claimed] = await db.update(piCustodyDebts).set({ dueAt: new Date(Date.now() + minute), updatedAt: new Date(),
     evidence: sql`${piCustodyDebts.evidence} || ${JSON.stringify({ attempt })}::jsonb` })
     .where(and(eq(piCustodyDebts.epoch, row.epoch), eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date()))).returning();
   if (!claimed) return;
-  const outcome = await askHistory(claimed).catch(() => held("custody_verification_failed"));
+  const provisional = claimed.evidence.provisional === true;
+  const observation = provisional && inspect ? await inspect(claimed).catch(() => undefined) : undefined;
+  const outcome = provisional ? held("box_not_live") : await askHistory(claimed).catch(() => held("custody_verification_failed"));
   await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, claimed.leaseId),
@@ -114,7 +117,15 @@ async function processDebt(db: Db, row: CustodyDebt) {
     if (!current || current.status !== "open" || !isDeepStrictEqual(current.evidence, claimed.evidence)) return;
     let next = outcome;
     if (!lease || debts[0]?.epoch !== current.epoch) next = held("custody_owner_changed");
-    else if (outcome.covered || outcome.patch.pin) {
+    else if (provisional) {
+      // Only a warm reservation can be abandoned on a live observation. It never grants permission to resume a
+      // stopped disk. A late handoff cannot consume the marker after this worker has taken it back.
+      if (observation?.state === "active" && observation.providerLeaseId === lease.providerLeaseId &&
+          ["active", "retained"].includes(lease.status) && lease.acquiredAt.toISOString() === claimed.evidence.acquiredAt &&
+          !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain) {
+        next = { covered: true, patch: { consumed: true, reason: "live_handoff_abandoned" } };
+      }
+    } else if (outcome.covered || outcome.patch.pin) {
       const facts = await piBoxFacts(tx, lease);
       if (facts.unknown || facts.acquiredAt !== claimed.evidence.acquiredAt || !isDeepStrictEqual(facts.runs, claimed.evidence.runs) ||
           !["released", "pending_cleanup", "failed", "expired"].includes(lease.status)) next = held("custody_owner_changed");
@@ -127,6 +138,7 @@ async function processDebt(db: Db, row: CustodyDebt) {
       }
     }
     const { attempt: _done, ...evidence } = claimed.evidence;
+    if (provisional) { delete evidence.provisional; delete evidence.reservation; }
     const now = new Date(), age = now.getTime() - current.createdAt.getTime();
     const overdue = age >= 7 * 24 * 60 * minute;
     if (!next.covered && (overdue || next.waitMs) && (next.patch.reason !== evidence.reason || overdue && !evidence.paged)) {
@@ -136,7 +148,7 @@ async function processDebt(db: Db, row: CustodyDebt) {
       dueAt: next.covered ? null : new Date(now.getTime() + (next.waitMs ?? 30_000)),
       evidence: { ...evidence, ...next.patch, ...(overdue ? { paged: true } : {}) } }).where(eq(piCustodyDebts.epoch, claimed.epoch));
     if (next.covered && lease) {
-      const unreferenced = (next.patch.sessions as Fields[]).filter(s => s.unreferenced).length;
+      const unreferenced = ((next.patch.sessions ?? []) as Fields[]).filter(s => s.unreferenced).length;
       if (lease.heartbeatRunId && (evidence.unquiesced_at_stop || unreferenced)) {
         const message = ["snapshot-covered", ...(evidence.unquiesced_at_stop ? ["possible gap after the snapshot point, size unknown"] : []),
           ...(unreferenced ? [`unreferenced child streams saved: ${unreferenced}`] : [])].join("; ");
@@ -157,8 +169,8 @@ async function processDebt(db: Db, row: CustodyDebt) {
   });
 }
 
-export async function sweepPiCustody(db: Db) {
+export async function sweepPiCustody(db: Db, inspect?: Inspect) {
   const rows = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date())))
     .orderBy(asc(piCustodyDebts.dueAt), asc(piCustodyDebts.epoch)).limit(16);
-  for (const row of rows) await processDebt(db, row);
+  for (const row of rows) await processDebt(db, row, inspect);
 }

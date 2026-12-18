@@ -2013,7 +2013,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "teardown_claim_settle_failed" }, "teardown claim settle failed; a later sweep retries");
     });
 
-    if (!manualRetry) await sweepPiCustody(db).catch(() => {
+    if (!manualRetry) await sweepPiCustody(db, async debt => {
+      const lease = await environmentsSvc.getLeaseById(debt.leaseId);
+      if (!lease?.environmentId || lease.companyId !== debt.companyId || lease.provider !== debt.provider ||
+          lease.providerLeaseId !== debt.providerLeaseId) return undefined;
+      const environment = await environmentsSvc.getById(lease.environmentId);
+      return environment ? await environmentRuntime.inspectRunLeaseAllocation({ lease, environment }) : undefined;
+    }).catch(() => {
       logger.warn({ errorKind: "pi_custody_pending" }, "Pi custody verification remains pending");
     });
     if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
