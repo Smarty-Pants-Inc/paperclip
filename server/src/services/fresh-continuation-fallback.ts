@@ -176,13 +176,23 @@ export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   if (!controllerFailure && run.errorCode !== "adapter_failed") return false;
   // Settlement can precede the person's message. Never persist a keep decision from absence of an accepted turn alone.
   const [source] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
-    checkpointOwner: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,runId}'`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
     not(nativeSessionWorkRecorded()),
+    // Runtime selection stages rebindNativeSessionCheckpoint before execution. It names the new run, but
+    // has no cursor, turn or pending work. Never mistake an owned journal or upload for this staged copy.
+    sql`(${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,runId}' is distinct from ${run.id}::text or (
+      ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' @> '{"cursor":null,"activeTurnId":null,"terminal":null,"semanticResult":null}'::jsonb
+      and ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,terminalTurns}' = '[]'::jsonb
+      and ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,pendingRuntimeRequests}' = '[]'::jsonb
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,sessionId}' = ${heartbeatRuns.nativeSessionId}::text
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,companyId}' = ${heartbeatRuns.companyId}::text
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,issueId}' = ${heartbeatRuns.nativeIssueId}::text
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,agentId}' = ${heartbeatRuns.agentId}::text
+      and ${heartbeatRuns.runnerProfileJson}->>'nativeControllerRecovery' is null))`,
     sql`not exists (select 1 from ${chatConversations} chat where chat.company_id = ${heartbeatRuns.companyId}
       and chat.issue_id = coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}))`,
   )).limit(1);
-  if (!source || source.checkpointOwner === run.id || recordedUserStop(source)
+  if (!source || recordedUserStop(source)
       || hasRecordedUserStopRequest(source) || source.resultJson?.personStop || source.resultJson?.personStopHeld) return false;
   return controllerFailure || readPredecessorRetirementFallback(source.resultJson)?.cause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
 }
