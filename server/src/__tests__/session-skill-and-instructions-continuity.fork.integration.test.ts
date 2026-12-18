@@ -137,7 +137,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       environment: { environmentResolution: { source: "instance_default" }, selectedEnvironmentId: environment.id,
         selectedEnvironmentForConfig: environment },
       getLatestAgentConfigRevision: async () => null,
-    } as Parameters<typeof prepareHeartbeatSession>[1]);
+    } as unknown as Parameters<typeof prepareHeartbeatSession>[1]);
     // Settle the run as the run writer does: the task session keeps this run's fingerprint.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
     const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session-1" },

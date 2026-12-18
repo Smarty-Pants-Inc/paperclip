@@ -156,7 +156,7 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     const authority = { allowPiSkillVersionChange: true, allowPiInstructionChange: true };
     const refused = (next: Omit<Context, "aggregateDigest">) =>
       select(execution(previousRunId, sealed(saved)), execution(currentRunId, sealed(next)), authority).checkpoint;
-    expect(refused({ ...both, mcp: { ...both.mcp, digest: "d".repeat(64) } })).toBeNull(); // the tool set
+    expect(refused({ ...both, mcp: { ...(both as unknown as { mcp: object }).mcp, digest: "d".repeat(64) } } as typeof both)).toBeNull(); // the tool set
     expect(refused({ ...both, connectionInstructions: connection("Use the shared drive.") })).toBeNull(); // a connection
     expect(refused({ ...both, skills: [...both.skills, { key: "fixture/second", runtimeName: "second", versionId: "version-1", bundle: both.skills[0]!.bundle }] })).toBeNull(); // a skill added
     expect(refused({ ...both, prompt: previousReleasePrompt(current.prompt) })).toBeNull(); // the prompt never composes with these
