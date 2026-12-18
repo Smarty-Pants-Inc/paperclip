@@ -80,6 +80,11 @@ describePg("failure logs of company imports and team installs", () => {
     const failures = output.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
       .filter((entry) => entry.reqBody !== undefined);
     expect(failures).toHaveLength(1);
+    // A company import is a person-text route: its whole failure body is suppressed, secret values with it.
+    if (path(companyId).includes("/imports/")) {
+      expect(failures[0].reqBody).toBe("[REDACTED]");
+      return;
+    }
     if ("secretValues" in body) expect(failures[0].reqBody.secretValues).toBe("[REDACTED]");
     // Variable names stay for diagnosis; their values are redacted.
     if ("envVars" in body) expect(failures[0].reqBody.envVars).toEqual({ OPENAI_API_KEY: "[REDACTED]" });
