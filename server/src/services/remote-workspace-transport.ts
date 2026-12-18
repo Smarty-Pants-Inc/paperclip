@@ -372,14 +372,6 @@ const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=awai
    fingerprint:fingerprint.digest,manifestBytes,receipt:{manifestDigest:receipt.manifestDigest,sha256:receipt.sha256,byteSize:receipt.byteSize,entries:receipt.entries}}),{mode:0o600,flag:'wx'});
   await fs.rename(temp,path.join(dir,'record.json'));};`;
 
-/** Supplemental identity for the handoff. Never use it to skip the archive's own file and Git checks. */
-export async function initialWorkspaceFingerprint(target: RemoteWorkspaceTarget, root: string) {
-  const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${CAPTURE_FINGERPRINT}
-    treeFingerprint(process.argv[1],2400).then(r=>process.stdout.write(r?.settled?r.digest:''));`;
-  const digest = await command(target, "prepare", ["-e", script, root], undefined, 3000);
-  return /^[0-9a-f]{64}$/.test(digest) ? digest : null;
-}
-
 /**
  * Estimates the bytes the capture reads: the sizes of the workspace's regular files, without reading
  * them or following a link. Like the capture, it skips `.paperclip-runtime` and a dependency tree
@@ -764,6 +756,12 @@ export async function prepareRemoteRepository(input: {
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;
+}
+
+/** Stage only. The writer may change the tree; the actual boundary always reinstalls and verifies it. */
+export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string) {
+  const { treeBytes } = await installArchiveHelper(target, remoteCwd, operationId, { measureTree: true });
+  return treeBytes;
 }
 
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,

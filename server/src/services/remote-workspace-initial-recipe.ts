@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/shared";
 import { projectRepositoryIdentity } from "./managed-project-checkout-name.js";
 import type { RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+import { beginWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 
 // A reconstruction recipe is not a snapshot. In particular, it never makes an unsaved writer clean.
 const head = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
@@ -18,13 +19,14 @@ const recipeSchema = z.object({
   repositories: z.array(z.object({ path: z.string(), repositoryId: z.string().nullable(), repoUrl: z.string(),
     branch: z.string().nullable(), commit: head, clean: z.literal(true) })).min(1),
   provisions: z.array(z.object({ index: z.number().int(), digest: z.string().regex(/^[a-f0-9]{64}$/), exitCode: z.literal(0).nullable() })),
-  admittedAt: z.string().datetime().optional(), clearedAt: z.string().datetime().optional(),
+  operationId: z.string().uuid().optional(), admittedAt: z.string().datetime().optional(), clearedAt: z.string().datetime().optional(),
   publication: z.object({ snapshotId: z.string().uuid(), state: z.enum(["pre_turn", "first_boundary"]) }).optional(),
 }).strict();
 export type InitialRecipe = z.infer<typeof recipeSchema>;
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "companyId" | "id" | "metadata">;
 type Commands = readonly (string | null | undefined)[];
 export const INITIAL_RECIPE = "remoteWorkspaceInitialRecipe";
+export const INITIAL_STAGE = "remote_workspace_initial_stage";
 export const INITIAL_SOURCE_UNAVAILABLE = "remote_workspace_initial_source_unavailable";
 
 function networkOrigin(url: string) {
@@ -146,6 +148,14 @@ export async function sealInitialRecipe(db: Db, expected: InitialRecipe) {
         item.exitCode = 0;
       }
     }
+    // Only first reservations (new workspace, epoch 1) can get here. Reserve the same operation
+    // the first boundary will consume. A completed staging step is not a completed snapshot.
+    const [operation] = await tx.insert(workspaceOperations).values({ companyId: current.companyId,
+      executionWorkspaceId: workspace.id, heartbeatRunId: current.runId, issueId: current.issueId,
+      phase: INITIAL_STAGE, status: "running", metadata: { epoch: current.epoch, generation: 1 } }).returning({ id: workspaceOperations.id });
+    current.operationId = operation!.id;
+    await beginWorkspaceSnapshot(tx as unknown as Db, { companyId: current.companyId, workspaceId: workspace.id,
+      operationId: current.operationId, runId: current.runId, epoch: current.epoch, parentSnapshotId: null, generation: 1 });
     current.sealedAt = new Date().toISOString();
     const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, [INITIAL_RECIPE]: current },
       updatedAt: new Date() }).where(and(eq(executionWorkspaces.companyId, current.companyId), eq(executionWorkspaces.id, workspace.id))).returning();

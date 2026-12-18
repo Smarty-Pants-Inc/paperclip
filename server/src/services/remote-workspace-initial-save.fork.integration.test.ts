@@ -217,15 +217,18 @@ describe("first save of a new repository workspace", () => {
     // This is how new tasks reach preparation: the default mode is not the selected runtime.
     await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runtimeModeResolvedAt: null }).where(eq(heartbeatRuns.id, input.runId));
     const ready = await prepareRemoteWorkspace(input);
-    const dispatch = initialSaveDispatch(db, ready.workspace, input.runId, mode);
+    const dispatch = initialSaveDispatch(db, ready.workspace, input.runId, mode, async () => {
+      await saveRemoteWorkspace({ ...input, workspace: ready.workspace, boundary: "initial", assertOwned: async () => {} });
+    });
     try {
-      await uploading.promise;
-      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
       if (mode === "native") {
         expect(await dispatch).toBe("overlap");
-        // Change a file after capture but before publication. A mixed or unproved version must not become the baseline.
+        // Only inventory may run beside this edit. The first body walk must see it.
         await fs.writeFile(path.join(ready.remoteRoot, "first-turn"), "changed");
+      } else {
+        await Promise.race([uploading.promise, dispatch]);
       }
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
     } finally { release.resolve(); }
     if (mode === "legacy") {
       expect(await dispatch).toBe("joined");
@@ -249,22 +252,21 @@ describe("first save of a new repository workspace", () => {
       expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
       identity: { runId, runnerInstanceId: randomUUID(), environmentLeaseId: input.lease.id,
         normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() } });
-    let admitted = false;
-    const preparing = prepareRemoteWorkspace(input).then(() => { admitted = true; });
+    const ready = await prepareRemoteWorkspace(input);
+    const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
     try {
-      await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
+      await Promise.race([uploading.promise, boundary]);
       core.queueCommand("session.snapshot", {});
       const binding = { companyId, issueId, runId };
       await registerNativeRunnerCheckpoint({ db, binding, bootId, authority: core });
       await core.flushCheckpoint();
       expect((await loadNativeRunnerCheckpoint(db, binding))?.runId).toBe(runId);
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
-      expect(admitted).toBe(true);
+      expect(initialRecipe(ready.workspace)?.sealedAt).toEqual(expect.any(String));
     } finally {
       release.resolve();
-      await preparing;
+      await boundary;
       await core.stop();
-      await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
     }
   }, 120_000);
 
@@ -272,10 +274,11 @@ describe("first save of a new repository workspace", () => {
     const { input, companyId, environmentId, read, uploading, release } = await fresh(true);
     const runtime = environmentRuntimeService(db);
     const [environment] = await db.select().from(environments).where(eq(environments.id, environmentId));
-    const preparing = prepareRemoteWorkspace(input);
+    const ready = await prepareRemoteWorkspace(input);
     const next = randomUUID();
+    const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
     try {
-      await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
+      await Promise.race([uploading.promise, boundary]);
       expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(true);
       expect(await runtime.releaseRunLeases(input.runId, "released")).toEqual([]);
       expect(await runtime.destroyRunLease({ environment: environment as Environment, lease: input.lease })).toBeNull();
@@ -285,8 +288,7 @@ describe("first save of a new repository workspace", () => {
       expect((await read()).metadata).toHaveProperty("remoteWorkspaceInitialRecipe");
     } finally {
       release.resolve();
-      await preparing;
-      await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+      await boundary;
     }
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
     expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(false);
@@ -299,10 +301,10 @@ describe("first save of a new repository workspace", () => {
     const put = input.storage.putFile;
     input.storage.putFile = async () => { uploading.resolve(); await release.promise; throw new Error("fixture_upload_refused"); };
     const ready = await prepareRemoteWorkspace(input);
-    const authority = readRemoteWorkspaceAuthority(ready.workspace.metadata)!;
-    await uploading.promise;
+    const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
+    await Promise.race([uploading.promise, boundary]);
     release.resolve();
-    await joinInitialSave(input, authority);
+    await expect(boundary).rejects.toThrow("fixture_upload_refused");
     expect((await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).map(n => n.authorType)).toEqual(["system"]);
     expect(await identitySnapshot(companyId, issueId)).toEqual(before);
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
@@ -317,10 +319,11 @@ describe("first save of a new repository workspace", () => {
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const provisionCommand = "printf provisioned > prepared.txt";
     const before = await Promise.all(source.paths.map(repo => git(repo, "rev-parse", "HEAD")));
-    const preparing = prepareRemoteWorkspace({ ...input, provisionCommand });
+    const ready = await prepareRemoteWorkspace({ ...input, provisionCommand });
+    const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
     // The old upload may complete after the epoch has changed. It must not be published over the replacement.
     try {
-      await Promise.race([uploading.promise, preparing.then(() => uploading.promise)]);
+      await Promise.race([uploading.promise, boundary]);
       const authority = readRemoteWorkspaceAuthority((await read()).metadata)!;
       expect(authority.snapshotId).toBeNull();
       const receipt = initialRecipe(await read())!;
@@ -341,7 +344,7 @@ describe("first save of a new repository workspace", () => {
       expect(await identitySnapshot(companyId, issueId)).toEqual(ownership);
     } finally {
       release.resolve();
-      await preparing.catch(error => { expect(error.message).toBe("remote_workspace_publication_fenced"); });
+      await expect(boundary).rejects.toThrow("remote_workspace_publication_fenced");
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
     }
     for (const repo of source.paths) {
@@ -390,6 +393,14 @@ describe("first save of a new repository workspace", () => {
     const pending = await nativeWorkspaceExportPendingForLease(db, input.lease).finally(() => release.resolve());
     const ready = await preparation;
     const state = readRemoteWorkspaceAuthority(ready.workspace.metadata)!;
+    if (network) {
+      await joinInitialSave({ ...input, workspace: ready.workspace }, state);
+      const [candidate] = await db.select().from(executionWorkspaceSnapshots)
+        .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id));
+      expect(candidate).toMatchObject({ generation: 1, status: "pending", objectKey: null });
+      const [stage] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, candidate!.sourceOperationId));
+      expect(stage).toMatchObject({ phase: "remote_workspace_initial_stage", status: "succeeded", metadata: { treeBytes: expect.any(Number) } });
+    }
     for (const repo of [ready.remoteRoot, ...repositories.map(r => path.join(ready.remoteRoot, r.relativePath))]) {
       expect(await fs.readFile(path.join(repo, "note"), "utf8")).toMatch(/^(main|one|two)$/);
     }
@@ -398,7 +409,7 @@ describe("first save of a new repository workspace", () => {
       .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id)).orderBy(executionWorkspaceSnapshots.generation);
     const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, initial!.sourceOperationId));
     expect(initial).toMatchObject({ generation: 1, parentSnapshotId: null });
-    expect(operation).toMatchObject({ status: "succeeded", metadata: { boundary: "initial", saveTiming: { outcome: "succeeded" } } });
+    expect(operation).toMatchObject({ status: "succeeded", metadata: { boundary: network ? "final" : "initial", saveTiming: { outcome: "succeeded" } } });
     expect(operation!.metadata?.saveTiming).not.toHaveProperty("initialSeed");
     expect(pending).toBe(true);
     expect({ first, alreadySaved: state.snapshotId !== null }).toEqual(network

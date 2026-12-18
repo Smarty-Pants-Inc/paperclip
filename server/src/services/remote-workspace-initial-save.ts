@@ -1,50 +1,40 @@
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { executionWorkspaces, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { INITIAL_RECIPE, initialRecipe, recipeOwnsSource, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
-import { initialWorkspaceFingerprint, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+import { INITIAL_RECIPE, INITIAL_STAGE, initialRecipe, recipeOwnsSource, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
+import { stageInitialWorkspaceCapture, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { preparedRemoteWorkspaceSource, type WorkspaceSourceLease } from "./remote-workspace-lifecycle.js";
 
-// Only an optimization for the current process. The prepared writer, recipe, operation journal and
-// publication check, not this map, decide which source a replacement controller can commit.
-type CheckOwner = () => Promise<void>;
-const pending = new Map<string, Promise<void>>();
-const changed = "remote_workspace_initial_capture_changed";
+type Workspace = Parameters<typeof initialRecipe>[0];
+// Only deduplicate active local setup, never wait for a future turn. On a different controller
+// the durable reservation suffices: the boundary reinstalls the helper and does its own inventory.
+const staging = new Map<string, Promise<void>>();
 
-function key(companyId: string, workspaceId: string, runId: string, epoch: number, leaseId: string) {
-  return JSON.stringify([companyId, workspaceId, runId, epoch, leaseId]);
+export async function joinInitialSave(input: { workspace: Workspace; runId: string }, expected: RemoteWorkspaceAuthority) {
+  const recipe = initialRecipe(input.workspace);
+  if (recipe?.operationId && recipe.runId === input.runId && recipeOwnsSource(recipe, expected)) {
+    await staging.get(recipe.operationId);
+  }
 }
 
-export async function joinInitialSave(input: {
-  workspace: { id: string; companyId: string }; runId: string;
-}, expected: RemoteWorkspaceAuthority) {
-  if (!expected.location) return;
-  const flight = pending.get(key(input.workspace.companyId, input.workspace.id, input.runId, expected.epoch, expected.location.leaseId));
-  if (!flight) return;
-  // Do not transfer a finalizer's authority to the earlier writer. The boundary checks
-  // its own claim after the join, before reserving its own save.
-  await flight;
-}
-
-/** Serialize native admission with publication. An unverified capture may not claim to be
- * pristine once the provider is allowed to edit. All other runtimes still wait for a save. */
-export async function initialSaveDispatch(db: Db, workspace: Parameters<typeof initialRecipe>[0], runId: string,
-  mode: "native" | "legacy") {
+/** The runtime is unresolved during preparation. Only native turns may start on the recipe alone. */
+export async function initialSaveDispatch(db: Db, workspace: Workspace, runId: string, mode: "native" | "legacy",
+  saveBeforeDispatch: () => Promise<void>) {
   const recipe = initialRecipe(workspace);
   if (!recipe || recipe.runId !== runId || recipe.publication) return null;
-  if (mode === "legacy") await pending.get(key(workspace.companyId, workspace.id, runId, recipe.epoch, recipe.location.leaseId));
+  if (mode !== "native") await saveBeforeDispatch();
   return db.transaction(async tx => {
     const scope = and(eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.id, workspace.id));
     const [row] = await tx.select().from(executionWorkspaces).where(scope).for("update");
     const authority = readRemoteWorkspaceAuthority(row?.metadata);
     const current = row && initialRecipe(row);
-    if (!row || !current?.sealedAt || !authority || !recipeOwnsSource(recipe, authority) || current.createdAt !== recipe.createdAt) {
+    if (!row || !current?.sealedAt || !authority || !recipeOwnsSource(recipe, authority) || current.operationId !== recipe.operationId) {
       throw new Error("remote_workspace_authority_changed");
     }
-    if (current.publication && authority.snapshotId) return mode === "legacy" ? "joined" : "published";
+    if (current.publication && authority.snapshotId) return mode === "native" ? "published" : "joined";
     if (mode !== "native") throw new Error("remote_workspace_initial_save_unverified");
     if (!current.admittedAt) {
       current.admittedAt = new Date().toISOString();
@@ -54,65 +44,57 @@ export async function initialSaveDispatch(db: Db, workspace: Parameters<typeof i
   });
 }
 
-async function reportFailure(db: Db, recipe: InitialRecipe) {
+export async function reportInitialSaveFailure(db: Db, recipe: InitialRecipe) {
   await db.transaction(async tx => {
+    // Keep the task-before-workspace lock order used by the physical save.
+    const [task] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, recipe.companyId),
+      eq(issues.id, recipe.issueId))).for("update");
     const [workspace] = await tx.select().from(executionWorkspaces).where(and(
       eq(executionWorkspaces.companyId, recipe.companyId), eq(executionWorkspaces.id, recipe.workspaceId))).for("update");
     const current = readRemoteWorkspaceAuthority(workspace?.metadata);
-    if (!workspace || !current || current.snapshotId || !recipeOwnsSource(recipe, current)) return;
+    if (!task || !workspace || !current || current.snapshotId || !recipeOwnsSource(recipe, current)) return;
     const { issueService } = await import("./issues.js");
-    await issueService(tx as unknown as Db).addComment(recipe.issueId,
+    await issueService(tx as unknown as Db).addComment(task.id,
       "The first workspace backup failed. The original workspace is still required. The next save must verify the files before the box can be discarded.",
       {}, { authorType: "system", clientRequestId: `initial-save-failed:${recipe.workspaceId}:${recipe.epoch}`,
         presentation: systemNoticePresentation({ tone: "warning", title: "Workspace backup pending" }) });
-  });
+  }).catch(() => logger.warn({ runId: recipe.runId, workspaceId: recipe.workspaceId }, "Initial save notice failed"));
 }
 
-/** Start the normal fenced save now, without making dispatch wait for capture or storage. */
-export async function startInitialSave(input: {
-  db: Db; recipe: InitialRecipe; target: RemoteWorkspaceTarget; lease: WorkspaceSourceLease; check: CheckOwner;
-  save: (assertOwned: CheckOwner, verifyPreTurn: () => Promise<boolean>) => Promise<unknown>;
-}) {
-  const { db, recipe, target, check, save } = input;
-  const { companyId, workspaceId, runId, epoch, location } = recipe;
-  const id = key(companyId, workspaceId, runId, epoch, location.leaseId);
-  const before = await measureRunPhase("workspace.remote.initial_fingerprint",
-    () => initialWorkspaceFingerprint(target, location.remoteCwd).catch(() => null));
-  await check();
-  if (pending.has(id)) return;
-  // Runtime selection hands the legacy preparation claim to the native controller.
-  // The outstanding export belongs to the exact prepared source across that handoff,
-  // not to a legacy renewal (which could abort a successfully admitted native turn).
-  const lease = input.lease;
-  const checkSource = async () => {
+/** Start the actual sandbox setup beside dispatch. No file bodies leave a moving tree. */
+export function startInitialSave(db: Db, recipe: InitialRecipe, target: RemoteWorkspaceTarget, lease: WorkspaceSourceLease) {
+  const { companyId, workspaceId, runId, location, operationId } = recipe;
+  if (!operationId || !recipe.sealedAt) throw new Error("remote_workspace_provision_unverified");
+  if (staging.has(operationId)) return;
+  const start = Date.now();
+  const setup = measureRunPhase("workspace.remote.initial_stage", async () => {
     const source = await preparedRemoteWorkspaceSource(db, lease);
     const authority = readRemoteWorkspaceAuthority(source?.workspace.metadata);
     if (!source || source.workspace.id !== workspaceId || !authority || !recipeOwnsSource(recipe, authority)) {
       throw new Error("remote_workspace_publication_fenced");
     }
+    return stageInitialWorkspaceCapture(target, location.remoteCwd, operationId);
+  });
+  const settle = async (status: "succeeded" | "failed", treeBytes: number | null) => {
+    const finishedAt = new Date();
+    // The boundary can already have claimed the reservation on another controller.
+    const [stored] = await db.update(workspaceOperations).set({ status, finishedAt, updatedAt: finishedAt,
+      metadata: { epoch: recipe.epoch, generation: 1, stageMs: finishedAt.getTime() - start, treeBytes },
+    }).where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.id, operationId),
+      eq(workspaceOperations.phase, INITIAL_STAGE), eq(workspaceOperations.status, "running"))).returning({ id: workspaceOperations.id });
+    if (stored && status === "failed") await reportInitialSaveFailure(db, recipe);
   };
-  const flight = save(checkSource, async () => {
-    // The archive already re-walks the tree and checks Git. Also prove it still describes the
-    // admission state, rather than an edit made before that walk even started.
-    return !!before && await initialWorkspaceFingerprint(target, location.remoteCwd).catch(() => null) === before;
-  }).then(() => {}, async (error: unknown) => {
-    // A concurrent edit invalidates the candidate. Only the next stopped-writer boundary may
-    // supply the first verified generation. Never retry a live walk against a moving tree.
-    if (error instanceof Error && (error.message === changed || error.message.includes("remote_workspace_archive_changed:"))) return;
-    logger.warn({ companyId, workspaceId, runId, epoch }, "Initial workspace save did not publish");
-    await reportFailure(db, recipe).catch(() => logger.warn({ companyId, workspaceId, runId, epoch }, "Initial save notice failed"));
-  }).finally(() => { pending.delete(id); });
-  pending.set(id, flight);
+  const job = setup.then(bytes => settle("succeeded", bytes), () => settle("failed", null))
+    .catch(() => logger.warn({ companyId, workspaceId, runId }, "Workspace staging receipt not recorded; full save required"))
+    .finally(() => { staging.delete(operationId); });
+  staging.set(operationId, job);
 }
 
-/** Called inside the verified snapshot publication transaction. A successor can't pay the old box's debt. */
-export function firstPublication(workspace: Parameters<typeof initialRecipe>[0], current: RemoteWorkspaceAuthority,
-  snapshotId: string, at: Date, preTurn: boolean, verifiedTree: boolean) {
+/** Only the original writer's verified publication discharges the debt. */
+export function firstPublication(workspace: Workspace, current: RemoteWorkspaceAuthority, snapshotId: string, at: Date, preTurn: boolean) {
   const recipe = current.snapshotId === null ? initialRecipe(workspace) : null;
-  if (!recipe || !recipe.sealedAt || recipe.publication || !recipeOwnsSource(recipe, current)) return {};
-  // Before admission the same lock excludes dispatch. Afterwards even a consistent archive
-  // may contain early edits, so only positive identity evidence permits the pre-turn label.
-  if (preTurn && recipe.admittedAt && !verifiedTree) throw new Error(changed);
+  if (!recipe?.sealedAt || recipe.publication || !recipeOwnsSource(recipe, current)) return {};
+  if (preTurn && recipe.admittedAt) throw new Error("remote_workspace_publication_fenced");
   return { [INITIAL_RECIPE]: { ...recipe, clearedAt: at.toISOString(),
     publication: { snapshotId, state: preTurn ? "pre_turn" : "first_boundary" } } };
 }
