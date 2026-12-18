@@ -140,14 +140,17 @@ export function nativeWorkspaceExportSources(db: Db, lease: WorkspaceSourceLease
  * nativeWorkspaceSourcePending), so the rest of each run's large profile is read only for rows that can still say yes:
  * - a remote workspace reference still `prepared` (matchPreparedRemoteWorkspaceSource needs exactly that);
  * - a native workspace sync descriptor still `prepared` (nativeWorkspaceSourcePending needs exactly that);
- * - a failed run that has a remote workspace reference at all (observedRemoteWorkspace; its finalization row is checked in the projection).
+ * - a failed run that has a remote workspace reference at all (observedRemoteWorkspace; its finalization row is checked in the projection):
+ *   the key is present and its value is not JSON null, whatever else the value is (an empty array and an array of null count).
  * A row that fails all three cannot make either function return true, so leaving it out cannot change the answer.
  */
 function canStillHoldUnsavedFiles() {
   // One jsonpath call reads the profile once (every `->` of the same column decompresses the whole value again). Lax mode: a missing key,
-  // or a value that is not an object, makes the predicate unknown, which is not true.
+  // or a value that is not an object, makes the predicate unknown, which is not true. The presence test is `.type()`, not a comparison with
+  // null: lax mode unwraps an array before a comparison, so `[] != null` is unknown and `[null] != null` is false, and a failed run whose
+  // reference is one of those would lose the protection that `remoteWorkspace is not null and <> 'null'::jsonb` gives it. `.type()` does not unwrap.
   return sql`jsonb_path_exists(${heartbeatRuns.runnerProfileJson},
-    '$ ? (@.remoteWorkspace.state == "prepared" || @.nativeWorkspaceSync.state == "prepared" || ($failed == 1 && @.remoteWorkspace != null))',
+    '$ ? (@.remoteWorkspace.state == "prepared" || @.nativeWorkspaceSync.state == "prepared" || ($failed == 1 && @.remoteWorkspace.type() != "null"))',
     jsonb_build_object('failed', (${heartbeatRuns.status} = 'failed')::int))`;
 }
 
