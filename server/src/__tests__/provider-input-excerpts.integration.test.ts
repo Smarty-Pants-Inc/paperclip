@@ -7,7 +7,7 @@ import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { issueService } from "../services/issues.js";
-import { nativeCompletionRequestsWithSources } from "../services/native-runtime/completion-contracts.js";
+import { ensureNativeCompletionContract, nativeCompletionRequestsWithSources } from "../services/native-runtime/completion-contracts.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
 import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
@@ -63,6 +63,53 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     };
     expect(await read("ordinaryField")).toBe("Plain message");
     expect(await read(value)).toBe("provider_input_id_holds_registered_value");
+  });
+
+  it("keeps a whole URL password hidden when it overlaps a registered value in fresh history", async () => {
+    const f = await task();
+    const inner = randomUUID(), rest = randomUUID();
+    const url = `https://example:${inner}${rest}@example.test/path`;
+    const outer = `outer-${randomUUID()}-https://example:${randomUUID()}@example.test/end`;
+    await f.register(inner);
+    await f.register(outer);
+    const before = new Date();
+    for (const body of [`Before ${url} after`, `Keep ${outer} here`, `Also ${inner} only`]) {
+      await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body, createdAt: before });
+    }
+    const text = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before });
+    expect({ password: text?.includes(rest), registered: text?.includes(inner),
+      url: text?.includes(`Before https://example:${REDACTED_EVENT_VALUE}@example.test/path after`),
+      enclosing: text?.includes(`Keep ${REDACTED_EVENT_VALUE} here`), plain: text?.includes(`Also ${REDACTED_EVENT_VALUE} only`) })
+      .toEqual({ password: false, registered: false, url: true, enclosing: true, plain: true });
+  });
+
+  it.each([false, true])("stores a whole-character completion when masking moves an emoji to the cut (late: %s)", async late => {
+    const f = await task(true);
+    const { db } = ctx;
+    const value = randomUUID().slice(0, 16);
+    const lead = "a".repeat(3_985);
+    if (!late) await f.register(value);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorUserId: f.userId, authorType: "user", body: value + lead + "🌳 ending" }).returning();
+    const context: Record<string, unknown> = { issueId: f.issueId, taskId: f.issueId, conversationMode: true,
+      wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
+    const preparation = createHeartbeatRunPreparation(db);
+    const issue = await preparation.getIssueExecutionContext(f.companyId, f.issueId);
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = await prepareHeartbeatTaskContext(db, {
+      run: { id: f.runId }, agent: f.agent, task: { issueRef: issue, issueContext: issue, context, taskSession: null },
+      policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+      services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+    });
+    if (late) await f.register(value);
+    const locals = await maskProviderInputAfterEnvironment(db, f.scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
+    const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments);
+    const saved = await ensureNativeCompletionContract({ db, companyId: f.companyId, issue: issue!, actorId: f.agent.id,
+      immediateRequests: requests }).then(({ row }) => row.issueId === f.issueId, () => false);
+    const expected = REDACTED_EVENT_VALUE + lead;
+    expect({ saved, request: requests[0] === expected, wake: locals.paperclipWakePayload?.comments[0]?.body === expected,
+      full: (context.paperclipWakeComment as { body: string }).body === expected + "🌳 ending" })
+      .toEqual({ saved: true, request: true, wake: true, full: true });
   });
 
   it("masks both edges of history before inserting the omission marker", async () => {
