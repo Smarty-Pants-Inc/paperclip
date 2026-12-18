@@ -108,6 +108,7 @@ import type {
   ExecutionWorkspaceEnvironmentResolution,
 } from "../execution-workspace-policy.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { preparedContextSnapshot } from "../withheld-answers.js";
 
 type WorkspaceResolver = ReturnType<typeof createHeartbeatWorkspaceResolver>;
 type WorkspaceMetadataInput = Parameters<typeof buildEffectiveRunWorkspaceConfigMetadata>[0];
@@ -1641,7 +1642,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(context),
+        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));

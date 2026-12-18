@@ -18,7 +18,7 @@ import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.
 import { issueService } from "../services/issues.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { maskProviderInputAfterEnvironment } from "../services/provider-input-redaction.js";
-import { withholdAfterEnvironment } from "../services/withheld-answers.js";
+import { preparedContextSnapshot, storedRevisionSha256, withholdAfterEnvironment } from "../services/withheld-answers.js";
 import { agentRoutes } from "../routes/agents.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "../services/run-secret-redaction.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -78,9 +78,9 @@ describeEmbeddedPostgres("a person's saved answers reach a reader only as the pr
     return interaction!;
   }
 
-  async function prepare(f: Awaited<ReturnType<typeof task>>, recovering = false) {
+  async function prepare(f: Awaited<ReturnType<typeof task>>, recovering = false, body = "Carry on, please.") {
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId,
-      body: "Carry on, please." }).returning();
+      body }).returning();
     const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const [agent] = await ctx.db.select().from(agents).where(eq(agents.id, f.agentId));
     const [issue] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
@@ -114,7 +114,8 @@ describeEmbeddedPostgres("a person's saved answers reach a reader only as the pr
       { context, continuation: prepared.executionContinuation, wakePayload: prepared.paperclipWakePayload });
     await maskProviderInputAfterEnvironment(ctx.db, f, context, { paperclipWakePayload: wakePayload });
     // The execution-start write can commit even if the agent gate aborts before selection.
-    const [saved] = await ctx.db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(context) })
+    const startContext = await preparedContextSnapshot(ctx.db, context, f);
+    const [saved] = await ctx.db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(startContext) })
       .where(eq(heartbeatRuns.id, f.runId)).returning({ context: heartbeatRuns.contextSnapshot });
     const snapshot = JSON.stringify(saved!.context);
     const [stored] = await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, sibling.id));
@@ -125,22 +126,39 @@ describeEmbeddedPostgres("a person's saved answers reach a reader only as the pr
       .toEqual({ kept: true, omitted: true, count: 1, earlier: false, environment: false, provider: false });
   }, 60_000);
 
+  it("rechecks at the snapshot write without replacing the original message revision", async () => {
+    const f = await task();
+    const late = `late-${randomUUID()}`;
+    const body = `Carry on with ${late}.`;
+    const { context, prepared } = await prepare(f, true, body);
+    const message = prepared.executionContinuation!.messages.find(entry => entry.body === body)!;
+    expect(message).toBeDefined();
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.earlierRunId, [late]);
+    const copy = await preparedContextSnapshot(ctx.db, context, f);
+    const [saved] = await ctx.db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(copy) })
+      .where(eq(heartbeatRuns.id, f.runId)).returning({ context: heartbeatRuns.contextSnapshot });
+    const envelope = saved!.context!.executionContinuation as { storedRevisions: { messages: Record<string, string> } };
+    expect({ original: message.body === body, digest: envelope.storedRevisions.messages[message.id] === storedRevisionSha256(body),
+      top: JSON.stringify(envelope).includes(late), wake: JSON.stringify(saved!.context!.paperclipWake).includes(late) })
+      .toEqual({ original: true, digest: true, top: false, wake: false });
+  }, 60_000);
+
   async function select(f: Awaited<ReturnType<typeof task>>, beforeNativeRuntimeSelection?: () => Promise<void>) {
     const { run, agent, issue, issueContext, context, prepared } = await prepare(f);
     const [lease] = await ctx.db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId }).returning();
     return selectHeartbeatRuntime(ctx.db, {
-        run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
-          runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
-        task: { issueRef: issue, issueContext, context, ...prepared, acceptedPlanContinuationWake: false },
-        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null,
-          isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
-        workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: process.env.PAPERCLIP_HOME!, repoUrl: null, repoRef: null, branchName: null },
-          executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease!) } },
-        config: { runtimeConfig: {}, runtimeSkillEntries: [], runScopedMentionedSkillKeys: [], instructionCopy: null, agentIdentity: undefined,
-          issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
-        recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(ctx.db), runtimeEnv: {},
-        beforeNativeRuntimeSelection, onAdapterEvent: async () => {}, onNativeLifecycleSelected() {},
-        onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
+      run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
+        runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
+      task: { issueRef: issue, issueContext, context, ...prepared, acceptedPlanContinuationWake: false },
+      session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null,
+        isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
+      workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: process.env.PAPERCLIP_HOME!, repoUrl: null, repoRef: null, branchName: null },
+        executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease!) } },
+      config: { runtimeConfig: {}, runtimeSkillEntries: [], runScopedMentionedSkillKeys: [], instructionCopy: null, agentIdentity: undefined,
+        issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+      recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(ctx.db), runtimeEnv: {},
+      beforeNativeRuntimeSelection, onAdapterEvent: async () => {}, onNativeLifecycleSelected() {},
+      onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
     });
   }
 
@@ -161,18 +179,21 @@ describeEmbeddedPostgres("a person's saved answers reach a reader only as the pr
     });
     const [saved] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const envelope = saved!.contextSnapshot?.executionContinuation;
+    if (fault) expect(envelope).toEqual(previous);
     expect({ reached, selected, prior: JSON.stringify(envelope)?.includes("Previous safe message"),
       current: JSON.stringify(envelope)?.includes(answer.id), admitted: Boolean(saved!.runnerProfileJson?.nativeExecutionInput) })
       .toEqual({ reached: true, selected: !fault, prior: fault, current: !fault, admitted: !fault });
   }, 60_000);
 
-  it("masks a late registration in the served wake and native input without changing the recovery record", async () => {
+  it.each([true, false])("masks the served wake and native input without changing recovery (top-level envelope: %s)", async topLevel => {
     const f = await task();
     const late = `later-${randomUUID()}`;
     await answeredCard(f, { otherText: `Cedar ${late}` });
     const { context } = await prepare(f);
     await ctx.db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(context) }).where(eq(heartbeatRuns.id, f.runId));
     expect((await select(f)).selected).toBe(true);
+    if (!topLevel) await ctx.db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'executionContinuation'` })
+      .where(eq(heartbeatRuns.id, f.runId));
     const saved = async () => (await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
     const before = await saved();
     expect(JSON.stringify(before.contextSnapshot?.paperclipWake).includes(late)).toBe(true);
