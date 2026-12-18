@@ -12,7 +12,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, assets, companies, companyMemberships, connectionGrants, createDb, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issues, runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnectionContentDeletions,
+  heartbeatRuns, issues, runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnectionContentDeletions,
   toolConnections, toolInvocations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -29,7 +29,6 @@ const SAME_HOUR = "This case goes to the product owner the same hour.";
 const RAISED_LOG = "Connection content deletion case raised";
 const FAILED_LOG = "Could not write the connection content deletion case; it stays owed and is retried";
 const REPEATED = "tool_connection.content_deletion_case_repeated";
-const NOTED_LOG = "Connection content deletion start added to its case";
 const OWED = "tool_connection.content_deletion_case_owed";
 // Every connection the tests make has this display name. A task is visible to the whole company; a connection's name
 // and full id are not, so neither is in a task.
@@ -336,9 +335,10 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
 
   /** Waits for the running server to raise `count` cases for the connection, then checks one task per event. */
   async function expectCases(f: { companyId: string; connectionId: string; name: string; caseAgent: { id: string } }, start: string, count: number) {
-    const logged = await server.waitForLines(raisedFor(f.connectionId), count);
+    const logged = await server.waitForLines((line) => raisedFor(f.connectionId)(line) && line.start === start, count);
     expect(logged).toHaveLength(count);
-    const raised = (await tasksOf(f.companyId)).filter((task) => task.title.includes(f.connectionId.slice(0, 8)));
+    const raised = (await tasksOf(f.companyId)).filter((task) =>
+      task.title.includes(f.connectionId.slice(0, 8)) && task.description?.includes(`Start: \`${start}\``));
     expect(raised).toHaveLength(count);
     expect(new Set(logged.map((line) => line.issueId))).toEqual(new Set(raised.map((task) => task.id)));
     for (const task of raised) {
@@ -431,24 +431,21 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await expectNothingDeleted(f);
   }, 120_000);
 
-  it("adds another start for a connection to its open case's task, and raises no second task", async () => {
+  it("raises a different start for a connection as its own task, and a repeat of either start raises none", async () => {
     const f = await fixture();
     expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
-    const [task] = await expectCases(f, "requested", 1);
+    await expectCases(f, "requested", 1);
     const grantId = randomUUID();
     await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId: f.connectionId, kind: "organization", status: "active" });
     expect((await server.api("DELETE", `${f.url}/grants/${grantId}`)).status).toBe(200);
-    // One case for the connection: the revocation is recorded on it, not owed as a case of its own.
-    expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+    // An access end is not a request: it is a case of its own, with its own task and wake.
+    expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
+    await expectCases(f, "access_revoked", 1);
+    // Delete data asked again while its task is open: recorded as repeated, no task.
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
     expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(1);
-    // The server's worker adds the revocation to the open task.
-    await server.waitForLines((line) => line.msg === NOTED_LOG && line.connectionId === f.connectionId);
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, task!.id));
-    const notes = comments.filter((comment) => comment.body.includes("`access_revoked`"));
-    expect(notes).toHaveLength(1);
-    expect(notes[0]!.body).not.toContain(f.connectionId);
-    expect(notes[0]!.body).not.toContain(f.name);
-    expect(await tasksOf(f.companyId)).toHaveLength(1);
+    expect(await tasksOf(f.companyId)).toHaveLength(2);
     await expectNothingDeleted(f);
   }, 120_000);
 
@@ -526,6 +523,9 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await server.stop();
     server = await startServerProcess(database.connectionString, home, connectorEnv());
     try {
+      // Delete data was asked for this connection first, and its task is still open.
+      expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+      await expectCases(f, "requested", 1);
       instanceRemoved = true;
       const enrollment = await server.api("GET", "/tools/oauth/cloud-connector/enrollment");
       expect(enrollment.status, JSON.stringify(enrollment.body)).toBe(200);
@@ -534,14 +534,15 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       // The connections page reads the enrollment on each load. The instance was removed once: reading it again,
       // also after the task is closed, raises no other task.
       expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
-      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+      // The removal is its own case, once: the request's case does not absorb it.
+      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
       const [task] = await expectCases(f, "instance_removed", 1);
       await closeTask(task!.id);
       expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
-      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
       expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(2);
-      // A task is only ever written for an owed case, and the one owed case is raised: no other task can follow.
-      expect(await tasksOf(f.companyId)).toHaveLength(1);
+      // A task is only ever written for an owed case, and both owed cases are raised: no other task can follow.
+      expect(await tasksOf(f.companyId)).toHaveLength(2);
       await expectNothingDeleted(f);
     } finally {
       instanceRemoved = false;
