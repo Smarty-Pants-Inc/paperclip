@@ -989,8 +989,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         antigravitySwarmResult,
       ] = postInstructionInputsResult.value!;
       // Ours: each answer masked on its own; one whose ids hold a registered value is left out (withheld-answers.ts).
-      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, unwrapSettled(interactionResponsesResult),
+      const verifiedResponses = unwrapSettled(interactionResponsesResult);
+      const interactionResponses = await sendableInteractionResponses(db, maskForProvider, verifiedResponses,
         { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      const latest = verifiedResponses.at(-1);
+      const withheldExternalChatAnswer = Boolean(context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] && interactionId
+        && latest?.interactionId === interactionId && latest.kind === "ask_user_questions" && latest.response.status === "answered"
+        && !interactionResponses.some(response => response.interactionId === interactionId));
       const managedProfile = unwrapSettled(managedProfileResult);
       const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
       const pinnedPlan = unwrapSettled(pinnedPlanResult);
@@ -1189,6 +1194,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               ...(antigravitySwarm ? { antigravitySwarmRequest: antigravitySwarm.request } : {}),
               lifecyclePolicy: effectiveLifecyclePolicy,
               interactionResponses,
+              withheldExternalChatAnswer,
               completionContract: {
                 id: completionContract.row.id,
                 sha256: completionContract.row.canonicalSha256,

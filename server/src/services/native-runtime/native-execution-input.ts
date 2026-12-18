@@ -154,6 +154,8 @@ export interface BuildNativeExecutionInput {
   executionMode?: "default" | "plan";
   planningContext?: NativePlanningContext | null;
   interactionResponses?: NativeInteractionResponseEnvelope[];
+  /** Ours: the verified external-chat answer this run carries was withheld (its ids hold a registered value). */
+  withheldExternalChatAnswer?: boolean;
   completionContract: {
     id: string;
     sha256: string;
