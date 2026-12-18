@@ -7,6 +7,7 @@ import {
   agents,
   agentSessionGoalActions,
   agentTaskSessions,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
@@ -737,6 +738,15 @@ export async function applyRunnerGoalPrpEvent(
         !next.nativeSessionId || (next.nativeSessionId !== prior.nativeSessionId && !currentFreshSession) ||
         (prior.id !== next.id && !["succeeded", "failed", "cancelled", "timed_out"].includes(prior.status))
       ) return false;
+      if (goalLessCompletion && next.nativeSessionId !== prior.nativeSessionId) {
+        // A refused provider goal is not in the stub. Advancing now would admit its next snapshot as the same source.
+        const [providerGoal] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.runId, nextRunId),
+          inArray(heartbeatRunEvents.eventType, ["session.goal.updated", "session.goal.snapshot"]),
+          sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,goal}' is not null`,
+        )).limit(1);
+        if (providerGoal) return false;
+      }
     }
     if (
       !session ||
