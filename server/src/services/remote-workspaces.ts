@@ -481,11 +481,13 @@ export async function prepareRemoteWorkspace(input: {
   // anything is restored or a warm root is used, this run must hold its own grant for every one of those repositories and
   // of the workspace's source, as adoption required of the run that adopted it; otherwise the preparation is refused and
   // every version is kept as it is. Then the provision command runs again, and only its success settles the record.
+  // The same holds for every recovered copy this workspace holds of another workspace's files while that workspace's
+  // adoption is unfinished (assertRunMayReceivePendingBase): the copy is restored, reused warm and published like any file.
   const pendingBase = input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
-  if (!adoptedBase && pendingBase !== undefined && pendingBase !== null) {
+  if (!adoptedBase) {
     await assertRunMayReceivePendingBase(input.db, { workspace: input.workspace, runId: input.runId, target,
       source: input.source ?? initial.source });
-    if (initial.snapshotId) adoptedBase = true;
+    if (initial.snapshotId && pendingBase !== undefined && pendingBase !== null) adoptedBase = true;
   }
   if (sameAllocation && !await cleanupSavedExports({ db: input.db, companyId: input.workspace.companyId,
     workspaceId: input.workspace.id, location: initial.location!, target,
@@ -601,6 +603,7 @@ export async function prepareRemoteWorkspace(input: {
                 eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, sourceWorkspaceId)));
               const sourceAuthority = readRemoteWorkspaceAuthority(sourceWorkspace?.metadata);
               if (!sourceWorkspace || !sourceAuthority) throw new Error("remote_workspace_recovery_source_missing");
+              await recordRecoverySourceWorkspace(input.db, input.workspace, sourceWorkspaceId);
               await assertRunMayReceivePendingBase(input.db, { workspace: sourceWorkspace, runId: input.runId, target,
                 source: sourceAuthority.source });
             } }),
@@ -724,6 +727,8 @@ export async function prepareRemoteWorkspace(input: {
 export const REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY = "remoteWorkspaceBaseProvisionPending";
 /** Ours: the repositories of that unfinished adoption's base, recorded with it and settled with it. */
 export const REMOTE_WORKSPACE_BASE_REPOSITORIES_KEY = "remoteWorkspaceBaseRepositories";
+/** Ours: every workspace this one has taken recovered copies from, recorded before each copy; never removed. */
+export const REMOTE_WORKSPACE_RECOVERY_SOURCE_WORKSPACES_KEY = "remoteWorkspaceRecoverySourceWorkspaces";
 
 /** The adopted version's provision command succeeded in this preparation: later preparations restore it as saved. */
 async function settleBaseProvision(db: Db, companyId: string, workspaceId: string, snapshotId: string) {
@@ -774,21 +779,83 @@ async function pendingAdoptionRepositories(db: Db, workspace: Pick<Workspace, "i
 }
 
 /**
- * Refuses (409, remote_workspace_base_grant_required) unless this run may receive the repositories of a workspace's
- * unfinished adoption: before its files are restored, reused warm, or copied into another workspace as recovered files.
- * A workspace with no unfinished adoption passes.
+ * The repositories whose trees a workspace may hold from an unfinished adoption, or null when they cannot be known:
+ * - its own unfinished adoption's (above);
+ * - every workspace its recovered copies came from: those its recovered-file records name (each copy's provenance) and
+ *   those recorded before any copy was taken (REMOTE_WORKSPACE_RECOVERY_SOURCE_WORKSPACES_KEY, kept through every save,
+ *   so a copy whose record is later dropped is still counted), each with its own copies' sources in turn.
+ * A source workspace's obligation ends only when its own adoption is settled (its successful provision); a missing or
+ * unreadable source is null.
+ */
+async function unsettledBaseRepositories(db: Db, workspace: Pick<Workspace, "id" | "companyId" | "metadata">,
+  source: RemoteWorkspaceSource, seen = new Set<string>()): Promise<string[] | null> {
+  seen.add(workspace.id);
+  const repositories = new Set<string>();
+  const pending = workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
+  if (pending !== undefined && pending !== null) {
+    const own = await pendingAdoptionRepositories(db, workspace, source);
+    if (!own) return null;
+    own.forEach(url => repositories.add(url));
+  }
+  const sources = new Set<string>();
+  const recorded = workspace.metadata?.[REMOTE_WORKSPACE_RECOVERY_SOURCE_WORKSPACES_KEY];
+  if (recorded !== undefined) {
+    if (!Array.isArray(recorded) || recorded.some(id => typeof id !== "string")) return null;
+    (recorded as string[]).forEach(id => sources.add(id));
+  }
+  const copies = workspace.metadata?.remoteWorkspaceRecoveredFiles;
+  for (const item of Array.isArray(copies) ? copies : []) {
+    const provenance = (item as { provenance?: unknown } | null)?.provenance;
+    if (typeof provenance !== "string") continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(provenance); } catch { return null; }
+    // Only a copy of another remote workspace's save names one (a host workspace's copy has no adoption).
+    const copied = parsed as { schema?: unknown; workspaceId?: unknown } | null;
+    if (copied?.schema !== "paperclip.remote-workspace-recovery-attachment.v1") continue;
+    if (typeof copied.workspaceId !== "string") return null;
+    sources.add(copied.workspaceId);
+  }
+  for (const id of sources) {
+    if (seen.has(id)) continue;
+    const [from] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, workspace.companyId),
+      eq(executionWorkspaces.id, id)));
+    const authority = readRemoteWorkspaceAuthority(from?.metadata);
+    if (!from || !authority) return null;
+    const inherited = await unsettledBaseRepositories(db, from, authority.source, seen);
+    if (!inherited) return null;
+    inherited.forEach(url => repositories.add(url));
+  }
+  return [...repositories];
+}
+
+/**
+ * Refuses (409, remote_workspace_base_grant_required) unless this run may receive the repositories of every unfinished
+ * adoption a workspace's files may hold (its own, and its recovered copies'): before they are restored, reused warm, or
+ * copied into another workspace as recovered files. A workspace with none passes.
  */
 export async function assertRunMayReceivePendingBase(db: Db, input: { workspace: Pick<Workspace, "id" | "companyId" | "metadata">;
   runId: string; target: ReturnType<typeof requireRemoteWorkspaceTarget>; source: RemoteWorkspaceSource }) {
-  const pending = input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
-  if (pending === undefined || pending === null) return;
-  const repoUrls = await pendingAdoptionRepositories(db, input.workspace, input.source);
+  const repoUrls = await unsettledBaseRepositories(db, input.workspace, input.source);
+  if (repoUrls && !repoUrls.length) return;
   if (!repoUrls || !await runMayReceiveRepositories(db, { companyId: input.workspace.companyId, runId: input.runId,
     target: input.target, repoUrls })) {
     throw conflict("This workspace starts from a project's base that this run has no access of its own to. Connect a GitHub "
       + "identity that covers the base's repositories, or set the task's Workspace to \"New isolated workspace\".",
     { code: "remote_workspace_base_grant_required" });
   }
+}
+
+/**
+ * Records, before any of its files are copied, that a workspace takes recovered copies from another: kept through every
+ * later save, so the copied tree's obligations stay with it (unsettledBaseRepositories) whatever becomes of its record.
+ */
+async function recordRecoverySourceWorkspace(db: Db, workspace: Pick<Workspace, "id" | "companyId">, sourceWorkspaceId: string) {
+  await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(coalesce(${executionWorkspaces.metadata}, '{}'::jsonb),
+      ${`{${REMOTE_WORKSPACE_RECOVERY_SOURCE_WORKSPACES_KEY}}`}::text[],
+      (select coalesce(jsonb_agg(distinct value), '[]'::jsonb) from jsonb_array_elements(
+        coalesce(${executionWorkspaces.metadata} -> ${REMOTE_WORKSPACE_RECOVERY_SOURCE_WORKSPACES_KEY}::text, '[]'::jsonb)
+        || jsonb_build_array(${sourceWorkspaceId}::text))))` })
+    .where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, workspace.companyId)));
 }
 
 /**
