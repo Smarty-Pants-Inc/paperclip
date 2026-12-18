@@ -7,10 +7,10 @@
     "antigravity": {
       "agentProfileVersion": 3,
       "agentServerPackage": "native:antigravity-cli",
-      "agentServerVersion": "1.5.19",
+      "agentServerVersion": "1.5.32",
       "agentRuntimePackage": null,
       "agentRuntimeVersion": null,
-      "commandDigest": "sha256:7dd51fb0646187701141c5e1a2ddd6296518e5799117e59b5ad2227e64e8394d",
+      "commandDigest": "sha256:8a690642d7a6f2aa6cf7e7caaadf500e7e572541a378313a578979516219a536",
       "requiresProviderPolicy": true
     },
     "grok": {

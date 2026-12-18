@@ -47,12 +47,12 @@ async function fixture(t, { expectedContent = executable, archive = tarGz(), bas
   const closureSha256 = sha256(JSON.stringify(entries));
   await writeFile(join(root, "antigravity-distributions.json"), JSON.stringify({
     schema: "paperclip.antigravity_distribution.v1",
-    version: "1.5.19",
-    build: "1.5.19-4821414830800896",
+    version: "1.5.32",
+    build: "1.5.32-6473668667244544",
     environment: { AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" },
     platforms: {
       [target]: {
-        url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/${target}/fixture.tar.gz`,
+        url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/${target}/fixture.tar.gz`,
         archiveFormat: "tar.gz",
         archiveSize: archive.length,
         archiveSha256: sha256(archive),
@@ -82,11 +82,11 @@ async function fixture(t, { expectedContent = executable, archive = tarGz(), bas
   return { root, destination, options, api, provision, distribution: await api.antigravityDistribution(platform, architecture) };
 }
 
-test("all four macOS and Linux 1.5.19 unified agy closures are pinned", async () => {
+test("all four macOS and Linux 1.5.32 unified agy closures are pinned", async () => {
   for (const [platform, architecture] of [["darwin", "arm64"], ["darwin", "x64"], ["linux", "x64"], ["linux", "arm64"]]) {
     const pin = await antigravityDistribution(platform, architecture);
-    assert.equal(pin.version, "1.5.19");
-    assert.equal(pin.build, "1.5.19-4821414830800896");
+    assert.equal(pin.version, "1.5.32");
+    assert.equal(pin.build, "1.5.32-6473668667244544");
     assert.equal(pin.executable, "agy");
     assert.deepEqual(pin.args, ["acp"]);
     assert.deepEqual(pin.entries.map(entry => entry.path), ["agy"]);

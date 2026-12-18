@@ -203,7 +203,7 @@ async function applyModelSelection(
 }
 
 /**
- * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.19)
+ * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.32)
  * handling ordinary (non-swarm) turns on both local and Paperclip Cloud hosts.
  */
 export async function openAntigravityAcpRuntime(

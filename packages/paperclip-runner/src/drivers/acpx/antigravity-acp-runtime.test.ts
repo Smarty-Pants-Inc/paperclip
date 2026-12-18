@@ -254,7 +254,7 @@ rl.on('line', line => {
   return { root, cwd, stateDirectory, logFile, openOptions };
 }
 
-describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", () => {
+describe("openAntigravityAcpRuntime (unified agy acp 1.5.32 ordinary turns)", () => {
   it("runs an ordinary OAuth turn, supports warm setModel, neutralizes leading slash commands, and records usage", async () => {
     const { logFile, openOptions } = await makeFixture("ok");
     const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });

@@ -13,7 +13,7 @@ const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const sha512 = bytes => createHash("sha512").update(bytes).digest("hex");
 const response = {
   protocolVersion: 1,
-  agentInfo: { name: "Antigravity ACP Server", title: "private-provider-text 🛰", version: "1.5.19" },
+  agentInfo: { name: "Antigravity ACP Server", title: "private-provider-text 🛰", version: "1.5.32" },
   agentCapabilities: {
     loadSession: true,
     promptCapabilities: { image: true },
@@ -73,7 +73,7 @@ process.stdin.on('end',()=>{if(behavior!=='ignore-stop')process.exit(0)});
   const entries = [{ path: "agy", sha256: sha256(content), size: content.length, executable: true }];
   const closureSha256 = sha256(JSON.stringify(entries));
   const item = {
-    url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/${target}/fixture.tar.gz`,
+    url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/${target}/fixture.tar.gz`,
     archiveFormat: "tar.gz",
     archiveSize: 1024,
     archiveSha256: "a".repeat(64),
@@ -88,8 +88,8 @@ process.stdin.on('end',()=>{if(behavior!=='ignore-stop')process.exit(0)});
   };
   await writeFile(join(root, "antigravity-distributions.json"), JSON.stringify({
     schema: "paperclip.antigravity_distribution.v1",
-    version: "1.5.19",
-    build: "1.5.19-4821414830800896",
+    version: "1.5.32",
+    build: "1.5.32-6473668667244544",
     environment: { AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" },
     platforms: { [target]: item },
   }));
@@ -99,8 +99,8 @@ process.stdin.on('end',()=>{if(behavior!=='ignore-stop')process.exit(0)});
   await writeFile(join(runtime, "agy"), content, { mode: 0o500 });
   await writeFile(join(runtime, ".paperclip-antigravity-closure.json"), JSON.stringify({
     schema: "paperclip.antigravity_closure.v1",
-    version: "1.5.19",
-    build: "1.5.19-4821414830800896",
+    version: "1.5.32",
+    build: "1.5.32-6473668667244544",
     archiveSha256: item.archiveSha256,
     archiveSha512: item.archiveSha512,
     closureSha256,
@@ -174,7 +174,7 @@ test("real stdio probe sends initialize only, sanitizes metadata and removes its
   await assert.rejects(readFile(join(audit.home, "anything")), { code: "ENOENT" });
   await assert.rejects(readFile(audit.cwd), { code: "ENOENT" });
   assert.deepEqual(output.authMethodIds, ["oauth-personal", "gemini-api-key"]);
-  assert.equal(output.agentInfo.version, "1.5.19");
+  assert.equal(output.agentInfo.version, "1.5.32");
   assert.equal(output.promptRequestsSent, 0);
   assert.equal(output.shutdown.exitCode, 0);
   assert.equal(output.shutdown.method, "eof");
@@ -262,5 +262,5 @@ test("a Linux closure probe starts the pinned executable with its declared argum
   assert.deepEqual(audit.requests.map(request => request.method), ["initialize"]);
   assert.equal(output.platform, "linux");
   assert.equal(output.architecture, "x64");
-  assert.equal(output.agentInfo.version, "1.5.19");
+  assert.equal(output.agentInfo.version, "1.5.32");
 });

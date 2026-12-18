@@ -9,7 +9,7 @@ import { isSupportedAcpxProfileVersion } from "./profile-compatibility.js";
 // at 1. Update this table, with the reason, only for a deliberate reset.
 const PROFILE_VERSIONS: Readonly<Record<string, number>> = {
   // Revision 3 intentionally resets saved legacy 1.5.2 Python ACP sessions when
-  // migrating to the unified `agy` 1.5.19 CLI runtime.
+  // migrating to the unified `agy` CLI runtime.
   antigravity: 3, claude: 1, codex: 1, copilot: 92, cursor: 17, grok: 20, pi: 37,
   // Released Kimi uses revision 17 to refuse saved pending-candidate sessions.
   // The upstream-only attestation migration retains that existing revision.
