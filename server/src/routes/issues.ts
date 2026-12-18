@@ -20479,8 +20479,9 @@ export function issueRoutes(
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const resultRevisions = req.actor.type === "agent" && req.actor.agentId && req.actor.runId
       ? new Map<string, string>() : undefined;
-    const stored =
-      await issueThreadInteractionService(db).listForIssue(issue.id, issue, resultRevisions);
+    const stored = resultRevisions
+      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, resultRevisions)
+      : await issueThreadInteractionsSvc.listForIssue(issue.id, issue);
     // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
     // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
     const visible = await interactionsVisibleToActor(req, issue, stored);
