@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { credentialFingerprint } from "../chat-channels/credential-fingerprint.js";
+import type { InternalSetupState } from "../chat-channels/runtime-types.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import express from "express";
 import request from "supertest";
@@ -60,7 +61,7 @@ describe("GitHub review provenance across a board Retry", () => {
       await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: userId, body: "Review this change" });
       const [endpoint] = await h.readChatEndpointsById(endpointId);
       const [connection] = await h.readToolConnectionsById(endpoint!.connectionId);
-      const runtimeContext = { generation: Number((endpoint!.setup as Record<string, unknown>).runtimeGeneration ?? 0),
+      const runtimeContext = { generation: Number((endpoint!.setup as InternalSetupState).runtimeGeneration ?? 0),
         credentialFingerprint: credentialFingerprint(connection!.credentialSecretRefs ?? []) };
       await db.insert(chatDeliveries).values({ id: deliveryId, companyId, endpointId, conversationId, principalId: bot.principal.id,
         providerEventId: "github:paperclipai/paperclip:5:99101", deduplicationKey: deliveryId,
