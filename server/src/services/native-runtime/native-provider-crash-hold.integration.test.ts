@@ -27,6 +27,8 @@ import { attentionService } from "../attention.js";
 import { heartbeatService } from "../heartbeat.js";
 import { deliverReconciledExecutions, handOffAgedNativeTerminalHolds, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
+import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
+import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
 
 describe("a first native provider process crash", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -76,6 +78,15 @@ describe("a first native provider process crash", () => {
       .catch(() => undefined);
     return { companyId, agentId, issueId, runId, boardUserId };
   }
+  /** The failed run's release of its task, as the heartbeat runs it after the failure (the wake queue's own release). */
+  async function release(f: { companyId: string; runId: string }) {
+    const releaseQueue = createReleaseIssueExecution({
+      issueLock: createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => null,
+        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }), resolveSessionBeforeForWakeup: async () => null }),
+      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} } as never,
+    });
+    return releaseQueue({ companyId: f.companyId, runId: f.runId, now: new Date() });
+  }
   const holdOf = async (issueId: string) => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))[0];
   async function boardCards(f: { companyId: string; issueId: string; boardUserId: string }) {
     const found: string[] = [];
@@ -112,8 +123,10 @@ describe("a first native provider process crash", () => {
     // A resume that got no answer inside the start bound fails the run with this code, held as a watchdog hold.
     const f = await crashedRun();
     const [crashed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await release(f);
     const held = await holdOf(f.issueId);
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const cardsAfterRelease = await boardCards(f);
     await settleUnrecoverableExecutions(db, new Date());
     await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
     const next = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
@@ -121,14 +134,16 @@ describe("a first native provider process crash", () => {
     const snapshot = next[0]?.contextSnapshot as Record<string, unknown> | undefined;
     expect({
       hold: { kind: held?.kind, cause: held?.cause, ownerType: held?.ownerType },
-      taskAfterCrash: task!.status,
+      taskAfterRelease: task!.status,
+      cardsAfterRelease,
       continuations: next.length,
       sessionContinued: next[0]?.sessionIdBefore ?? null,
       freshSession: snapshot?.forceFreshSession === true,
       keptSession: snapshot?.keepSessionContinuation === true,
     }).toEqual({
       hold: { kind: "active_run_watchdog", cause: "native_provider_process_crashed", ownerType: "system" },
-      taskAfterCrash: "in_progress",
+      taskAfterRelease: "in_progress",
+      cardsAfterRelease: [],
       continuations: 1,
       // Session before the crash = session the continuation runs on.
       sessionContinued: crashed!.nativeSessionId,
@@ -142,6 +157,7 @@ describe("a first native provider process crash", () => {
 
   it("leaves a driver whose session this continuation cannot keep with the board, blocked with its activity row (guard)", async () => {
     const f = await crashedRun(undefined, { pi: false });
+    await release(f);
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("blocked");
     expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active" });
     expect((await blockedRows(f.issueId)).map(row => row.details)).toEqual([expect.objectContaining({
