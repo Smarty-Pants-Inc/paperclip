@@ -122,9 +122,10 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     const f = await stoppedBox("unknown", true);
     await db.update(environmentLeases).set({ status: "active", cleanupStatus: null, releasedAt: null,
       metadata: { pluginId: randomUUID(), agentId: f.agentId, sandboxProviderPlugin: true } }).where(eq(environmentLeases.id, f.leaseId));
-    expect(await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, { ...f, runId: randomUUID() }, 60_000))).toBeNull();
+    const owner = { companyId: f.companyId, runId: f.runId, leaseId: f.leaseId, providerLeaseId: f.box };
+    expect(await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, { ...owner, runId: randomUUID() }, 60_000))).toBeNull();
     expect(await f.debt()).toBeUndefined();
-    const drain = await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, f, 60_000));
+    const drain = await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, owner, 60_000));
     const stop = await f.read(), attemptId = String(stop.metadata?.pendingCleanupAttemptId);
     expect(stop).toMatchObject({ status: "pending_cleanup", metadata: { sandboxStopAndRetain: { runId: f.runId, providerLeaseId: f.box } } });
     const eligible = () => db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, f.leaseId),

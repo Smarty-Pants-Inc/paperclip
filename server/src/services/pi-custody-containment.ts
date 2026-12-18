@@ -6,9 +6,10 @@ import { hasStopOnlyCleanup, prepareUnconfirmedSourceSandboxStop, SANDBOX_ALLOCA
 
 // Only the owner-checked permanent failure transaction can initiate containment. A reattachable executor that merely
 // lost its monitor must not stop the runner. Reuse the workspace-preservation intent when it has already been written.
-export async function containUnsupervisedPi(tx: Db, owner: { companyId: string; runId: string; leaseId: string }, graceMs: number) {
+export async function containUnsupervisedPi(tx: Db, owner: { companyId: string; runId: string; leaseId: string; providerLeaseId: string }, graceMs: number) {
   const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, owner.companyId),
-    eq(environmentLeases.id, owner.leaseId), eq(environmentLeases.heartbeatRunId, owner.runId), eq(environmentLeases.provider, "boat")))
+    eq(environmentLeases.id, owner.leaseId), eq(environmentLeases.heartbeatRunId, owner.runId),
+    eq(environmentLeases.provider, "boat"), eq(environmentLeases.providerLeaseId, owner.providerLeaseId)))
     .for("update");
   if (!lease?.providerLeaseId) return null;
   await holdPiCustody(tx, lease, { supervisionUnconfirmed: true });

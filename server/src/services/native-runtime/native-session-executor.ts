@@ -18224,13 +18224,13 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (exhausted && !ownershipUnverified && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
-          const target = input.runnerExecutionTarget;
+          const target = input.runnerExecutionTarget, providerLeaseId = sandboxProviderLeaseId(target);
+          // The retained Runner's authority can still name the workspace, not the successor's database lease.
           if (phase === "terminal_failure" && input.execution.provider.kind === "pi_rpc" && target?.kind === "remote" &&
-            target.transport === "sandbox" && target.leaseId && (!durableRunnerBinding?.environmentLeaseId ||
-              durableRunnerBinding.environmentLeaseId === target.leaseId) && error instanceof NativeProviderTerminalFailure &&
+            target.transport === "sandbox" && target.leaseId && providerLeaseId && error instanceof NativeProviderTerminalFailure &&
             error.providerCode === "notification_transport_failed" &&
             /^Notification transport failed closed: runner_process_termination_unconfirmed:/.test(error.message)) {
-            containment.release = await containUnsupervisedPi(tx as unknown as Db, { companyId, runId, leaseId: target.leaseId },
+            containment.release = await containUnsupervisedPi(tx as unknown as Db, { companyId, runId, leaseId: target.leaseId, providerLeaseId },
               NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS);
           }
         }
