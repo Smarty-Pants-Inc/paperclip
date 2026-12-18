@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, agentWakeupRequests, authUsers, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
@@ -25,12 +24,12 @@ describeEmbeddedPostgres("a controller stops between claim and native execution"
     vi.unstubAllEnvs();
   });
 
-  it.each(["before preparation", "during workspace realization", "no shutdown"] as const)("issue assignment: %s", async point => {
+  it.each(["before preparation", "during workspace realization", "before provider dispatch", "no shutdown"] as const)("issue assignment: %s", async point => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const db = ctx.db;
     const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Graceful drain");
     const agentId = randomUUID(), issueId = randomUUID();
-    const cwd = await mkdtemp(join(tmpdir(), "claimed-workspace-"));
+    const cwd = await mkdtemp(join(process.env.PAPERCLIP_HOME!, "claimed-workspace-"));
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`,
       createdAt: new Date(), updatedAt: new Date() });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "idle", adapterType: "paperclip_runner",
@@ -57,6 +56,9 @@ describeEmbeddedPostgres("a controller stops between claim and native execution"
         if (point === "during workspace realization") await signal();
         return runtime.realizeWorkspace(input);
       } },
+      beforeChatControlRecoveryCheck: async ({ stage }) => {
+        if (point === "before provider dispatch" && stage === "dispatch") await signal();
+      },
       nativeSessionBackendFactory: () => {
         stages.push("native start");
         throw new Error("Stop the test at the provider boundary");
@@ -75,7 +77,8 @@ describeEmbeddedPostgres("a controller stops between claim and native execution"
       await once(server, "listening");
       await handover.begin();
       expect(handover.admitsDispatch()).toBe(true);
-      const scheduled = await worker.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      const scheduled = await worker.wakeup(agentId, { source: point === "before provider dispatch" ? "automation" : "assignment",
+        triggerDetail: "system", reason: "issue_assigned",
         payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
       expect(scheduled).not.toBeNull();
       await worker.resumeQueuedRunsForAgent(companyId, agentId);
@@ -88,6 +91,13 @@ describeEmbeddedPostgres("a controller stops between claim and native execution"
         return;
       }
       expect(stages).toEqual(point === "before preparation" ? ["claimed", "SIGTERM"] : ["claimed", "realize", "SIGTERM"]);
+      if (point === "before provider dispatch") {
+        expect(run).toMatchObject({ runtimeMode: "native", status: "running", errorCode: null, finishedAt: null });
+        expect(run?.usageJson?.budgetDispatch ?? {}).not.toHaveProperty("handedOffAt");
+        const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+        expect(owner).toMatchObject({ phase: "observed", resultId: null, recoveryState: "awaiting_runner_reattach" });
+        return;
+      }
       expect(run).toMatchObject({ runtimeMode: "legacy", errorCode: null, finishedAt: null });
       expect(await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, runId))).toEqual([]);
