@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-use.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
@@ -171,6 +172,10 @@ export function applyConcurrentWorkspaceNoteToContext(
   context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
     context.paperclipTaskMarkdownAssignment,
   );
+  // The note is part of the brief a kept session receives (task-context.ts records the brief's digest).
+  if (typeof context.paperclipTaskBriefSha256 === "string") {
+    context.paperclipTaskBriefSha256 = createHash("sha256").update(`${context.paperclipTaskBriefSha256}\n${concurrentWorkspaceNote}`).digest("hex");
+  }
   if (typeof context.paperclipTaskMarkdownCompact === "string") {
     context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
       context.paperclipTaskMarkdownCompact,

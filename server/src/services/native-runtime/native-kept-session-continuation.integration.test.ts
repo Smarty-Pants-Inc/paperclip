@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
@@ -273,8 +273,10 @@ describe("the opening of a kept native session's next turn", () => {
 
   /** Runs over one kept session, each with its assignment, then a monitor wake's native input under the last one. */
   async function monitorAfter(issue: Awaited<ReturnType<typeof task>>,
-    runs: Array<{ assignment: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean }>, current: string,
-    issueEdit: Partial<{ status: string; priority: string }> = {}) {
+    runs: Array<{ assignment: string; brief?: string; control?: boolean; noDigest?: boolean; unsubmitted?: boolean; startedOnly?: boolean }>, current: string,
+    issueEdit: Partial<{ status: string; priority: string }> = {}, currentBrief = current) {
+    // The brief's digest as task-context records it (paperclipTaskBriefSha256): the assignment without the wake's comments.
+    const briefSha = (brief: string) => createHash("sha256").update(brief).digest("hex");
     const sessionId = randomUUID(), providerSessionId = randomUUID();
     const brief = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
     const inputFor = (turnRunId: string, taskPrompt: string, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
@@ -292,14 +294,15 @@ describe("the opening of a kept native session's next turn", () => {
       // As runtime selection records it (nativeAssignmentDigestToRecord), over the assignment and the wake's task fields.
       const runWake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: context });
       const recorded: string | null = run.noDigest ? null : nativeAssignmentDigestToRecord({ context, previous,
-        assignmentDigest: nativeAssignmentDigest(run.assignment, (runWake as { issue?: unknown }).issue) });
+        assignmentDigest: nativeAssignmentDigest({ brief: briefSha(run.brief ?? run.assignment), sections: "",
+          wakeIssue: (runWake as { issue?: unknown }).issue }) });
       const [saved]: Array<{ id: string; companyId: string; runnerProfileJson: unknown }> = await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
         nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation",
         createdAt: new Date(Date.now() - (runs.length - index) * 10 * 60_000),
         contextSnapshot: context,
         runnerProfileJson: { nativeExecutionInput: inputFor(turnRunId, run.assignment), nativeDeliveredAssignmentDigest: recorded,
           sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } }).returning();
-      if (!run.unsubmitted) await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, seq) =>
+      if (!run.unsubmitted) await db.insert(heartbeatRunEvents).values((run.startedOnly ? ["turn.started"] : ["turn.started", "turn.accepted"]).map((eventType, seq) =>
         ({ companyId, agentId, runId: turnRunId, seq: seq + 1, eventType })));
       previous = { run: saved!, submitted: await nativeRunSubmittedTurn(db, saved!) };
     }
@@ -313,7 +316,7 @@ describe("the opening of a kept native session's next turn", () => {
       executionContinuationPromise: Promise.resolve({ version: 1, objective: "Keep the bridge running.", messages: [],
         resumeDelta: { baseRunId: previousRun!.id, messages: [] } } as never) });
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
-      assignmentDigest: nativeAssignmentDigest(current, (wake as { issue?: unknown }).issue),
+      assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue }),
       previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
     return inputFor(runId, current, { resumedSession: true, previousTurn, wakePayload: wake });
   }
@@ -340,7 +343,8 @@ describe("the opening of a kept native session's next turn", () => {
   }, 60_000);
 
   // Fail closed: a previous run that recorded no assignment digest, or that submitted no turn, proves no brief.
-  it.each([["recorded no assignment digest", { noDigest: true }], ["submitted no turn", { unsubmitted: true }]] as const)(
+  it.each([["recorded no assignment digest", { noDigest: true }], ["submitted no turn", { unsubmitted: true }],
+    ["recorded only an autonomous turn.started", { startedOnly: true }]] as const)(
     "keeps the full framing when the previous run %s", async (_label, previousRun) => {
       const issue = await task();
       const unchanged = assignment(issue);
@@ -366,8 +370,9 @@ describe("the opening of a kept native session's next turn", () => {
   // the wake's comments by id, so those ids are not part of the brief.
   it("opens a short comment's wake compact after an earlier comment's run", async () => {
     const issue = await task();
-    const input = await monitorAfter(issue, [{ assignment: assignment(issue, { wakeCommentIds: [randomUUID()] }) }],
-      assignment(issue, { wakeCommentIds: [randomUUID()] }));
+    const brief = assignment(issue);
+    const input = await monitorAfter(issue, [{ assignment: assignment(issue, { wakeCommentIds: [randomUUID()] }), brief }],
+      assignment(issue, { wakeCommentIds: [randomUUID()] }), {}, brief);
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
 });

@@ -110,14 +110,18 @@ type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPrepa
 type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & Parameters<typeof buildNativeExecutionInput>[0]["issue"];
 
 /**
- * The digest of the brief a kept session holds, as a run's full opening prints it: the assignment it renders (everything
- * but the wake) and the task's own fields the wake prints (title, description, status, priority, work mode). Versioned:
- * a digest of another version never matches.
+ * The digest of the brief a kept session holds, as a run's full opening prints it: the task's brief as task-context
+ * renders it without the wake's comments (paperclipTaskBriefSha256), the sections runtime selection adds to it
+ * (worktree, repositories, secret names), and the task's own fields the wake prints (title, description, status,
+ * priority, work mode). Versioned: a digest of another version never matches. Without a recorded brief the digest
+ * matches nothing (fail closed).
  */
-export function nativeAssignmentDigest(assignment: string, wakeIssue?: unknown) {
-  const issue = parseObject(wakeIssue);
+export function nativeAssignmentDigest(input: { brief: unknown; sections: string; wakeIssue?: unknown }) {
+  const brief = readNonEmptyString(input.brief);
+  if (!brief) return `unproven:${randomUUID()}`;
+  const issue = parseObject(input.wakeIssue);
   const field = (key: string) => issue[key] ?? null;
-  return "v2:" + createHash("sha256").update(JSON.stringify({ assignment, issue: {
+  return "v3:" + createHash("sha256").update(JSON.stringify({ brief, sections: input.sections, issue: {
     title: field("title"), description: field("description"), descriptionTruncated: field("descriptionTruncated"),
     status: field("status"), priority: field("priority"), workMode: field("workMode"),
   } })).digest("hex");
@@ -138,11 +142,11 @@ export function nativeAssignmentDigestToRecord(input: {
     ? readNonEmptyString(parseObject(input.previous.run.runnerProfileJson).nativeDeliveredAssignmentDigest) : null;
 }
 
-/** Whether a run submitted a turn to its session (its turn started or was accepted). */
+/** Whether a run's turn was accepted by its session (an autonomous turn.started alone proves no submission). */
 export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyId: string }) {
   const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    inArray(heartbeatRunEvents.eventType, ["turn.started", "turn.accepted"]))).limit(1);
+    eq(heartbeatRunEvents.eventType, "turn.accepted"))).limit(1);
   return !!turn;
 }
 
@@ -1149,14 +1153,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         } });
       const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
-            const assignment = [
+            const taskMarkdownText =
                 nativeReviewRequest ?? readNonEmptyString(maskForProvider(
                   selectPaperclipTaskMarkdown(context, {
                     resumedSession: false,
                     includeCommunicationGuidance: false,
                   }),
                 )) ??
-                `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`,
+                `# ${issueRef.identifier ?? issueRef.id}: ${issueRef.title}`;
+            // The sections runtime selection adds to the task's brief.
+            const ownSections = [
                 !nativeReviewRequest && executionMode !== "plan" && issueRef.workMode !== "ask" &&
                 ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
                   ? worktreeGuidance(persistedExecutionWorkspace)
@@ -1166,7 +1172,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n");
-            const assignmentDigest = nativeAssignmentDigest(assignment, parseObject(maskForProvider(context.paperclipWake)).issue);
+            const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
+            const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
+              sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),

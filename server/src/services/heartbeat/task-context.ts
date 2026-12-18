@@ -634,7 +634,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   else delete context[PROMPT_SECTIONS_BEYOND_TASK_KEY];
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }
+    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions">>) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), heldElsewhere, standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
@@ -642,6 +643,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
+  // The task's brief as a kept native session holds it: the assignment without this wake's comments (their ids, bodies
+  // and files belong to the wake). Runtime selection compares its digest with the last delivered one.
+  const taskBriefSha256 = taskMarkdownAssignment
+    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] })).digest("hex")
+    : null;
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -669,6 +675,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipTaskMarkdownAssignment;
   }
+  if (taskBriefSha256) context.paperclipTaskBriefSha256 = taskBriefSha256;
+  else delete context.paperclipTaskBriefSha256;
   if (taskMarkdownCompact && taskMarkdownCompact !== taskMarkdown) {
     context.paperclipTaskMarkdownCompact = taskMarkdownCompact;
   } else {
