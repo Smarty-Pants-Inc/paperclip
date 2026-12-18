@@ -81,15 +81,13 @@ export async function parseQuestionInteractionAnswers(
   return parsed;
 }
 
-/** The Codex provider's limit on one answer text, in bytes (the Runner's Codex question response refuses a longer one). OpenCode
- * answers are bound by the portable contract only (the parser below). */
+/** Codex limits one answer text in bytes. OpenCode and ACPX use the portable response contract instead. */
 export const CODEX_ANSWER_TEXT_MAX_BYTES = 4_000;
 
 /**
  * Whether a response, as it will be SENT (after masking, which can make a text longer), is still within the bound
  * provider's limits: the portable parser's checks without the person's patterns (they were checked on what the
- * person wrote), and, for every provider but OpenCode, the Codex byte limit on each text (the Runner applies it to
- * every question response that is not OpenCode's).
+ * person wrote), plus the Codex byte limit when required by the provider binding.
  */
 export function deliveredQuestionResponseFits(questionSet: PaperclipQuestionSetPayload, storageQuestions: AskUserQuestionsPayload["questions"],
   response: PaperclipQuestionResponse, options: { codexTextLimit: boolean }): boolean {

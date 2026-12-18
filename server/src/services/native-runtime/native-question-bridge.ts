@@ -326,8 +326,8 @@ export async function deliverNativeQuestionResponse(
   // The mask can make a text longer than the provider takes: the size is checked on what is SENT. Too long, it is not
   // sent; its delivery fails (bounded) and the person is told (question-response-delivery.ts).
   if (!deliveredQuestionResponseFits(interaction.payload.questionSet, interaction.payload.questions, masked as unknown as typeof response,
-    // The Runner applies the Codex limits to every question response except OpenCode's, which follows the portable contract.
-    { codexTextLimit: run.providerKind !== "opencode" })) {
+    // ACPX and OpenCode submit portable responses. Keep the stricter limit for unknown or older bindings.
+    { codexTextLimit: run.providerKind !== "opencode" && run.providerKind !== "acpx" })) {
     logger.warn({ reason: PROVIDER_INPUT_MASKED_TOO_LONG, runId: run.id, interactionId: interaction.id },
       "native question response not sent: masked, it is longer than the provider takes");
     throw new Error(PROVIDER_INPUT_MASKED_TOO_LONG);
