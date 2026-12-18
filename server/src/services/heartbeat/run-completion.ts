@@ -72,6 +72,7 @@ import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -2245,6 +2246,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const projectAuthCheckUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ManagedProjectAuthCheckUnavailableError
       ? outerErr : null;
+    const repositoryBusy = !providerDispatchStarted && run.runtimeMode === "legacy"
+      && run.nativeSessionId === null && run.runnerInstanceId === null ? findTemporaryRepositoryError(outerErr) : null;
     const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
     const sandboxDiskFull = !storageUnavailable
@@ -2268,6 +2271,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
       projectAuthCheckUnavailable?.code ??
+      repositoryBusy?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??

@@ -69,6 +69,7 @@ interface TaskChatBubbleProps {
   animateEntry?: boolean;
   /** Action shown beside the queued state for an interruptible message. */
   queuedAction?: ReactNode;
+  queuedLabel?: string;
   /**
    * The settled run turn rendered on this bubble's footer line (round 9):
    * replaces the plain timestamp with "2:34 PM · ✓ Worked · 38s · 3 tools"
@@ -230,6 +231,7 @@ function TaskChatBubbleContent({
   item,
   animateEntry = true,
   queuedAction,
+  queuedLabel = "Queued",
   attachedTurn,
   beforeTurn,
   hideAgentIdentity = false,
@@ -510,7 +512,7 @@ function TaskChatBubbleContent({
       {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
-          <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
+          <span>{item.optimistic === "queued" ? queuedLabel : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
       ) : attachedTurn ? (
