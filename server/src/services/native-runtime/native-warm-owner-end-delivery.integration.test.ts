@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, environmentLeases, environments, agentTaskSessions,
-  issueRelations, issueThreadInteractions, issueQuestionResponseDeliveries,
+  issueRelations, issueThreadInteractions, issueQuestionResponseDeliveries, controllerInstances,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -14,6 +14,7 @@ import { createRunDispatch, WORKSPACE_BUSY_RETRY_REASON, WORKSPACE_BUSY_WAIT_KEY
 import { prepareConversationTurn } from "../agent-conversations.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { materializeNativeInteractionResponses } from "./native-interaction-bridge.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
@@ -35,13 +36,14 @@ const suite = support.supported ? describe : describe.skip;
 // while A holds the task. When A's wait ends at the bound, each of A's and B's messages must reach the task's next run
 // exactly once, on the task's own session.
 suite("a run whose wait on a warm owner ends at the bound", () => {
-  let db!: ReturnType<typeof createDb>;
+  let db!: ReturnType<typeof createDb>, peer!: ReturnType<typeof createDb>;
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let companyId = "", agentId = "", userId = "";
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-warm-owner-end-");
     db = createDb(temporary.connectionString);
+    peer = createDb(temporary.connectionString);
     companyId = randomUUID(); agentId = randomUUID(); userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`,
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
@@ -59,14 +61,14 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       issue_approvals, approvals, issue_thread_interactions, activity_log, agent_wakeup_requests, environment_leases, execution_workspaces, heartbeat_runs, issues cascade`);
   });
 
-  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+  afterAll(async () => { await peer?.$client.end(); await db?.$client.end(); await temporary?.cleanup(); });
 
   const taskRow = (id: string) => and(eq(issues.companyId, companyId), eq(issues.id, id));
   const runRow = (id: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id));
   const taskHold = (id: string) => and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, id));
 
   /** Waiter A holds the task; its message A is its owed input; message B is saved behind it. */
-  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean; mutualWait?: boolean } = {}) {
+  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean; reset?: boolean; mutualWait?: boolean; peerSaving?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), ownerRunId = randomUUID(), ownerBootId = randomUUID(), ownBootId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: mode === "refusal" && !options.otherRunHoldsLock ? "blocked" : "in_progress", assigneeAgentId: agentId,
       conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" } as typeof issues.$inferInsert);
@@ -77,7 +79,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
       sessionDisplayId: "kept-provider-session", sessionParamsJson: { sessionId } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", issueId, nativeIssueId: issueId,
-      runtimeMode: "native", status: "running", startedAt: new Date(), responsibleUserId: userId,
+      runtimeMode: "native", nativeSessionId: sessionId, status: "running", startedAt: new Date(), responsibleUserId: userId,
       contextSnapshot: { issueId, conversationSessionGeneration: 0, wakeReason: "issue_commented", wakeCommentId: a.id, wakeCommentIds: [a.id] },
       runnerProfileJson: { nativeExecutionInput: { schema: "paperclip.native-execution-input.v1" },
         sessionCheckpoint: { providerSessionId: "kept-provider-session", providerIdentity: { kind: "codex", id: "kept-provider-session" } } } });
@@ -94,14 +96,29 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
         payload: { issueId, commentId: a.id } }).returning();
       await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(runRow(runId));
       // Between re-checks, as deferNativeControllerRecovery left it; the task refuses the resume claim.
-      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "retryable_failure",
+      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, controllerBootId: ownBootId, phase: "retryable_failure",
         nextAttemptAt: new Date(Date.now() - 1_000), failureCode: "native_controller_recovery_waiting_for_owner", recoveryState: "resuming_session",
         ...(options.leaseLive ? { leaseOwner: "other-controller:resume:live", leaseExpiresAt: new Date(Date.now() + 600_000) } : {}),
         failureDetail: { originalFailureCode: "native_controller_recovery_waiting_for_owner", recoveryMode: "same_session_resume",
           providerSessionEstablished: false, providerEventsExist: false,
           waitingForOwner: { runId: ownerRunId, controllerBootId: ownerBootId, since } } });
     }
-    if (mode === "refusal") await seedReusableLease(runId, issueId);
+    if (mode === "refusal") {
+      const lease = await seedReusableLease(runId, issueId);
+      const ended = new Date(Date.now() - 12 * 60_000);
+      // Separate controller connections, same allocation. An expired predecessor lease
+      // is not proof that the peer finished saving its warm session.
+      await peer.insert(heartbeatRuns).values({ id: ownerRunId, companyId, agentId, issueId, nativeIssueId: issueId,
+        runtimeMode: "native", status: "succeeded", nativeSessionId: sessionId, createdAt: ended, finishedAt: ended,
+        runnerProfileJson: { nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } },
+          sessionCheckpoint: { providerSessionId: "kept-provider-session" } } });
+      await peer.insert(nativeRunFinalizations).values({ companyId, runId: ownerRunId, issueId, phase: "committed",
+        controllerBootId: ownerBootId, leaseExpiresAt: ended });
+      await peer.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: ownerRunId, environmentId: lease.environmentId,
+        provider: lease.provider, providerLeaseId: lease.providerLeaseId, leasePolicy: "reuse_by_environment",
+        status: "expired", acquiredAt: ended, releasedAt: ended, expiresAt: ended });
+      if (!options.peerSaving) await recordWarmSessionOwnerClosed(peer, { companyId, runId: ownerRunId, controllerBootId: ownerBootId });
+    }
     const otherRunId = randomUUID();
     if (options.otherRunHoldsLock) {
       // A scheduled retry of the task's earlier work holds the execution lock, as the stuck waiter's task showed.
@@ -127,7 +144,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       payload: { issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { issueId, taskId: issueId, commentId: b.id, wakeCommentId: b.id, source: "issue.comment", wakeReason: "issue_commented",
         ...(options.reset ? { forceFreshSession: true } : {}) } });
-    return { issueId, runId, ownerRunId, ownerBootId, otherRunId, sessionId, a, b, heartbeat, reset: options.reset === true, mutualWait: options.mutualWait === true };
+    return { issueId, runId, ownerRunId, ownerBootId, ownBootId, otherRunId, sessionId, a, b, heartbeat, reset: options.reset === true, mutualWait: options.mutualWait === true };
   }
 
   const nextRuns = (issueId: string, sourceRunId: string) => db.select().from(heartbeatRuns).where(and(
@@ -447,11 +464,35 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   async function seedReusableLease(runId: string, issueId: string) {
     const provider = "test-unavailable", pluginId = randomUUID(), providerLeaseId = randomUUID();
     const [environment] = await db.insert(environments).values({ name: `Warm ${runId}`, driver: "sandbox", config: { provider } }).returning();
-    await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+    const [lease] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
       environmentId: environment.id, provider, providerLeaseId, status: "active", leasePolicy: "reuse_by_environment",
       metadata: { driver: "sandbox", provider, pluginId, sandboxProviderPlugin: true,
-        reusableSandboxLease: { adapterType: "paperclip_runner" }, sandboxLeaseAcquisition: { outcome: "acquired" } } });
+        reusableSandboxLease: { adapterType: "paperclip_runner" }, sandboxLeaseAcquisition: { outcome: "resumed" } } }).returning();
+    return lease;
   }
+
+  it("does not stop a peer’s reusable sandbox while its completed turn is still saving", async () => {
+    const f = await waiterWithMessages("refusal", { peerSaving: true });
+    const leaseExpiresAt = new Date(Date.now() + 60_000);
+    await peer.insert(controllerInstances).values({ bootId: f.ownerBootId, processSpace: "saving", pid: 101, leaseExpiresAt });
+    await db.insert(controllerInstances).values({ bootId: f.ownBootId, processSpace: "waiting", pid: 102, leaseExpiresAt });
+    const currentLease = async () => (await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+      eq(environmentLeases.heartbeatRunId, f.runId))))[0]!;
+    const before = await currentLease();
+    // Neither a lapsed run lease nor a different controller's close can authorize a stop.
+    await recordWarmSessionOwnerClosed(db, { companyId, runId: f.ownerRunId, controllerBootId: f.ownBootId });
+    await recoverPerRun(f.heartbeat);
+    expect(await currentLease()).toEqual(before);
+    expect((await dumpState(f)).run.status).toBe("running");
+    const own = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, f.runId));
+    const [waiting] = await db.select().from(nativeRunFinalizations).where(own);
+    expect(waiting.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
+    await recordWarmSessionOwnerClosed(peer, { companyId, runId: f.ownerRunId, controllerBootId: f.ownerBootId });
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1) }).where(own);
+    await recoverPerRun(f.heartbeat);
+    expect(readStopOnlyCleanup(await currentLease())).toMatchObject({ leaseId: before.id, runId: f.runId });
+    expect((await dumpState(f)).run.errorCode).toBe("native_warm_owner_handover_timeout");
+  }, 30_000);
 
   it("keeps the reusable warm sandbox under stop-only cleanup if its plugin is unavailable", async () => {
     const f = await waiterWithMessages("refusal");
