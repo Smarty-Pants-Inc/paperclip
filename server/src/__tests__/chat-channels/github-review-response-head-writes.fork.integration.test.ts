@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { chatActions, heartbeatRuns } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -112,6 +112,43 @@ describeEmbeddedPostgres("GitHub review response head", () => {
     expect(response).toMatchObject({ status: "cancelled", result: { code: "stale_head", final: true, retryable: false } });
     expect(await chatHistoryActionBlocks(h.db, response.id)).toBe(false);
     expect(f.reads()).toBe(1);
+  });
+
+  it("settles the shared progress comment for idle sleep when a push cancels the terminal notice", async () => {
+    const f = await automatic();
+    expect(await f.execute("update_comment", progress)).toMatchObject({ status: "processed" });
+    expect(f.responseWrites.map(write => write.method)).toEqual(["POST"]);
+    const read = async () => h.db.select().from(chatActions).where(and(
+      eq(chatActions.endpointId, f.endpoint.id),
+      inArray(chatActions.kind, ["github_response_comment", "github_pr_response_comment"]),
+    ));
+    const shared = (await read()).find(action => action.kind === "github_pr_response_comment")!;
+    expect(shared.result).toMatchObject({ id: String(f.responseWrites[0].id), deliveryId: f.review.deliveryId, final: false });
+
+    f.advance();
+    const finishedAt = new Date();
+    await h.db.update(heartbeatRuns).set({ status: "failed", finishedAt, updatedAt: finishedAt })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    const responses = githubResponseCommentService(h.db, f.providerFetch);
+    await expect.poll(async () => {
+      await responses.tryAcknowledge(f.review.deliveryId);
+      return (await read()).find(action => action.kind === "github_response_comment")?.result?.final;
+    }, { timeout: 15_000 }).toBe(true);
+    await responses.processPending();
+    await responses.processTerminalResponses();
+
+    expect(f.responseWrites).toHaveLength(1);
+    const actions = await read();
+    expect(actions).toHaveLength(2);
+    expect(actions.find(action => action.kind === "github_response_comment")).toMatchObject({
+      deliveryId: f.review.deliveryId, status: "cancelled", result: { code: "stale_head", final: true, retryable: false },
+    });
+    for (const action of actions) {
+      expect(await chatHistoryActionBlocks(h.db, action.id), action.kind).toBe(false);
+    }
+    expect(actions.find(action => action.id === shared.id)).toMatchObject({
+      status: "processed", result: { ...shared.result, final: true },
+    });
   });
 
   it("keeps a manual answer without retiring a stale coalesced review's legacy placeholder", async () => {

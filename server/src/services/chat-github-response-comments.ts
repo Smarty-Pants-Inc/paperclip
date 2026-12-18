@@ -253,6 +253,22 @@ async function cancelStaleResponse(lease: Lease, source: Source) {
       result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || '{"final":true,"retryable":false,"code":"stale_head"}'::jsonb`,
     }).where(and(eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
       eq(chatActions.deliveryId, source.delivery.id), eq(chatActions.kind, "github_response_comment")));
+    // A push can strand published progress without a terminal edit. Settle
+    // only this delivery's receipt, never a newer request's shared comment.
+    if (isMainPullResponse(source)) {
+      await tx.update(chatActions).set({
+        result: sql`${chatActions.result} || '{"final":true}'::jsonb`, updatedAt: new Date(),
+      }).where(and(
+        eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
+        eq(chatActions.conversationId, source.conversation.id), eq(chatActions.kind, "github_pr_response_comment"),
+        eq(chatActions.status, "processed"), sql`${chatActions.result}->>'deliveryId' = ${source.delivery.id}`,
+        sql`${chatActions.result}->>'final' = 'false'`,
+      ));
+    }
+    await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+      companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+      conversationId: source.conversation.id, deliveryId: source.delivery.id,
+    });
   });
 }
 
