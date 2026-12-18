@@ -1,5 +1,6 @@
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
+import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -728,6 +729,52 @@ export async function heldConversationComments(
   return { hold, comments };
 }
 
+/**
+ * What holds a chat message from its agent now, or null when it can be delivered: the agent cannot be invoked (paused,
+ * an invalid reporting chain, ...) or its daily limit is reached. The one check both the Send's delivery
+ * (deliverConversationComments) and the queue read's sendWouldSteer make.
+ */
+export async function conversationDeliveryBlock(
+  connection: Db,
+  issue: { companyId: string; conversationAgentId?: string | null },
+  prefetchedAgent?: typeof agents.$inferSelect,
+): Promise<{ reason: string; retryAt?: number } | null> {
+  if (!issue.conversationAgentId) return { reason: "no_chat_agent" };
+  const agent = prefetchedAgent ?? (await connection.select().from(agents).where(and(
+    eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
+  )))[0];
+  // Match queue admission: setup may retain accepted work, but a pause or
+  // invalid reporting chain must leave the durable comment outbox untouched.
+  const [invokability, hold] = await Promise.all([
+    evaluateAgentInvokabilityFromDb(connection, agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent),
+    agent ? conversationDeliveryHold(connection, agent) : null,
+  ]);
+  if (!invokability.invokable) return { reason: invokability.reason };
+  if (!agent) return { reason: "agent_not_found" };
+  return hold ? { reason: hold.reason, retryAt: hold.retryAt } : null;
+}
+
+/** The person's explicit Steer of a message that a delivery hold deferred, saved on the message (see rememberExplicitSteer). */
+function savedExplicitSteerRunId(comment: typeof issueComments.$inferSelect): string | null {
+  const runId = comment.metadata?.chatExplicitSteer?.runId;
+  return typeof runId === "string" ? runId : null;
+}
+
+/**
+ * Ours: a hold (a pause, the daily limit) defers a message before its wake exists, and the explicit Steer chosen at
+ * Send travels only on that wake. Save it on the still-owed message, so the later delivery (the recovery retry) carries
+ * it for the run it was sent into, not the agent's default. It still names only that run.
+ */
+async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: string }, steer?: { commentId: string; runId: string }) {
+  if (!steer) return;
+  await tx.update(issueComments).set({
+    metadata: sql`coalesce(${issueComments.metadata}, '{"version":1}'::jsonb) || ${JSON.stringify({ chatExplicitSteer: { runId: steer.runId } })}::jsonb`,
+  }).where(and(eq(issueComments.id, steer.commentId), eq(issueComments.companyId, issue.companyId),
+    eq(issueComments.issueId, issue.id),
+    sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${issue.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`));
+}
+
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
@@ -745,35 +792,21 @@ export async function deliverConversationComments(
       contextSnapshot: Record<string, unknown>;
     },
   ) => Promise<unknown>,
-  options: { onDeferredDeadline?: (at: number) => void } = {},
+  options: {
+    onDeferredDeadline?: (at: number) => void;
+    /** A person's explicit Steer of one message at Send, for the run it was sent into: carried on that message's own wake. */
+    explicitSteer?: { commentId: string; runId: string };
+  } = {},
 ) {
   if (!issue.conversationAgentId) return;
   const canDeliver = async (
     connection: Db,
     prefetchedAgent?: typeof agents.$inferSelect,
   ): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
-    const agent = prefetchedAgent ?? (await connection.select().from(agents).where(and(
-      eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
-    )))[0];
-    if (!agent) {
-      return evaluateAgentInvokabilityFromDb(connection, agent);
-    }
-    // Match queue admission: setup may retain accepted work, but a pause or
-    // invalid reporting chain must leave the durable comment outbox untouched.
-    // Overlap invokability and daily-cap hold reads; check invokability first.
-    const [invokability, hold] = await Promise.all([
-      evaluateAgentInvokabilityFromDb(
-        connection,
-        isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent,
-      ),
-      conversationDeliveryHold(connection, agent),
-    ]);
-    if (!invokability.invokable) return invokability;
-    // A reached daily limit is a temporary hold, not a reason to consume the
-    // message: admission would record it as a terminal skip.
-    if (!hold) return invokability;
-    options.onDeferredDeadline?.(hold.retryAt);
-    return { invokable: false, reason: hold.reason };
+    const block = await conversationDeliveryBlock(connection, issue, prefetchedAgent);
+    if (!block) return { invokable: true };
+    if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
+    return { invokable: false, reason: block.reason };
   };
   for (;;) {
     const delivered = await db.transaction(async (tx) => {
@@ -792,8 +825,10 @@ export async function deliverConversationComments(
       for (let i = 0; i < undelivered.length; i += 1) {
         const comment = undelivered[i]!;
         if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
+          await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
           return "deferred" as const;
         }
+        const steerRunId = options.explicitSteer?.commentId === comment.id ? options.explicitSteer.runId : savedExplicitSteerRunId(comment);
         await resumeConversationForReset(db, comment);
         try {
           await enqueue(issue.conversationAgentId!, {
@@ -803,7 +838,8 @@ export async function deliverConversationComments(
             idempotencyKey: `conversation-comment:${comment.id}`,
             requestedByActorType: "user",
             requestedByActorId: comment.authorUserId,
-            payload: { issueId: issue.id, commentId: comment.id },
+            payload: { issueId: issue.id, commentId: comment.id,
+              ...(steerRunId ? chatExplicitSteerPayload(steerRunId) : {}) },
             contextSnapshot: {
               issueId: issue.id,
               ...(issue.projectId ? { projectId: issue.projectId } : {}),
@@ -822,7 +858,10 @@ export async function deliverConversationComments(
             ? await canDeliver(tx as unknown as Db) : null;
           const reason = error instanceof HttpError && error.details && typeof error.details === "object"
             ? (error.details as Record<string, unknown>).reason : null;
-          if (current && !current.invokable && reason === current.reason) return "deferred" as const;
+          if (current && !current.invokable && reason === current.reason) {
+            await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
+            return "deferred" as const;
+          }
           throw error;
         }
       }

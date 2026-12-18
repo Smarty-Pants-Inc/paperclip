@@ -172,7 +172,7 @@ const support = await getEmbeddedPostgresTestSupport();
       .toEqual({ refused: true, sent: 1 });
   });
 
-  it("GitHub inbound steering: masks the registered value in the steered review update", async () => {
+  it.each([undefined, "queue", "steer", "interrupt"])("GitHub review update follows the %s default and masks any steered copy", async chatDelivery => {
     const companyId = randomUUID(), userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Reviewer", email: `${userId}@example.test`,
       createdAt: new Date(), updatedAt: new Date() });
@@ -181,7 +181,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
       status: "active", membershipRole: "owner" });
     const [agent] = await db.insert(agents).values({ companyId, name: "Reviewer", adapterType: "paperclip_runner",
-      status: "idle", runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } }).returning();
+      status: "idle", runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true, chatDelivery } } }).returning();
     const [application] = await db.insert(toolApplications).values({ companyId, name: "GitHub", type: "mcp_http" }).returning();
     const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id,
       uid: randomUUID(), name: "GitHub", transport: "rest_api" }).returning();
@@ -232,6 +232,12 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally {
       owner.unregisterDeferredWakeOwner();
       await heartbeat.drainActiveRunExecutions();
+    }
+    if (chatDelivery === "queue") {
+      expect(sent).toHaveLength(0);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+      expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      return;
     }
     expect(sent).toHaveLength(1);
     expect({ unmasked: sent[0]!.includes(SECRET), isTheUpdate: sent[0]!.includes("New commit; CI printed token=") })

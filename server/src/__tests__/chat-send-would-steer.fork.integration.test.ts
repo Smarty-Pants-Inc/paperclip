@@ -10,6 +10,8 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { deliverConversationComments } from "../services/agent-conversations.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -62,10 +64,27 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     expect(observed).toEqual({ readStatus: 200, sendWouldSteer: true, sendStatus: 201, steered: true });
   }, 60_000);
 
-  it("the agent's daily limit holds the message: false, and the Send is not steered", async () => {
-    // The running reply is today's one run.
-    const observed = await readThenSend(await seed({ runtimeConfig: { heartbeat: { maxDailyRuns: 1 } } }));
-    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+  it("the daily limit defers an explicit Steer, then the wake retains it despite the Queue default", async () => {
+    const f = await seed({ runtimeConfig: { heartbeat: { maxDailyRuns: 1, chatDelivery: "queue" } } });
+    expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+    const [saved] = await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+    expect(saved?.metadata?.chatExplicitSteer).toEqual({ runId: f.runId });
+    await ctx.db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 86_400_000) }).where(eq(heartbeatRuns.id, f.runId));
+    const [chat] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    const heartbeat = heartbeatService(ctx.db);
+    try {
+      await deliverConversationComments(ctx.db, chat!, heartbeat.wakeup);
+      const [wake] = await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey,
+        `conversation-comment:${saved!.id}`));
+      expect(wake?.payload?.chatExplicitSteer).toEqual({ runId: f.runId });
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 60_000);
+
+  it("an explicit Steer wins over the agent's Queue default at selection", async () => {
+    const f = await seed({ runtimeConfig: { heartbeat: { chatDelivery: "queue" } } });
+    expect(await readThenSend(f)).toEqual({ readStatus: 200, sendWouldSteer: true, sendStatus: 201, steered: true });
   }, 60_000);
 
   it("a single opening still awaiting its first answer permits a steer", async () => {

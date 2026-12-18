@@ -113,6 +113,7 @@ import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAccepts
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
@@ -20226,6 +20227,8 @@ export function issueRoutes(
       // The outbox owns delivery; there is no queue to edit, send or discard.
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
+    // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
+    if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
     );
@@ -20391,7 +20394,10 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (issue.conversationAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") throw conflict("Conversation messages are processed in order at turn boundaries");
+      // The chat agent's own delivery default allows a person's Steer; with none, the instance setting decides (agent-chat-delivery.ts).
+      if (issue.conversationAgentId && !chatManualSteeringAllowed({ inChat: true, agent: (await db.select({ adapterType: agents.adapterType,
+        runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId))).limit(1))[0] }))
+        throw conflict("Conversation messages are processed in order at turn boundaries");
       const decision = await decideIssueAccess(req, issue, "issue:comment");
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       // Seam 0251: a run a person is stopping takes no new steer (the 0233 mark is set before its interrupt).
@@ -22376,6 +22382,7 @@ export function issueRoutes(
           const [lockedSelection] = await tx.select({
             assigneeAdapterOverrides: issueRows.assigneeAdapterOverrides,
             executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+            executionRunId: issueRows.executionRunId,
           }).from(issueRows).where(and(
             eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
           )).for("update");
@@ -22406,9 +22413,17 @@ export function issueRoutes(
               send: true,
             });
           }
-          const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
-            ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
-            ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
+          // The person's choice for this message wins; with none, the agent's own default applies while a reply runs.
+          const agentChatDelivery = !existing && !req.body.chatDelivery ? readAgentChatDelivery(sendState?.agent?.runtimeConfig) : null;
+          const [liveRun] = agentChatDelivery && agentChatDelivery !== "steer" && lockedSelection?.executionRunId
+            ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.id, lockedSelection.executionRunId), eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.agentId, issue.conversationAgentId!), eq(heartbeatRuns.status, "running"))) : [];
+          const delivery = existing ? undefined : chatDeliveryForSend({
+            requested: req.body.chatDelivery, agentDefault: agentChatDelivery, liveRunId: liveRun?.id ?? null });
+          const chatDeliveryIntent = delivery ? {
+            ...delivery, revision: randomUUID(), state: "pending" as const,
+            ...(delivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
           } : undefined;
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
@@ -22447,10 +22462,15 @@ export function issueRoutes(
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
+          // Carry a person's explicit Steer on this message's wake even under a Queue default.
+          const steerRunId = req.body.chatDelivery?.mode === "steer" ? req.body.chatDelivery.runId
+            ?? (await db.select({ runId: issueRows.executionRunId }).from(issueRows).where(and(eq(issueRows.id, issue.id),
+              eq(issueRows.companyId, issue.companyId))))[0]?.runId ?? null : null;
           // Both post-commit steps run at once (upstream); a refusal is reported, any other failure still fails the request.
           const chatPostCommitResults = await Promise.allSettled([
             issueReferencesSvc.syncComment(comment.id),
-            deliverConversationComments(db, issue, heartbeat.wakeup),
+            deliverConversationComments(db, issue, heartbeat.wakeup,
+              steerRunId ? { explicitSteer: { commentId: comment.id, runId: steerRunId } } : {}),
           ]);
           for (const result of chatPostCommitResults) {
             if (result.status === "rejected") {

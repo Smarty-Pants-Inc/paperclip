@@ -1,9 +1,10 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { providerInputRedactor } from "../../../services/provider-input-redaction.js";
-import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { logger } from "../../../middleware/logger.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { chatMessageSteers, wakeCarriesExplicitSteer } from "../../../services/agent-chat-delivery.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
@@ -11,7 +12,7 @@ import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../ser
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
-import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
+import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -136,9 +137,17 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
     eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt),
   )))[0];
   if (!isAnswer && !comment) return;
-  if (!comment?.authorAgentId && process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false") return;
-  if (comment && (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn" ||
-      isConversationReset(comment.body))) return;
+  // The agent's own chat default, else the instance setting (agent-chat-delivery.ts).
+  const [receiver] = await db.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig }).from(agents)
+    .where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))).limit(1);
+  const inChat = Boolean(row.issue.conversationAgentId);
+  // Parked input and a person's explicit Steer for this run are not held by a 'queue' default (findAutomaticSteeringHead).
+  const exempt = wake.payload?.preDispatchInputOnly === true || wakeCarriesExplicitSteer(wake.payload, row.run.id);
+  if (!comment?.authorAgentId && !chatMessageSteers({ agent: receiver, inChat, source: "person", exempt })) return;
+  // A saved choice holds the message, except a Queue choice whose reply has ended (queueHoldSpent).
+  if (comment && ((comment.chatDeliveryIntent?.mode && !await queueHoldSpent(db, { companyId: scope.companyId,
+      intent: comment.chatDeliveryIntent, activeRunId: row.run.id, parked: wake.payload?.preDispatchInputOnly === true })) ||
+      comment.chatDeliveryIntent?.state === "withdrawn" || isConversationReset(comment.body))) return;
   const userId = answeredByUserId ?? comment?.authorUserId;
   const actor = comment?.authorAgentId
     ? { actorType: "agent" as const, actorId: comment.authorAgentId, agentId: comment.authorAgentId,
@@ -150,7 +159,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   const allowLegacyAgentTurn = !split && comment?.authorType === "agent" &&
     Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
     comment.authorAgentId !== row.issue.assigneeAgentId &&
-    (!row.issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "true");
+    chatMessageSteers({ agent: receiver, inChat, source: "agent", exempt });
   const queueState = { wake, state: "deferred" as const, queueRun: null };
   const board = await readBoardQueuedComments({ executor: db, issue: row.issue, activeRun: row.run, actor, queueState });
   const entry = board.entries.find(entry => entry.comment.id === head.commentId);
