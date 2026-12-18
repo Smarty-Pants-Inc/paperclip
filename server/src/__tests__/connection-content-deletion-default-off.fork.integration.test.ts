@@ -591,6 +591,28 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await expectNothingDeleted(f);
   }, 120_000);
 
+  it("refuses activity rows that would forge a case, and raises no task for them", async () => {
+    const f = await fixture();
+    // A board user may post company activity, but not the server's own case rows: a forged owed row would raise a
+    // task for a connection that never asked, and a forged raised row could hide a real case.
+    const forgedConnectionId = randomUUID();
+    for (const action of ["tool_connection.content_deletion_case_owed", "tool_connection.content_deletion_case_raised"]) {
+      const forged = await server.api("POST", `/companies/${f.companyId}/activity`, {
+        actorType: "system", actorId: "connection-content-deletion", action,
+        entityType: "connection_content_deletion_case", entityId: forgedConnectionId,
+        details: { reason: "requested", caseKey: randomUUID() },
+      });
+      // Soft, so that a refusal missing still shows below what the forgery does.
+      expect.soft(forged.status).toBe(403);
+    }
+    // A real case afterwards is raised; the worker's pass, which reads every owed row, raises nothing for the forgery.
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    await expectCases(f, "requested", 1);
+    expect.soft(server.lines.filter((line) => line.connectionId === forgedConnectionId).map((line) => line.msg)).toEqual([]);
+    expect.soft(await tasksOf(f.companyId)).toHaveLength(1);
+    expect(await recordedOn(forgedConnectionId, "tool_connection.content_deletion_case_owed")).toEqual([]);
+  }, 120_000);
+
   it("raises the case to the agent named in the setting, whatever the letter case of its id", async () => {
     const f = await fixture({ caseAgentId: capitalizedCaseAgentId });
     expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
