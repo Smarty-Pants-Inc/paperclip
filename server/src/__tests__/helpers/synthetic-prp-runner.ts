@@ -15,7 +15,7 @@ export interface SyntheticRunner {
   nextCommand(timeoutMs?: number): Promise<Frame>;
   /** Answers a command frame as completed with this result. */
   answer(command: Frame, result: Record<string, unknown>): void;
-  /** Sends an event and waits for the controller's acknowledgement of it. */
+  /** Sends an event and waits until the controller's acknowledged cursor has reached it. */
   sendEvent(identity: SyntheticIdentity, sourceSeq: number, eventType: string, payload: Record<string, unknown>): Promise<void>;
   close(): void;
 }
@@ -126,7 +126,8 @@ export async function connectSyntheticRunner(
       for (;;) {
         const frame = await next();
         if (frame === null) throw new Error("controller closed the connection");
-        if (frame.kind === "ack" && (frame.payload as { ackedSourceSeq?: number }).ackedSourceSeq === sourceSeq) return;
+        // A replayed event is answered with the cursor it already reached, which can be past it.
+        if (frame.kind === "ack" && ((frame.payload as { ackedSourceSeq?: number }).ackedSourceSeq ?? 0) >= sourceSeq) return;
       }
     },
     close: () => socket.close(),
