@@ -111,7 +111,11 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+    const edits: { beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void> } = {};
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async () => edits.beforeCheckout?.(),
+      beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
+      nativeSessionBackendFactory: execution => {
       const backend = driver(execution);
       return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => {
@@ -191,7 +195,7 @@ child.on('exit', code => process.exit(code ?? 0));
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
-      drain, earlyPass: await earlyPass,
+      drain, edits, root, calls, earlyPass: await earlyPass,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
       async recover(fault: string) {
         await writeFile(mode, fault);
@@ -388,6 +392,51 @@ child.on('exit', code => process.exit(code ?? 0));
       retryOf: null, exact: undefined, delivery: "invalidated" });
     expect(await t.recover("ok")).toHaveLength(2);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
+  }, 120_000);
+
+  realProcessIt.each(["backlog", "blocked"] as const)("a board move to %s wins before crash admission", async status => {
+    const t = await task();
+    await t.settle();
+    const unblockDescriptor = status === "blocked" ? { owner: { userId: t.owner }, action: "Wait for the April report." } : null;
+    await deliverReconciledExecutions(t.db, async (agentId, wake) => {
+      // The delivery worker has read the old status but has not acquired the admission lock.
+      await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status, unblockDescriptor });
+      return t.heartbeat.wakeup(agentId, wake);
+    });
+    const runs = await t.recover("ok");
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect({ status: issue!.status, unblockDescriptor: issue!.unblockDescriptor, attempts: runs.length,
+      delivery: (await t.holds())[0]!.evidence.continuationDelivery, calls: await t.opens() }).toEqual({ status, unblockDescriptor,
+      attempts: 2, delivery: "invalidated", calls: ["thread/start:-", t.resume] });
+  }, 120_000);
+
+  realProcessIt.each(["beforeCheckout", "beforeDispatch"] as const)("a board block after claim wins: %s", async phase => {
+    const t = await task();
+    await t.settle();
+    const unblockDescriptor = { owner: { userId: t.owner }, action: "Wait for the April report." };
+    t.edits[phase] = async () => {
+      delete t.edits[phase];
+      await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "blocked", unblockDescriptor });
+    };
+    const runs = await t.recover("ok");
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect({ status: issue!.status, unblockDescriptor: issue!.unblockDescriptor, run: runs[2]?.status, calls: await t.opens() })
+      .toEqual({ status: "blocked", unblockDescriptor, run: "cancelled", calls: ["thread/start:-", t.resume] });
+    expect(await t.recover("ok")).toHaveLength(3);
+  }, 120_000);
+
+  realProcessIt("a switch to a direct adapter stops the Pi recovery at the board once", async () => {
+    const t = await task();
+    await t.settle();
+    await t.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, cwd: t.root,
+      args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(t.calls)}, 'direct\\n')`] } }).where(eq(agents.id, t.agentId));
+    const runs = await t.recover("ok");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await t.status()).toBe("blocked");
+    expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
+    expect((await t.cards()).filter(item => item.subject.kind === "recovery_action")).toHaveLength(1);
+    expect(await t.recover("ok")).toHaveLength(runs.length);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
   }, 120_000);
 
   realProcessIt("a resolved workspace sibling cannot continue a crash the board holds", async () => {
