@@ -7,7 +7,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
-import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
+import { readWorkspaceInventory, readonlyWorkspaceGitScript, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
@@ -382,11 +382,10 @@ const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=awai
  * of the tree. The bound is far below the helper-install command's budget, and the install then exits.
  */
 const TREE_SIZE_BOUND_MS = 20_000;
-const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise(resolve=>{let bytes=0,stop=false;const pending=[[root,false]],until=Date.now()+ms;
+const TREE_SIZE_SCRIPT = String.raw`${readonlyWorkspaceGitScript()}const treeBytes=(root,limit,ms)=>new Promise(resolve=>{let bytes=0,stop=false;const pending=[[root,false]];
  const timer=setTimeout(()=>{stop=true;resolve(null);},ms);const done=v=>{clearTimeout(timer);resolve(v);};
- const tracked=(dir,name)=>new Promise(ok=>require('node:child_process').execFile('git',['-C',dir,'ls-files','-z','--',name],
-  {timeout:Math.max(1,until-Date.now()),maxBuffer:1048576,env:{...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0'}},
-  (error,stdout)=>ok(error?true:stdout.length>0)));
+ const gitRead=workspaceGitReader(AbortSignal.timeout(ms),1048576,ms);
+ const tracked=(dir,name)=>gitRead(dir,['ls-files','-z','--',name]).then(stdout=>stdout.length>0,()=>true);
  (async()=>{while(pending.length){if(stop)return;const [dir,parentRepository]=pending.pop(),entries=await fs.readdir(dir,{withFileTypes:true});
    const repository=parentRepository||entries.some(e=>e.name==='.git'),dependencies=entries.some(e=>e.name==='package.json'&&e.isFile());
    for(const entry of entries){if(stop)return;if(bytes>=limit)return done(limit);const file=path.join(dir,entry.name);

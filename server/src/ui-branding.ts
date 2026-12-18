@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { parseBuildCommit, readBuildCommit } from "./build-commit.js";
+import { readBuildCommit } from "./build-commit.js";
+import { readCheckoutCommit } from "./server-info.js";
 
 const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
 const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
@@ -224,15 +223,8 @@ function replaceMarkedBlock(html: string, startMarker: string, endMarker: string
 
 let checkoutCommit: string | null | undefined;
 /** The checkout's HEAD, read once: a source checkout run without a build marker, as the UI build used to read it. */
-function readCheckoutCommit(): string | null {
-  if (checkoutCommit !== undefined) return checkoutCommit;
-  try {
-    checkoutCommit = parseBuildCommit(execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1000,
-    }));
-  } catch {
-    checkoutCommit = null;
-  }
+function cachedCheckoutCommit(): string | null {
+  if (checkoutCommit === undefined) checkoutCommit = readCheckoutCommit();
   return checkoutCommit;
 }
 
@@ -243,7 +235,7 @@ function readCheckoutCommit(): string | null {
  * checkout's HEAD.
  */
 export function pageBuildCommit(env: NodeJS.ProcessEnv = process.env): string | null {
-  return readBuildCommit({ environmentCommit: env.PAPERCLIP_BUILD_COMMIT ?? null }) ?? readCheckoutCommit();
+  return readBuildCommit({ environmentCommit: env.PAPERCLIP_BUILD_COMMIT ?? null }) ?? cachedCheckoutCommit();
 }
 
 export function renderBuildCommitMeta(commit: string | null): string {
