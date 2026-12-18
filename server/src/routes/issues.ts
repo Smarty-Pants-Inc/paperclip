@@ -341,6 +341,7 @@ import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-ta
 import {
   createAutomaticGoalCommentSteering,
   createQueuedCommentQueue,
+  reconsiderQueuedCommentSteering,
   requireQueuedCommentMutationTarget,
   wakeDispatchesBefore,
   wakeDispatchOrder,
@@ -22456,6 +22457,15 @@ export function issueRoutes(
               reportRefusal(result.reason, "delivery");
               deliveryRefused = true;
             }
+          }
+          // A chat comment's wake skips the post-admission steering attempt (heartbeat/queue.ts, the
+          // 'conversation-comment:' key), and a long turn raises no run event that retries it. Try once here, after
+          // the commit and outside every lock: a message saved while the run works is steered into its live turn
+          // now, not at the next turn event (steer by default in chat). The worker's own
+          // fences still decide, and a run with no active turn leaves the message queued for the tool-boundary retry.
+          if (!deliveryRefused && issue.conversationAgentId) {
+            void reconsiderQueuedCommentSteering(db, { companyId: issue.companyId, issueId: issue.id,
+              agentId: issue.conversationAgentId }).catch(() => undefined);
           }
           if (intent?.mode === "interrupt" && intent.submission?.status === "unresolved" && intent.state === "pending") {
             const input = { issue, actor, fromSavedIntent: true as const, deliveryRefused,
