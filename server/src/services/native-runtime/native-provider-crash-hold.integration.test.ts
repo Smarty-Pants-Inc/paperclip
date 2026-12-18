@@ -38,16 +38,23 @@ describe("a first native provider process crash", () => {
 
   /** One agent with a task in progress and a native run that crashes at provider start. */
   async function crashedRun(failure: Error = new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null),
-    options: { beforeRun?: (f: { companyId: string; issueId: string }) => Promise<void> | void; pi?: boolean } = { pi: true }) {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), boardUserId = `board-${companyId}`;
-    await db.insert(companies).values({ id: companyId, name: "Crash hold", issuePrefix: `C${companyId.slice(0, 6).toUpperCase().replace(/-/g, "")}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", permissions: {},
-      adapterConfig: { provider: "opencode", model: "test-model" } });
-    await db.insert(authUsers).values({ id: boardUserId, name: "Board", email: `${boardUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: boardUserId, status: "active", membershipRole: "owner" });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Reconcile the ledger", status: "in_progress", workMode: "standard",
-      assigneeAgentId: agentId, createdByUserId: boardUserId, responsibleUserId: boardUserId });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: boardUserId, contextSnapshot: { issueId } });
+    options: { beforeRun?: (f: { companyId: string; issueId: string }) => Promise<void> | void; pi?: boolean;
+      /** A later run of the same task, on the given saved session (the task's earlier crash is `retryOfRunId`). */
+      on?: { companyId: string; agentId: string; issueId: string; boardUserId: string; sessionId: string; retryOfRunId: string } } = { pi: true }) {
+    const companyId = options.on?.companyId ?? randomUUID(), agentId = options.on?.agentId ?? randomUUID(),
+      issueId = options.on?.issueId ?? randomUUID(), runId = randomUUID(), boardUserId = options.on?.boardUserId ?? `board-${companyId}`;
+    if (!options.on) {
+      await db.insert(companies).values({ id: companyId, name: "Crash hold", issuePrefix: `C${companyId.slice(0, 6).toUpperCase().replace(/-/g, "")}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner", permissions: {},
+        adapterConfig: { provider: "opencode", model: "test-model" } });
+      await db.insert(authUsers).values({ id: boardUserId, name: "Board", email: `${boardUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: boardUserId, status: "active", membershipRole: "owner" });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Reconcile the ledger", status: "in_progress", workMode: "standard",
+        assigneeAgentId: agentId, createdByUserId: boardUserId, responsibleUserId: boardUserId });
+    }
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: boardUserId,
+      contextSnapshot: options.on ? { issueId, previousRunId: options.on.retryOfRunId, retryOfRunId: options.on.retryOfRunId } : { issueId },
+      ...(options.on ? { nativeSessionId: options.on.sessionId, retryOfRunId: options.on.retryOfRunId } : {}) });
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
       .where(eq(heartbeatRuns.id, runId)).returning();
@@ -69,7 +76,9 @@ describe("a first native provider process crash", () => {
       ...(options.pi ? { sessionCheckpoint: { identity: { runId, sessionId: native.normalizedSessionId } } } : {}) },
       ...(options.pi ? { driverKind: "pi_rpc", nativeSessionId: native.normalizedSessionId } : {}) }).where(eq(heartbeatRuns.id, runId));
     // A Pi run's saved task session, as the run's own write leaves it: it names this run and this session.
-    if (options.pi) await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+    if (options.pi && options.on) await db.update(agentTaskSessions).set({ lastRunId: runId }).where(and(
+      eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.taskKey, issueId)));
+    else if (options.pi) await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
       sessionParamsJson: { sessionId: native.normalizedSessionId }, sessionDisplayId: native.normalizedSessionId, lastRunId: runId });
     await options.beforeRun?.({ companyId, issueId });
     provider.execute.mockReset().mockRejectedValue(failure);
@@ -189,6 +198,33 @@ describe("a first native provider process crash", () => {
       .filter(run => run.id !== f.runId);
     expect(next, "the system continues nothing it handed to the board").toEqual([]);
     expect(await holdOf(f.issueId)).toMatchObject({ ownerType: "board", status: "active" });
+  }, 120_000);
+
+  it("gives the board a crash that repeats on the same session after the system's one continuation", async () => {
+    const f = await crashedRun();
+    await release(f);
+    await settleUnrecoverableExecutions(db, new Date());
+    expect(await holdOf(f.issueId), "the first crash was settled into the system's continuation").toMatchObject({ status: "resolved", ownerType: "system" });
+    const [first] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const again = await crashedRun(undefined, { pi: true, on: { ...f, sessionId: first!.nativeSessionId!, retryOfRunId: f.runId } });
+    await release(again);
+    const [repeat] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${again.runId}`));
+    const [second] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, again.runId));
+    expect({
+      sameSession: second!.nativeSessionId === first!.nativeSessionId,
+      hold: { cause: repeat?.cause, ownerType: repeat?.ownerType, status: repeat?.status },
+      task: (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status,
+      blockedRows: (await blockedRows(f.issueId)).filter(row => row.runId === again.runId).length,
+    }).toEqual({
+      sameSession: true,
+      hold: { cause: "native_provider_process_crashed", ownerType: "board", status: "active" },
+      task: "blocked",
+      blockedRows: 1,
+    });
+    await settleUnrecoverableExecutions(db, new Date());
+    const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, repeat!.id));
+    expect(after, "the system's pass leaves the repeat with the board").toMatchObject({ ownerType: "board", status: "active" });
   }, 120_000);
 
   it("keeps a person-owned stop of the same shape with the board (guard)", async () => {
