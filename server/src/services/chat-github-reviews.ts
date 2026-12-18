@@ -28,6 +28,7 @@ import {
   readGitHubPullRequestArtifacts,
   resolveGitHubArtifactBodyFromAttachment,
 } from "./chat-channels/github/pr-artifacts.js";
+import { readCurrentGitHubWakeLabels } from "./chat-channels/github/wake-authority.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
@@ -395,6 +396,14 @@ const formalSchema = commentSchema
   })
   .strict();
 
+// Only automatic scheduling filters can retire a review. A lost identity,
+// sponsor, repository or tool grant still needs the normal authority refusal.
+const automaticReviewFilters = new Set([
+  "mentions_only", "guest_automatic_reviews_disabled", "event_disabled", "draft", "bot_author",
+  "author_not_included", "author_excluded", "branch_excluded", "required_label_missing", "label_excluded",
+]);
+const reviewNotAdmitted = "github_review_no_longer_admitted";
+
 export type StopSupersededGitHubReviewRun = (runId: string) => Promise<{ status: string } | null>;
 
 export function githubChatReviewService(
@@ -402,7 +411,7 @@ export function githubChatReviewService(
   fetchImpl = fetch,
   stopSupersededRun?: StopSupersededGitHubReviewRun,
 ) {
-  async function scope(session: Session, publishing = false) {
+  async function scope(session: Session, publishing = false, requestFetch = fetchImpl) {
     if (!session.agentId || !session.issueId || !session.runId)
       throw forbidden(
         "GitHub bot tools require an active assigned-agent task run",
@@ -487,12 +496,32 @@ export function githubChatReviewService(
       throw forbidden("The initiating GitHub person is no longer authorized");
     const automatic = (source.delivery.normalizedEvent.githubAutomatic ?? source.delivery.normalizedEvent.githubIssue) as
       { context: GitHubAutomaticEventContext } | undefined;
-    if (
-      automatic &&
-      !(await githubAutomaticAdmission(db, source.endpoint, automatic.context))
-        ?.allowed
-    )
-      throw forbidden("Automatic GitHub task authority is no longer available");
+    if (automatic) {
+      const { context } = automatic;
+      const automaticReview = source.delivery.normalizedEvent.githubAutomatic && !source.delivery.normalizedEvent.githubManual
+        && "pullNumber" in context && source.delivery.state === "processed";
+      let admission = await githubAutomaticAdmission(db, source.endpoint, context);
+      // A delayed wake can be admitted on refreshed labels without rewriting
+      // the webhook. Recheck the same open head before retiring that review.
+      if (automaticReview && (admission?.reason === "required_label_missing" || admission?.reason === "label_excluded")) {
+        const { labels } = await readCurrentGitHubWakeLabels(db, requestFetch, {
+          companyId: session.companyId, endpointId: source.endpoint.id, deliveryId: source.delivery.id,
+          repositoryId: context.repositoryId, repository: context.repository, pullNumber: context.pullNumber, headSha: context.headSha,
+        });
+        admission = await githubAutomaticAdmission(db, source.endpoint, { ...context, labels });
+      }
+      if (!admission?.allowed) {
+        if (!publishing && automaticReview && admission && automaticReviewFilters.has(admission.reason)) {
+          throw forbidden(
+            `The current reviewer settings exclude this automatic review (${admission.reason}). ` +
+            "Stop this review and finish the task as done. Do not block the task, retry the review tools, " +
+            "post a review as a comment, or ask anyone to request a review.",
+            { reasonCode: reviewNotAdmitted, admissionReason: admission.reason, retryable: false },
+          );
+        }
+        throw forbidden("Automatic GitHub task authority is no longer available");
+      }
+    }
     const repositoryId = String(
       source.resource.metadata?.providerRepositoryId ?? "",
     );
@@ -988,7 +1017,17 @@ export function githubChatReviewService(
     const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
     const tracePreflight = <T>(phase: GitHubPublicationPreflight, work: () => Promise<T>) =>
       name === "submit_review" ? traceGitHubPublication(`preflight.${phase}`, work) : work();
-    const source = await tracePreflight("scope", () => scope(session));
+    let source;
+    try {
+      source = await tracePreflight("scope", () => scope(session));
+    } catch (error) {
+      // As with a superseded head, the repeatable preflight has a definitive
+      // outcome. No provider write started or needs recovery.
+      if (name !== "begin_review" || !(error instanceof HttpError)) throw error;
+      const details = error.details as Record<string, unknown> | undefined;
+      if (details?.reasonCode !== reviewNotAdmitted) throw error;
+      return { status: "not_admitted", message: error.message, ...details };
+    }
     if (
       invocationId &&
       (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(name)
@@ -1638,7 +1677,7 @@ export function githubChatReviewService(
         try {
           if (!session || session.companyId !== action.companyId)
             throw forbidden("Invalid GitHub publication binding");
-          const source = await scope(session, true);
+          const source = await scope(session, true, lease.fetch);
           if (
             source.endpoint.id !== action.endpointId ||
             source.conversation.id !== action.conversationId ||
@@ -1685,7 +1724,7 @@ export function githubChatReviewService(
             );
           };
           const currentHead = async (expected: string) => {
-            const currentSource = await scope(session, true);
+            const currentSource = await scope(session, true, lease.fetch);
             await assertPublicationAuthority(currentSource, action);
             if (action.payload.operation === "formal_review")
               assertFormalPermission(
@@ -1721,9 +1760,9 @@ export function githubChatReviewService(
           if (operation === "comment" || operation === "update_comment") {
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
               body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
-            }, async () => assertPublicationAuthority(await scope(session, true), action));
+            }, async () => assertPublicationAuthority(await scope(session, true, lease.fetch), action));
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
-              receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
+              receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true, lease.fetch), action));
             emitProcessedActionMessage = true;
           } else if (operation === "publish_artifact") {
             const parsed = parsePublishGitHubArtifactInput({
