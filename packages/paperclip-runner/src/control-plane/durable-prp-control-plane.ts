@@ -938,7 +938,8 @@ function sameJsonData(previous: unknown, current: unknown, depth: number): boole
 function wireDigest(value: unknown): string {
   const text = JSON.stringify(value, (_key, member: unknown) => {
     if (member === null || typeof member !== "object" || Array.isArray(member)) return member;
-    const sorted: Record<string, unknown> = {};
+    // No prototype: a key named __proto__ is then an own property of the copy, as it is of the value, and reaches the digest.
+    const sorted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(member).sort()) sorted[key] = (member as Record<string, unknown>)[key];
     return sorted;
   });
