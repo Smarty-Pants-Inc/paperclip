@@ -140,6 +140,13 @@ describe.skipIf(!support.supported)("one run event delivered to many live socket
       expect(three, `one socket ${one}, three sockets ${three}`).toBeLessThanOrEqual(one);
     }, 120_000);
 
+  // One socket's reads for one run event, the run's redaction read included. Each authorization row is read once
+  // for the event, and a board page whose company scope is checked reads its task decision in one SQL read.
+  it.each([["session", 5], ["cloud_tenant", 4], ["agent_key", 9]] as const)(
+    "one %s socket reads a run event's access in at most %i statements", async (source, budget) => {
+      expect(await statementsPerEvent(source, 1)).toBeLessThanOrEqual(budget);
+    }, 120_000);
+
   it("never sends a private task's run event to a socket that may not read the task", async () => {
     const f = await fixture("private");
     const owners = await Promise.all([f.connect("session", f.owner), f.connect("cloud_tenant", f.owner), f.connect("session", f.owner)]);
