@@ -13,6 +13,8 @@ import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
+import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
+import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
@@ -80,7 +82,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     await db.insert(authUsers).values({ id: editorId, name: "Editor", email: `${editorId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: editorId, membershipRole: "operator" });
     await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: editorId, permissionKey: "agents:configure", scope: { agentIds: [agentId] } });
-    return { companyId, agentId, issueId, skill, other, extra, skills, editorId };
+    // A real native session id: the kept session is resumed only when the id names a native session.
+    return { companyId, agentId, issueId, skill, other, extra, skills, editorId, sessionId: randomUUID(), lastInstructions: (() => "") as () => string };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
@@ -92,7 +95,9 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const actor = { type: "board" as const, userId: editor!.id, source: "session" as const, isInstanceAdmin: false, companyIds: [f.companyId],
       memberships: [{ companyId: f.companyId, membershipRole: "operator", status: "active" }] } as unknown as Parameters<typeof service.commit>[1];
     const current = await service.readCurrent(target, actor);
-    await service.commit({ ...target, entryFile: "AGENTS.md", content: `# Instructions\nVersion ${randomUUID()}.\n`,
+    const content = `# Instructions\nVersion ${randomUUID()}.\n`;
+    f.lastInstructions = () => content;
+    await service.commit({ ...target, entryFile: "AGENTS.md", content,
       baseRevisionId: current?.revision.id ?? null, source: "board" }, actor);
   }
 
@@ -140,12 +145,12 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     } as unknown as Parameters<typeof prepareHeartbeatSession>[1]);
     // Settle the run as the run writer does: the task session keeps this run's fingerprint.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
-    const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session-1" },
+    const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: f.sessionId },
       session.configuredModel, session.sessionConfigMetadata);
     if (session.resetTaskSession || !taskSession) {
       await db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
       await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
-        taskKey: f.issueId, sessionParamsJson, sessionDisplayId: "pi-session-1", lastRunId: run!.id });
+        taskKey: f.issueId, sessionParamsJson, sessionDisplayId: f.sessionId, lastRunId: run!.id });
     } else {
       await db.update(agentTaskSessions).set({ sessionParamsJson, lastRunId: run!.id }).where(eq(agentTaskSessions.id, taskSession.id));
     }
@@ -187,6 +192,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.session.sessionResetReason).toBeNull();
     expect(next.session.resetTaskSession).toBe(false);
     expect(next.session.taskSessionForRun).not.toBeNull();
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId); // the saved native session is the one resumed
     expect(next.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
     expect(next.session.instructionsReplayed).toBe(true);
     const before = saved.configured.runtimeSkillEntries.find(entry => entry.key === f.skill.key)!;
@@ -255,6 +261,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
 
     expect(next.session.sessionResetReason).toBeNull();
     expect(next.session.resetTaskSession).toBe(false);
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
     expect(next.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
     expect(next.session.instructionsReplayed).toBe(true);
     expect(next.session.connectionNoticeReplayed).toEqual(omissions);
@@ -268,9 +275,15 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const next = await prepareRun(f, { standing: standingBlock, omissions });
 
     expect(next.session.sessionResetReason).toBeNull();
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
     expect(next.session.instructionsReplayed).toBe(true);
     expect(next.session.connectionNoticeReplayed).toEqual(omissions);
     expect(next.session.skillVersionsReplayed).toHaveLength(1);
+    // The edited entry reaches the model: the notice the kept turn carries holds the current text.
+    const notice = await readAgentInstructionsUpdateNotice(db, (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!,
+      (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.adapterConfig, null);
+    expect(notice).toContain("Agent instructions changed");
+    expect(notice).toContain(f.lastInstructions());
   }, 90_000);
 
   it("controls: the moved notice with an instructions edit and a skill added, or an adapter setting changed, still resets; so does an unverified notice", async () => {
@@ -368,6 +381,38 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const otherText = { text: "## Connection instructions\n\nUse something else.", digest: createHash("sha256").update("x").digest("hex") };
     const differs = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: otherText, skill: "v2", instructions: "two" });
     expect(resumes(differs, { allowPiConnectionNotice: notice, allowPiSkillVersionChange: true, allowPiInstructionChange: true })).toBeNull();
+  });
+
+  // A remote warm Pi conversation whose owner is gone is recovered by inspecting its predecessor: the same matcher must accept what the
+  // checkpoint selection kept, or the person's turn stops at warm_recovery_refused. Live process reuse stays digest-exact.
+  it("the warm recovery's predecessor match accepts what the selection kept, under the selection's own authority only", async () => {
+    const { omissions, legacy } = await legacyNoticeFixture();
+    const previousOf = (pair: ReturnType<typeof nativePair>) =>
+      (pair.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    const warm = (pair: ReturnType<typeof nativePair>, notice: typeof omissions | undefined, instructions: boolean | undefined) =>
+      matchesRemoteWarmExecution(previousOf(pair), pair.current, undefined, notice, instructions);
+    const edit = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "two" });
+    expect(warm(edit, undefined, true)).toBe(true);
+    expect(warm(edit, undefined, undefined)).toBe(false);
+    const skillEdit = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
+    expect(warm(skillEdit, undefined, true)).toBe(true);
+    expect(warm(skillEdit, undefined, undefined)).toBe(false);
+    const noticeEdit = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "two" });
+    expect(warm(noticeEdit, omissions, true)).toBe(true);
+    expect(warm(noticeEdit, omissions, undefined)).toBe(false);
+    expect(warm(noticeEdit, undefined, true)).toBe(false);
+    const all = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
+    expect(warm(all, omissions, true)).toBe(true);
+    // Another change with the edit still refuses, authority or not.
+    const otherText = { text: "## Connection instructions\n\nUse something else.", digest: createHash("sha256").update("x").digest("hex") };
+    const differs = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: otherText, skill: "v1", instructions: "two" });
+    expect(warm(differs, undefined, true)).toBe(false);
+    // The same predecessor explains a Pi model change (the provider pack match) only under the same authority.
+    const modelPair = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "two" });
+    modelPair.current.provider = { kind: "pi_rpc", model: "fixture/other-model" } as typeof modelPair.current.provider;
+    const predecessor = previousOf(modelPair);
+    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
+    expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
   });
 });
 
