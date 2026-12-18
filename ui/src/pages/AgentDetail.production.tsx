@@ -135,7 +135,7 @@ export {
   heartbeatProgressLogLineKey,
   RunInvocationCard,
 } from "../components/run-log/RunDetails";
-import { ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string }> = {
   succeeded: { icon: CheckCircle2, color: uiStyle("text-green-600 dark:text-green-400", "text-success") },
@@ -1247,7 +1247,7 @@ function LatestRunCard({
               <span className="font-mono text-xs text-muted-foreground">
                 {task.identifier ?? task.id.slice(0, 8)}
               </span>
-              <span className="truncate text-xs">{task.title}</span>
+              <span className={cn("truncate text-xs", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
             </>
           ) : (
             <>
@@ -3265,7 +3265,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <IssueStatusBadge {...taskStatusIconProps({ ...issue, id: issue.issueId })} />
-                  <span className="truncate">{issue.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                 </div>
                 <span className="font-mono text-muted-foreground shrink-0 ml-2">{issue.identifier ?? issue.issueId.slice(0, 8)}</span>
               </Link>
