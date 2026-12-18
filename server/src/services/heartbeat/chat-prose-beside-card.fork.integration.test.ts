@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as usageReceipts from "../usage-receipts.js";
+import { issueService } from "../issues.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation } from "./run-preparation.js";
@@ -73,7 +74,7 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
 
   const answer = "I checked both projects. The billing one owns this; the card asks you to confirm the move.";
 
-  async function liveRun(input: { setting: boolean; ownCard: boolean; withProse?: boolean }) {
+  async function liveRun(input: { setting: boolean; ownCard: boolean; withProse?: boolean; commentary?: string; delivery?: boolean }) {
     const [company] = await db.insert(companies).values({ name: "Completion", issuePrefix: `CPB${randomUUID().slice(0, 6)}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Chat agent", adapterType: "paperclip_runner" }).returning();
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", input.setting ? "1" : "");
@@ -88,6 +89,28 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
         payload: { version: 1, questions: [{ id: "model", prompt: "Which model?", selectionMode: "single", required: true, options: [{ id: "flash", label: "Flash" }] }] } },
         { agentId: agent!.id, runId: run!.id });
     }
+    let deliveryId: string | null = null;
+    if (input.delivery) {
+      await db.insert(authUsers).values({ id: "local-board", name: "Person", email: "local-board@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      // A finished task's completion report is queued for this run to tell the person.
+      const [task] = await db.insert(issues).values({ companyId: company!.id, title: "Task", status: "done", completedAt: new Date(Date.now() - 120_000) }).returning();
+      await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId: company!.id, conversationId: issue!.id, agentId: agent!.id, sessionGeneration: 0 });
+      const [queued] = await db.insert(chatCompletionDeliveries).values({ companyId: company!.id, taskId: task!.id, statusVersion: 1, status: "queued", targetRunId: run!.id }).returning();
+      deliveryId = queued!.id;
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue!.id, conversationSessionGeneration: 0, chatCompletionDeliveryIds: [deliveryId] } }).where(eq(heartbeatRuns.id, run!.id));
+    }
+    if (input.commentary !== undefined) {
+      // What a real Pi chat turn records when it is parked at its own card: the person's message, commentary prose, the card's tool call, and no final item.
+      const turnId = randomUUID(), sessionId = randomUUID();
+      const record = (seq: number, eventType: string, itemId: string | null, payload: Record<string, unknown>) => db.insert(heartbeatRunEvents).values({ companyId: company!.id, runId: run!.id,
+        agentId: agent!.id, seq, eventType, stream: "system", level: "info", sourceEventId: `${run!.id}:${seq}`, protocolSchemaVersion: 1,
+        payload: { prpEvent: { turnId, normalizedSessionId: sessionId, runId: run!.id, sourceEventId: `${run!.id}:${seq}`, ...(itemId ? { itemId } : {}), ...(itemId ? { payload } : {}) } } });
+      await record(1, "turn.started", null, {});
+      await record(2, "item.completed", `${turnId}:input:first`, { kind: "userMessage", text: "Which model?" });
+      await record(3, "item.completed", `${turnId}:m1:b1`, { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: input.commentary });
+      await record(4, "item.completed", `${turnId}:tool:card`, { kind: "dynamicToolCall", text: "" });
+      await db.update(heartbeatRuns).set({ nextEventSeq: 5 }).where(eq(heartbeatRuns.id, run!.id));
+    }
     const deps = callbacks(db);
     const controller = new AbortController();
     const [fresh] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
@@ -96,7 +119,7 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
       output: { handle: { store: "local_file", logRef: "test-log" }, outputProgressState: { pending: { bytes: 7 } }, flushOutputProgress: vi.fn(async () => {}), stdoutExcerpt: "answer", stderrExcerpt: "" } as never,
       session: { runtimeForAdapter: { sessionId: null, sessionDisplayId: null }, previousSessionParams: null, taskKey: "completion-task", configuredModel: "test-model",
         sessionConfigMetadata: await buildEffectiveRunSessionConfigMetadata({ adapterType: agent!.adapterType, effectiveAdapterConfig: {}, agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: null } as never) },
-      readFailureReportSecrets: () => [],
+      readFailureReportSecrets: () => [], onLog: async () => {},
       adapterResult: { exitCode: 0, signal: null, timedOut: false, sessionId: "provider-session", sessionParams: { sessionId: "provider-session" }, usage: { inputTokens: 20, cachedInputTokens: 5, outputTokens: 10 } },
       sessionCodec: getAdapterSessionCodec(agent!.adapterType), taskSessionForRun: null, sessionCompaction: { rotate: false, reason: null }, configFreshnessResultMetadata: { version: 1 }, runLedgerScope: {},
     } as never;
@@ -106,7 +129,9 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
       finalizationPhase: "committed", finalizationReasonCode: "governed_response_waiting" };
     if (input.withProse !== false) deps.findLatestCompletedFinalAgentMessage.mockResolvedValue({ seq: 1, text: answer, sourceEventId: "final-event", channel: "final",
       reasonCode: "latest_non_empty_completed_final_agent_message" });
-    deps.issuesSvc.addComment.mockImplementation(async (issueId, body) => {
+    // With a queued completion report the real comment service runs (it is what would mark the report delivered).
+    if (input.delivery) deps.issuesSvc.addComment.mockImplementation((...args) => issueService(db).addComment(...args));
+    else deps.issuesSvc.addComment.mockImplementation(async (issueId, body) => {
       const [comment] = await db.insert(issueComments).values({ companyId: company!.id, issueId, authorAgentId: agent!.id, authorType: "agent", createdByRunId: run!.id, body }).returning();
       return { ...comment!, authorType: "agent" as const };
     });
@@ -114,7 +139,9 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
     const posted = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issue!.id), eq(issueComments.createdByRunId, run!.id)))).map(comment => comment.body);
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
     const [after] = await db.select().from(issues).where(eq(issues.id, issue!.id));
-    return { posted, decision: (saved!.resultJson as Record<string, unknown> | null)?.presentationDecision as Record<string, unknown> | undefined, state: after!.conversationState };
+    // The card-wait line (a fixed system notice, not one of the run's comments): whether the chat holds it.
+    const notices = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issue!.id), eq(issueComments.authorType, "system")))).map(comment => comment.body);
+    return { deliveryStatus: deliveryId ? (await db.select({ status: chatCompletionDeliveries.status }).from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))[0]?.status : undefined, notices, posted, decision: (saved!.resultJson as Record<string, unknown> | null)?.presentationDecision as Record<string, unknown> | undefined, state: after!.conversationState };
   }
 
   it("a chat's own pending card does not take the final prose: it is the reply, once, and the chat waits", async () => {
@@ -123,6 +150,36 @@ describe.skipIf(!support.supported)("a person's chat on the live completion path
     expect(settled.posted).toEqual([answer]);
     expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
     expect(settled.state).toBe("waiting");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("a turn parked at its own card, with commentary prose and no final, posts that prose once beside the card", async () => {
+    const settled = await liveRun({ setting: true, ownCard: true, withProse: false, commentary: answer });
+    process.stdout.write(`LIVE pi parked, commentary: posted=${JSON.stringify(settled.posted)} decision=${JSON.stringify(settled.decision)} state=${settled.state}\n`);
+    expect(settled.posted).toEqual([answer]);
+    // Settled, owing no comment: a "create" with no comment would keep the presentation drain (and so the agent's sleep) waiting for ever.
+    expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "none", commentId: null });
+    expect(settled.state).toBe("waiting");
+    // The prose is the run's reply, so the fixed card-wait line stays silent beside it.
+    expect(settled.notices).toEqual([]);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("the prose beside the card is no completion report: a queued completion report for the run stays queued", async () => {
+    const settled = await liveRun({ setting: true, ownCard: true, withProse: false, commentary: answer, delivery: true });
+    expect(settled.posted).toEqual([answer]);
+    expect(settled.decision).toMatchObject({ commentId: null });
+    expect(settled.deliveryStatus).toBe("queued");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("a parked turn whose model wrote no prose still gets the fixed card-wait line", async () => {
+    const settled = await liveRun({ setting: true, ownCard: true, withProse: false, commentary: "" });
+    expect(settled.posted).toEqual([]);
+    expect(settled.notices).toHaveLength(1);
+    expect(settled.notices[0]).toContain("Waiting for you:");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("with the setting off a parked turn's commentary is not posted", async () => {
+    const settled = await liveRun({ setting: false, ownCard: true, withProse: false, commentary: answer });
+    expect(settled.posted).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("a card-only answer with no prose posts nothing, and the chat waits on the card", async () => {

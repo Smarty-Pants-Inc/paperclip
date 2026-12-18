@@ -1,4 +1,5 @@
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
@@ -41,7 +42,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, message.issueId), eq(issueComments.createdByRunId, run.id),
         eq(issueComments.authorAgentId, run.agentId), isNull(issueComments.deletedAt), gt(issueComments.createdAt, ack.acknowledgedAt),
-        sql`btrim(${issueComments.body}) <> ''`, sql`${issueComments.body} <> ${NO_SUMMARY_PLACEHOLDER}`)).limit(1);
+        sql`btrim(${issueComments.body}) <> ''`, sql`${issueComments.body} <> ${NO_SUMMARY_PLACEHOLDER}`,
+        // Prose written before a card is display only: it covers no message.
+        sql`coalesce(${issueComments.clientRequestId}, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}`)).limit(1);
       if (reply) continue;
       const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
