@@ -142,6 +142,16 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
   const recover = (f: Awaited<ReturnType<typeof seed>>) => recoverRetainedWorkspace({ db,
     environmentRuntime: environmentRuntimeService(db, { drivers: [] }), companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: f.actionId });
 
+  // The replacement review the server's Stop queued, saved behind the hold (its execution wait names it): the live shape, since
+  // the server supersedes a review only for a newer one.
+  const replacementWaiting = async (f: Awaited<ReturnType<typeof seed>>) => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: run!.agentId, source: "assignment",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, executionWait: { reason: "execution_recovery", recoveryActionId: f.actionId },
+        _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+  };
+
   // The runs that start by themselves after the settle: the wake passes and the assigned-work sweep, as the scheduler runs them.
   const runsAfter = async (f: Awaited<ReturnType<typeof seed>>) => {
     closeProcessRunAdmission();
@@ -205,13 +215,16 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
       "it is not a continuation of the stopped review").toEqual({ retryOf: null, carriesOld: false });
   }, 60_000);
 
-  it("a superseded review with no replacement: no board block or Inbox item, nothing runs by itself, and a message continues the task", async () => {
+  // The replacement is gone by the settlement (its wake was refused or ended). Lifting the block would leave the task with
+  // nothing to run it (the stopped review is never continued by itself): the block stays, naming the message route.
+  it("a superseded review with no replacement keeps its block with the message route: nothing runs by itself, and a message continues the task", async () => {
     const f = await seed();
     expect(await settle(f), "the hold is settled").toBe(true);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect(hold!.evidence.continuationDelivery, "the stopped review is not continued").toBe("not_requested");
-    expect(await boardFacing(f)).toEqual({ holdOwner: "system", taskStatus: "todo", route: null });
-    expect(await inboxItemsAbout(f), "nothing in the person's Inbox").toEqual([]);
+    const [waiting] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect({ status: waiting!.status, route: waiting!.unblockDescriptor }, "a named wait, not a task with nothing to run it")
+      .toEqual({ status: "blocked", route: { owner: "board", action: expect.stringMatching(/send a message/i) } });
     expect(await runsAfter(f), "nothing runs by itself").toEqual([]);
     // The person's message continues the task.
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
@@ -239,6 +252,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
   // settles the hold by the system before any attempt: nothing to recover, nothing for the board.
   it("a superseded review whose prepared epoch was set aside settles in the recovery pass: no board hold or block, no Inbox item", async () => {
     const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
     await recover(f);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote, delivery: hold!.evidence.continuationDelivery,
@@ -251,6 +265,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
   // The same settlement, read again by later recovery passes: it stays the system's, with no attempt and no board block.
   it("a settled superseded review stays settled across later recovery passes", async () => {
     const f = await seed("superseded_review", { retired: true });
+    await replacementWaiting(f);
     await recover(f);
     await recover(f);
     await recover(f);
@@ -265,6 +280,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
   // A first review's workspace has its 'initial' seed save; that is not the review saving its work.
   it("a superseded review whose only save is its workspace's initial seed still settles with nothing to recover", async () => {
     const f = await seed("superseded_review", { retired: true, savedByRun: "initial" });
+    await replacementWaiting(f);
     await recover(f);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect({ status: hold!.status, outcome: hold!.outcome, note: hold!.resolutionNote })
@@ -299,6 +315,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback for a superseded
 
   it("never-OK: a Pi Stop still settling defers the settlement: nothing changes until the press settles", async () => {
     const f = await seed("superseded_review", { retired: true, personStop: "pending" });
+    await replacementWaiting(f);
     const [before] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     await recover(f);
     const [during] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
