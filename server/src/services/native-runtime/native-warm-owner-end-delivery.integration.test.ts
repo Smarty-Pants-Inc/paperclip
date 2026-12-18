@@ -359,6 +359,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const f = await prepareWaiter("refusal");
     await slot();
     let settle: Promise<void> | undefined;
+    let laterId: string | undefined;
     try {
       // Pause the ordinary post-commit wake settlement, not the timeout transaction.
       await peer.transaction(async tx => {
@@ -368,6 +369,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
         await vi.waitFor(async () => expect((await dumpState(f)).run.status).toBe("failed"), { timeout: 10_000 });
         expect((await dumpState(f)).holds).toHaveLength(0);
         const c = await sendLaterMessage(f);
+        laterId = c.id;
         expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
         expect((await waitingInput(f.issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).sort()).toEqual([f.a.id, c.id].sort());
       });
@@ -376,6 +378,45 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     }
     expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
     expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+    await confirmStop(f.runId);
+    const [source] = await db.select().from(heartbeatRuns).where(runRow(f.runId));
+    await f.heartbeat.resumeRemoteStopComments(source);
+    expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+    await db.update(issues).set({ status: "in_progress", updatedAt: new Date() }).where(taskRow(f.issueId));
+    await promoteDeferredWorkIntentsAfterCommit(db, { companyId, issueId: f.issueId, trigger: "lock_released" });
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    expect(await nextRuns(f.issueId, f.runId)).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentId: laterId } }]);
+  }, 30_000);
+
+  it("a re-block just after the worker claim still prevents conversation preparation from reopening the task", async () => {
+    const f = await prepareWaiter("refusal");
+    await recoverPerRun(f.heartbeat);
+    await settleContinuation(f.heartbeat);
+    await confirmStop(f.runId);
+    const occupied = await slot();
+    await db.update(issues).set({ status: "in_progress", updatedAt: new Date() }).where(taskRow(f.issueId));
+    await sendLaterMessage(f);
+    const [reply] = await nextRuns(f.issueId, f.runId);
+    expect(reply.status).toBe("queued");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(runRow(occupied.id));
+    const claims: string[] = [];
+    const selected: string[] = [];
+    const worker = heartbeatService(db, {
+      beforeRunAttempt: async id => {
+        claims.push(id);
+        await db.update(issues).set({ status: "blocked", updatedAt: new Date() }).where(taskRow(f.issueId));
+      },
+      beforeNativeRuntimeSelection: async id => {
+        selected.push(id);
+        await f.heartbeat.cancelRun(id, "Stop the test before provider launch");
+      },
+    });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(claims).toEqual([reply.id]);
+    expect(selected).toEqual([]);
+    expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
+    expect(await nextRuns(f.issueId, f.runId)).toMatchObject([{ id: reply.id, status: "queued" }]);
   }, 30_000);
 
   it("a queued reply waits through a second board block, then becomes claimable on reopen", async () => {
