@@ -9,7 +9,9 @@ import { conversationOwedInputs } from "../services/conversation-owed-input.js";
 import { steeredInputDeliveryRecords } from "../services/queued-comment-delivery.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerSteeredWakeReleaseWork, steeredWakeReleaseWork, PRESENTATION_GRACE_MS } from "../services/steered-wake-release-work.js";
-import { recordSteeredWakeReleaseFailure } from "../services/steered-wake-release.js";
+import { recordSteeredWakeReleaseFailure, steeredWakeReleaseFailureCode } from "../services/steered-wake-release.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { decodeSteeredWakeReleaseScope } from "../services/steered-wake-release-notifications.js";
 import { steeredReplyCoversSql } from "../services/steered-reply-coverage.js";
 import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
@@ -181,6 +183,18 @@ const support = await getEmbeddedPostgresTestSupport();
       .toEqual({ leaked: false, code: "steered_wake_release_failed" });
   }, 60_000);
 
+  it("a registered code-shaped value is neither a log code nor part of the failure history", async () => {
+    const f = await ended({ status: "failed" });
+    const value = `registered_${randomUUID().replaceAll("-", "")}`;
+    await createRunSecretRedactionRegistry(db).register(f.companyId, f.runId, value);
+    const error = new Error(value);
+    await recordSteeredWakeReleaseFailure(db, { companyId: f.companyId, runId: f.runId, error, notify: false });
+    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect({ stored: JSON.stringify(run!.result).includes(value), logged: steeredWakeReleaseFailureCode(error) === value,
+      forgedState: steeredWakeReleaseFailureCode(Object.assign(new Error("unrecognized"), { code: "VALUE" })) })
+      .toEqual({ stored: false, logged: false, forgedState: "steered_wake_release_failed" });
+  }, 60_000);
+
   // Every failure is kept: the first one, the last one and how many, not only the newest.
   it("a second release failure keeps the first one and counts both; a later success keeps the record as settled", async () => {
     const f = await ended({ status: "failed", reply: "none" });
@@ -250,6 +264,33 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await entryFor(f.runId)).toBeUndefined();
   }, 60_000);
 
+  it("a failed release in B does not block A or let A's signal read or write B", async () => {
+    const a = await ended({ status: "failed" }), b = await ended({ status: "failed" });
+    const worker = work();
+    const scope = (f: typeof a) => decodeSteeredWakeReleaseScope(JSON.stringify({ companyId: f.companyId, runId: f.runId }));
+    const writes = await failRelease(b);
+    await expect(worker.check((await worker.load(scope(b))).rows[0]!)).rejects.toThrow("sqlstate_P0001");
+    const debug = db.$client.options.debug;
+    const reads: boolean[] = [];
+    db.$client.options.debug = (_, query, params) => {
+      if (query.includes("heartbeat_runs")) reads.push(params.includes(a.companyId) && !params.includes(b.companyId));
+    };
+    try {
+      expect((await worker.load({ companyId: a.companyId, runId: b.runId })).rows).toEqual([]);
+      const { rows } = await worker.load(scope(a));
+      expect(rows.map(row => row.id)).toEqual([a.runId]);
+      await worker.check(rows[0]!);
+    } finally { db.$client.options.debug = debug; }
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every(Boolean)).toBe(true);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, b.runId));
+    expect(run!.resultJson?.steeredWakeReleaseFailure).toMatchObject({ count: 1 });
+    expect([owners(await a.deliveries()), owners(await b.deliveries()), await writes()]).toEqual([1, 0, 1]);
+    await db.execute(sql.raw(`alter table agent_wakeup_requests disable trigger fail_${b.wakeId.replaceAll("-", "")}`));
+    await worker.check((await worker.load(scope(b))).rows[0]!);
+    expect(owners(await b.deliveries())).toBe(1);
+  }, 60_000);
+
   // The work's unscoped reload reads one company at a time: no query of it returns two companies' runs.
   it("the work's unscoped load returns one company's runs per page, and every page together covers each company", async () => {
     const a = await ended({ status: "failed", reply: "none" });
@@ -264,6 +305,19 @@ const support = await getEmbeddedPostgresTestSupport();
     const seen = new Set(pages.flat());
     expect({ mixed: pages.filter(companies => companies.length > 1).length, a: seen.has(a.companyId), b: seen.has(b.companyId) })
       .toEqual({ mixed: 0, a: true, b: true });
+  }, 60_000);
+
+  it("restart discovery never enumerates run owners without a company", async () => {
+    const f = await ended({ status: "failed" });
+    const directory = new Set((await db.select({ id: companies.id }).from(companies)).map(row => row.id));
+    const debug = db.$client.options.debug;
+    let unscoped = 0;
+    db.$client.options.debug = (_, query, params) => {
+      if (query.includes("heartbeat_runs") && !params.some(p => typeof p === "string" && directory.has(p))) unscoped++;
+    };
+    try { expect(await entryFor(f.runId)).toMatchObject({ companyId: f.companyId }); }
+    finally { db.$client.options.debug = debug; }
+    expect(unscoped).toBe(0);
   }, 60_000);
 
   it("a release that failed is retried by the scheduler's work, with no age limit, and its failure mark is settled once it succeeds", async () => {
