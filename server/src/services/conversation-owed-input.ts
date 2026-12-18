@@ -118,7 +118,19 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
               answer_run.context_snapshot->>'taskId') = reply.issue_id::text
-            and (case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
+            and (case
+              -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
+              -- own reply from before the first ACK, unless that reply has its own exact attribution.
+              when answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
+                and reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
+                  from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                  where ack.value->>'status' = 'acknowledged')
+                and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
+                    then answer_run.result_json->'continuousReplies' else '{}'::jsonb end) receipt
+                  where receipt.value->>'commentId' = reply.id::text) then true
+              when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
                 and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
               exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
