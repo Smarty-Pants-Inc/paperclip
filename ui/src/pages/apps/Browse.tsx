@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, googleContentDeletionNotice } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
 import { ConnectorsToolbar } from "./ConnectorsToolbar";
@@ -275,6 +275,7 @@ type ConnectionRemovalTarget = {
   pool?: boolean;
   poolRevision?: number;
   googleWorkspace?: boolean;
+  contentDeletionDisabled?: boolean;
 } & ({ kind: "chat"; provider: ChatProvider } | { kind?: undefined });
 
 // Offer the unified connector for new Google accounts. Existing per-service
@@ -761,7 +762,9 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             ? `${target.providerName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
             : `${target.providerName} is no longer available to agents through this connection. Its saved credentials were deleted.`;
       pushToast(connectionRemovalToast({
-        title: (deleteStoredContent || target.googleWorkspace) && !target.pool && target.kind !== "chat" ? "Connection removed. Deleting its saved data." : "Connection removed",
+        title: (deleteStoredContent || target.googleWorkspace) && !target.pool && target.kind !== "chat"
+          ? removed?.contentDeletionDisabled ? "Connection removed. Saved data is waiting for deletion." : "Connection removed. Deleting its saved data."
+          : "Connection removed",
         body,
         providerAccess: removed?.removal?.providerAccess,
       }));
@@ -1430,8 +1433,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             </AlertDialogDescription>
           </AlertDialogHeader>
           {connectionToRemove?.googleWorkspace ? (
-            <p className="text-sm text-muted-foreground">{GOOGLE_CONTENT_DELETION_NOTICE}</p>
-          ) : connectionToRemove && !connectionToRemove.pool && connectionToRemove.kind !== "chat" ? (
+            <p className="text-sm text-muted-foreground">{googleContentDeletionNotice(connectionToRemove.contentDeletionDisabled)}</p>
+          ) : connectionToRemove && !connectionToRemove.pool && connectionToRemove.kind !== "chat" && !connectionToRemove.contentDeletionDisabled ? (
             <label className="flex items-start gap-2 text-sm text-foreground">
               <Checkbox
                 className="mt-0.5"
@@ -1645,6 +1648,7 @@ export function ConnectorCard({
                     onRequestRemove({
                       id: connection.id,
                       pool: Boolean(aiConnectionRouterPluginKey(connection)),
+                      contentDeletionDisabled: connection.contentDeletionDisabled,
                       googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
                       accountName,

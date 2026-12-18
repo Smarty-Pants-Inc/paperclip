@@ -1604,8 +1604,10 @@ async function startServerWithDatabaseTeardown(
   server.on("close", providerTraceRetentionWork.stop);
   const toolConnectionContentDeletionWork = registerToolConnectionContentDeletionWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
-  trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
-  server.on("close", toolConnectionContentDeletionWork.stop);
+  if (toolConnectionContentDeletionWork) {
+    trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
+    server.on("close", toolConnectionContentDeletionWork.stop);
+  }
   const googlePendingRevocationWork = registerGooglePendingRevocationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isWarmStandby());
   trackHeartbeatSchedulerWork(googlePendingRevocationWork.ready);
@@ -2525,7 +2527,9 @@ async function startServerWithDatabaseTeardown(
       await runEvidenceMigrationWork?.stop();
     });
     await preDrain.stops.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
-    await preDrain.stops.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
+    if (toolConnectionContentDeletionWork) {
+      await preDrain.stops.run("tool_connection_content_deletion_stop", toolConnectionContentDeletionWork.stop);
+    }
     await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
     await preDrain.stops.run("skill_version_retention_dispose", async () => {

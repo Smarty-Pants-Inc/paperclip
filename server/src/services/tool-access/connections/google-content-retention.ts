@@ -11,6 +11,7 @@ import type { ActorInfo } from "../types.js";
 import { toolSourceTemplateKeySql } from "../source-template-key.js";
 import { requestConnectionContentDeletion, type ContentDeletionActor } from "./content-deletion.js";
 import { googleConnectionIdsSql } from "./google-technical-information.js";
+import { connectionContentDeletionDisabled } from "./content-deletion-policy.js";
 
 export type GoogleAccessEndReason = Exclude<ToolConnectionContentDeletionReason, "requested">;
 
@@ -44,7 +45,7 @@ export async function deleteGoogleContentWhenAccessEnds(
     companyId: connection.companyId,
     actorType: actor.actorType,
     actorId: actor.actorId ?? "google-content-retention",
-    action: "tool_connection.content_deletion_started",
+    action: connectionContentDeletionDisabled() ? "tool_connection.content_deletion_queued" : "tool_connection.content_deletion_started",
     entityType: "tool_connection",
     entityId: connection.id,
     details: { reason },
