@@ -101,6 +101,7 @@ import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
+  isUuidLike,
   requiresExecutionReconciliation,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
@@ -1183,6 +1184,14 @@ export function recoveryService(
     return (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0;
   }
 
+  // A deferred retry has a row before it runs. Follow the last execution
+  // event, not insertion order, including for a review participant's runs.
+  const latestIssueRunOrder = [
+    desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`),
+    sql`${heartbeatRuns.startedAt} desc nulls last`,
+    desc(heartbeatRuns.id),
+  ];
+
   async function getLatestIssueRun(
     companyId: string,
     issueId: string,
@@ -1214,7 +1223,7 @@ export function recoveryService(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
         ),
       )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .orderBy(...latestIssueRunOrder)
       .limit(1)
       .then((rows) => rows[0] ?? null);
   }
@@ -1246,7 +1255,7 @@ export function recoveryService(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
         ),
       )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .orderBy(...latestIssueRunOrder)
       .limit(1)
       .then((rows) => rows[0] ?? null);
   }
@@ -2244,7 +2253,7 @@ export function recoveryService(
           ),
         ),
       )
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .orderBy(...latestIssueRunOrder)
       .limit(1)
       .then((rows) => rows[0] ?? null);
   }
@@ -2986,7 +2995,8 @@ export function recoveryService(
                               ?.pluginStatus,
                           ) ?? "error",
                         )}, then press Retry.`
-                      : DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
+                      : readConfigurationIncompletePayload(input.latestRun)?.reason === "shared_realization_unsupported" ||
+                        DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
                           readNonEmptyString(
                             readConfigurationIncompletePayload(input.latestRun)?.reason,
                           ) ?? "",
@@ -5013,6 +5023,21 @@ export function recoveryService(
     return handled;
   }
 
+  async function waitedForOwnWorkspace(issue: RecoveryIssue, run: NonNullable<LatestIssueRun>) {
+    const gap = readConfigurationIncompletePayload(run);
+    if (gap?.reason !== "shared_realization_unsupported" || gap.holderStale !== true) return false;
+    const holderId = readNonEmptyString(gap.holderRunId);
+    if (!holderId || !isUuidLike(holderId) || holderId === run.id) return false;
+    // The failure's issueId identifies the waiter, not the holder. A child
+    // sharing its parent's workspace still needs the normal configuration step.
+    const [holder] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, holderId),
+      sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text,
+        ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
+    ));
+    return Boolean(holder);
+  }
+
   async function reconcileStrandedAssignedIssues(opts?: {
     companyId?: string;
     issueId?: string;
@@ -5605,6 +5630,28 @@ export function recoveryService(
           result.skipped += 1;
         }
         continue;
+      }
+
+      // Environment selection stopped before provider work. Waiting on our
+      // own run needs no configuration change. Honor an existing wait first;
+      // otherwise use the same bounded scheduler and predecessor claim.
+      if (executionRecoverySource?.agentId === agentId && executionRecoverySource.status === "failed" &&
+          executionRecoverySource.errorCode === "configuration_incomplete" &&
+          await waitedForOwnWorkspace(issue, executionRecoverySource)) {
+        if (await hasPersistedDurableWaitPath(issue, latestRun, pass)) {
+          result.skipped += 1;
+          continue;
+        }
+        const outcome: StrandedRecoveryOutcome = {};
+        if (await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome)) {
+          result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (!outcome.retryExhausted) {
+          result.skipped += 1;
+          continue;
+        }
       }
 
       const adapterFailureClassification =
