@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environments, heartbeatRuns, issueRecoveryActions, issueRelations, issues,
-  nativeRunFinalizations } from "@paperclipai/db";
+  nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { heartbeatService } from "../heartbeat.js";
@@ -11,6 +11,8 @@ import { claimNativeSessionResumptions } from "./native-finalization-reconciler.
 import { ensureNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 
 // A stalled blocker wakes its waiter (issue_blocker_stalled) on purpose while the blocker is still open, so the assignee
@@ -64,9 +66,12 @@ describe("a stall wake's run that waits for a warm owner", () => {
       reason: input.wake === "assigned" ? "issue_assigned" : "issue_blocker_stalled", status: "claimed",
       requestedByActorType: input.wakeBy ?? "system", requestedByActorId: input.wakeBy === "user" ? "test-board" : "blocker-stall-wakeups",
       payload: { issueId } } as typeof agentWakeupRequests.$inferInsert).returning();
-    // Resource retries copy the stall context, not the original reason or receipt. Only the root has the wake.
+    // Each resource retry may have its own system receipt, even if a person requested the original wake.
     const retryContext = (retryOfRunId: string) => ({ ...context, wakeReason: "bounded_transient_heartbeat_retry",
       retryReason: "transient_failure", retryOfRunId });
+    const retryWake = async () => (await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+      triggerDetail: "system", reason: "bounded_transient_heartbeat_retry", status: "claimed", requestedByActorType: "system",
+      payload: { issueId } }).returning())[0]!.id;
     let parentId: string | null = null;
     if (input.retryChain) {
       const rootId = randomUUID();
@@ -74,16 +79,18 @@ describe("a stall wake's run that waits for a warm owner", () => {
       const failed = { companyId, agentId, issueId, nativeIssueId: issueId, status: "failed", runtimeMode: "native",
         invocationSource: "automation", finishedAt: new Date() };
       await db.insert(heartbeatRuns).values({ ...failed, id: rootId, wakeupRequestId: wakeRequest!.id, contextSnapshot: context });
-      await db.insert(heartbeatRuns).values({ ...failed, id: parentId, retryOfRunId: rootId, contextSnapshot: retryContext(rootId) });
+      await db.insert(heartbeatRuns).values({ ...failed, id: parentId, retryOfRunId: rootId, wakeupRequestId: await retryWake(), contextSnapshot: retryContext(rootId) });
     }
     const { row, contract } = await ensureNativeCompletionContract({ db, companyId, issue, actorId: agentId });
-    const nativeSessionId = randomUUID();
+    const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID();
     const nativeExecutionInput = buildNativeExecutionInput({ companyId, agentId, issue, runId, normalizedSessionId: nativeSessionId,
       taskPrompt: "Review the stalled child.", workspace: { id: runId, cwd: home.home, repoUrl: null, repoRef: null, branchName: null },
       completionContract: { id: row.id, sha256: row.canonicalSha256, schemaVersion: row.schemaVersion, contract },
       runtimeContext: nativeRuntimeContextFixture() });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeSessionId,
-      ...(parentId ? { retryOfRunId: parentId, contextSnapshot: retryContext(parentId) } : { wakeupRequestId: wakeRequest!.id, contextSnapshot: context }),
+      runnerInstanceId, completionContractId: row.id, completionContractSha256: row.canonicalSha256,
+      ...(parentId ? { retryOfRunId: parentId, wakeupRequestId: await retryWake(), contextSnapshot: retryContext(parentId) }
+        : { wakeupRequestId: wakeRequest!.id, contextSnapshot: context }),
       nativeIssueId: issueId, issueId, scopeKind: "issue", invocationSource: "automation",
       runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: checkpoint } });
     await db.update(issues).set({ executionRunId: runId, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
@@ -92,7 +99,7 @@ describe("a stall wake's run that waits for a warm owner", () => {
       failureDetail: { originalFailureCode: NATIVE_RETAINED_OWNER_WAIT, recoveryMode: "same_session_resume",
         providerSessionEstablished: false, providerEventsExist: false,
         waitingForOwner: { runId: ownerRunId, controllerBootId: randomUUID(), since: new Date(Date.now() - 2 * 60_000).toISOString() } } });
-    return { companyId, agentId, issueId, runId, stalledId, actionId };
+    return { companyId, agentId, issueId, runId, stalledId, actionId, nativeSessionId, runnerInstanceId, contract, row };
   }
 
   /** The live-recovery worker's per-run re-check. */
@@ -126,17 +133,18 @@ describe("a stall wake's run that waits for a warm owner", () => {
     expect((await coordinator(runId)).phase).toBe("retryable_failure");
   });
 
-  it.each(["before claim", "after claim"] as const)("keeps a parent's new board block through execution when its stalled child stops blocking it %s", async when => {
+  it.each(["before claim", "after claim", "parked after claim"] as const)("keeps the board decision through execution when the stalled child stops blocking the parent: %s", async when => {
     const { issueId, stalledId, runId } = await waiter({ status: "blocked", wake: "stall" });
     await db.update(issues).set({ parentId: issueId }).where(eq(issues.id, stalledId));
     const blockedTransitionAt = new Date(Date.now() - 60_000), blockedOwnerNotifiedAt = new Date();
     await db.update(issues).set({ blockedTransitionAt, blockedOwnerNotifiedAt }).where(eq(issues.id, issueId));
     const unblockDescriptor = { owner: "board" as const, action: "Wait for a separate decision." };
-    const boardEdit = () => issueService(db).update(issueId, { actorUserId: "test-board", blockedByIssueIds: [], unblockDescriptor });
+    const boardEdit = () => issueService(db).update(issueId, { actorUserId: "test-board", blockedByIssueIds: [],
+      ...(when === "parked after claim" ? { status: "backlog" } : { unblockDescriptor }) });
     if (when === "before claim") await boardEdit();
     const attempts: string[] = [];
     const heartbeat = heartbeatService(db, { runtimeEnv: {}, beforeRunAttempt: async id => {
-      if (when === "after claim") await boardEdit();
+      if (when !== "before claim") await boardEdit();
       attempts.push(id);
     } });
     const due = new Date();
@@ -150,14 +158,47 @@ describe("a stall wake's run that waits for a warm owner", () => {
     }
     const [parent] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect((await issueService(db).getDependencyReadiness(issueId)).blockerIssueIds).toEqual([]);
-    expect(parent).toMatchObject({ status: "blocked", startedAt: null, checkoutRunId: null, unblockDescriptor, blockedTransitionAt, blockedOwnerNotifiedAt });
+    expect(parent).toMatchObject({ startedAt: null, checkoutRunId: null, ...(when === "parked after claim"
+      ? { status: "backlog" } : { status: "blocked", unblockDescriptor, blockedTransitionAt, blockedOwnerNotifiedAt }) });
     expect(attempts).toEqual(when === "before claim" ? [] : [runId]);
-    if (when === "after claim") {
+    if (when !== "before claim") {
       // The executor really passed checkout; a setup failure before it would not prove the guard.
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(run.resultJson).toMatchObject({ failureCause: "lease_acquire_failed" });
     }
   }, 30_000);
+
+  it.each([true, false])("settles the resumed agent's blocker against the decision at claim (board edited: %s)", async edited => {
+    const { companyId, agentId, issueId, runId, nativeSessionId, runnerInstanceId, contract, row } =
+      await waiter({ status: "blocked", wake: "stall", retryChain: true });
+    const [claim] = await recheck(runId);
+    expect(claim?.runId).toBe(runId);
+    const action = { owner: "board" as const, action: "Wait for a separate approval." };
+    if (edited) await issueService(db).update(issueId, { actorUserId: "test-board", unblockDescriptor: action });
+    const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(before.executionRunId).toBe(runId);
+    const store = new NativeRunCoordinatorStore(db, { companyId, agentId, issueId, runId, normalizedSessionId: nativeSessionId,
+      runnerSourceInstanceId: runnerInstanceId, completionContractId: row.id, completionContractSha256: row.canonicalSha256,
+      completionContractRevision: contract.revision, completionContractCriterionIds: contract.criteria.map(c => c.id) });
+    const unblockAction = "Follow up with the stalled dependency.";
+    await store.completeRun({ result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "blocked", summary: unblockAction,
+      completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
+        criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "not_satisfied" as const, evidenceRefs: [] })),
+        remainingWork: [{ description: unblockAction, blocksCompletion: true }] },
+      blocker: { owner: { kind: "agent", name: "Chat agent" }, scope: "task_wide", reasonCode: "work_incomplete", unblockAction },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] },
+      terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "blocked" } });
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null })
+      .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner)));
+    for (let pass = 0; pass < 2; pass++) {
+      expect((await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true }))?.phase).toBe("committed");
+      const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(after).toMatchObject({ status: "blocked", unblockDescriptor: edited ? action : { owner: { agentId }, action: unblockAction } });
+      if (edited) expect(after.statusVersion).toBe(before.statusVersion);
+    }
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    expect(decision.decisionJson).toMatchObject({ statusAction: edited ? "preserve" : "blocked" });
+  });
 
   it.each(["system", "user"] as const)("checks the %s wake at the root of two retries, not just the copied stall", async wakeBy => {
     const { runId } = await waiter({ status: "blocked", wake: "stall", wakeBy, retryChain: true });
