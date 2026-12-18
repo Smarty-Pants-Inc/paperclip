@@ -55,8 +55,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const startTurn = () => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started",
       payload: { prpEvent: { turnId: "turn-1" } } });
     if (input.activeTurn ?? true) await startTurn();
-    if (input.reply) await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent",
-      authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(60_000) });
+    const priorId = randomUUID();
+    if (input.reply) await db.insert(issueComments).values({ id: priorId, companyId, issueId: issue!.id, authorType: "agent",
+      authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(10_000) });
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user",
       authorUserId: userId, body: "reply with KIWI", createdAt: at(30_000) });
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
@@ -64,7 +65,7 @@ const support = await getEmbeddedPostgresTestSupport();
       requestedAt: at(30_000), idempotencyKey: `conversation-comment:${kiwiId}`,
       payload: { issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id,
         source: "issue.comment", wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: [kiwiId] } } });
-    return { companyId, agentId, userId, runId, issueId: issue!.id, alphaId, kiwiId, startTurn, scope: { companyId, issueId: issue!.id, agentId } };
+    return { companyId, agentId, userId, runId, issueId: issue!.id, alphaId, kiwiId, priorId, startTurn, scope: { companyId, issueId: issue!.id, agentId } };
   }
 
   // The steering worker's own attempt (what reconsiderQueuedCommentSteering runs). With no live provider session in a
@@ -82,9 +83,11 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   // Replay the provider ACK through the real worker. A single final may name either input, both, or neither.
-  it.each(["KIWI", "ALPHA", "both", "omitted", "empty", "malformed", "progress"])(
-    "only a named final retires an input when ALPHA opens and KIWI joins: %s", async attribution => {
-      const f = await seed();
+  it.each(["KIWI", "ALPHA", "both", "omitted", "empty", "malformed", "progress",
+    "prior answer", "prior answer with final receipt", "prior progress", "prior receipt excludes ALPHA"])(
+    "ALPHA opens and KIWI joins: %s", async attribution => {
+      const prior = attribution.startsWith("prior ");
+      const f = await seed({ reply: prior });
       const event = { companyId: f.companyId, runId: f.runId, agentId: f.agentId };
       await db.insert(heartbeatRunEvents).values({ ...event, seq: 2, eventType: "item.completed", sourceEventId: `ack-${f.kiwiId}`,
         payload: { prpEvent: { turnId: "turn-1", itemId: `item:steer:${f.kiwiId}`, payload: { kind: "steering_acknowledgement" } } } });
@@ -93,7 +96,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(wake?.status).toBe("cancelled");
       const both = [f.alphaId, f.kiwiId];
       const answers = attribution === "omitted" ? undefined : attribution === "empty" ? [] : attribution === "malformed" ? f.kiwiId
-        : attribution === "KIWI" ? [f.kiwiId] : attribution === "ALPHA" ? [f.alphaId] : both;
+        : prior || attribution === "KIWI" ? [f.kiwiId] : attribution === "ALPHA" ? [f.alphaId] : both;
       const sourceEventId = `${f.runId}:4`;
       await db.insert(heartbeatRunEvents).values([
         { ...event, seq: 3, eventType: "item.started", sourceEventId: `${f.runId}:3`,
@@ -104,13 +107,19 @@ const support = await getEmbeddedPostgresTestSupport();
       const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
         authorAgentId: f.agentId, createdByRunId: f.runId, body: attribution, createdAt: new Date(Date.now() + 1) }).returning();
       const evidence = { presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id, sourceEventId },
-        ...(attribution === "progress" ? { semanticToolReceipts: { r: { operationId: "report_progress", result: { commentId: reply!.id } } } } : {}) };
+        ...(attribution === "progress" || attribution === "prior progress" ? { semanticToolReceipts: {
+          r: { operationId: "report_progress", result: { commentId: prior ? f.priorId : reply!.id } } } } : {}),
+        ...(attribution === "prior answer with final receipt" || attribution === "prior receipt excludes ALPHA" ? { continuousReplies: {
+          final: { commentId: reply!.id, questionCommentIds: [f.kiwiId] },
+          ...(attribution === "prior receipt excludes ALPHA" ? { earlier: { commentId: f.priorId, questionCommentIds: [] } } : {}),
+        } } : {}) };
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(),
         resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(evidence)}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
-      const expected = attribution === "KIWI" ? [f.alphaId] : attribution === "ALPHA" ? [f.kiwiId] : attribution === "both" ? [] : both;
-      expect(await unansweredHandedInputs(db, f.companyId, f.issueId, both)).toEqual(expected);
+      const expected = attribution.startsWith("prior answer") || attribution === "both" ? []
+        : prior || attribution === "KIWI" ? [f.alphaId] : attribution === "ALPHA" ? [f.kiwiId] : both;
       const visible = await conversationOwedInputs(db, f.companyId, [f.issueId]);
       expect(visible.get(f.issueId)?.commentId).toBe(expected.at(-1));
+      expect(await unansweredHandedInputs(db, f.companyId, f.issueId, both)).toEqual(expected);
       if (attribution === "progress") {
         expect(await steeredOpeningNote(db, { companyId: f.companyId, runId: f.runId, messageId: f.kiwiId })).toContain("an earlier message");
       }
