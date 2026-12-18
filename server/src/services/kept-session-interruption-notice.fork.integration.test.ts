@@ -26,7 +26,7 @@ type Notices = {
 };
 // This change's own module, read so that the build before (which has none) still runs each case.
 const notices = async () => await import("./native-runtime/interruption-notice.js").catch(() => null) as Notices | null;
-// The org-approved text, verbatim.
+// The approved text, verbatim.
 const NOTICE_TEXT = "Your previous turn was cut when its sandbox stopped. The last tool call may or may not have completed: check its effect before you repeat it. The person's last message above still needs its answer. Continue from where you were.";
 
 /**
@@ -167,7 +167,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
     expect(observed).toEqual({ kept: true, owedStillItsInput: true, sendsMessageAgain: false, sendsNotice: true, listsToolCall: false, markedDelivered: true });
   }, 60_000);
 
-  // Not in the org's yes: a turn that had FINISHED (its reply is in the session) keeps the unchanged path: no notice, the message as before.
+  // A turn that had FINISHED (its reply is in the session) keeps the unchanged path: no notice, the message as before.
   it("a turn that had finished is unchanged: no notice, the person's message as before", async () => {
     const issueId = await task();
     const message = `Summarise the launch notes ${randomUUID().slice(0, 8)}`;
@@ -251,7 +251,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
     expect(observed).toEqual({ sendsLater: true, sendsNotice: false });
   }, 60_000);
 
-  // The org's condition: the notice run itself ends with no reply. The person's message is owed again, never lost: the next continuation
+  // Required: the notice run itself ends with no reply. The person's message is owed again, never lost: the next continuation
   // (a new session, since the chain's one kept resume is spent) carries it in full.
   it("RED: when the notice run ends with no reply, alice's message is owed again and the next continuation carries it", async () => {
     const issueId = await task();
