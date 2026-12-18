@@ -1,12 +1,20 @@
 import { Router } from "express";
-import { agents, companies, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { agents, authUsers, companies, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { and, eq, isNotNull, ne } from "drizzle-orm";
 import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { primaryAgentService } from "../services/primary-agent.js";
-import { assertBoard, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+
+/** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
+function displayNameOrNull(name: string | null, email: string | null): string | null {
+  const trimmed = name?.trim() ?? "";
+  if (!trimmed || trimmed.includes("@")) return null;
+  if (email && trimmed.toLowerCase() === email.trim().toLowerCase()) return null;
+  return trimmed;
+}
 
 export function primaryAgentRoutes(db: Db) {
   const router = Router();
@@ -36,6 +44,36 @@ export function primaryAgentRoutes(db: Db) {
       if (!decision.allowed) preference.primaryAgentId = null;
     }
     res.json(preference);
+  });
+  // Other people's main agents, for the sidebar's read-only list: the agent and its owner's display name only.
+  // The owner must be an ACTIVE member of this company with a user record (a former member's preference outlives
+  // their membership), an email is never returned as a name, and an agent the actor may not read is left out.
+  // Same audience as the company user directory: assertCompanyAccess also refuses a restricted integration key.
+  router.get("/companies/:companyId/primary-agents", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    // Two people can pick the same agent: leave out the caller's own agent, not only the caller's own row.
+    const mine = req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
+    const rows = await db.select({
+      userId: userCompanyPreferences.userId, userName: authUsers.name, userEmail: authUsers.email, agentId: agents.id,
+    }).from(userCompanyPreferences)
+      .innerJoin(agents, and(eq(agents.id, userCompanyPreferences.primaryAgentId), eq(agents.companyId, userCompanyPreferences.companyId)))
+      .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+        eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+        eq(companyMemberships.status, "active")))
+      .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+      .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
+        ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? ""),
+        mine?.primaryAgentId ? ne(agents.id, mine.primaryAgentId) : undefined))
+      .orderBy(agents.name, userCompanyPreferences.userId);
+    const visible: Array<{ userId: string; userName: string | null; agentId: string }> = [];
+    for (const row of rows) {
+      const decision = await access.decide({ actor: req.actor, action: "agent:read",
+        resource: { type: "agent", companyId, agentId: row.agentId } });
+      if (decision.allowed) visible.push({ userId: row.userId, userName: displayNameOrNull(row.userName, row.userEmail), agentId: row.agentId });
+    }
+    res.json(visible);
   });
   router.put("/companies/:companyId/primary-agent/me", validate(updatePrimaryAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
