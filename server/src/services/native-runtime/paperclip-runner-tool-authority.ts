@@ -61,6 +61,7 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
+import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -79,7 +80,7 @@ import {
   ROUTINE_TOOL_NAMES,
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
-import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
+import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
@@ -531,6 +532,30 @@ export class PaperclipRunnerToolAuthority {
     });
   }
   constructor(readonly db: Db, readonly binding: Binding) {}
+
+  async #queueConnectionRefresh(digest: string) {
+    const enqueue = this.binding.enqueueWakeup;
+    if (!enqueue) throw new Error("connection_instruction_refresh_unavailable");
+    const idempotencyKey = `connection-intent:tools:${this.binding.runId}:${digest}`;
+    const delivered = () => this.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, this.binding.companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+      notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+    )).limit(1);
+    if (!(await delivered()).length) try { await enqueue(this.binding.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: this.binding.issueId, mutation: "connection_tools_refreshed" },
+      idempotencyKey,
+      issueStateGuard: { statuses: ["in_progress", "in_review"], assigneeAgentId: this.binding.agentId },
+      requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
+      contextSnapshot: { issueId: this.binding.issueId, taskId: this.binding.issueId, refreshTools: true, wakeReason: "issue_commented", source: "connection_tools.refreshed" },
+    }); } catch (error) { if (!(await delivered()).length) throw error; }
+  }
+
+  /** Reserve the exact first-party and discovery definitions before any catalog reads. */
+  async prepareDirectTools() {
+    if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
+    await this.binding.assignedMcpTools?.prepareDirectTools?.(this.definitions());
+  }
 
   definitions(): Array<Record<string, unknown>> {
     if (this.binding.nativeReview) {
@@ -1011,12 +1036,17 @@ export class PaperclipRunnerToolAuthority {
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
       } catch (error) {
+        if (error instanceof ToolGatewayHttpError && error.reasonCode === "connection_instructions_changed"
+            && typeof error.details.digest === "string" && this.binding.enqueueWakeup) {
+          await this.#queueConnectionRefresh(error.details.digest);
+          throw new Error("Connection instructions changed. A continuation with updated instructions is queued. Finish independent work, then yield.");
+        }
         throw formatAssignedToolGatewayError(error);
       }
       return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation);
     }
     if (isConnectorTool(call.tool)) {
-      if (!(this.binding.connectorAssignments ?? []).some((assignment) => assignment.tools.some((tool) => tool.name === call.tool))) throw forbidden("Connector tool is not available to this run");
+      if (!this.#hasAssignedConnectorTool(call.tool)) throw forbidden("Connector tool is not available to this run");
       const { run } = await this.#boundContext({ tool: call.tool, includeChatWake: call.tool.startsWith("agentmail_") });
       const snapshot = record(run.contextSnapshot);
       if (call.tool.startsWith("agentmail_") && (isPaperclipExternalChatContractTurn(snapshot.paperclipWake) || String(snapshot.source ?? "").startsWith("chat:") || snapshot.paperclipExternalChatQuestionResponse)) throw forbidden("Restricted chat runs cannot use email actions");
@@ -1037,22 +1067,10 @@ export class PaperclipRunnerToolAuthority {
       }
       const input = connectionRequestInputSchema.parse(call.arguments);
       const result = await connections.request(claims, input.service, { selectionInteractionId: input.selectionInteractionId, targetService: input.targetService, connectionId: input.connectionId, toolNames: input.toolNames });
-      if (result.state === "ready" && this.binding.pinnedMcpDigest && this.binding.enqueueWakeup) {
+      if (result.state === "ready" && !this.binding.assignedMcpTools?.prepareDirectTools && this.binding.pinnedMcpDigest && this.binding.enqueueWakeup) {
         const current = await resolveNativeRuntimeMcpSnapshot({ db: this.db, agent: { id: this.binding.agentId, companyId: this.binding.companyId }, runId: this.binding.runId });
         if (current.digest !== this.binding.pinnedMcpDigest) {
-          const idempotencyKey = `connection-intent:tools:${this.binding.runId}:${current.digest}`;
-          const delivered = () => this.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-            eq(agentWakeupRequests.companyId, this.binding.companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
-            notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
-          )).limit(1);
-          if (!(await delivered()).length) try { await this.binding.enqueueWakeup(this.binding.agentId, {
-            source: "automation", triggerDetail: "system", reason: "issue_commented",
-            payload: { issueId: this.binding.issueId, mutation: "connection_tools_refreshed" },
-            idempotencyKey,
-            issueStateGuard: { statuses: ["in_progress", "in_review"], assigneeAgentId: this.binding.agentId },
-            requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
-            contextSnapshot: { issueId: this.binding.issueId, taskId: this.binding.issueId, refreshTools: true, wakeReason: "issue_commented", source: "connection_tools.refreshed" },
-          }); } catch (error) { if (!(await delivered()).length) throw error; }
+          await this.#queueConnectionRefresh(current.digest);
           return { ...result, instruction: "Access is already authorized. A continuation with updated tools is queued. Finish independent work, then yield. Do not request authorization again." };
         }
       }
@@ -4636,15 +4654,24 @@ export class PaperclipRunnerToolAuthority {
     });
   }
 
+  #hasAssignedConnectorTool(name: string): boolean {
+    return (this.binding.connectorAssignments ?? []).some((assignment) =>
+      assignment.tools.some((tool) => tool.name === name),
+    );
+  }
+
   #isScriptToolCatalogReadOnly(name: string): boolean {
     if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
     if (this.binding.assignedMcpTools?.has(name)) {
       return Boolean(this.binding.assignedMcpTools.isReadOnlyTool?.({ tool: name, arguments: {} }));
     }
+    if (isReadOnlyConnectorTool(name)) {
+      return this.#hasAssignedConnectorTool(name);
+    }
     return false;
   }
 
-  #isScriptToolCallReadOnly(name: string, args: unknown): boolean {
+  async #isScriptToolCallReadOnly(name: string, args: unknown): Promise<boolean> {
     if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
     if (name === "call_api") {
       if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) return false;
@@ -4655,9 +4682,14 @@ export class PaperclipRunnerToolAuthority {
       return validated.operation.method === "GET" || validated.operation.method === "HEAD";
     }
     if (this.binding.assignedMcpTools?.has(name)) {
-      return Boolean(this.binding.assignedMcpTools.isReadOnlyTool?.({ tool: name, arguments: args }));
+      const assigned = this.binding.assignedMcpTools;
+      const call = { tool: name, arguments: args };
+      return assigned.isReadOnlyCall ? assigned.isReadOnlyCall(call) : Boolean(assigned.isReadOnlyTool?.(call));
     }
-    // Fail closed for connectors and any unknown side-effect tool in read-only mode.
+    if (isReadOnlyConnectorTool(name)) {
+      return this.#hasAssignedConnectorTool(name);
+    }
+    // Fail closed for non-read connectors and any unknown side-effect tool in read-only mode.
     return false;
   }
 
@@ -4874,7 +4906,7 @@ export class PaperclipRunnerToolAuthority {
           // needs the run's stop state and the task's current work mode.
           const current = await this.#scriptRunState();
           const currentReadOnly = effectiveReadOnly || current.workMode !== "standard";
-          if (currentReadOnly && !this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
+          if (currentReadOnly && !await this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
             throw unprocessable(
               `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
               { code: "paperclip_runner_script_readonly_denied" },

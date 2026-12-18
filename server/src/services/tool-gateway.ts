@@ -42,7 +42,7 @@ import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
 import { createConnectionToolDefinitionResolver } from "./connectors/paperclip-defined-tools.js";
-import { composeConnectionInstructions, type ConnectionInstructionOmission } from "./connection-instructions.js";
+import { composeConnectionInstructions, connectionInstructionBlock, deliveredConnectionInstructions, type ConnectionInstructionOmission } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import {
@@ -130,6 +130,7 @@ import {
   desc,
   eq,
   gt,
+  getTableColumns,
   inArray,
   isNotNull,
   isNull,
@@ -479,6 +480,7 @@ export interface ToolGatewayDescriptor extends AgentToolDescriptor {
   versionHash?: string;
   schemaHash?: string | null;
   operationDescription?: string;
+  requiredInstructions?: string;
   providerType: ToolGatewayProviderType;
   risk: "read" | "write" | "destructive";
   applicationId?: string | null;
@@ -650,7 +652,7 @@ export interface RunToolBinding {
 type RunCatalogCandidate = { id: string; connectionId: string; toolName: string };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string }; tool?: string }
+  | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -2305,9 +2307,10 @@ export function createToolGatewayService(
     exact?: ReturnType<typeof exactConnectedToolScope>,
     runScope?: ToolDiscoveryScope | null,
     runCandidates?: readonly RunCatalogCandidate[],
+    policyOnly = false,
   ): Promise<{ tools: ToolGatewayDescriptor[]; connectionsById: ReadonlyMap<string, typeof toolConnections.$inferSelect> }> {
     if (scope?.connectionIds.size === 0) return { tools: [], connectionsById: new Map() };
-    const activeScope = !exact && !runCandidates
+    const activeScope = !exact && !runCandidates && !policyOnly
       ? (runScope ?? matchingToolDiscoveryScope(db, { companyId }, { requireRunId: false }))
       : null;
     if (activeScope && scope?.preserveToolNames && !scope.includeUnhealthy) {
@@ -2352,7 +2355,11 @@ export function createToolGatewayService(
         async (tx) => {
           const catalogRows = await measureRunPhase("connectors.discovery.connections.transaction.catalog_entries", async () => {
             const query = tx
-              .select({ catalogEntry: toolCatalogEntries })
+              .select({ catalogEntry: policyOnly ? {
+                ...getTableColumns(toolCatalogEntries),
+                inputSchema: sql<Record<string, unknown>>`'{}'::jsonb`,
+                outputSchema: sql<Record<string, unknown> | null>`null::jsonb`,
+              } : getTableColumns(toolCatalogEntries) })
               .from(toolCatalogEntries)
               .innerJoin(
                 toolConnections,
@@ -2450,7 +2457,7 @@ export function createToolGatewayService(
         );
       });
       const tools = await measureRunPhase("connectors.discovery.connections.descriptors", () => {
-        const built = buildConnectedCatalogDescriptors(eligibleRows, Boolean(runCandidates));
+        const built = buildConnectedCatalogDescriptors(eligibleRows, Boolean(runCandidates), policyOnly);
         return scope?.preserveToolNames
           ? built.filter((tool) => tool.connectionId && scope.connectionIds.has(tool.connectionId))
           : built;
@@ -2475,7 +2482,7 @@ export function createToolGatewayService(
     catalogEntry: typeof toolCatalogEntries.$inferSelect;
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
-  }>, includeHashes = false): ToolGatewayDescriptor[] {
+  }>, includeHashes = false, policyOnly = false): ToolGatewayDescriptor[] {
     const connectionMetaById = new Map<string, {
       namespace: string;
       exposable: boolean;
@@ -2536,8 +2543,8 @@ export function createToolGatewayService(
           ...(hasDuplicateBaseName ? [catalogEntry.id] : []),
         ]);
         const applicationKey = application.applicationKey ?? null;
-        const currentDefinition = meta.resolveDefinition(catalogEntry.toolName);
-        const inputSchema = projectedConnectionToolInputSchema(
+        const currentDefinition = policyOnly ? undefined : meta.resolveDefinition(catalogEntry.toolName);
+        const inputSchema = policyOnly ? {} : projectedConnectionToolInputSchema(
           connection,
           currentDefinition?.inputSchema ?? catalogEntry.inputSchema ?? {},
           catalogEntry.toolName,
@@ -4368,7 +4375,9 @@ export function createToolGatewayService(
   ): Promise<ToolGatewayDescriptor[]> {
     if (candidateConnectionIds?.size === 0) return [];
     const runCandidates = options?.runCandidates;
-    const scope = runCandidates ? null : matchingToolDiscoveryScope(db, session);
+    // Guidance and skill checks must not cache schema-free metadata as callable tools.
+    const policyOnly = candidateConnections !== undefined;
+    const scope = runCandidates || policyOnly ? null : matchingToolDiscoveryScope(db, session);
     const sessionKey = scope ? sessionDiscoveryKey(session) : "";
     if (scope && candidateConnectionIds && !options?.includeUnhealthy) {
       const cachedFull = scope.connectionTools.get(`${sessionKey}|*`);
@@ -4403,6 +4412,7 @@ export function createToolGatewayService(
             undefined,
             scope,
             runCandidates,
+            policyOnly,
           )),
         ]);
         const wanted = runCandidates && new Set(runCandidates.map(row => row.id));
@@ -4436,16 +4446,20 @@ export function createToolGatewayService(
             const eligible = session.identityContextId ? connections : await filterResolvedGitHubConnectionsForRun({
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
             });
-            const authorized = new Set<string>();
+            const authorized = new Map<string, string | null>();
             await Promise.all(eligible.map(async (connection) => {
               try {
-                await resolveConnectionGrant(session, connection, false);
-                authorized.add(connection.id);
+                const grant = await resolveConnectionGrant(session, connection, false);
+                authorized.set(connection.id, connectionInstructionBlock({ connection, grantId: grant.id }));
               } catch (error) {
                 if (!(error instanceof ToolGatewayHttpError) || error.status >= 500) throw error;
               }
             }));
-            connectedTools = connectedTools.filter(tool => Boolean(tool.connectionId && authorized.has(tool.connectionId)));
+            connectedTools = connectedTools.flatMap(tool => {
+              if (!tool.connectionId || !authorized.has(tool.connectionId)) return [];
+              const requiredInstructions = authorized.get(tool.connectionId);
+              return [requiredInstructions ? { ...tool, requiredInstructions } : tool];
+            });
           }
           const googleWorkspaceConnections = connections.filter((item) => isGoogleWorkspaceUnifiedSlug(item.config.sourceTemplateKey));
           if (googleWorkspaceConnections.length) {
@@ -7638,8 +7652,8 @@ export function createToolGatewayService(
         .filter((connection) => visible.has(connection.id))
         .map(async (connection) => {
           try {
-            await resolveConnectionGrant(session, connection, false);
-            return connection;
+            const grant = await resolveConnectionGrant(session, connection, false);
+            return { connection, grantId: grant.id };
           } catch (error) {
             if (!(error instanceof ToolGatewayHttpError) && !(error instanceof HttpError)) throw error;
             if (error.status >= 500) throw error;
@@ -12076,6 +12090,9 @@ export function createToolGatewayService(
     const [candidate] = await resolveRunCandidates(session, { companyId, agentId, runId, issueId }, [catalogEntryId], "invocation");
     if (!candidate) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     const tool = await findToolForSession(session, invocation.toolName, parameters, candidate);
+    if (candidate.requiredInstructions && hashToolValue(candidate.requiredInstructions) !== invocation.policyExplanation?.runGuidanceDigest) {
+      throw new ToolGatewayHttpError(409, "Connection instructions changed. Continue with updated instructions.", "connection_instructions_changed");
+    }
     if (operationDigest(tool) !== digest) {
       throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
     }
@@ -13481,9 +13498,15 @@ export function createToolGatewayService(
       if (!tools.length) return [];
       const codec = referenceCodec(session);
       return tools.map(tool => {
-        const { versionHash: _version, schemaHash: _schema, operationDescription: _description, ...descriptor } = tool;
-        return { ...descriptor, ref: runToolReference(codec, tool) };
+        const { versionHash: _version, schemaHash: _schema, operationDescription: _description, requiredInstructions: _guidance, ...descriptor } = tool;
+        return { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
       });
+    },
+
+    async isRunToolReadOnly(input: RunToolBinding & { sessionToken: string; ref: string }) {
+      const session = await toolDiscoveryScopes.exit(() => getActiveSession(input.sessionToken));
+      const { tool } = await verifyRunTool(session, input);
+      return tool.risk === "read";
     },
 
     async readRunToolSchema(input: RunToolBinding & {
@@ -13566,7 +13589,6 @@ export function createToolGatewayService(
       } catch { return false; }
     },
 
-    /** Standing instructions keep discovery policy and require the run's grant. */
     /**
      * The run's standing connection instructions. A connection whose guidance the run's identity cannot use is not in
      * them (they identify the session): it is added to `unavailable`, for the turn's notice.
@@ -13580,16 +13602,7 @@ export function createToolGatewayService(
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
       ));
       if (!candidates.length) return null;
-      const [runContextResult, agentCheckResult] = await Promise.allSettled([
-        resolveRunContext(binding),
-        assertAgentInCompany(binding.companyId, binding.agentId, binding.runId),
-      ]);
-      if (runContextResult.status === "rejected") throw runContextResult.reason;
-      if (agentCheckResult.status === "rejected") throw agentCheckResult.reason;
-      const runContext = runContextResult.value;
-      const session = await captureSessionIdentity({
-        ...binding, ...runContext, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
-      });
+      const session = await agentRunSession(binding);
       const candidateIds = new Set(candidates.map((connection) => connection.id));
       // Prompt assembly needs authorization, not a full discovery listing. Share
       // descriptors and policy decisions, but only authorize candidate sources;
@@ -13663,7 +13676,7 @@ export function createToolGatewayService(
           const candidates = await approvedMcpSkillConnections(binding.companyId);
           if (!candidates.length) return null;
           const session = await agentRunSession(binding);
-          const usable = await usableConnectionsForAgent(session, candidates);
+          const usable = (await usableConnectionsForAgent(session, candidates)).map(source => source.connection);
           const skills = await mcpSkills.approvedForConnections(binding.companyId, usable.map((connection) => connection.id));
           return { session, skills, byId: new Map(usable.map((connection) => [connection.id, connection])) };
         })();
@@ -14773,10 +14786,16 @@ export function createToolGatewayService(
         try {
           const { tool: verifiedTool, digest } = await verifyRunTool(session, input.runTarget, input.signal, input);
           runDigest = digest;
+          const required = verifiedTool.requiredInstructions;
+          if (required && !deliveredConnectionInstructions(input.runTarget.deliveredInstructions ?? "", required)) {
+            throw new ToolGatewayHttpError(409, "Continue with updated connection instructions before calling this action.",
+              "connection_instructions_changed", { digest: hashToolValue(required) });
+          }
           if (input.tool !== undefined && verifiedTool.name !== input.tool) {
             throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
           }
           tool = await findToolForSession(session, verifiedTool.name, input.parameters, verifiedTool);
+          input.runTarget.onResolved?.(tool);
           if (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId) {
             throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
           }
@@ -15419,7 +15438,9 @@ export function createToolGatewayService(
           accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runReadRequestHash: readHash };
         }
         if (runDigest) {
-          accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runOperationDigest: runDigest };
+          accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runOperationDigest: runDigest,
+            ...(tool.requiredInstructions && { runGuidanceDigest: hashToolValue(tool.requiredInstructions) }),
+          };
         }
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };

@@ -1,3 +1,4 @@
+import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
@@ -75,18 +76,19 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean },
+  options?: { codeModeEnabled?: boolean; liveApps?: boolean },
 ): string {
   // Ours: the deployment switch is the outer gate. While it is off (the default)
   // the served contract is exactly the earlier v20 one, whatever the instance's
   // Code Mode setting says, so a kept provider session resumes across builds.
-  // While it is on, upstream's Code Mode setting decides (v22).
+  // While on, live app discovery uses v23 and legacy discovery uses v22.
   const scriptTool = runPaperclipScriptEnabled();
   const codeModeEnabled = scriptTool && options?.codeModeEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: scriptTool ? "paperclip.native-tool-contract.v22" : "paperclip.native-tool-contract.v20",
+        schema: !scriptTool ? "paperclip.native-tool-contract.v20"
+          : options?.liveApps ? "paperclip.native-tool-contract.v23" : "paperclip.native-tool-contract.v22",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -219,7 +221,7 @@ export const LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT =
 /**
  * Returns `lockedFingerprint` when it is one of the server's valid native
  * tool-contract fingerprints for `(executionTargetKind, providerKind)` — either
- * `v22` (`codeModeEnabled: false | true`) or, for Codex, the previous-release
+ * the switch-selected contract (v20 or v22/v23), or, for Codex, the previous-release
  * `v21` contract. Rejects unrecognized, foreign-target, or foreign-provider
  * fingerprints by returning `undefined`.
  */
@@ -231,14 +233,14 @@ export function resolveValidLockedToolContractFingerprint(input: {
   if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
     return undefined;
   }
-  const allowed = new Set<string>([
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: false,
-    }),
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: true,
-    }),
-  ]);
+  const allowed = new Set<string>();
+  for (const liveApps of [false, true]) {
+    for (const codeModeEnabled of [false, true]) {
+      allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+        codeModeEnabled, liveApps,
+      }));
+    }
+  }
   if (input.providerKind === "codex") {
     allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
   }
@@ -981,6 +983,10 @@ export function nativeRuntimeContextsMatch(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
+  if (liveAppContext(previous) !== liveAppContext(current)) return false;
+  // A live snapshot pins the contract only. A driver that retains yesterday's
+  // declarations cannot safely resume it without refreshing the tools.
+  if (liveAppContext(current) && !toolRefreshOnResume) return false;
   return previous.aggregateDigest === current.aggregateDigest ||
     (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
 }
@@ -1079,6 +1085,8 @@ export function piConnectionNoticeMoved(
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
   allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean,
   allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>): boolean {
+  // A Pi prompt, skill or notice exception cannot authorize stale app declarations.
+  if (usesLiveApps(previous) !== usesLiveApps(current) || (usesLiveApps(current) && !toolRefreshOnResume)) return false;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
   const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
@@ -1182,7 +1190,7 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true },
+      { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
     );
   if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     // TEST build only (smarty-dev#4605).

@@ -1,3 +1,4 @@
+import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -837,6 +838,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 : [],
           })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        appTools: nativeReview || issueRef.workMode === "skill_test" ||
+          ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
         db,
         agent,
         runId: run.id,
@@ -1481,7 +1484,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : nativeToolContractFingerprintForTarget(
                       executionTarget?.kind ?? "local",
                       nativeExecution!.provider.kind,
-                      { codeModeEnabled: input.config.codeModeEnabled === true },
+                      { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
                     ),
               ...(lockedProfile.sessionCheckpoint != null
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
