@@ -355,7 +355,9 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
 import { savedPiHistory } from "./native-harness-session-export.js";
@@ -496,6 +498,7 @@ import {
   type NativeControllerIdentity,
   type NativeRestartRecoveryClaim,
   carriesSettledPredecessorSession,
+  recordWarmSessionOwnerClosed,
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
@@ -1350,6 +1353,8 @@ type WarmNativeSession = {
   /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
   afterIdleClose?: () => void;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  /** The idle timer armed by a hand-over request; a repeated request does not postpone it. */
+  handoverTimer?: ReturnType<typeof setTimeout>;
   lastActivityAt: string;
 };
 
@@ -1747,6 +1752,77 @@ subscribeRunStartHandoverChanges(() => {
     armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
   }
 });
+
+/**
+ * Another controller's run of a session waits on the warm owner this process holds: its wait row
+ * (deferNativeControllerRecovery) names this controller and the owner's run. Hand that idle session over
+ * through the same close a run-start hand-over uses. The close saves its checkpoint, and the waiting run resumes
+ * the SAME session within seconds instead of waiting out the idle timeout. A busy owner is
+ * left alone: the waiting run asks again at its next re-check. Returns how many sessions were handed over.
+ */
+function handOverIdleWarmNativeSessions(scope: object, owners: readonly { companyId: string; runId: string }[]): number {
+  const targets = new Set(owners.map(owner => `${owner.companyId}:${owner.runId}`));
+  let handedOver = 0;
+  for (const [sessionId, entry] of warmNativeSessions) {
+    if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope
+      || !targets.has(`${entry.companyId}:${entry.runId}`) || entry.busy || entry.idleTimer === null) continue;
+    if (entry.idleTimer !== entry.handoverTimer) {
+      clearTimeout(entry.idleTimer);
+      armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
+      entry.handoverTimer = entry.idleTimer ?? undefined;
+    }
+    handedOver++;
+  }
+  return handedOver;
+}
+
+/** The owner runs of this process's warm sessions that a waiting run names, read from the wait rows. Used when a
+ * notification carried no hint (a reconnect), so a request is not lost with it. */
+async function warmOwnerRunsWaitedOn(db: Db) {
+  const scope = databaseWorkScopeKey(db);
+  const owners = new Map<string, string[]>();
+  for (const entry of warmNativeSessions.values()) {
+    if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope) continue;
+    const runs = owners.get(entry.companyId) ?? [];
+    runs.push(entry.runId);
+    owners.set(entry.companyId, runs);
+  }
+  if (!owners.size) return [];
+  const runId = sql<string>`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId'`;
+  return db.select({ companyId: nativeRunFinalizations.companyId, runId })
+    .from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.phase, "retryable_failure"), eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT),
+      sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'controllerBootId' = ${currentControllerBootId()}`,
+      or(...Array.from(owners, ([companyId, runs]) => and(eq(nativeRunFinalizations.companyId, companyId), inArray(runId, runs))))));
+}
+
+const warmOwnerHandoverScopes = new WeakSet<object>();
+
+/** Hear hand-over requests on this database for as long as the process may hold warm sessions on it. */
+function listenForWarmOwnerHandover(db: Db): void {
+  const scope = databaseWorkScopeKey(db);
+  if (warmOwnerHandoverScopes.has(scope)) return;
+  try {
+    subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
+      if (event !== "settled") return;
+      const bootId = currentControllerBootId();
+      const named = [];
+      for (const hint of hints ?? []) {
+        const owner = readWarmOwnerHandoverHint(hint);
+        if (owner?.controllerBootId === bootId) named.push(owner);
+      }
+      if (named.length > 0) handOverIdleWarmNativeSessions(scope, named);
+      else if (hints === undefined) {
+        void warmOwnerRunsWaitedOn(db).then(owners => handOverIdleWarmNativeSessions(scope, owners)).catch(error => {
+          logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
+        });
+      }
+    });
+    warmOwnerHandoverScopes.add(scope);
+  } catch {
+    // A database without work signals (a lightweight test double) carries no cross-controller requests.
+  }
+}
 
 /**
  * How long a new run's admission waits for the warm session to stop being busy.
@@ -11336,7 +11412,19 @@ function armWarmNativeSessionIdleTimer(
     const released = current.released === true;
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
-      .then(() => { forgetWarmNativeSession(sessionId, current); if (!released) runAfterIdleClose(current); })
+      .then(async () => {
+        forgetWarmNativeSession(sessionId, current);
+        if (released) return;
+        runAfterIdleClose(current);
+        // A run that waits on this session on another controller resumes it once it reads this: this process is
+        // still alive, so its liveness alone would keep that run waiting until the idle bound.
+        if (current.sandboxLeaseDb) {
+          await recordWarmSessionOwnerClosed(current.sandboxLeaseDb, { companyId: current.companyId, runId: current.runId,
+            controllerBootId: currentControllerBootId() }).catch(error => {
+            logger.warn({ ...boundedErrorFields(error), runId: current.runId }, "could not record that the warm native session closed");
+          });
+        }
+      })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
@@ -17061,6 +17149,7 @@ async function executePaperclipNativeSessionAttempt(
                     idleTimer: null,
                     lastActivityAt: new Date().toISOString(),
                   });
+                listenForWarmOwnerHandover(input.db);
                 const owner = warmNativeSessions.get(warmSessionId);
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
