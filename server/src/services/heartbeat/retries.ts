@@ -701,13 +701,18 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // issue binding: that could either violate the FK or misclassify history.
     const issueId = run.scopeKind === "issue" ? run.issueId : null;
 
+    const recordRefusal = async (event: Parameters<typeof appendRunEvent>[1]) => {
+      const write = async () => { await appendRunEvent(run, event); };
+      if (opts?.workspaceWait?.refusalEvents) opts.workspaceWait.refusalEvents.defer(write);
+      else await write();
+    };
     const reportRetryExhausted = async () => {
       const exhaustion = {
         retryReason,
         scheduledRetryAttempt: consumedAttempts,
         maxAttempts,
       };
-      await appendRunEvent(run, {
+      await recordRefusal({
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
@@ -754,7 +759,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON) {
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
-        await appendRunEvent(run, {
+        await recordRefusal({
           eventType: "lifecycle",
           stream: "system",
           level: "warn",
@@ -808,7 +813,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         now,
       });
       if (!gate.allowed) {
-        await appendRunEvent(run, {
+        await recordRefusal({
           eventType: "lifecycle",
           stream: "system",
           level: "warn",
@@ -1512,7 +1517,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     if (scheduleResult.outcome === "task_cap_spent") return reportRetryExhausted();
     if (scheduleResult.outcome === "not_scheduled") {
-      await appendRunEvent(run, {
+      await recordRefusal({
         eventType: "lifecycle",
         stream: "system",
         level: "warn",

@@ -1088,6 +1088,7 @@ const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTabl
 export type StrandedWorkspaceRetry = {
   issueId: string;
   stillNeeded: (tx: Db) => Promise<boolean>;
+  refusalEvents?: AsyncDisposableStack;
 };
 
 /** Why the stranded sweep could not queue a successor. A spent budget and a
@@ -5633,13 +5634,16 @@ export function recoveryService(
       // own run needs no configuration change. Honor an existing wait first;
       // otherwise use the same bounded scheduler and predecessor claim.
       const { holder, workspaceWait, owed } = participant ?? stranded;
-      if (executionRecoverySource?.agentId === agentId && holder) {
+      // Logging a refusal allocates an event sequence on the waiter, changing
+      // its xmin. Flush after this task's locked disposition, even on a skip.
+      await using refusalEvents = holder ? new AsyncDisposableStack() : null;
+      if (executionRecoverySource?.agentId === agentId && holder && refusalEvents) {
         if (!owed && await hasPersistedDurableWaitPath(issue, holder, pass)) {
           result.skipped += 1;
           continue;
         }
         const outcome: StrandedRecoveryOutcome = {};
-        const retry = await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome, workspaceWait);
+        const retry = await deps.scheduleRecoveryRetry?.(executionRecoverySource.id, outcome, { ...workspaceWait, refusalEvents });
         if (retry) {
           result.continuationRequeued += 1;
           result.issueIds.push(issue.id);
