@@ -1,6 +1,6 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
 import { capturePolicyRearmPendingCondition, retainedSourceFallbackPendingCondition, stopProofRearmPendingCondition }
@@ -11,13 +11,12 @@ import { canAdoptNativeSourceRetention, isCapturePolicyRearmable, isExhaustedSto
 
 /**
  * Whether a hold still owes work on the stopped run's files or a recheck. Saved-work recovery owes it while it is
- * scheduled, running or awaiting evidence. An exhausted save owes it while something may still act on it: the
- * retained-hold fallback has not checked it yet or rechecks it later (`retainedSourceFallbackCheck.nextCheckAt` ahead),
- * native source retention may adopt it, the capture policy may re-arm it, or a stop-proof wait may re-arm it. It
- * stops owing work only when the fallback refused it as `workspace_authority_changed` with no next check: a newer
- * writer owns the workspace and is never touched, so nothing acts on that save again. A restore or export obligation
- * with no saved-work recovery yet, a pending continuation and a fresh-continuation recheck owe work too. A hold that
- * owes work is its owner's to settle: neither the gate's settlement nor its blocked projection takes it.
+ * scheduled, running or awaiting evidence. An exhausted save owes it unless the retained-hold fallback refused it as
+ * `workspace_authority_changed` for its current generation with no next check (due or overdue still owes): a newer
+ * writer owns the workspace and is never touched, so nothing acts on that save again. Native source retention
+ * adoption, a capture-policy re-arm and a stop-proof re-arm owe it too. So do a restore or export obligation with no
+ * saved-work recovery yet, a pending continuation and a fresh-continuation recheck. The caller adds, under the hold's
+ * row lock, the recovery worker's own pending predicates and a person's input waiting behind the task.
  */
 export function holdOwesRecoveryWork(evidence: Record<string, unknown>): boolean {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -87,6 +86,12 @@ export async function settleSupersededReviewHold(tx: Db, input: {
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
     or(retainedSourceFallbackPendingCondition(), stopProofRearmPendingCondition(), capturePolicyRearmPendingCondition())));
   if (pending) return false;
+  // A person's input saved behind the task (a deferred user wake) is the worker's own obligation: it reconsiders the
+  // hold, even after a final refusal, and resumes that input (workspace-recovery.ts, waitingInput). The hold stays.
+  const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).limit(1);
+  if (waitingInput) return false;
   const supersededReview = { sourceRunId, followingRunId, settledAt: now.toISOString() };
   await tx.update(issueRecoveryActions).set({
     evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({

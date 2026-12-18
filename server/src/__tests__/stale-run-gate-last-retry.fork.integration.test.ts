@@ -17,6 +17,8 @@ import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { executionRecoverySettlementNote, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
+import { retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
+import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 
 describe("the stale-run gate's cancel of a task's last queued retry (fork)", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -48,7 +50,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
   type WorkspaceSave = "scheduled" | "exhausted" | "exhausted-refused" | "exhausted-other-refusal" | "exhausted-overdue"
     | "exhausted-new-generation" | "exhausted-late-receipt";
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user"; retryOfSource?: boolean;
-    continuationOfSource?: boolean; personTookHold?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
+    continuationOfSource?: boolean; personTookHold?: boolean; waitingInput?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
     const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: options.superseded ? agentId : previousAgentId,
@@ -85,21 +87,29 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
           generationId: save === "exhausted-new-generation" ? randomUUID() : systemRecovery.generationId,
           reason: save === "exhausted-other-refusal" ? "last_save_missing" : "workspace_authority_changed",
           checks: 3, checkedAt, nextCheckAt: save === "exhausted-overdue" ? Date.now() - 1_000 : null };
-        await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { state: "prepared" } } })
-          .where(eq(heartbeatRuns.id, sourceRunId));
-        if (save === "exhausted-late-receipt") await db.insert(environmentLeases).values({ companyId, heartbeatRunId: sourceRunId,
-          updatedAt: new Date() });
+        // The stopped run's remote workspace reference and its lease, as the native runtime records them.
+        const leaseId = randomUUID();
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { schema: remoteWorkspaceRunReferenceSchema.shape.schema.value,
+          workspaceId: randomUUID(), leaseId, providerLeaseId: "sandbox-1", remoteCwd: "/workspace", epoch: 1, state: "prepared",
+          snapshotId: null } } }).where(eq(heartbeatRuns.id, sourceRunId));
+        await db.insert(environmentLeases).values({ id: leaseId, companyId, heartbeatRunId: sourceRunId, status: "released",
+          updatedAt: save === "exhausted-late-receipt" ? new Date() : new Date(checkedAt - 60_000) });
         await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
           kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board", attemptCount: 1,
           cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${sourceRunId}`, resolvedAt: new Date(),
           nextAction: "Paperclip is saving the files from the stopped run.",
           evidence: { runId: sourceRunId, originalFailureCode: "github_review_superseded", workspaceRestoreFailure: "restore_failed",
             workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA }, continuationDelivery: "invalidated",
-            workspaceRecovery: { runId: sourceRunId, requestIds: [] }, systemRecovery,
+            workspaceRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA.replace("workspace-restore-recovery", "workspace-recovery"),
+              runId: sourceRunId, status: "blocked", stage: "verifying_stop", attempt: 1, requestIds: [] }, systemRecovery,
             ...(check ? { retainedSourceFallbackCheck: check } : {}),
             automaticRecovery: { policy: (settled!.evidence.automaticRecovery as { policy: string }).policy,
               runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } } });
       }
+      // A person's comment saved behind the task while it was held.
+      if (options.waitingInput) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand",
+        triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+        requestedByActorId: "user-reviewer", payload: { issueId, commentId: randomUUID() } });
       if (options.personTookHold) await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: "user-reviewer" })
         .where(eq(issueRecoveryActions.id, hold!.id));
     }
@@ -200,6 +210,30 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       // That recovery still drives the task: no blocked projection, no card.
       expect((await leftFor(issueId)).issue).toMatchObject({ status: "todo", unblockDescriptor: null });
       expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
+    }, 120_000);
+
+  it("leaves the superseded run's native-workspace hold to the recovery worker while a person's comment waits behind it",
+    async () => {
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", waitingInput: true });
+      const [workspace] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.fingerprint, `native-workspace:${sourceRunId}`)));
+      const workerHas = async () => (await retainedWorkspaceCandidates(db, undefined, false, true))
+        .some(row => row.action.id === workspace!.id);
+      // The recovery worker selects the hold for the waiting input (its obligation), before and after the gate.
+      expect(await workerHas()).toBe(true);
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      expect(await workerHas()).toBe(true);
+      const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, workspace!.id));
+      expect(after!.evidence).toMatchObject({ automaticRecovery: { replay: "blocked" } });
+      expect(after!.evidence.supersededReview).toBeUndefined();
+      // One answer waits for the person (their saved comment), and no run of the old review exists or was queued.
+      const waiting = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+      expect(waiting).toHaveLength(1);
+      expect((await leftFor(issueId)).runs).toEqual([]);
+      const carryOn = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        or(eq(heartbeatRuns.retryOfRunId, sourceRunId), sql`${heartbeatRuns.contextSnapshot}::text like ${`%${sourceRunId}%`}`)));
+      expect(carryOn).toEqual([]);
     }, 120_000);
 
   it("never settles a superseded review's hold that a person took", async () => {
