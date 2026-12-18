@@ -476,7 +476,6 @@ import {
   closeIdleWarmNativeSessionsForRestart,
   WARM_IDLE_CLOSE_MAX_RETRIES,
   WARM_IDLE_CLOSE_RETRY_MS,
-  warmIdleCloseRetryTiming,
   warmRetainedRunnerStopWait,
   readNativeSessionIdleWork,
   createGovernedWaitEventObservation,
@@ -13440,13 +13439,13 @@ describe("native warm session supervision", () => {
     expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
   });
 
-  it("retries a failed idle warm close quickly a bounded number of times, then on a backoff", async () => {
+  it("retries a failed idle warm close a bounded number of times", async () => {
     const name = "warm-idle-close-retry";
     const current = { ...execution,
       binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
       session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 20 } },
     } as NativeExecutionInputV1;
-    const close = vi.fn<() => Promise<void>>(async () => { throw new Error("injected close failure"); });
+    const close = vi.fn<() => Promise<void>>(async () => { throw new Error("native_runner_checkpoint_owner_lost"); });
     state.execute.mockReset().mockImplementationOnce(async options => {
       await options.onSession?.({ close });
       return { result: { summary: "completed" }, terminal: { runTerminalState: "succeeded" },
@@ -13460,10 +13459,8 @@ describe("native warm session supervision", () => {
       expect(close).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(WARM_IDLE_CLOSE_RETRY_MS);
       expect(close).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(WARM_IDLE_CLOSE_RETRY_MS * 2);
+      await vi.advanceTimersByTimeAsync(WARM_IDLE_CLOSE_RETRY_MS * 10);
       expect(close).toHaveBeenCalledTimes(1 + WARM_IDLE_CLOSE_MAX_RETRIES);
-      await vi.advanceTimersByTimeAsync(warmIdleCloseRetryTiming.backoffStartMs);
-      expect(close).toHaveBeenCalledTimes(2 + WARM_IDLE_CLOSE_MAX_RETRIES);
       expect(readNativeSessionIdleWork()).toBe("present");
     } finally { vi.useRealTimers(); }
     close.mockResolvedValue(undefined);
@@ -13476,7 +13473,7 @@ describe("native warm session supervision", () => {
       binding: { ...execution.binding, runId: name, executionWorkspaceId: name },
       session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 20 } },
     } as NativeExecutionInputV1;
-    const close = vi.fn<() => Promise<void>>(async () => { throw new Error("injected close failure"); });
+    const close = vi.fn<() => Promise<void>>(async () => { throw new Error("native_runner_checkpoint_owner_lost"); });
     state.execute.mockReset().mockImplementationOnce(async options => {
       await options.onSession?.({ close });
       return { result: { summary: "completed" }, terminal: { runTerminalState: "succeeded" },

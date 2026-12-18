@@ -3,15 +3,15 @@ import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { completionContracts, heartbeatRuns, issues } from "@paperclipai/db";
-import { afterAll, expect, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { logger } from "../../middleware/logger.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import {
-  WARM_IDLE_CLOSE_MAX_RETRIES, closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, idleWarmNativeSessionOwners,
-  scopedRunnerdStateRoot, warmIdleCloseRetryTiming,
+  WARM_IDLE_CLOSE_MAX_RETRIES, WARM_IDLE_CLOSE_RETRY_MS, closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession,
+  idleWarmNativeSessionOwners, scopedRunnerdStateRoot, warmIdleCloseRetryDelayMs, warmIdleCloseRetryTiming,
 } from "./native-session-executor.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -25,6 +25,18 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     await closeIdleWarmNativeSessionsForRestart();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  });
+
+  it("schedules the retries 5 s apart three times, then from 60 s, doubling to a 300 s cap, without end", () => {
+    Object.assign(warmIdleCloseRetryTiming, timing);
+    expect([WARM_IDLE_CLOSE_RETRY_MS, WARM_IDLE_CLOSE_MAX_RETRIES]).toEqual([5_000, 3]);
+    expect(Array.from({ length: 9 }, (_, retry) => warmIdleCloseRetryDelayMs(retry)))
+      .toEqual([5_000, 5_000, 5_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000]);
+    expect(warmIdleCloseRetryDelayMs(1_000_000)).toBe(300_000);
+    // The fourth close attempt comes 15 s after the first, and the fifth 60 s after that: upstream's schedule up to then.
+    const attemptsAt = [0];
+    for (let retry = 0; retry < 5; retry += 1) attemptsAt.push(attemptsAt.at(-1)! + warmIdleCloseRetryDelayMs(retry));
+    expect(attemptsAt).toEqual([0, 5_000, 10_000, 15_000, 75_000, 195_000]);
   });
 
   realProcessIt("keeps retrying its idle close on a capped backoff after its fast retries are spent", async () => {
