@@ -5935,10 +5935,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
+          let explicitContinuationKeepsSession = false;
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            // A person's message after a run that failed on a controller's lease or hand-over before any provider work
+            // resumes the task's untouched session (personMessageKeepsSession); a reset the wake itself asked for stays.
+            explicitContinuationKeepsSession = enrichedContextSnapshot.forceFreshSession !== true
+              && await (await import("../native-runtime/person-message-keeps-session.js")).personMessageKeepsSession(tx as unknown as Db,
+                { companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
+                  sourceRunId: explicitContinuation.previousRunId });
+            if (!explicitContinuationKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
@@ -6048,6 +6055,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
+            explicitContinuationKeepsSession,
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
               : opts.failedRunId ?? automaticParentRunId,

@@ -37,6 +37,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -171,8 +172,20 @@ export function freshContinuationKeepsSession(evidence: Record<string, unknown> 
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !failedOnlyOnControllerLease(run)) return false;
+  if (run.runtimeMode !== "native") return false;
+  if (!failedOnlyOnControllerLease(run) && !await retirementUnprovenBehindGenericFailure(tx, run)) return false;
   return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
+}
+
+/**
+ * A run taking the generic `adapter_failed` code can still be a failure on an unproven predecessor retirement: the run's
+ * durable fallback record (resultJson) names that cause when the fallback was prepared.
+ */
+async function retirementUnprovenBehindGenericFailure(tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "errorCode">): Promise<boolean> {
+  if (run.errorCode !== "adapter_failed") return false;
+  const [row] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).limit(1);
+  return readPredecessorRetirementFallback(row?.resultJson)?.cause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
 }
 
 /** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
