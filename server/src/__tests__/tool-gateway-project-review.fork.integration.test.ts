@@ -1,12 +1,58 @@
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { heartbeatRuns, issues, projects, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
+import { heartbeatRuns, issues, principalPermissionGrants, projects, toolActionRequests, toolCatalogEntries, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
+import { pluginManifestV1Schema } from "@paperclipai/shared";
+import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { commitToolActionReview } from "../services/tool-action-review.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres,
   runSessionInput } from "./helpers/tool-gateway-service-harness.js";
+
+describeEmbeddedPostgres("connector access after a project move", () => {
+  const h = useEmbeddedPostgres("project-connector-reviews-");
+  it.each(["tool", "project"])("keeps a disabled legacy connector hidden under a destination %s approval", async scope => {
+    const db = h.db;
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const companyId = company.id, toolName = "example.legacy:read-status";
+    const [a, b] = await db.insert(projects).values([{ companyId, name: "First" }, { companyId, name: "Next" }]).returning();
+    await db.update(issues).set({ projectId: a!.id }).where(eq(issues.id, issue.id));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, projectId: a!.id, admittedProjectId: a!.id } })
+      .where(eq(heartbeatRuns.id, run.id));
+    const pluginToolDispatcher = createPluginToolDispatcher({ db });
+    pluginToolDispatcher.registerPluginTools("example.legacy", pluginManifestV1Schema.parse({
+      id: "example.legacy", apiVersion: 1, version: "1.0.0", displayName: "Legacy", description: "Legacy tools", author: "Tests",
+      categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
+      tools: [{ name: "read-status", displayName: "Read status", description: "Read status", parametersSchema: { type: "object" } }],
+    }), randomUUID());
+    const connection = await grantLegacyPluginTools(db, companyId, "example.legacy");
+    const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId: connection.applicationId,
+      connectionId: connection.id, name: "read-status", toolName: "read-status", status: "active", riskLevel: "read",
+      versionHash: randomUUID(), schemaHash: randomUUID() }).returning();
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agent.id,
+      permissionKey: "tools:use", scope: { toolName } });
+    await db.insert(toolPolicies).values({ companyId, name: "Review in destination", policyType: "require_approval",
+      selectors: { ...(scope === "tool" ? { toolName } : {}), projectId: b!.id } });
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const tools = async () => (await gateway.listToolsForSession(session.token)).filter(tool => tool.name === toolName);
+    const setEnabled = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
+      enabledCatalogEntryIds: enabled ? [entry!.id] : [], askFirstCatalogEntryIds: [], access: "all_agents",
+    });
+    await setEnabled(false);
+    expect(await tools()).toHaveLength(0);
+    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
+    expect(await tools()).toHaveLength(0);
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters: {} })).rejects.toMatchObject({ status: 403 });
+    expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId))).toHaveLength(0);
+    await setEnabled(true);
+    expect((await tools())[0]?.description).toContain("Requires human approval");
+  });
+});
 
 // Exercise the shipped gateway's local fixture tools. No outside service or adapter is required.
 describeToolGatewayEmbeddedPostgres("tool review after a project move", () => {
