@@ -1,4 +1,5 @@
 import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import type { CaseExecutionContext, projectCaseContinuation } from "../case-context.js";
 import { caseInstructionAlreadyRepresented } from "../case-context.js";
 
@@ -8,11 +9,17 @@ import { caseInstructionAlreadyRepresented } from "../case-context.js";
 /** Above this size a resumed turn falls back to the bounded bootstrap prompt. */
 export const NATIVE_CONTINUATION_PROMPT_MAX_BYTES = 256_000;
 
+/** Wakes whose event is the wake itself, taken by a kept session as a compact turn framed by the wake's reason. */
+export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
+  "issue_monitor_due", "issue_blockers_resolved", "issue_reopened_via_comment", "issue_continuation_needed",
+] as const;
+
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
   issue: { title: string; description: string | null };
-  previousIssue: { title: string; description: string | null };
+  /** The brief the session last received; null when unknown (its last run submitted none), so the turn carries it. */
+  previousIssue: { title: string; description: string | null } | null;
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
   allowExternalChat?: boolean;
   caseContext?: CaseExecutionContext | null;
@@ -40,7 +47,10 @@ export function buildNativeContinuationPrompt(input: {
       comment && typeof comment === "object" &&
       (comment as Record<string, unknown>).attachments != null &&
       (!Array.isArray((comment as Record<string, unknown>).attachments) ||
-        ((comment as Record<string, unknown>).attachments as unknown[]).length > 0)));
+        ((comment as Record<string, unknown>).attachments as unknown[]).length > 0))) ||
+    Number(parseObject(rawWake.commentWindow).cutAttachmentCount ?? 0) > 0;
+  // The compact turn carries no file and no omitted-file notice.
+  if (hasAttachmentContext) return null;
   const externalChat = input.allowExternalChat === true &&
     (wake.externalChatProvider === "slack" || wake.externalChatProvider === "github") &&
     isPaperclipExternalChatContractTurn(input.wakePayload) &&
@@ -56,12 +66,22 @@ export function buildNativeContinuationPrompt(input: {
         messages[0]!.authorId === comments[0]!.authorId;
     });
   const caseHandoff = wake.reason === "case_handoff" && !!input.workflowCase && !!input.caseContext?.incomingHandoff;
+  // A wake the kept session takes as a compact turn whose event is the wake itself: its reason is the framing the full
+  // wake gives it (a monitor came due, blockers resolved, the task reopened by a comment, more work needed).
+  const framedWake = (KEPT_SESSION_FRAMED_WAKE_REASONS as readonly string[]).includes(wake.reason ?? "");
   // Other provider, attachment, question, approval, and recovery paths keep
   // their specialized framing. A matching prior run still gates every delta.
+  // A wake input that only clipped comment bodies keeps the compact turn, which carries each clipped comment's own row
+  // whole. Any other cut (a comment left out of the batch, a missing comment, a clipped description) keeps the full
+  // framing, which names what to fetch: the wake input never looked up a cut comment's files.
+  const clippedBodies = wake.comments.filter((comment) => comment.bodyTruncated);
+  const onlyClippedBodies = wake.cutCount === 0 && wake.missingCount === 0 && !wake.issue?.descriptionTruncated &&
+    clippedBodies.length > 0 && clippedBodies.every((comment) => delta.messages.some((message) => message.id === comment.id));
+  if ((wake.fallbackFetchNeeded || wake.truncated) && !onlyClippedBodies) return null;
   if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
-    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !caseHandoff &&
+    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !caseHandoff && !framedWake &&
       !(externalChat && wake.reason === "External chat message received")) ||
-    wake.fallbackFetchNeeded || wake.truncated || wake.recovery || continuation?.interruptedRunId ||
+    wake.recovery || continuation?.interruptedRunId ||
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
     wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
     wake.skillTest || wake.executionStage || wake.agentMessage ||
@@ -69,7 +89,7 @@ export function buildNativeContinuationPrompt(input: {
   ) return null;
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
-      .filter((key) => input.issue[key] !== input.previousIssue[key])
+      .filter((key) => !input.previousIssue || input.issue[key] !== input.previousIssue[key])
       .map((key) => [key, input.issue[key]]),
   );
   const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
@@ -104,8 +124,26 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
-  if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
-  const compact = JSON.stringify(events);
+  // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
+  const carried = new Set(events.messages.map((message) => message.id));
+  const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));
+  if (notCarried.length > 0 || wake.missingCount > 0) {
+    Object.assign(events, { commentsNotInThisTurn: {
+      ...(notCarried.length ? { messageIds: notCarried } : {}),
+      ...(wake.cutCount > notCarried.length ? { moreCut: wake.cutCount - notCarried.length } : {}),
+      ...(wake.missingCount > 0 ? { missing: wake.missingCount } : {}),
+      note: "Comments of this wake that are not in this turn: read them with get_task_history before acting on the wake.",
+    } });
+  }
+  if (framedWake) {
+    Object.assign(events, { wake: { reason: wake.reason,
+      ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
+  }
+  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
+  // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
+  // shows only that it came from a run). A message from no run is sent as it is.
+  const compact = JSON.stringify({ ...events, messages: events.messages.map((message) =>
+    message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)) });
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The
   // delta is serialized twice more (model envelope, then the PRP command), and

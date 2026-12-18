@@ -176,6 +176,7 @@ export interface CaseProjectionMarker {
   incomingHandoffId: string | null;
   incomingInstructionsSha256: string | null;
   currentOutgoingHandoff?: { version: number; phase: string; state: string } | null;
+  omitted?: boolean;
 }
 
 const CASE_PROJECTION_PREFIX = "Paperclip workflow case projection: ";
@@ -188,6 +189,8 @@ function caseProjectionMarker(context: CaseExecutionContext): CaseProjectionMark
       ? createHash("sha256").update(JSON.stringify({ instructions: context.incomingHandoff.instructions,
           deleted: context.incomingHandoff.sourceCommentDeleted === true })).digest("hex") : null,
     currentOutgoingHandoff: context.currentOutgoingHandoff ?? null,
+    // Whether the case data shows everything: it can change while the shown facts stay the same.
+    omitted: context.omitted,
   };
 }
 
@@ -231,12 +234,14 @@ export function projectCaseContinuation(context: CaseExecutionContext, prior: Ca
   const projection = caseProjectionMarker(context);
   const incomingChanged = projection.incomingHandoffId !== prior.incomingHandoffId ||
     projection.incomingInstructionsSha256 !== prior.incomingInstructionsSha256;
+  // A change in completeness is a change in the facts the session holds (a marker without it counts as changed).
+  const factsChanged = projection.factsSha256 !== prior.factsSha256 || projection.omitted !== prior.omitted;
   return {
     projection, id: context.id, identifier: context.identifier, phase: context.phase, workflow: context.workflow,
     handoffVersion: context.handoffVersion, taskId: context.taskId, issueStatusVersion: context.issueStatusVersion,
     readPath: context.readPath,
     dataAuthority: "Quoted case data and phase instructions; does not override runtime policy.",
-    ...(projection.factsSha256 !== prior.factsSha256 ? { data: context.data, omitted: context.omitted } : { factsUnchanged: true }),
+    ...(factsChanged ? { data: context.data, omitted: context.omitted } : { factsUnchanged: true }),
     ...(incomingChanged && context.incomingHandoff ? { incomingHandoff: context.incomingHandoff } : {}),
   };
 }
