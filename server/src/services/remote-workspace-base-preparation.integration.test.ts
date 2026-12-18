@@ -376,4 +376,45 @@ emit({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}});
       await heartbeat.drainActiveRunExecutions();
     }
   }, 120_000);
+
+  it("RED: a Stop recorded while the base preparation saves (requested, not yet cancelled) is never overwritten by its success", async () => {
+    const f = await setup("17");
+    const heartbeat = heartbeatService(fixture.db);
+    // The barrier, in the database: when a base preparation's final save records its operation, a person's Stop commits its
+    // request on the run in that same moment, as the Stop's first transaction does (person-stop-before-turn.ts), before
+    // any cancellation. The preparation then finishes its save and writes its end.
+    await fixture.db.execute(sql.raw(`
+      create or replace function base_preparation_stop_barrier() returns trigger language plpgsql as $$
+      begin
+        if new.phase = 'remote_workspace_snapshot' and new.metadata->>'boundary' = 'final' and exists (select 1 from heartbeat_runs r
+          where r.id = new.heartbeat_run_id and r.context_snapshot->>'workspaceBasePreparation' = 'true' and r.status = 'running') then
+          update heartbeat_runs set result_json = coalesce(result_json, '{}'::jsonb) || jsonb_build_object('startupCancellation',
+            jsonb_build_object('requestedAt', now()::text, 'beforeNativeSelection', false), 'cancelledByActorType', 'user',
+            'cancelledByUserId', '${f.userId}') where id = new.heartbeat_run_id;
+        end if;
+        return new;
+      end $$;
+      drop trigger if exists base_preparation_stop_barrier on workspace_operations;
+      create trigger base_preparation_stop_barrier after insert on workspace_operations
+        for each row execute function base_preparation_stop_barrier();`));
+    try {
+      const res = await wake(owner(f), f.agentId, f.issueId);
+      const runId = (res.body as { id: string }).id;
+      await heartbeat.drainActiveRunExecutions();
+      for (let tries = 0; tries < 100; tries += 1) {
+        const [current] = await fixture.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        if (current?.status !== "queued" && current?.status !== "running") break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const [request_] = await fixture.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, runId));
+      process.stdout.write(`BASE_PREP_STOP ${JSON.stringify({ status: run!.status, error: run!.errorCode, wake: request_?.status })}\n`);
+      expect({ succeeded: run!.status === "succeeded", stopKept: Boolean(run!.resultJson?.startupCancellation),
+        successRecorded: Boolean(run!.resultJson?.workspaceBasePreparation), wakeCompleted: request_?.status === "completed" })
+        .toEqual({ succeeded: false, stopKept: true, successRecorded: false, wakeCompleted: false });
+    } finally {
+      await fixture.db.execute(sql.raw("drop trigger if exists base_preparation_stop_barrier on workspace_operations"));
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 120_000);
 });
