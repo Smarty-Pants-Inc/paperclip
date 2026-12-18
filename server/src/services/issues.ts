@@ -9814,7 +9814,7 @@ export function issueService(db: Db) {
       return listIssueReviewAttentionMap(dbOrTx, companyId, issueRows, options);
     },
 
-    listWakeableBlockedDependents: async (blockerIssueId: string) => {
+    listWakeableBlockedDependents: async (blockerIssueId: string, options?: { lockEdges: boolean }) => {
       const blockerIssue = await db
         .select({ id: issues.id, companyId: issues.companyId })
         .from(issues)
@@ -9822,7 +9822,7 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!blockerIssue) return [];
 
-      const candidates = await db
+      const edges = db
         .select({
           id: issues.id,
           assigneeAgentId: issues.assigneeAgentId,
@@ -9839,6 +9839,9 @@ export function issueService(db: Db) {
             isNull(issues.conversationAgentId),
           ),
         );
+      // Native completion already owns the child and then its parent. Serialize
+      // with removal's DELETE on the edge, never by locking the child from the parent.
+      const candidates = await (options?.lockEdges ? edges.for("key share", { of: issueRelations }) : edges);
       if (candidates.length === 0) return [];
 
       const wakeableCandidates = candidates.filter(
@@ -12704,7 +12707,8 @@ export function issueService(db: Db) {
             },
             tx,
           );
-          if (receiptExisting.status === "blocked" && blockedByIssueIds.length === 0 &&
+          // A reassignment already wakes the new assignee for this edit.
+          if (!assigneeChanged && receiptExisting.status === "blocked" && blockedByIssueIds.length === 0 &&
               issueData.status === undefined && issueData.unblockDescriptor === undefined) {
             await wakeAfterLastBlockerRemoval(tx, updated, (previousRelationSummaries.get(id)?.blockedBy ?? []).map(row => row.id));
           }
