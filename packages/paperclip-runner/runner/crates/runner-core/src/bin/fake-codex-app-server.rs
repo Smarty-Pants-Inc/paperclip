@@ -1372,7 +1372,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("thread/start omitted the durable completion contract".into());
                 }
-                state.thread_id = "codex-thread-1".to_owned();
+                state.thread_id = if args.iter().any(|arg| arg == "--unique-thread-id") {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    "codex-thread-1".to_owned()
+                };
                 state.active_turn_id = None;
                 if agent_created_goal {
                     state.goal = Some(json!({

@@ -24,6 +24,8 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } f
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
+import { providerTurnWorkEventCondition } from "./native-runtime/native-session-work-evidence.js";
+export { PROVIDER_STARTUP_EVENT_TYPES, providerTurnWorkEventCondition } from "./native-runtime/native-session-work-evidence.js";
 
 const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
   "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
@@ -248,32 +250,6 @@ export function nativeExecutionRecoveryActionPredicate() {
     where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
       and ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
       and ${heartbeatRuns.runtimeMode} = 'native')`;
-}
-
-// Exact runner startup lifecycle events (event-v3 schema): they open no turn.
-// Every other runner-sourced event counts as provider work, so a new, unlisted
-// or turn-scoped event (for example workspace.diff.recorded or a session goal)
-// keeps the hold (fail closed). Server-side records without a source event
-// (spans, process identity, lifecycle) count only when they name turn or
-// provider work.
-export const PROVIDER_STARTUP_EVENT_TYPES = ["harness.starting", "harness.ready", "harness.diagnostic", "harness.exited",
-  "session.starting", "session.started", "session.resuming", "session.resumed", "session.reconciled", "session.updated",
-  "session.capabilities.updated", "session.closed", "session.failed", "workspace.ready", "runtime.phase.changed",
-  "runtime.activity.recorded", "provider.notice.recorded", "auth.credentials.updated", "run.attached", "run.detached",
-  "mcp_app.discovered", "mcp_app.initializing", "mcp_app.ready", "mcp_app.resource.resolved",
-  "mcp_app.host_context.changed", "mcp_app.teardown", "mcp_app.failed"] as const;
-const SERVER_TURN_WORK_EVENT_PREFIXES = ["turn.", "item.", "tool.", "semantic_tool.", "run.result."] as const;
-const SERVER_TURN_WORK_EVENT_TYPES = ["provider.event", "provider.rpc_result"] as const;
-
-const anyPrefix = (eventType: SQL, prefixes: readonly string[]) =>
-  sql.join(prefixes.map(prefix => sql`starts_with(${eventType}, ${prefix})`), sql` or `);
-const anyType = (eventType: SQL, types: readonly string[]) =>
-  sql`${eventType} in (${sql.join(types.map(type => sql`${type}`), sql`, `)})`;
-
-/** SQL truth for an event row (alias columns) that may prove provider turn work. */
-export function providerTurnWorkEventCondition(eventType: SQL, sourceEventId: SQL) {
-  return sql`((${sourceEventId} is not null and not ${anyType(eventType, PROVIDER_STARTUP_EVENT_TYPES)})
-    or ${anyType(eventType, SERVER_TURN_WORK_EVENT_TYPES)} or ${anyPrefix(eventType, SERVER_TURN_WORK_EVENT_PREFIXES)})`;
 }
 
 /**

@@ -349,6 +349,7 @@ const usageDeliverySuitePath = "server/src/services/native-runtime/native-usage-
 const warmCheckpointOwnershipSuitePath = "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts";
 const warmSuccessorRunnerReleaseSuitePath = "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts";
 const warmOwnerHandoverSuitePath = "server/src/services/native-runtime/native-warm-owner-handover.integration.test.ts";
+const historyIsolationSuitePath = "server/src/services/native-runtime/person-message-history-isolation.integration.test.ts";
 const pluginWarmOwnerSuitePath = "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts";
 const pluginReleaseResumeSuitePaths = [
   "server/src/services/native-runtime/plugin-runner-release-resume-cached.integration.test.ts",
@@ -414,6 +415,7 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   assert.ok(!files.includes(warmCheckpointOwnershipSuitePath));
   assert.ok(!files.includes(warmSuccessorRunnerReleaseSuitePath));
   assert.ok(!files.includes(warmOwnerHandoverSuitePath));
+  assert.ok(!files.includes(historyIsolationSuitePath));
   assert.ok(!files.includes(pluginWarmOwnerSuitePath));
   for (const suitePath of [...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths]) {
     assert.ok(!files.includes(suitePath));
@@ -422,7 +424,7 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   for (const shard of shards) {
     assert.deepEqual(shard.excludedNightlySuites ?? [], excludedNightly, "nightly exclusions must agree across shards");
   }
-  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts", "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts", usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, warmOwnerHandoverSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
+  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts", "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts", usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, warmOwnerHandoverSuitePath, historyIsolationSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
   assert.equal(new Set(files).size, files.length);
   const defaultRun = dryRunJson([], prEnv);
   assert.ok(defaultRun.generalServerSuiteCount === full.generalServerSuiteCount);
@@ -446,6 +448,7 @@ for (const [caller, envOverrides] of [["Release", { GITHUB_WORKFLOW: "Release" }
     assert.ok(files.includes(restartRecoverySuitePath));
     assert.ok(files.includes(warmCheckpointOwnershipSuitePath));
     assert.ok(files.includes(warmSuccessorRunnerReleaseSuitePath));
+    assert.ok(files.includes(historyIsolationSuitePath));
     assert.ok(files.includes(pluginWarmOwnerSuitePath));
     for (const suitePath of [...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths]) {
       assert.ok(files.includes(suitePath));
@@ -489,6 +492,7 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
     warmCheckpointOwnershipSuitePath,
     warmSuccessorRunnerReleaseSuitePath,
     warmOwnerHandoverSuitePath,
+    historyIsolationSuitePath,
     pluginWarmOwnerSuitePath,
     ...pluginReleaseResumeSuitePaths,
     ...pluginEvictionSuitePaths,

@@ -1,7 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -27,16 +27,17 @@ import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-res
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { nativeSessionWorkRecorded } from "./native-runtime/native-session-work-evidence.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
-import { readRunCancellation } from "./run-cancellation.js";
+import { readRunCancellation, recordedUserStop } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -170,16 +171,43 @@ export function freshContinuationKeepsSession(evidence: Record<string, unknown> 
  * before any provider turn: no turn of the task's session ran in it, so nothing in that session can be replayed.
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !failedOnlyOnControllerLease(run)) return false;
-  return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot">): Promise<boolean> {
+  if (run.runtimeMode !== "native") return false;
+  const controllerFailure = failedOnlyOnControllerLease(run);
+  if (!controllerFailure && run.errorCode !== "adapter_failed") return false;
+  // Settlement can precede the person's message. Never persist a keep decision from absence of an accepted turn alone.
+  const [source] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+    not(nativeSessionWorkRecorded()),
+    // Runtime selection stages rebindNativeSessionCheckpoint before execution. It names the new run, but
+    // has no cursor, turn or pending work. Never mistake an owned journal or upload for this staged copy.
+    sql`(${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,runId}' is distinct from ${run.id}::text or (
+      ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' @> '{"cursor":null,"activeTurnId":null,"terminal":null,"semanticResult":null}'::jsonb
+      and ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,terminalTurns}' = '[]'::jsonb
+      and ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,pendingRuntimeRequests}' = '[]'::jsonb
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,sessionId}' = ${heartbeatRuns.nativeSessionId}::text
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,companyId}' = ${heartbeatRuns.companyId}::text
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,issueId}' = ${heartbeatRuns.nativeIssueId}::text
+      and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,identity,agentId}' = ${heartbeatRuns.agentId}::text
+      and ${heartbeatRuns.runnerProfileJson}->>'nativeControllerRecovery' is null))`,
+    sql`not exists (select 1 from ${chatConversations} chat where chat.company_id = ${heartbeatRuns.companyId}
+      and chat.issue_id = coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}))`,
+  )).limit(1);
+  if (!source || recordedUserStop(source)
+      || hasRecordedUserStopRequest(source) || source.resultJson?.personStop || source.resultJson?.personStopHeld
+      || source.resultJson?.retirementRetryStop != null) return false;
+  return controllerFailure || readPredecessorRetirementFallback(source.resultJson)?.cause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
 }
 
 /** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
-export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
-  const [run] = await db.select({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
-    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: {
+  companyId: string; runId: string; agentId: string; issueId: string;
+}) {
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, runtimeMode: heartbeatRuns.runtimeMode,
+    errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status })
+    .from(heartbeatRuns).innerJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId),
+      eq(agents.adapterType, "paperclip_runner"), sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${input.issueId}::uuid`)).limit(1);
   return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
 }
 
@@ -213,6 +241,10 @@ export async function bindSavedInputContinuation(tx: Db, input: { companyId: str
   const [wake] = await tx.select({ payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
     actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
+  if (input.context.forceFreshSession !== true && !await (await import("./native-runtime/person-message-keeps-session.js"))
+    .personMessageKeepsSession(tx, { ...input, sourceRunId, actorType: wake?.actorType, actorId: wake?.actorId })) {
+    input.context.forceFreshSession = true;
+  }
   if (!wake || wake.actorType !== "user" || !wake.actorId) return;
   const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
   const owed = await personRetryOwedQuestionIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
