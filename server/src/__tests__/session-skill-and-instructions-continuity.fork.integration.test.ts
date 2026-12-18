@@ -89,14 +89,14 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
   /** A new version of the instructions, through the canonical commit the Instructions tab uses. */
-  async function editInstructions(f: Fixture) {
+  async function editInstructions(f: Fixture, text?: string) {
     const target = { companyId: f.companyId, agentId: f.agentId };
     const service = agentInstructionRevisionService(db);
     const [editor] = await db.select().from(authUsers).where(eq(authUsers.id, f.editorId));
     const actor = { type: "board" as const, userId: editor!.id, source: "session" as const, isInstanceAdmin: false, companyIds: [f.companyId],
       memberships: [{ companyId: f.companyId, membershipRole: "operator", status: "active" }] } as unknown as Parameters<typeof service.commit>[1];
     const current = await service.readCurrent(target, actor);
-    const content = `# Instructions\nVersion ${randomUUID()}.\n`;
+    const content = text ?? `# Instructions\nVersion ${randomUUID()}.\n`;
     f.lastInstructions = () => content;
     await service.commit({ ...target, entryFile: "AGENTS.md", content,
       baseRevisionId: current?.revision.id ?? null, source: "board" }, actor);
@@ -197,6 +197,22 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(after.session.instructionsReplayed).toBe(false);
   }, 90_000);
 
+  it("switching the instructions A to B, Compact now, and back to A before the next turn: the conversation is still told, because the row says what the compaction ran under", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await editInstructions(f, "# Instructions\nVersion B.\n");
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    // The compaction ran (and saved its native checkpoint) under B, and told the conversation nothing. Back to the original text:
+    await editInstructions(f, "# Instructions\nVersion one.\n");
+    const back = await prepareRun(f);
+    expect(back.session.resetTaskSession, String(back.session.sessionResetReason)).toBe(false);
+    // The row must not claim the original text was already delivered: the checkpoint it names holds B, so the gate needs the authorization.
+    expect(back.session.instructionsReplayed).toBe(true);
+    expect(back.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
+  }, 90_000);
+
   it("a Compact now turn after a skill bump with the edit still keeps the session, and the next task turn does not reset", async () => {
     const f = await seed();
     await prepareRun(f);
@@ -208,6 +224,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     // The skill replay is read back from the saved run's own record, which the compaction run replaced: nothing is held for it.
     const next = await prepareRun(f);
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    // The edit's notice is still owed to this turn, whatever else the compaction carried.
+    expect(next.session.instructionsReplayed).toBe(true);
   }, 90_000);
 
   it("a Compact now turn with nothing changed leaves nothing owed", async () => {
