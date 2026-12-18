@@ -1,6 +1,7 @@
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
+import { outsideRunScope } from "./outside-run-scope.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
@@ -1313,9 +1314,10 @@ function keepLeaseRuntimeConfig(leaseId: string, entry: LeaseRuntimeConfig) {
   }
   leaseRuntimeConfigs.set(leaseId, entry);
   // The material leaves the store at the age limit, also on an idle server.
-  setTimeout(() => {
+  // Created outside the run's async scope: the timer lives for the age limit, and would keep the whole scope of the run that stored the entry.
+  outsideRunScope(() => setTimeout(() => {
     if (leaseRuntimeConfigs.get(leaseId) === entry) leaseRuntimeConfigs.delete(leaseId);
-  }, LEASE_RUNTIME_CONFIG_MAX_AGE_MS).unref();
+  }, LEASE_RUNTIME_CONFIG_MAX_AGE_MS).unref());
 }
 
 export function findReusableSandboxLeaseId(input: {
