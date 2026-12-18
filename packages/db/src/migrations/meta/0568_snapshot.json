@@ -1,6 +1,6 @@
 {
-  "id": "6878ef45-ffa5-4516-82d0-853ca310120c",
-  "prevId": "066f184d-3d89-451a-ade1-1ea6302e28a5",
+  "id": "ad1b7804-6399-432f-9c80-5f916210740a",
+  "prevId": "e6bdee3c-d711-415f-9e1c-20291b9273dd",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1693,6 +1693,40 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" = 'attention.transferred'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_source_issue_created_idx": {
+          "name": "activity_log_company_source_issue_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"details\" ->> 'sourceIssueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"activity_log\".\"details\" ->> 'sourceIssueId') IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -4527,28 +4561,6 @@
           "isUnique": true,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'connection-intent:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "agent_wakeup_requests_github_review_return_uq": {
-          "name": "agent_wakeup_requests_github_review_return_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'github-review-return:%' AND \"agent_wakeup_requests\".\"status\" NOT IN ('skipped', 'failed', 'cancelled')",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -12677,13 +12689,6 @@
           "notNull": true,
           "default": "'{}'::jsonb"
         },
-        "authority_revision": {
-          "name": "authority_revision",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16407,12 +16412,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "publication_sequence": {
-          "name": "publication_sequence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
         "publication_receipts": {
           "name": "publication_receipts",
           "type": "jsonb",
@@ -16530,40 +16529,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_github_reviews_publication_sequence_uq": {
-          "name": "chat_github_reviews_publication_sequence_uq",
-          "columns": [
-            {
-              "expression": "endpoint_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "repository_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "pull_number",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "publication_sequence",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_github_reviews\".\"publication_sequence\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -30102,6 +30067,25 @@
           "primaryKey": false,
           "notNull": true
         },
+        "storage_mode": {
+          "name": "storage_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'snapshot'"
+        },
+        "base_revision_number": {
+          "name": "base_revision_number",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "body_length": {
+          "name": "body_length",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "change_summary": {
           "name": "change_summary",
           "type": "text",
@@ -38725,28 +38709,6 @@
           "method": "btree",
           "with": {}
         },
-        "heartbeat_run_events_compaction_run_idx": {
-          "name": "heartbeat_run_events_compaction_run_idx",
-          "columns": [
-            {
-              "expression": "run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "seq",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_run_events\".\"event_type\" = 'context.compacted'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "heartbeat_run_events_compaction_session_idx": {
           "name": "heartbeat_run_events_compaction_session_idx",
           "columns": [
@@ -38793,6 +38755,28 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_run_events\".\"event_type\" = 'lifecycle' and \"heartbeat_run_events\".\"message\" like 'Bounded retry exhausted%'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_run_events_tool_execute_span_idx": {
+          "name": "heartbeat_run_events_tool_execute_span_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_run_events\".\"event_type\" = 'run.performance.span' and (\"heartbeat_run_events\".\"payload\" ->> 'span') = 'tool.execute'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -48033,12 +48017,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "registration_provenance": {
-          "name": "registration_provenance",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -48154,28 +48132,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_work_products_company_pr_url_hash_idx": {
-          "name": "issue_work_products_company_pr_url_hash_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "hashtextextended(\"url\", 0)",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issue_work_products\".\"type\" = 'pull_request' AND \"issue_work_products\".\"url\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -51628,6 +51584,27 @@
           ],
           "isUnique": false,
           "where": "\"native_run_finalizations\".\"lease_owner\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_finalizations_company_issue_idx": {
+          "name": "native_run_finalizations_company_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -80779,6 +80756,249 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.record_changes": {
+      "name": "record_changes",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "database_id": {
+          "name": "database_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "generation": {
+          "name": "generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "event_kind": {
+          "name": "event_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_type": {
+          "name": "actor_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_user_id": {
+          "name": "actor_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "actor_agent_id": {
+          "name": "actor_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "actor_run_id": {
+          "name": "actor_run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "changes": {
+          "name": "changes",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "document_revision_id": {
+          "name": "document_revision_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "record_changes_company_record_gen_idx": {
+          "name": "record_changes_company_record_gen_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "generation",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "record_changes_company_database_created_idx": {
+          "name": "record_changes_company_database_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "record_changes_company_id_companies_id_fk": {
+          "name": "record_changes_company_id_companies_id_fk",
+          "tableFrom": "record_changes",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_changes_database_id_record_databases_id_fk": {
+          "name": "record_changes_database_id_record_databases_id_fk",
+          "tableFrom": "record_changes",
+          "tableTo": "record_databases",
+          "columnsFrom": [
+            "database_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_changes_record_id_records_id_fk": {
+          "name": "record_changes_record_id_records_id_fk",
+          "tableFrom": "record_changes",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_changes_actor_agent_id_agents_id_fk": {
+          "name": "record_changes_actor_agent_id_agents_id_fk",
+          "tableFrom": "record_changes",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "actor_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "record_changes_actor_run_id_heartbeat_runs_id_fk": {
+          "name": "record_changes_actor_run_id_heartbeat_runs_id_fk",
+          "tableFrom": "record_changes",
+          "tableTo": "heartbeat_runs",
+          "columnsFrom": [
+            "actor_run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "record_changes_document_revision_id_document_revisions_id_fk": {
+          "name": "record_changes_document_revision_id_document_revisions_id_fk",
+          "tableFrom": "record_changes",
+          "tableTo": "document_revisions",
+          "columnsFrom": [
+            "document_revision_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "record_changes_event_kind_check": {
+          "name": "record_changes_event_kind_check",
+          "value": "\"record_changes\".\"event_kind\" in ('created', 'updated', 'archived', 'restored', 'document_updated', 'relations_changed', 'attachments_changed', 'issues_changed')"
+        },
+        "record_changes_actor_type_check": {
+          "name": "record_changes_actor_type_check",
+          "value": "\"record_changes\".\"actor_type\" in ('user', 'agent', 'system')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.record_columns": {

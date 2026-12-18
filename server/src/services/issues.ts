@@ -1,4 +1,3 @@
-import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -79,6 +78,13 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import {
+  activeBlockerRunStatusCondition,
+  blockerAttentionActiveWakeStatusCondition,
+  explicitBlockerCandidateCondition,
+  openChildBlockerCondition,
+  probeBlockedRootsFastPath,
+} from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -141,6 +147,7 @@ import {
   authUsers,
   approvals,
   assets,
+  storedObjectDeletions,
   channels,
   companies,
   companyMemberships,
@@ -1488,6 +1495,7 @@ export async function resolveChatOriginPublicationBindings(
       contextSource !== "issue.interaction.accept" &&
       contextSource !== "issue.interaction.reject" &&
       contextSource !== "issue.interaction.verdicts" &&
+      contextSource !== "issue.interaction.decision" &&
       contextSource !== "issue.interaction.cancel" &&
       contextSource !== "issue.interaction.withdraw" &&
       contextSource !== "external_chat.interaction.resolve"
@@ -1538,11 +1546,16 @@ export async function resolveChatOriginPublicationBindings(
       (interaction.status === "accepted" || interaction.status === "rejected");
     const isCancelledSupportedInteraction =
       interaction.status === "cancelled" &&
-      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"].includes(interaction.kind);
+      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view", "suggest_tasks"].includes(interaction.kind);
+    const isDecisionViewResponse =
+      interaction.kind === "request_decision_view" &&
+      interaction.status === "answered" &&
+      contextSource === "issue.interaction.decision";
     const isItemVerdictResponse = interaction.kind === "request_item_verdicts" &&
       (interaction.status === "answered" || interaction.status === "pending") &&
       contextSource === "issue.interaction.verdicts";
     if (
+      !isDecisionViewResponse &&
       !isItemVerdictResponse &&
       !isAnsweredQuestion &&
       !isResolvedConfirmation &&
@@ -1958,6 +1971,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  quotaInputHeld?: boolean;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -4098,9 +4112,6 @@ const ACTIVE_RUN_STATUSES = ["queued", "running"];
 const BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES = ["queued", "running"];
 // Literal SQL subset of the `agent_wakeup_requests` active-wake partial index
 // predicate so PostgreSQL can prove index eligibility under generic prepared plans.
-function blockerAttentionActiveWakeStatusCondition() {
-  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`;
-}
 const BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES = ["pending"];
 const BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES = [
   "pending",
@@ -4780,8 +4791,35 @@ async function readIssueBlockerAttentionBatch(
   const admittedRoots = roots.slice(0, BLOCKER_ATTENTION_MAX_NODES);
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
+  let graphRoots = admittedRoots;
+  if (!options?.preloaded && admittedRoots.length > 0) {
+    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+    const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
+    for (const root of admittedRoots) {
+      const probe = probeById.get(root.id);
+      if (probe && !probe.has_blocker_edge) {
+        attentionMap.set(
+          root.id,
+          probe.has_active_work
+            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
+            : createIssueBlockerAttention({
+                state: "needs_attention",
+                reason: "attention_required",
+                terminalBlockerIssueId: root.id,
+              }),
+        );
+        continue;
+      }
+      remainingGraphRoots.push(root);
+    }
+    graphRoots = remainingGraphRoots;
+    if (graphRoots.length === 0 && deferredRootIds.size === 0) {
+      return result();
+    }
+  }
+
   type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
-  const traversals = new Map<string, Traversal>(admittedRoots.map(root => [root.id, {
+  const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
     rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: [root.id], truncated: false,
   }]));
   const expanded = new Set<string>();
@@ -4841,7 +4879,7 @@ async function readIssueBlockerAttentionBatch(
             sql`${issueRelations.type} = 'blocks'`,
             inArray(issueRelations.relatedIssueId, chunk),
             eq(issues.companyId, companyId),
-            sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+            explicitBlockerCandidateCondition(),
           ),
         )
         .orderBy(
@@ -4891,8 +4929,7 @@ async function readIssueBlockerAttentionBatch(
           and(
             eq(issues.companyId, companyId),
             inArray(issues.parentId, chunk),
-            isNull(issues.hiddenAt),
-            sql`${issues.status} not in ('done', 'cancelled')`,
+            openChildBlockerCondition(),
           ),
         )
         .limit(literalPositiveIntLimit(rowLimit));
@@ -5004,7 +5041,9 @@ async function readIssueBlockerAttentionBatch(
     if (traversal.frontier.length > 0) traversal.truncated = true;
   }
 
-  const evidenceNodes = new Map([...nodesById, ...observedNodes]);
+  const evidenceNodes = new Map<string, IssueBlockerAttentionNode>();
+  for (const root of graphRoots) evidenceNodes.set(root.id, nodesById.get(root.id) ?? root);
+  for (const [id, node] of observedNodes) evidenceNodes.set(id, node);
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
   const agentIds = new Set<string>();
@@ -5069,7 +5108,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(heartbeatRuns.companyId, companyId),
-                    sql`${heartbeatRuns.status} in ('queued', 'running')`,
+                    activeBlockerRunStatusCondition(),
                     inArray(heartbeatRuns.id, chunk),
                   ),
                 )),
@@ -5112,7 +5151,7 @@ async function readIssueBlockerAttentionBatch(
                     blockerAttentionActiveWakeStatusCondition(),
                     or(
                       sql`${agentWakeupRequests.runId} is null`,
-                      sql`${heartbeatRuns.status} in ('queued', 'running')`,
+                      activeBlockerRunStatusCondition(),
                     ),
                     inArray(
                       sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
@@ -5628,6 +5667,7 @@ async function readIssueBlockerAttentionBatch(
   };
 
   for (const root of roots) {
+    if (attentionMap.has(root.id)) continue;
     const traversal = traversals.get(root.id)!;
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
@@ -7868,6 +7908,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.id, id))
@@ -7890,6 +7931,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))
@@ -8022,6 +8064,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        quotaInputHeld: sql<boolean>`${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb`,
         wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
@@ -8061,13 +8104,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      const { wakeReason, ...rest } = row;
+      const { wakeReason, quotaInputHeld, ...rest } = row;
       const scheduledRetryReason =
         row.scheduledRetryReason === "ai_connection_pool_wait" &&
         wakeReason === "provider_limit_retry"
           ? "provider_limit_wait"
           : row.scheduledRetryReason;
-      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status, ...(quotaInputHeld ? { quotaInputHeld } : {}) });
     }
     return currentByIssueId;
   }
@@ -12409,7 +12452,7 @@ export function issueService(db: Db) {
             projectRow?.executionWorkspacePolicy,
           );
           const defaultProjectWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
-            companyId, projectId, policy,
+            companyId, projectId,
           });
           const defaultExecutionWorkspaceSettings =
             defaultIssueExecutionWorkspaceSettingsForProject(
@@ -12941,38 +12984,6 @@ export function issueService(db: Db) {
       ) {
         throw unprocessable("in_progress issues require an assignee");
       }
-      if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
-          blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
-                dbOrTx,
-                existing.companyId,
-                blockedByIssueIds,
-              )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
-        if (unresolvedBlockerIssueIds.length > 0) {
-          const unresolvedBlockers = await listUnresolvedBlockerDetails(
-            dbOrTx,
-            existing.companyId,
-            unresolvedBlockerIssueIds,
-            dependencyReadiness?.pendingFinalizeBlockerIssueIds,
-          );
-          throw unprocessable("Issue is blocked by unresolved blockers", {
-            unresolvedBlockerIssueIds,
-            unresolvedBlockers,
-          });
-        }
-      }
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
@@ -13141,6 +13152,28 @@ export function issueService(db: Db) {
         }
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
+        }
+        // A run can gain a blocker before Stop saves its decision. Only a move
+        // into work needs clearance; distinguish it under the task row lock.
+        if (patch.status === "in_progress" && receiptExisting.status !== "in_progress") {
+          const dependencyReadiness = blockedByIssueIds === undefined
+            ? (await listIssueDependencyReadinessMap(tx, receiptExisting.companyId, [id])).get(id)
+            : null;
+          const unresolvedBlockerIssueIds = blockedByIssueIds !== undefined
+            ? await listUnresolvedBlockerIssueIds(tx, receiptExisting.companyId, blockedByIssueIds)
+            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+          if (unresolvedBlockerIssueIds.length > 0) {
+            const unresolvedBlockers = await listUnresolvedBlockerDetails(
+              tx,
+              receiptExisting.companyId,
+              unresolvedBlockerIssueIds,
+              dependencyReadiness?.pendingFinalizeBlockerIssueIds,
+            );
+            throw unprocessable("Issue is blocked by unresolved blockers", {
+              unresolvedBlockerIssueIds,
+              unresolvedBlockers,
+            });
+          }
         }
         if (issueData.executionPolicy !== undefined) assertQualityReviewPolicyMutation({ previousPolicy: receiptExisting.executionPolicy, nextPolicy: issueData.executionPolicy, actorAgentId, actorUserId });
         if ((patch.status ?? receiptExisting.status) === "done" &&
@@ -16416,7 +16449,7 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
+    removeAttachment: async (id: string, options?: { actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
         const existing = await tx
           .select({
@@ -16446,14 +16479,16 @@ export function issueService(db: Db) {
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "edit", issueId: existing.issueId, lock: true });
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
-        await tx.delete(issueAttachments).where(eq(issueAttachments.id, id));
-        await tx.delete(assets).where(eq(assets.id, existing.assetId));
-        if (options?.mcpCleanup?.id === existing.id && options.mcpCleanup.companyId === existing.companyId
-          && options.mcpCleanup.issueId === existing.issueId && options.mcpCleanup.provider === existing.provider
-          && options.mcpCleanup.objectKey === existing.objectKey) {
-          await recordMcpAttachmentCleanup(tx, options.mcpCleanup);
-        }
-        return existing;
+        const [removed] = await tx.delete(issueAttachments).where(and(eq(issueAttachments.companyId, existing.companyId),
+          eq(issueAttachments.id, id), eq(issueAttachments.assetId, existing.assetId))).returning({ id: issueAttachments.id });
+        if (!removed) return null;
+        await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
+        // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
+        // storage worker a durable cleanup record, or rolls back both the removal and that record.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
+        const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
+          kind: "asset", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
+        return { ...existing, cleanupId: cleanup!.id };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {

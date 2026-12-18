@@ -3,10 +3,14 @@ import { QueryClient } from "@tanstack/react-query";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
-import { runMetrics } from "./AgentDetail";
+import { agentDetailHeaderAiAccountsQueryOptions, runMetrics } from "./AgentDetail";
+import { formatWindowCount } from "./agent-detail/overview-counts";
 import {
+  OVERVIEW_ACTIVITY_LIMIT,
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
+  agentOverviewActivitySinceIso,
+  agentOverviewActivitySummaryQueryOptions,
   agentOverviewCompanySkillsCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
   agentOverviewSkillsSnapshotQueryOptions,
@@ -325,8 +329,11 @@ describe("AgentDetail overview query bounds", () => {
     expect(options.queryKey).toEqual(queryKeys.agents.skills("agent-1"));
     expect(options.staleTime).toBeGreaterThan(0);
     expect(options.refetchOnWindowFocus).toBe(false);
-    await options.queryFn();
-    expect(getAgentSkills).toHaveBeenCalledWith("agent-1", "company-1");
+    const controller = new AbortController();
+    await options.queryFn({ signal: controller.signal });
+    expect(getAgentSkills).toHaveBeenCalledWith("agent-1", "company-1", {
+      signal: controller.signal,
+    });
   });
 
   it("resolves overview skill names from cached company skills, falling back to snapshot runtimeName and key", () => {
@@ -411,5 +418,149 @@ describe("AgentDetail overview query bounds", () => {
     expect(cachedNameReads).toBeLessThanOrEqual(catalogSize);
     expect(entryKeyReads).toBeLessThanOrEqual(catalogSize * 2);
     expect(entryRuntimeNameReads).toBeLessThanOrEqual(catalogSize * 2);
+  });
+
+  it("uses the lightweight activity-summary endpoint under queryKeys.activity with bucketed since and stable queryKey", async () => {
+    const getActivitySummary = vi.fn().mockResolvedValue({ count: 17, capped: false });
+    const nowA = Date.parse("2026-04-10T12:02:11.123Z");
+    const nowB = Date.parse("2026-04-10T12:04:59.999Z");
+
+    expect(agentOverviewActivitySinceIso(nowA)).toBe("2026-04-03T12:00:00.000Z");
+    expect(agentOverviewActivitySinceIso(nowB)).toBe("2026-04-03T12:00:00.000Z");
+
+    const optionsA = agentOverviewActivitySummaryQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      enabled: true,
+      nowMs: nowA,
+      getActivitySummary,
+    });
+    const optionsB = agentOverviewActivitySummaryQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      enabled: true,
+      nowMs: nowB,
+      getActivitySummary,
+    });
+
+    expect(optionsA.queryKey).toEqual(optionsB.queryKey);
+    expect(optionsA.queryKey.slice(0, queryKeys.activity("company-1").length)).toEqual(
+      queryKeys.activity("company-1"),
+    );
+    expect(optionsA.staleTime).toBe(30_000);
+    expect(optionsA.refetchOnWindowFocus).toBe(false);
+
+    const result = await optionsA.queryFn();
+    expect(result).toEqual({ count: 17, capped: false });
+    expect(getActivitySummary).toHaveBeenCalledWith(
+      "agent-1",
+      { since: "2026-04-03T12:00:00.000Z", cap: OVERVIEW_ACTIVITY_LIMIT },
+      "company-1",
+    );
+    expect(formatWindowCount({ count: 0, atLeast: false })).toBe("0");
+    expect(formatWindowCount({ count: 17, atLeast: false })).toBe("17");
+    expect(formatWindowCount({ count: 200, atLeast: false })).toBe("200");
+    expect(formatWindowCount({ count: 200, atLeast: true })).toBe("200+");
+  });
+
+  it("shares the company-wide ai-connections cache key for AgentDetail header and skips fetches during redirect or for non-plugin bindings", async () => {
+    const listAiConnections = vi.fn().mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+      pluginProviders: [],
+    });
+
+    const sharedApiKeyBinding = {
+      mode: "shared" as const,
+      provider: "openai" as const,
+      method: "api_key" as const,
+      connectionId: "00000000-0000-4000-8000-000000000001",
+      grantId: "00000000-0000-4000-8000-000000000002",
+    };
+
+    // Skipped while redirecting to default tab or before canonical agent UUID resolves
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "opencode_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: true,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: null,
+        adapterType: "opencode_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+
+    // Skipped for subscription bindings, responsible_user bindings, and non-plugin harnesses
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "claude_local",
+        aiBinding: { ...sharedApiKeyBinding, provider: "anthropic", method: "subscription" },
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "gemini_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "opencode_local",
+        aiBinding: { mode: "responsible_user", provider: "openai", method: "api_key" },
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+
+    // Enabled for shared/delegated api_key bindings on supported plugin harnesses and shares company-wide key across agents
+    const agentAOptions = agentDetailHeaderAiAccountsQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      adapterType: "opencode_local",
+      aiBinding: sharedApiKeyBinding,
+      isRedirectingToDefaultTab: false,
+      listAiConnections,
+    });
+    const agentBOptions = agentDetailHeaderAiAccountsQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-2",
+      adapterType: "claude_local",
+      aiBinding: { ...sharedApiKeyBinding, mode: "delegated", provider: "anthropic" },
+      isRedirectingToDefaultTab: false,
+      listAiConnections,
+    });
+
+    expect(agentAOptions.enabled).toBe(true);
+    expect(agentBOptions.enabled).toBe(true);
+    expect(agentAOptions.queryKey).toEqual(["ai-connections", "company-1"]);
+    expect(agentBOptions.queryKey).toEqual(["ai-connections", "company-1"]);
+
+    const queryClient = new QueryClient();
+    await queryClient.ensureQueryData(agentAOptions);
+    await queryClient.ensureQueryData(agentBOptions);
+    expect(listAiConnections).toHaveBeenCalledTimes(1);
+    expect(listAiConnections).toHaveBeenCalledWith("company-1");
   });
 });

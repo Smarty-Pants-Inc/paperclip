@@ -24,6 +24,7 @@ import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPat
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 import { logActivity } from "./activity-log.js";
+import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
@@ -142,6 +143,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.adapterConfig !== undefined || normalizedPatch.adapterType !== undefined) {
+    const fallback = normalizedPatch.runtimeConfig?.quotaFallbackAgentId;
+    if (fallback != null) {
+      const { quotaFallbackAgent } = await import("./quota-fallback.js");
+      await quotaFallbackAgent(db, existing.companyId, fallback);
+    }
     await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
   }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
@@ -159,6 +165,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
 
 export async function completeAgentConfiguration(txDb: Db, existing: AgentConfigurationRecord, updated: AgentConfigurationRecord, normalizedPatch: AgentConfigurationPatch, options: UpdateAgentOptions | undefined, publications: ActivityPublication[]) {
   const id = updated.id;
+  // Fork: every configuration writer (package import with Replace, the managed reset, a rollback, the
+  // generic update) passes here; one that lifts the agent's restriction retires its inbox:read grant.
+  await retireInboxReadWhenRestrictionLifted(txDb, {
+    companyId: updated.companyId, agentId: id, before: existing.permissions, after: updated.permissions, source: "agent_configuration",
+  });
   if (existing.name !== updated.name) {
     const renamed = await txDb.update(issues).set({ title: `Chat with ${updated.name}`, updatedAt: updated.updatedAt }).where(and(
       eq(issues.companyId, updated.companyId), eq(issues.conversationAgentId, id),

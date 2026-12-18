@@ -17,6 +17,7 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
+import { assertAgySignInAllowed } from "./agy-sign-in.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
@@ -24,6 +25,7 @@ import { secretService } from "./secrets.js";
 import { decideCodexAuthMerge, withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/execution-target";
 import { decideGrokAuthMerge } from "@paperclipai/adapter-grok-local/server";
 import { NativeEnvironmentProbeCleanupError, sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.js";
@@ -257,6 +259,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    pluginWorkerManager?: PluginWorkerManager;
     config: Record<string, unknown>;
   },
 ) {
@@ -298,18 +301,27 @@ export async function prepareManagedAiRuntime(
   if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
   if (selectionResult.status === "rejected") throw selectionResult.reason;
   const selection = selectionResult.value;
+  const { routing, agyOsUser, agyEnvironmentId, agyPath } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+  const agySignIn = agyOsUser && agyEnvironmentId !== undefined ? { agyOsUser, agyEnvironmentId, agyPath } : undefined;
+  if (agySignIn) {
+    if (harness !== "antigravity_runtime" || selection.grant.kind !== "organization" || selection.grant.credentialSecretRefs.length) {
+      throw unprocessable("An agy-managed subscription cannot use stored credentials or another harness.");
+    }
+    assertAgySignInAllowed(input.companyId, agySignIn);
+  }
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
-  void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
-  const subscriptionFile =
+  if (!agySignIn) void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
+  const subscriptionFile = !agySignIn &&
     selection.attribution.method === "subscription" &&
     input.binding.provider !== "anthropic";
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
+  let releasePluginAi: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
-    const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
-    const noAuth = routing?.auth === "none";
-    if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    const isPluginManaged = routing?.kind === "plugin";
+    const noAuth = Boolean(agySignIn) || routing?.auth === "none";
+    if (!noAuth && !isPluginManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
@@ -377,7 +389,53 @@ export async function prepareManagedAiRuntime(
           .for("share")
       )[0];
     };
+    const preparedPluginAi = isPluginManaged
+      ? await (async () => {
+          if (!routing?.pluginKey || routing.protocol === "bedrock") {
+            throw unprocessable("This plugin AI connection is missing its provider configuration.");
+          }
+          const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
+          return aiProviderPluginService(db, input.pluginWorkerManager).prepareRuntime(routing.pluginKey, {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            grantId: selection.grant.id,
+            agentId: input.agentId,
+            ...(typeof input.config.model === "string" && input.config.model.trim() ? { model: input.config.model.trim() } : {}),
+            protocol: routing.protocol,
+            isProbe: Boolean(input.allowUninstalledPersonal || input.allowUninstalledShared),
+          });
+        })()
+      : undefined;
+    releasePluginAi = preparedPluginAi?.release;
+    if (preparedPluginAi) {
+      // Re-verify live connection/grant/install authorization after the async
+      // worker mint so a revocation completed during prepareAiProviderRuntime
+      // never loses to an in-flight credential mint.
+      let recheckedSelection: Awaited<ReturnType<typeof service.select>>;
+      try {
+        recheckedSelection = await service.select({
+          ...input,
+          userId: input.responsibleUserId,
+          model: input.config.model,
+          runnerProvider: input.config.provider,
+          acpxAgent: input.config.acpxAgent,
+        });
+      } catch (recheckError) {
+        await releasePluginAi?.();
+        throw recheckError;
+      }
+      if (
+        recheckedSelection.connection.id !== selection.connection.id
+        || recheckedSelection.grant.id !== selection.grant.id
+      ) {
+        await releasePluginAi?.();
+        throw unprocessable("The selected AI connection changed during preparation; retry this execution.");
+      }
+    }
     const { value, freshness } = await (async () => {
+      if (preparedPluginAi) {
+        return { value: preparedPluginAi.apiKey, freshness: undefined };
+      }
       if (noAuth) {
         if (checkResponsibleDefault) {
           const [currentDefault] = await db
@@ -411,7 +469,7 @@ export async function prepareManagedAiRuntime(
       }
       throw unprocessable("The AI credential changed during preparation; retry this execution");
     })();
-    const antigravitySubscription = harness === "antigravity_runtime" && selection.attribution.method === "subscription";
+    const antigravitySubscription = !agySignIn && harness === "antigravity_runtime" && selection.attribution.method === "subscription";
     const originalCredential = antigravitySubscription ? sanitizeAntigravityCredential(value) : value;
     home = await mkdtemp(
       path.join(
@@ -443,7 +501,7 @@ export async function prepareManagedAiRuntime(
         { mode: 0o600 },
       );
     if (!routing && subscriptionFile && !antigravitySubscription) await writeFile(authFile, value, { mode: 0o600 });
-    else if (!routing && !subscriptionFile) env[capability.envKey] = value;
+    else if (!routing && !subscriptionFile && !agySignIn) env[capability.envKey] = value;
     if (
       !routing && input.binding.provider === "openai" && harness === "codex_local" &&
       selection.attribution.method === "api_key"
@@ -474,7 +532,7 @@ export async function prepareManagedAiRuntime(
         security: { auth: { selectedType: "gemini-api-key" } },
       }), { mode: 0o600 });
     }
-    if (harness === "antigravity_runtime") {
+    if (harness === "antigravity_runtime" && !agySignIn) {
       // Native Antigravity reads this explicit auth selection beneath GEMINI_HOME.
       // The selected AI connection owns this disposable home, not a browser login.
       env.GEMINI_HOME = providerHome;
@@ -488,7 +546,12 @@ export async function prepareManagedAiRuntime(
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const projected = routing ? managedProviderRouting(routing, harness, value, typeof input.config.model === "string" ? input.config.model : "") : undefined;
+    const effectiveRouting = preparedPluginAi && routing
+      ? { ...routing, baseUrl: preparedPluginAi.baseUrl }
+      : routing;
+    const effectiveModel = preparedPluginAi?.model
+      ?? (typeof input.config.model === "string" ? input.config.model : "");
+    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
     if (projected) {
       const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
@@ -503,7 +566,7 @@ export async function prepareManagedAiRuntime(
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
-    if (attribution.method === "subscription") {
+    if (attribution.method === "subscription" && !agySignIn) {
       const subscription = {
         companyId: input.companyId, connectionId: selection.connection.id, grantId: selection.grant.id,
         provider: selection.attribution.provider, name: selection.connection.name,
@@ -514,16 +577,17 @@ export async function prepareManagedAiRuntime(
       void refreshSubscriptionConnection(db, subscription, attribution.subscriptionId);
     }
     const generation = createHash("sha256")
-      .update(originalCredential)
+      .update(agySignIn ? JSON.stringify(agySignIn) : originalCredential)
       .digest("hex")
       .slice(0, 16);
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
+      await releasePluginAi?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
       releaseCredentialHome?.();
@@ -691,6 +755,7 @@ export async function prepareManagedAiRuntime(
     })().finally(() => { cleanupRunning = undefined; });
     return {
       sessionIdentity,
+      ...(agySignIn ? { agySignIn } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
@@ -703,6 +768,7 @@ export async function prepareManagedAiRuntime(
       } : {}),
       config: {
         ...input.config,
+        ...(preparedPluginAi?.model ? { model: preparedPluginAi.model } : {}),
         ...projected?.config,
         ...(routing ? { managedAiRouting: routing } : {}),
         env,
@@ -715,16 +781,24 @@ export async function prepareManagedAiRuntime(
       // every surface; only the task-session decision may continue it for another person (managed-ai-session-personal-use.ts).
       ...(selection.grant.kind === "organization" ? { sharedIdentity: true as const } : {}),
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
-      ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
+      ...((antigravitySubscription || agySignIn) && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
       home,
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();
     throw error;
   }
+}
+
+export const NATIVE_PROBE_CLEANUP_PENDING = "native_probe_cleanup_pending";
+
+/** A test without a managed AI connection reports the Runner's own error. */
+export function isNativeProbeCleanupPending(error: unknown): boolean {
+  return error instanceof NativeEnvironmentProbeCleanupError || error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === NATIVE_PROBE_CLEANUP_PENDING;
 }
 
 export async function withManagedAiProbe<T>(
@@ -745,7 +819,7 @@ export async function withManagedAiProbe<T>(
       const retryCleanup = (error as { retryCleanup?: () => Promise<void> }).retryCleanup;
       retainAiCredentialCleanup({ scope: runtime.retainedCleanupScope!, home: runtime.home && path.join(runtime.home, "provider"), cleanup: runtime.cleanup, retired: error.retired,
         ...(typeof retryCleanup === "function" ? { retryRetirement: () => retryCleanup.call(error) } : {}) });
-      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: "native_probe_cleanup_pending" });
+      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: NATIVE_PROBE_CLEANUP_PENDING });
     }
     throw error;
   } finally {
