@@ -72,7 +72,8 @@ async function ingress(root: string, port: number) {
   } };
 }
 
-function sandbox(runnerPort: number, refuseChecksum: boolean, copied: (target: string) => Promise<void>): CommandManagedRuntimeRunner {
+function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boolean,
+  copied: (target: string) => Promise<void>): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncOut"]> = async operations => {
     const results = [];
     for (const { operationId, files } of operations) {
@@ -82,7 +83,15 @@ function sandbox(runnerPort: number, refuseChecksum: boolean, copied: (target: s
         await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true });
         if (file.mode) await chmod(file.targetPath, file.mode);
         if (file.kind === "file") bytesTransferred += (await stat(file.targetPath)).size;
-        if (file.kind === "directory" && operationId.startsWith("runner-checkpoint-dir-")) await copied(file.targetPath);
+        if (file.kind === "directory" && operationId.startsWith("runner-checkpoint-dir-")) {
+          // Boat applies the requested mapping mode to every regular file, not just the root.
+          if (applyFileMode && file.mode !== undefined) {
+            for (const entry of await readdir(file.targetPath, { withFileTypes: true, recursive: true })) {
+              if (entry.isFile()) await chmod(join(entry.parentPath, entry.name), file.mode);
+            }
+          }
+          await copied(file.targetPath);
+        }
       }
       results.push({ operationId, filesTransferred: files.length, bytesTransferred });
     }
@@ -112,7 +121,10 @@ function sandbox(runnerPort: number, refuseChecksum: boolean, copied: (target: s
 describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
-    "checksum unavailable", "new owner", "after"])("hands over the exact suspended tree: %s", async scenario => {
+    "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after"])(
+    "hands over the exact suspended tree: %s", async variant => {
+    const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
+    const providerKey = mapped ? "boat" : "test-container";
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
     const workspace = join(runtimeRoot, runId), remoteCwd = join(workspace, "box");
@@ -139,7 +151,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
     await db.insert(environments).values({ id: environmentId, name: `Box ${runId}`, driver: "sandbox" });
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId,
-      provider: "test-container", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
+      provider: providerKey, providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
     await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: execution,
       nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind) } }).where(eq(heartbeatRuns.id, runId));
     // A real run.attach must retain the exact listener address negotiated with Runner.
@@ -150,12 +162,12 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     const captures: string[] = [], failures: string[] = [];
     let release!: () => void, staged: string | undefined;
     const proceed = new Promise<void>(resolve => { release = resolve; });
-    const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", async target => {
+    const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", mapped, async target => {
       const warm = target.includes("/warm/.pending-");
       captures.push(warm ? "warm" : "suspended");
       if (warm) { staged = target; await proceed; }
     });
-    const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey: "test-container",
+    const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey,
       environmentId, leaseId, remoteCwd, runner, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
         nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false, independentControlCommands: true,
         incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false },
@@ -258,7 +270,11 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       for (const name of ["runner-state.json", "codex-provider-state.json", history]) {
         expect(await readFile(join(saved, name), "utf8")).toEqual(await readFile(join(remoteState, name), "utf8"));
       }
-      expect((await stat(join(saved, history))).mode).toBe((await stat(join(remoteState, history))).mode);
+      if (mapped) {
+        for (const file of ["runner-state.json", "codex-provider-state.json", history]) {
+          expect((await stat(join(saved, file))).mode & 0o777).toBe(0o700);
+        }
+      } else expect((await stat(join(saved, history))).mode).toBe((await stat(join(remoteState, history))).mode);
       expect(await readlink(join(saved, dirname(history), "latest"))).toBe(await readlink(join(remoteState, dirname(history), "latest")));
       expect((await readdir(saved, { recursive: true })).sort()).toEqual((await readdir(remoteState, { recursive: true })).sort());
       expect(captures).toEqual(scenario === "overlap" ? ["warm"] : ["warm", "suspended"]);
