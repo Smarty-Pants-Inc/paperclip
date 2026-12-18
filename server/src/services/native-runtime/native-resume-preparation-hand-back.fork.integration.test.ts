@@ -145,6 +145,30 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     });
   }, 90_000);
 
+  // The scheduled dispatch is the due-time trigger for the retry it was armed for. Node timers may fire before
+  // Date.now() reaches their due time (seen: 1 ms early under load); the claim then found the retry not yet due, and
+  // nothing re-armed it, so the run stayed running with no retry. The timer here fires 500 ms early.
+  it("claims a scheduled retry whose timer fires before its due time", async () => {
+    const { runId, environment } = await waitingRetry();
+    const dueAt = new Date(Date.now() + 2_000);
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: dueAt }).where(eq(nativeRunFinalizations.runId, runId));
+    const failedPreparations: string[] = [];
+    await retryWith(environment, async () => {
+      failedPreparations.push(runId);
+      throw new Error("agent_files_copy_insert_failed");
+    }, async heartbeat => {
+      const realSetTimeout = globalThis.setTimeout;
+      const early = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms?: number) =>
+        realSetTimeout(callback, Math.max(0, (ms ?? 0) - 500))) as never);
+      try {
+        heartbeat.scheduleNativeSessionResumeDispatch(runId, dueAt);
+      } finally {
+        early.mockRestore();
+      }
+      await expect.poll(() => failedPreparations.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+    });
+  }, 60_000);
+
   // Runtime selection re-takes the predecessor's Runner process identity for a warm follow-up before the dispatch
   // gate, so a preparation that fails after it leaves that identity on the run; the failing step here writes it as
   // selection does. Every retry path skips a run with a process identity: handed back with it, the run would stay
