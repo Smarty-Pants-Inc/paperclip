@@ -9,7 +9,7 @@ import request from "supertest";
 import { expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
-  issueRelations, issues, nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
+  issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, workAssessments, type Db,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -117,8 +117,10 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch };
   }
 
-  it("delivers one continuation after set_dependencies clears the edge during the waiting task's own run", async () => {
+  it.each(["continue", "park", "park with comment"])("handles the deferred set_dependencies wake after the editing run ends: %s", async action => {
     const { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker } = await fixture("native");
+    const commentId = randomUUID();
+    let removalReceiptId: string;
     const runId = randomUUID();
     await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId, taskId: issueId } });
@@ -140,6 +142,21 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       ));
       expect.soft(deferred).toMatchObject([{ runId: null, payload: { issueId, _paperclipWakeContext: { wakeReason: reason } } }]);
+      removalReceiptId = deferred[0]!.id;
+      if (action === "park with comment") {
+        await h.db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user",
+          authorUserId: userId, body: "Please review my new instructions." });
+        await heartbeat.wakeup(agentId, {
+          source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: userId, manualUserWake: true,
+          payload: { issueId, commentId }, contextSnapshot: { issueId, wakeCommentId: commentId },
+        });
+        const saved = await h.db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, userId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        ));
+        expect.soft(saved.map(row => row.payload?.commentId)).toEqual([commentId]);
+      }
       await completeBlocker();
     } finally {
       runningProcesses.delete(runId);
@@ -151,6 +168,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await h.db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "committed" });
     await h.db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+    if (action !== "continue") await issueService(h.db).update(issueId, { status: "backlog", actorUserId: userId });
     await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
@@ -158,6 +176,22 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
     await heartbeat.drainActiveRunExecutions();
     const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    if (action !== "continue") {
+      const [receipt] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, removalReceiptId));
+      expect.soft(receipt).toMatchObject({ status: "cancelled", runId: null, finishedAt: expect.any(Date),
+        error: "The task no longer has this dependency wait" });
+      const followUps = runs.filter(run => run.id !== runId && run.contextSnapshot?.wakeReason);
+      if (action === "park with comment") {
+        expect.soft(followUps.filter(run => run.contextSnapshot?.wakeReason === reason)).toHaveLength(0);
+        expect(followUps.filter(run => run.contextSnapshot?.wakeReason === "issue_commented").map(run => ({
+          agentId: run.agentId, status: run.status, commentId: run.contextSnapshot?.wakeCommentId,
+        }))).toEqual([{ agentId, status: "succeeded", commentId }]);
+      } else {
+        expect.soft(followUps.map(run => run.status)).toEqual([]);
+        expect((await issueService(h.db).getById(issueId))?.status).toBe("backlog");
+      }
+      return;
+    }
     expect.soft(runs.filter(run => run.contextSnapshot?.wakeReason === reason)).toMatchObject([
       { agentId, status: "succeeded", stdoutExcerpt: expect.stringContaining("dependency-ready") },
     ]);
@@ -246,6 +280,22 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect.soft((await wakes()).map(wake => wake.status)).toEqual(["skipped"]);
     expect.soft(await h.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toEqual([]);
     expect(await issueService(h.db).getById(issueId)).toMatchObject(parked);
+  });
+
+  it("dispatches only the current removal when the same task blocks on the same edge in a new cycle", async () => {
+    const { companyId, blockerId, patch, heartbeat, wakes } = await fixture();
+    await patch({ blockedByIssueIds: [] });
+    const [first] = await wakes();
+    await patch({ status: "backlog" });
+    await patch({ status: "blocked", blockedByIssueIds: [blockerId] });
+    await patch({ blockedByIssueIds: [] });
+    const [second] = (await wakes()).filter(row => row.id !== first!.id);
+    expect(second!.idempotencyKey).not.toBe(first!.idempotencyKey);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const rows = await wakes();
+    expect(rows.find(row => row.id === first!.id)?.status).toBe("skipped");
+    expect(rows.find(row => row.id === second!.id)?.runId).toBeTruthy();
   });
 
   it("preserves a replacement human unblock request in the removal itself", async () => {
