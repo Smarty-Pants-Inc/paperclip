@@ -84,11 +84,29 @@ describe("warm follow-up placement", () => {
     }
     // A predecessor has finished but its controller can still be settling the workspace when a peer gets the
     // sixth-second pass. The claim must remain queued for the owner's ordinary post-settlement dispatch.
-    const age = ["ready", "chat", "primary"].includes(mode) ? 6_000 : mode === "elapsed" ? 16_000 : 0;
+    const age = ["ready", "chat", "primary"].includes(mode) ? 6_000 : mode === "elapsed" ? 16_000 : mode === "deadline" ? 10_000 : 0;
     await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "queued", createdAt: new Date(now - age), runnerProfileJson: { nativeExecutionInput },
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", ...(mode === "reset" ? { forceFreshSession: true } : {}) } });
     return { companyId, agentId, runId, prior, busy, createdAt: now - age };
   }
+
+  it("a peer reclaims at the original deadline without a new notification when the owner cannot finish settling", async () => {
+    const f = await followUp("deadline");
+    try {
+      // Give the peer two passes; neither is allowed to restart the window. Only its real deadline worker
+      // can pick the row up from here: the parent neither notifies nor calls dispatch again.
+      const first = await peer.request(f);
+      expect(first).toMatchObject({ status: "queued", nextAt: f.createdAt + 12_000 });
+      expect(await peer.request(f)).toMatchObject({ status: "queued", nextAt: first.nextAt });
+      await expect.poll(async () => (await db.select({ boot: heartbeatRuns.controllerBootId }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, f.runId)))[0]?.boot, { timeout: 5_000 }).toBe(peer.bootId);
+      const [picked] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(picked!.startedAt!.getTime() - f.createdAt).toBeGreaterThanOrEqual(12_000);
+      expect(picked!.startedAt!.getTime() - f.createdAt).toBeLessThan(15_000);
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    }
+  });
 
   it.each(["ready", "primary", "chat", "full", "closed", "idle", "elapsed", "reset", "cold", "missing", "replaced",
     "closing", "stopped", "gone", "draining"])("places the follow-up: %s", async mode => {
