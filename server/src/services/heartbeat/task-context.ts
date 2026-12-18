@@ -579,8 +579,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     if (!providerExcerpts.length || !paperclipWakePayload) return;
     for (const refresh of providerExcerpts) refresh(mask);
     // Only the excerpt fields: a withheld answer may already have been removed from executionContinuation.
-    const { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext, documentReviewContext } = paperclipWakePayload;
-    const refreshed = { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext, documentReviewContext };
+    const { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext,
+      documentReviewContext, agentMessage } = paperclipWakePayload;
+    const refreshed = { comments, issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext,
+      documentReviewContext, agentMessage };
     Object.assign(parseObject(context.paperclipWake), refreshed);
     Object.assign(parseObject(currentWake), refreshed);
     safeWakeComments.splice(0, safeWakeComments.length, ...readWakeComments());

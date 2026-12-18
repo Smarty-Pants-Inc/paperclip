@@ -2468,7 +2468,32 @@ export async function buildPaperclipWakePayload(input: {
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
   );
-  const agentMessageText = sanitizeAgentSessionMessageText(agentMessage.text);
+  // Session messages have their own, larger cut. Rebuild them from the original fields, not the bounded strings.
+  const sessionMessage = (mask: <T>(value: T) => T) => {
+    const sanitize = (value: unknown) => typeof value === "string" ? sanitizeAgentSessionMessageText(mask(value)) : null;
+    const text = sanitize(agentMessage.text);
+    if (!text) return null;
+    return {
+      text,
+      source: readNonEmptyString(agentMessage.source),
+      pluginKey: readNonEmptyString(agentMessage.pluginKey),
+      sessionId: readNonEmptyString(agentMessage.sessionId),
+      ...(Array.isArray(agentMessage.untrustedToolResults) ? {
+        untrustedToolResults: agentMessage.untrustedToolResults.slice(0, 8).map(value => {
+          const result = parseObject(value);
+          const { actionRequestId } = mask({ actionRequestId: readNonEmptyString(result.actionRequestId) });
+          return {
+            actionRequestId: sanitizeAgentSessionMessageText(actionRequestId) ?? "",
+            toolName: sanitize(result.toolName) ?? "",
+            resultSummary: sanitize(result.resultSummary) ?? "",
+            error: sanitize(result.error),
+            declineReason: sanitize(result.declineReason),
+          };
+        }),
+      } : {}),
+    };
+  };
+  const session = sessionMessage(maskForProvider);
   const issueSummary =
     input.issueSummary ??
     (issueId
@@ -2493,7 +2518,7 @@ export async function buildPaperclipWakePayload(input: {
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
     !issueSummary &&
-    !agentMessageText
+    !session
   )
     return null;
 
@@ -2980,38 +3005,7 @@ export async function buildPaperclipWakePayload(input: {
           workMode: issueSummary.workMode,
         }
       : null,
-    agentMessage: agentMessageText
-      ? {
-          text: agentMessageText,
-          source: readNonEmptyString(agentMessage.source),
-          pluginKey: readNonEmptyString(agentMessage.pluginKey),
-          sessionId: readNonEmptyString(agentMessage.sessionId),
-          ...(Array.isArray(agentMessage.untrustedToolResults)
-            ? {
-                untrustedToolResults: agentMessage.untrustedToolResults
-                  .slice(0, 8)
-                  .map((value) => {
-                    const result = parseObject(value);
-                    return {
-                      actionRequestId:
-                        sanitizeAgentSessionMessageText(
-                          result.actionRequestId,
-                        ) ?? "",
-                      toolName:
-                        sanitizeAgentSessionMessageText(result.toolName) ?? "",
-                      resultSummary:
-                        sanitizeAgentSessionMessageText(result.resultSummary) ??
-                        "",
-                      error: sanitizeAgentSessionMessageText(result.error),
-                      declineReason: sanitizeAgentSessionMessageText(
-                        result.declineReason,
-                      ),
-                    };
-                  }),
-              }
-            : {}),
-        }
-      : null,
+    agentMessage: session,
     childIssueSummaries: Array.isArray(
       input.contextSnapshot.childIssueSummaries,
     )
@@ -3131,6 +3125,7 @@ export async function buildPaperclipWakePayload(input: {
     const { issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext, documentReviewContext } = payload;
     Object.assign(masked, mask({ issue, continuationSummary, addressedInteraction, annotationDeltas, planReviewContext, documentReviewContext }));
   });
+  if (session) input.providerExcerpts?.push(mask => { masked.agentMessage = mask(sessionMessage(mask)); });
   if (commentCuts.size) input.providerExcerpts?.push(mask => {
     for (const comment of masked.comments) {
       const cut = commentCuts.get(String(comment.id));
