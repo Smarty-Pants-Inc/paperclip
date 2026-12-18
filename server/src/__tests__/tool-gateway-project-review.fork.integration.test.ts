@@ -20,6 +20,42 @@ import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayServ
 
 describeEmbeddedPostgres("connector access after a project move", () => {
   const h = useEmbeddedPostgres("project-connector-reviews-");
+  it("keeps a changed-action review after placement without importing the destination's remembered grant", async () => {
+    const db = h.db;
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const companyId = company.id, issueId = issue.id;
+    const [b] = await db.insert(projects).values({ companyId, name: "Destination" }).returning();
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+    const connectionId = connection.id;
+    const configure = (enabled: boolean, ask: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connectionId, {
+      enabledCatalogEntryIds: enabled ? [catalogEntry.id] : [], askFirstCatalogEntryIds: ask ? [catalogEntry.id] : [],
+      access: { agentIds: [agent.id] },
+    });
+    await configure(true, true);
+    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, projectId: b!.id, admittedProjectId: b!.id } }).where(eq(heartbeatRuns.id, run.id));
+    const policy = toolAccessPolicyService(db);
+    const input = (heartbeatRunId: string) => ({ companyId, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      runContext: { heartbeatRunId, issueId }, request: { connectionId, catalogEntryId: catalogEntry.id,
+        toolName: catalogEntry.toolName!, arguments: { limit: 10 } } });
+    const decision = await policy.decide(input(run.id));
+    expect(decision.decision).toBe("require_approval");
+    const { actionRequest } = await policy.recordInvocation(input(run.id), decision);
+    await commitToolActionReview(db, { companyId, actionRequestId: actionRequest!.id, actor: { userId: "reviewer" },
+      decision: "approved", rememberAction: true });
+    await configure(true, false);
+    await db.update(issues).set({ projectId: null }).where(eq(issues.id, issueId));
+    const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, issueId, status: "running",
+      contextSnapshot: { issueId, admittedProjectId: null } }).returning();
+    await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issueId));
+    const recheck = () => policy.decide(input(next!.id));
+    expect((await recheck()).reasonCode).toBe("allow_profile");
+    await db.update(toolCatalogEntries).set({ versionHash: randomUUID() }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    expect.soft((await recheck()).reasonCode).toBe("requires_review_changed_tool");
+    await configure(false, false);
+    expect((await recheck()).decision).toBe("deny");
+  });
+
   it("recognizes an already satisfied connection request after placement but still detects a new block", async () => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
@@ -138,7 +174,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });
 
-  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route"])("preserves legacy connector restrictions after a move: %s", async scope => {
+  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route", "last slot", "concurrent", "assigned"])("preserves legacy connector restrictions after a move: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const action = scope === "plugin route" ? "write-status" : "read-status";
@@ -157,7 +193,7 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId: connection.applicationId,
       connectionId: connection.id, name: action, toolName: action, status: "active", riskLevel: scope === "plugin route" ? "write" : "read",
       versionHash: randomUUID(), schemaHash: randomUUID() }).returning();
-    if (scope === "explicit grant") {
+    if (scope === "explicit grant" || scope === "assigned") {
       await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agent.id,
         permissionKey: "tools:use", scope: { toolName } });
     } else {
@@ -174,6 +210,20 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     const setEnabled = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
       enabledCatalogEntryIds: enabled ? [entry!.id] : [], askFirstCatalogEntryIds: [], access: "all_agents",
     });
+    if (scope === "assigned") {
+      await setEnabled(true);
+      vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const [server] = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id });
+      expect(Boolean(server?.token)).toBe(true);
+      const gatewayPublicId = server!.url.split("/").at(-1)!;
+      const visible = async () => (await gateway.listToolsForNamedGateway({ gatewayPublicId, bearerToken: server!.token }))
+        .some(tool => tool.name === toolName);
+      expect.soft(await visible()).toBe(true);
+      await setEnabled(false);
+      expect(await visible()).toBe(false);
+      return;
+    }
     if (scope === "plugin route") {
       await setEnabled(true);
       const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Two plugin calls", policyType: "rate_limit",
@@ -191,15 +241,28 @@ describeEmbeddedPostgres("connector access after a project move", () => {
       await expect(invoke("first")).rejects.toMatchObject({ status: 403 });
       return;
     }
-    if (scope === "replay") {
+    if (["replay", "last slot", "concurrent"].includes(scope)) {
       await setEnabled(true);
-      const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Two distinct calls", policyType: "rate_limit",
-        selectors: { connectionId: connection.id }, config: { limit: 2, windowSeconds: 3600 } }).returning();
+      const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Distinct calls", policyType: "rate_limit",
+        selectors: { connectionId: connection.id }, config: { limit: scope === "last slot" ? 1 : 2, windowSeconds: 3600 } }).returning();
       const invoke = (idempotencyKey: string, query = "first") => gateway.executeTool({ sessionToken: session.token,
         tool: toolName, parameters: { query }, idempotencyKey });
       const remaining = async () => (await db.select().from(toolRateLimitCounters)
         .where(eq(toolRateLimitCounters.policyId, limit!.id))).map(row => row.remaining);
+      if (scope === "concurrent") {
+        const concurrent = await Promise.allSettled([invoke("K"), invoke("K")]);
+        expect.soft(concurrent.filter(result => result.status === "fulfilled" && result.value.status === "replayed")).toHaveLength(1);
+        expect.soft(await remaining()).toEqual([1]);
+        await expect(invoke("K2", "second")).rejects.toThrow(/no worker manager/i);
+        return;
+      }
       await expect(invoke("K")).rejects.toThrow(/no worker manager/i);
+      if (scope === "last slot") {
+        expect(await remaining()).toEqual([0]);
+        await expect(invoke("K")).resolves.toMatchObject({ status: "replayed" });
+        await expect(invoke("K2", "second")).rejects.toMatchObject({ reasonCode: "rate_limited" });
+        return;
+      }
       await expect(invoke("K")).resolves.toMatchObject({ status: "replayed" });
       expect.soft(await remaining()).toEqual([1]);
       await expect(invoke("K2", "second")).rejects.toThrow(/no worker manager/i);
