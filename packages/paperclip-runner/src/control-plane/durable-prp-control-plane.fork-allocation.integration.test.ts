@@ -607,6 +607,29 @@ describe("completed tool results", () => {
     });
   }, 60_000);
 
+  it("never hands out a view as a record: the full record set of a later checkpoint refuses rather than write the marker", async () => {
+    const result = { text: "r".repeat(BIG) };
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-compaction-view-"));
+    const seen: Array<{ reset: boolean; records: () => ReadonlyMap<string, string> }> = [];
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest, onSemanticToolInput: async () => ({ result }) });
+    core.setCheckpointPersistence(async saved => { seen.push({ reset: saved.reset, records: () => saved.records }); }, { loadRecord: async () => null });
+    try {
+      await core.start();
+      const runner = await connectRunner(core, core.issueBootstrapTicket());
+      await answeredCall(core, runner, { callId: "call-view", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      await core.flushCheckpoint();
+      runner.send(eventFrame(2, "harness.diagnostic", { text: "later write" }));
+      expect(await runner.next()).toMatchObject({ kind: "ack" });
+      await core.flushCheckpoint();
+      const delta = seen.filter(entry => !entry.reset).at(-1)!;
+      expect(() => delta.records()).toThrow(/record_not_whole/);
+      runner.close();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it("keeps the answer whole in memory when the persistence cannot read a record back", async () => {
     const result = { text: "r".repeat(BIG) };
     await withPlane({ "call-nolload": result }, async (core, runner) => {
