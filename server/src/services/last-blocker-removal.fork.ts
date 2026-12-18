@@ -88,22 +88,22 @@ export async function wakeAfterLastBlockerRemoval(
 
 type Intent = Pick<typeof agentWakeupRequests.$inferSelect, "companyId" | "agentId" | "reason" | "payload" | "idempotencyKey">;
 
-export function isLastBlockerRemoval(intent: Intent) {
+export function isLastBlockerRemoval(intent: Pick<Intent, "reason" | "payload">) {
   return intent.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && intent.payload?.mutation === "blocker_removed";
 }
 
 /** Check the cycle, not just the status string. A task can leave blocked and
  * enter it again, or a person can replace the wait without leaving blocked.
- * Dispatch pins the version for admission; deferred promotion holds the task lock. */
-export async function removalStillCurrent(db: Db, intent: Intent, issueId: string, statusVersion?: number) {
-  const blockerIssueIds = intent.payload?.blockerIssueIds;
+ * Call under the task lock. A harmless empty edit also increments statusVersion. */
+export async function removalStillCurrent(db: Db, intent: Intent, issueId: string) {
+  if (intent.payload?.issueId !== issueId) return false;
+  const blockerIssueIds = intent.payload.blockerIssueIds;
   if (!Array.isArray(blockerIssueIds) || !blockerIssueIds.length || !blockerIssueIds.every(id => typeof id === "string")) return false;
   const [task] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
     assigneeAgentId: issues.assigneeAgentId, conversationAgentId: issues.conversationAgentId,
     blockedTransitionAt: issues.blockedTransitionAt, lastStatusDecisionId: issues.lastStatusDecisionId,
     unblockDescriptor: issues.unblockDescriptor }).from(issues).where(and(
     eq(issues.companyId, intent.companyId), eq(issues.id, issueId),
-    statusVersion === undefined ? undefined : eq(issues.statusVersion, statusVersion),
   ));
   if (!task || task.status !== "blocked" || task.assigneeAgentId !== intent.agentId || task.conversationAgentId) return false;
   const key = buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issueId, blockerIssueIds,
