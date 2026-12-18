@@ -1,5 +1,6 @@
 // test-budget:allow-standalone-db: the first-save handoff must be observed in the real snapshot ledger while the upload is pending.
-import { execFile, spawn } from "node:child_process";
+import { execFile, fork, spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
@@ -7,7 +8,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -292,6 +293,40 @@ describe("first save of a new repository workspace", () => {
     expect(initialRecipe(second.workspace)).toMatchObject({ operationId: receipt.operationId,
       publication: { state: "first_boundary", snapshotId: final.snapshotId } });
     expect(await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).toHaveLength(1);
+  }, 120_000);
+
+  it("does not strand a running operation if the controller dies before recording inventory", async () => {
+    const { input, read, release, companyId } = await fresh(true);
+    const home = await fs.mkdtemp(path.join(directory, "stage-crash-"));
+    const worker = fork(new URL("../__tests__/helpers/initial-workspace-handoff.fork.test-worker.ts", import.meta.url), [], {
+      execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      env: { NODE_ENV: "test", PATH: process.env.PATH, TMPDIR: os.tmpdir(), HOME: home, PAPERCLIP_HOME: home,
+        PAPERCLIP_SECRETS_MASTER_KEY: process.env.PAPERCLIP_SECRETS_MASTER_KEY },
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    const exit = once(worker, "exit");
+    try {
+      const message = once(worker, "message");
+      worker.send({ connectionString: database.connectionString, home, workspace: input.workspace, lease: input.lease, runId: input.runId });
+      expect((await Promise.race([message, exit]))[0]).toBe("inventory");
+      expect(initialRecipe(await read())?.sealedAt).toEqual(expect.any(String));
+    } finally {
+      if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+      await exit;
+    }
+    // Same exclusion as inspectFallback: any running operation prevents recovery.
+    const blocking = await db.select({ phase: workspaceOperations.phase }).from(workspaceOperations).where(and(
+      eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.executionWorkspaceId, input.workspace.id),
+      eq(workspaceOperations.status, "running")));
+    expect(blocking).toEqual([]);
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(true);
+    release.resolve();
+    const workspace = await read();
+    const authority = readRemoteWorkspaceAuthority(workspace.metadata)!;
+    const target = sandbox(authority.location!.remoteCwd, input.lease);
+    const saved = await saveRemoteWorkspace({ ...input, workspace, target, assertOwned: async () => {} });
+    expect(saved.generation).toBe(1);
+    expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
   }, 120_000);
 
   it("writes and reads the native control checkpoint while the workspace's first put is outstanding", async () => {
