@@ -199,7 +199,7 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     expect(await f.debt()).toMatchObject({ status: "open", evidence: { reason: "custody_provider_unsupported" } });
   });
 
-  it.each(["stale", "wrong company", "untrusted reason", "exhausted", "current"])(
+  it.each(["stale", "wrong company", "untrusted reason", "exhausted", "current", "matching cuts", "conflicting seal", "conflicting cuts"])(
     "never-OK: only current scoped pin evidence can advance a debt: %s", async scenario => {
       const f = await stoppedBox("older"), { companyId, runId, agentId, box, leaseId, runIds } = f;
       const turn = f.finishedAt.getTime() - 1000;
@@ -215,12 +215,22 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
         completedAt: time(scenario === "stale" ? -100 : 500), stoppedAt: time(543) };
       const debtId = createHash("sha256").update(JSON.stringify([companyId, box, leaseId, generation])).digest("hex");
       const scope = { companyId, box, leaseId, runIds, generation, debtId };
+      const checkOffsets = scenario === "matching cuts" || scenario.startsWith("conflicting");
+      let echoed = false;
+      const bytes = Buffer.from("abcd"), two = sha(bytes.subarray(0, 2)), three = sha(bytes.subarray(0, 3));
+      const session = { agentId, sessionId: f.session.sessionId, end: 2, throughSha256: two, bytes: 4, sha256: sha(bytes),
+        archiveVersionId: randomUUID(), receiptVersionId: randomUUID(), payloadVersionId: randomUUID(), reservations: [
+          { runId, part: 2, end: 2, throughSha256: scenario === "conflicting seal" ? sha(Buffer.from("zz")) : two },
+          { runId, part: 3, end: 3, throughSha256: three },
+          { runId, part: 4, end: 3, throughSha256: scenario === "conflicting cuts" ? sha(Buffer.from("zzz")) : three },
+        ] };
       await db.update(piCustodyDebts).set({ evidence: { ...initial.evidence, stopOperationId, dispatchedAt: time(-600) },
         ...(scenario === "exhausted" ? { createdAt: new Date(Date.now() - 2 * 86400_000) } : {}) })
         .where(eq(piCustodyDebts.epoch, generation));
       const endpoint = createServer((request, response) => {
         request.resume();
-        const result = request.method === "POST" ? { generation, debtId } : scenario === "untrusted reason" || scenario === "exhausted"
+        const result = request.method === "POST" ? { generation, debtId } : echoed
+          ? { ...scope, pin, state: "covered", covered: true, sessions: [session] } : scenario === "untrusted reason" || scenario === "exhausted"
           ? { ...scope, state: "held", reason: scenario === "untrusted reason" ? "arbitrary_remote_value" : "custody_beyond_eof" }
           : { ...scope, state: "pinned", pin, ...(scenario === "wrong company" ? { companyId: foreign } : {}) };
         response.writeHead(request.method === "POST" ? 202 : 200, { "content-type": "application/json" }).end(JSON.stringify(result));
@@ -233,7 +243,15 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
         await sweepPiCustody(db);
         const debt = (await f.debt())!;
         expect(debt.status).toBe("open");
-        if (scenario === "current") expect(debt.evidence.pin).toEqual(pin);
+        if (checkOffsets) {
+          expect(debt.evidence.pin).toEqual(pin);
+          echoed = true;
+          await sweepPiCustody(db);
+          const released = await f.settle();
+          const good = scenario === "matching cuts";
+          expect({ status: (await f.debt())!.status, released: released.settled, lease: (await f.read()).status }).toEqual({
+            status: good ? "covered" : "open", released: good, lease: good ? "pending_cleanup" : "released" });
+        } else if (scenario === "current") expect(debt.evidence.pin).toEqual(pin);
         else expect(debt.evidence.pin).toBeUndefined();
         if (scenario === "untrusted reason") expect(debt.evidence.reason).toBe("custody_held");
         if (scenario === "exhausted") {
