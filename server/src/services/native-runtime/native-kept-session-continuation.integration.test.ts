@@ -534,11 +534,19 @@ describe("the opening of a kept native session's next turn", () => {
     expect(opening.input.task.prompt).toContain("Earlier post 0:");
     const first = await hold();
     const busy = await session.turn();
-    expect(busy.input.task.prompt).toContain(first); // Full bootstrap remains available on a refused resume.
+    expect(busy.input.task.prompt).toContain(other.id); // The full bootstrap still lists the held task.
     expect(busy.context.paperclipPromptSectionsBeyondTask).toContain("tasksHeldByOtherRuns");
     expect(busy.input.continuationPrompt, "a new sibling run must not invalidate the brief").toEqual(expect.any(String));
-    expect(JSON.parse(busy.input.continuationPrompt!).tasksHeldByOtherRuns.advisory).toContain(first);
     expect(busy.digest).toBe(opening.digest);
+    const unchanged = await session.turn();
+    for (const turn of [unchanged, busy]) {
+      const submitted = buildNativeModelEnvelope(turn.input, { resumedSession: true });
+      if (!("events" in submitted)) throw new Error("Expected a compact monitor turn");
+      const notice = JSON.parse(submitted.events).tasksHeldByOtherRuns;
+      expect(notice.advisory).toContain(other.id);
+      expect(notice.advisory).toContain("read the task again");
+      expect(submitted.events).not.toContain(first);
+    }
 
     // Replace just the holder. Its task identifier is a synthetic registered value: the compact advisory must be masked too.
     await createRunSecretRedactionRegistry(db).register(companyId, busy.input.binding.runId, other.id);
@@ -550,7 +558,7 @@ describe("the opening of a kept native session's next turn", () => {
     if (!("events" in envelope)) throw new Error("Expected a compact turn after the other run changed");
     const events = JSON.parse(envelope.events);
     expect(events.messages).toMatchObject([{ body: expect.stringContaining("END_OF_REQUEST") }]);
-    expect(events.tasksHeldByOtherRuns.advisory).toContain(second);
+    expect(envelope.events).not.toContain(second);
     expect(events.tasksHeldByOtherRuns.advisory).toContain(REDACTED_EVENT_VALUE);
     expect(envelope.events).not.toContain(other.id);
     expect(envelope.events).not.toContain(first);
