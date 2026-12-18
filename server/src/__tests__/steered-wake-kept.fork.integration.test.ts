@@ -235,6 +235,21 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }, 60_000);
 
+  it("a failed failure-record write cannot renew the release budget across restarts", async () => {
+    const f = await ended({ status: "failed", reply: "none" });
+    const writes = await failRelease(f);
+    await db.execute(sql`create sequence rejected_marks`);
+    await db.execute(sql`create function reject_mark() returns trigger language plpgsql as $$
+      begin perform nextval('rejected_marks'); raise exception 'failure record write rejected'; end $$`);
+    await db.execute(sql.raw(`create trigger reject_mark before update on heartbeat_runs for each row
+      when (new.id = '${f.runId}' and new.result_json->'steeredWakeReleaseFailure' is distinct from old.result_json->'steeredWakeReleaseFailure')
+      execute function reject_mark()`));
+    const result = await passes(f);
+    const marks = Number((await db.execute(sql`select last_value from rejected_marks`))[0]!.last_value);
+    expect({ ...result, writes: await writes(), marks }).toEqual({ ...stopped, writes: 5, marks: 5 });
+    expect(await entryFor(f.runId)).toBeUndefined();
+  }, 60_000);
+
   // The work's unscoped reload reads one company at a time: no query of it returns two companies' runs.
   it("the work's unscoped load returns one company's runs per page, and every page together covers each company", async () => {
     const a = await ended({ status: "failed", reply: "none" });
