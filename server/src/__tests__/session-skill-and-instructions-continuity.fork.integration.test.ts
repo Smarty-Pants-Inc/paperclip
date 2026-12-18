@@ -30,10 +30,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
   sessionConfigMetadataOwingNotice,
-  resolveTaskSessionConfigFreshness,
-  type EffectiveRunSessionConfigMetadata,
 } from "../services/heartbeat/workspaces.js";
-import { EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION } from "../services/effective-run-config-fingerprints.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
@@ -290,6 +287,20 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     }
   }, 120_000);
 
+  it("a row saved under another fingerprint version is never kept by a candidate, edit or not", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    const saved = await prepareRun(f);
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { ...params, __paperclipConfigFingerprintVersion: saved.session.sessionConfigMetadata.version - 1 } })
+      .where(eq(agentTaskSessions.id, row!.id));
+    await editInstructions(f);
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession).toBe(true);
+    expect(next.session.instructionsReplayed).toBe(false);
+  }, 90_000);
+
   it("a skill version bump together with an instructions edit keeps the session, replaying both", async () => {
     const f = await seed();
     await prepareRun(f);
@@ -492,6 +503,25 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const otherText = { text: "## Connection instructions\n\nUse something else.", digest: createHash("sha256").update("x").digest("hex") };
     const differs = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: otherText, skill: "v2", instructions: "two" });
     expect(resumes(differs, { allowPiConnectionNotice: notice, allowPiSkillVersionChange: true, allowPiInstructionChange: true })).toBeNull();
+    // Under both authorities, a skill bump with an edit still refuses beside a changed tool set, a release prompt change, or a skill whose
+    // version is unchanged but whose bytes differ: the substituted context must equal the current one exactly (digest equality).
+    const authority = { allowPiSkillVersionChange: true, allowPiInstructionChange: true };
+    const bumpAndEdit = () => nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
+    expect(resumes(bumpAndEdit(), authority)).toBe("provider-thread-123");
+    const toolSet = bumpAndEdit();
+    (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
+    toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
+    expect(resumes(toolSet, authority)).toBeNull();
+    const newPrompt = bumpAndEdit();
+    const text = `${newPrompt.current.runtimeContext.prompt.text}\nAn instruction this release added.`;
+    newPrompt.current.runtimeContext.prompt = { revision: "paperclip-execution.v9", text, digest: createHash("sha256").update(text).digest("hex") };
+    newPrompt.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(newPrompt.current.runtimeContext);
+    expect(resumes(newPrompt, authority)).toBeNull();
+    const sameVersionOtherBytes = bumpAndEdit();
+    sameVersionOtherBytes.current.runtimeContext.skills = [{ ...sameVersionOtherBytes.current.runtimeContext.skills[0]!, versionId: "v1",
+      bundle: { ...sameVersionOtherBytes.current.runtimeContext.skills[0]!.bundle, digest: "9".repeat(64) } }];
+    sameVersionOtherBytes.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(sameVersionOtherBytes.current.runtimeContext);
+    expect(resumes(sameVersionOtherBytes, authority)).toBeNull();
   });
 
   // A remote warm Pi conversation whose owner is gone is recovered by inspecting its predecessor: the same matcher must accept what the
@@ -524,42 +554,5 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const predecessor = previousOf(modelPair);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
-  });
-});
-
-// The freshness decision itself, over category fingerprints: every compatibility candidate is compared with the saved
-// session, not only the skill replay (a connection notice, an earlier hashing and a retained bundle path are candidates too).
-describe("the freshness decision compares every compatibility candidate with the saved session (fork)", () => {
-  const CATEGORIES = ["adapter", "adapterConfig", "agentRuntimeConfig", "instructions", "issueOverrides", "workspaceConfig",
-    "environment", "envBindings", "secrets", "runtimeSkills"] as const;
-  type Category = typeof CATEGORIES[number];
-  const metadata = (fingerprint: string, differing: Partial<Record<Category, string>> = {}): EffectiveRunSessionConfigMetadata => ({
-    version: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION, fingerprint, categories: [...CATEGORIES],
-    categoryFingerprints: Object.fromEntries(CATEGORIES.map(category => [category, differing[category] ?? `same-${category}`])),
-  } as unknown as EffectiveRunSessionConfigMetadata);
-  const saved = metadata("saved");
-  const params = attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session-1" }, null, saved);
-  const decide = (current: EffectiveRunSessionConfigMetadata, candidates: EffectiveRunSessionConfigMetadata[], pi = true) =>
-    resolveTaskSessionConfigFreshness({
-      hasTaskSession: true, configuredModel: null, taskSessionParams: params, configMetadata: current, compatibleConfigMetadata: candidates,
-      compatibleChangedCategories: pi ? ["instructions"] : undefined, candidateConfigMetadata: candidates,
-    });
-
-  it("keeps when a candidate differs from the saved session in the instructions alone, and only then", () => {
-    const current = metadata("now", { instructions: "edited", adapterConfig: "equivalent-but-hashed-differently" });
-    const decision = decide(current, [metadata("other", { instructions: "edited" })]);
-    expect(decision.reset).toBe(false);
-    expect(decision.keptChangedCategories).toEqual(["instructions"]);
-    expect(decision.keptCandidateIndex).toBe(0);
-    // The same decision never keeps for a candidate outside the allowed category, or one of another fingerprint version (the negative half of
-    // the cell above: each is caught by loosening the candidate check).
-    const refused = metadata("now", { instructions: "edited", adapterConfig: "changed" });
-    expect(decide(refused, [metadata("c1", { instructions: "edited", adapterConfig: "changed" })]).reset).toBe(true);
-    expect(decide(refused, [metadata("c2", { instructions: "edited", runtimeSkills: "added" })]).reset).toBe(true);
-    expect(decide(refused, [metadata("c3", { adapterConfig: "x" })]).reset).toBe(true);
-    expect(decide(refused, [metadata("c3b", { instructions: "edited", secrets: "other" })]).reset).toBe(true);
-    const refusedAgain = metadata("now", { instructions: "edited", adapterConfig: "changed" });
-    const other = { ...metadata("c5", { instructions: "edited" }), version: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION + 1 } as unknown as EffectiveRunSessionConfigMetadata;
-    expect(decide(refusedAgain, [other]).reset).toBe(true);
   });
 });
