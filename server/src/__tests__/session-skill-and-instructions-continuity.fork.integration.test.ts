@@ -103,7 +103,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   }
 
   /** One heartbeat's real configuration and session selection; the provider is never started. */
-  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[] } = {}) {
+  async function prepareRun(f: Fixture, opts: { standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown> } = {}) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
@@ -124,7 +124,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     } as Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]);
     if (!configured.prepared) throw new Error("configuration did not finish");
     const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
-    const context: Record<string, unknown> = { issueId: f.issueId };
+    const context: Record<string, unknown> = { issueId: f.issueId, ...opts.context };
     const session = await prepareHeartbeatSession(db, {
       run: run!, agent: agent!,
       task: { context, issueRef: { id: f.issueId }, issueContext: { updatedAt: new Date("2026-12-13T00:00:00Z") },
@@ -178,6 +178,47 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(instructionsOnly.session.sessionConfigFreshness.keptChangedCategories).toEqual(["instructions"]);
     expect(instructionsOnly.session.instructionsReplayed).toBe(true);
     expect(instructionsOnly.session.skillVersionsReplayed).toEqual([]);
+  }, 90_000);
+
+  it("a Compact now turn, which sends no text, leaves an instructions edit owed: the next task turn is still told", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await editInstructions(f);
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false); // the conversation is compacted, not reset
+    expect(compaction.session.instructionsReplayed).toBe(true);
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(true);
+    // Once a task turn has been told, the row moves on and nothing is owed.
+    const after = await prepareRun(f);
+    expect(after.session.resetTaskSession).toBe(false);
+    expect(after.session.instructionsReplayed).toBe(false);
+  }, 90_000);
+
+  it("a Compact now turn after a skill bump with the edit still keeps the session, and the next task turn does not reset", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await bumpSkill(f);
+    await editInstructions(f);
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    // The skill replay is read back from the saved run's own record, which the compaction run replaced: nothing is held for it.
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+  }, 90_000);
+
+  it("a Compact now turn with nothing changed leaves nothing owed", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(false);
+    expect(next.session.skillVersionsReplayed).toEqual([]);
   }, 90_000);
 
   it("a skill version bump together with an instructions edit keeps the session, replaying both", async () => {
