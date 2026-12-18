@@ -73,7 +73,14 @@ to the `api` process. Keep the `controller` port private (for example, bind it
 with `PAPERCLIP_BIND=loopback`); the controller still serves local Runner
 callbacks on that port. Keep the heartbeat scheduler enabled on controllers. A
 controller does not defer a queued run to a warm peer until its dispatch worker
-can wake it again at the end of the preference window.
+can wake it again at the end of the preference window. For an ordinary
+follow-up, peers give the controller holding the saved warm session up to 12
+seconds after the later of enqueue or the previous run's finish. This lets it
+finish cleanup and claim the follow-up. A closed or idle-expired session, a
+controller no longer dispatching, or a full owner gets no preference. Use the
+same `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` on all controllers so peers
+estimate room consistently. A member's primary agent and personal chat retain
+their capacity bypass and can still resume on a full owner.
 The role does not override bind settings or Cloud HTTP and WebSocket admission.
 Without `PAPERCLIP_CROSS_PROCESS_WORK=true`, the role setting is ignored.
 
