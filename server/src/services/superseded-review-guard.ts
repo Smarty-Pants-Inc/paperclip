@@ -24,8 +24,9 @@ import { capturePolicyRearmPendingCondition, retainedSourceFallbackPendingCondit
  *
  * A settlement writes its own receipt (`supersededReviewSettlement` here, `supersededReview` at the gate) and keeps
  * `automaticRecovery` on the hold: replay `superseded`, so nothing ever replays the stopped review, or still `blocked`
- * when a person's veto stands (the hold keeps refusing automatic work until that person acts). A hold with either
- * receipt is settled: neither settlement touches it again, and the recovery worker never selects it again.
+ * while the task stays blocked: under a person's veto, or with the block kept for a person's message (`blockKept`). Either
+ * way the hold keeps refusing automatic work until a person acts. A hold with either receipt is settled: neither
+ * settlement touches it again, and the recovery worker never selects it again.
  */
 export type SupersededReviewStage = "retired_epoch" | "following_run";
 export type SupersededReviewVerdict =
@@ -200,14 +201,19 @@ export async function supersededReviewSettleVerdict(tx: Db, input: { hold: typeo
     or(retainedSourceFallbackPendingCondition(), stopProofRearmPendingCondition(), capturePolicyRearmPendingCondition())));
   if (pending) return { kind: "keep", reason: "owes_recovery_work" };
   // A person's input saved behind the task is the worker's own obligation; a pure chat-inbound receipt (the newer review's
-  // request) is not. A system-actor chat receipt can carry a person's joined comment too.
+  // request) is not. A system-actor chat receipt can carry a person's joined comment too. Ours: at the recovery settlement
+  // of a retired epoch whose block is the hold's own (no person's veto), the settlement keeps the block for that input
+  // instead, and the input continues the task, whenever it was written (supersededReviewKeptBlock).
+  const personVeto = await personVetoOnTask(tx, hold, issue, run);
+  const blockKeptForInput = stage === "retired_epoch" && issue.status === "blocked" && !personVeto;
   const waiting = await tx.select({ id: agentWakeupRequests.id, idempotencyKey: agentWakeupRequests.idempotencyKey,
     payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, hold.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     or(eq(agentWakeupRequests.requestedByActorType, "user"), sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'`),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
   for (const wake of waiting) {
-    if (!await isPureChatInboundReceipt(tx, { companyId: hold.companyId, ...wake })) return { kind: "keep", reason: "person_input_waiting" };
+    if (!blockKeptForInput && !await isPureChatInboundReceipt(tx, { companyId: hold.companyId, ...wake }))
+      return { kind: "keep", reason: "person_input_waiting" };
   }
   // Pending or uncertain external effects keep their reconciliation fence.
   if (await uncertainExternalAction(tx, run)) return { kind: "keep", reason: "uncertain_effect" };
@@ -220,5 +226,5 @@ export async function supersededReviewSettleVerdict(tx: Db, input: { hold: typeo
       .limit(1);
     if (effect) return { kind: "keep", reason: "uncertain_effect" };
   }
-  return { kind: "settle", personVeto: await personVetoOnTask(tx, hold, issue, run) };
+  return { kind: "settle", personVeto };
 }
