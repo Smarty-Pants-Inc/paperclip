@@ -18,8 +18,9 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, continueFreshInTransaction, hasPendingFreshContinuation,
+  isFreshIsolatedContinuationWake, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource,
+  settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -5097,6 +5098,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const systemWake = opts.requestedByActorType !== "user" && !taskRetryActorId && !wakeCommentId
             && !durableRequest && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !opts.failedRunId
             && !executionReconciliationWake;
+          if (opts.requestedByActorType === "user" || taskRetryActorId || wakeCommentId) {
+            await rearmLimitReachedFreshContinuationChecks(tx as unknown as Db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+            });
+          }
           // A recorded fresh continuation that has no run yet is this task's
           // next run: another system wake is coalesced into it, never a second run.
           if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)) {
