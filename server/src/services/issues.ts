@@ -1971,6 +1971,7 @@ type IssueScheduledRetryRow = {
   scheduledRetryAt: Date | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  quotaInputHeld?: boolean;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -8063,6 +8064,7 @@ export function issueService(db: Db) {
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
         scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
         scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        quotaInputHeld: sql<boolean>`${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb`,
         wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
@@ -8102,13 +8104,13 @@ export function issueService(db: Db) {
         status !== "running"
       )
         continue;
-      const { wakeReason, ...rest } = row;
+      const { wakeReason, quotaInputHeld, ...rest } = row;
       const scheduledRetryReason =
         row.scheduledRetryReason === "ai_connection_pool_wait" &&
         wakeReason === "provider_limit_retry"
           ? "provider_limit_wait"
           : row.scheduledRetryReason;
-      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status });
+      currentByIssueId.set(row.issueId, { ...rest, scheduledRetryReason, status, ...(quotaInputHeld ? { quotaInputHeld } : {}) });
     }
     return currentByIssueId;
   }

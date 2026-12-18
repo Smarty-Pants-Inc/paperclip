@@ -17076,6 +17076,7 @@ export function issueRoutes(
           : null;
       let shouldResumeInProgressScheduledRetry =
         scheduledRetryForHumanComment?.status === "scheduled_retry" &&
+        !scheduledRetryForHumanComment.quotaInputHeld &&
         scheduledRetryForHumanComment.agentId === requestedAssigneeAgentId;
       const assigneeSelfCommentOnTerminal =
         isAssigneeSelfCommentOnTerminalIssue({
@@ -22638,6 +22639,7 @@ export function issueRoutes(
           : null;
       let shouldResumeInProgressScheduledRetry =
         scheduledRetryForHumanComment?.status === "scheduled_retry" &&
+        !scheduledRetryForHumanComment.quotaInputHeld &&
         scheduledRetryForHumanComment.agentId === issue.assigneeAgentId;
       const assigneeSelfCommentOnTerminal =
         isAssigneeSelfCommentOnTerminalIssue({
