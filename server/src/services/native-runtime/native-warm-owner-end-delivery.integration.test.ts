@@ -337,7 +337,7 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       pending: remaining.length, retained: released && hasConfirmedSandboxStopAndRetain(released) }));
   }
 
-  const dumpState = async (f: Awaited<ReturnType<typeof waiterWithMessages>>) => ({
+  const dumpState = async (f: Awaited<ReturnType<typeof prepareWaiter>>) => ({
     run: (await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(runRow(f.runId)))[0],
     holds: (await db.select().from(issueRecoveryActions).where(taskHold(f.issueId))).map(h => ({ cause: h.cause, status: h.status, outcome: h.outcome })),
     issue: (await db.select({ status: issues.status, executionRunId: issues.executionRunId }).from(issues).where(taskRow(f.issueId)))[0],
