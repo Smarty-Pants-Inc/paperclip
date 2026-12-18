@@ -185,6 +185,18 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
       reference: "prepared", files: { built: "built\n", dependency: "installed dependency\n", installed: "module\n" } });
   }, 120_000);
 
+  it("RED: a base whose workspace ever recorded a recovered copy's source is never a base, even with no copy records left", async () => {
+    // A base named and adoptable; then its workspace records a copy source, as an import writes it before copying.
+    const made = await base();
+    await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} || ${JSON.stringify({
+      remoteWorkspaceRecoverySourceWorkspaces: [randomUUID()] })}::jsonb` }).where(eq(executionWorkspaces.id, made.workspaceId));
+    const next = await task("next");
+    await db.update(projectWorkspaces).set({ metadata: {} }).where(eq(projectWorkspaces.id, ids.source));
+    const observed = { adopted: next.first.metadata?.adoptedFrom ?? null, mark: await mark(made.first.id) };
+    process.stdout.write(`BASE_COPY_SOURCE_KEY ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ adopted: null, mark: 422 });
+  }, 120_000);
+
   it.each([
     ["guard: a new task with a runtime provision command", { runtimeProvision: "printf 'runtime\\n' > runtime.txt" }],
     ["guard: a new task with a different provision command than the base ran", { provision: `${PROVISION} && printf 'more\\n' > more.txt` }],
@@ -471,6 +483,18 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     const observed = { chosen: selection.grant?.kind ?? null, refused: Boolean(selection.error) };
     process.stdout.write(`BASE_DEDICATED_REVOKED ${JSON.stringify(observed)}\n`);
     expect(observed).toEqual({ chosen: null, refused: true });
+  }, 120_000);
+
+  it("guard: a revoked dedicated App identity is refused by the whole credential resolution before its key is read", async () => {
+    const dedicated = await githubConnection("app", "example-org/private-base");
+    await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: dedicated.connection.id, kind: "agent",
+      subjectAgentId: ids.agent, status: "revoked", credentialSecretRefs: [dedicated.ref] });
+    const resolved = await resolveManagedGitHubCredential(db, secretService(db), ids.company, { agentId: ids.agent,
+      allowStandingDelegation: false, repository: "example-org/private-base" });
+    const observed = { credential: Boolean(resolved.credential), refused: Boolean(resolved.error),
+      keyReads: (await db.select().from(secretAccessEvents).where(eq(secretAccessEvents.secretId, dedicated.ref.secretId))).length };
+    process.stdout.write(`BASE_DEDICATED_REVOKED_FULL ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ credential: false, refused: true, keyReads: 0 });
   }, 120_000);
 
   it("RED: a base's grant check refuses a dedicated App identity that does not list the repository; a listed personal App is never chosen instead", async () => {
