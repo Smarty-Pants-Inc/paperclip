@@ -15,7 +15,7 @@ import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projectWorkspaces, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { adoptableRemoteWorkspaceBase, REMOTE_WORKSPACE_BASE_KEY, remoteWorkspaceBaseAdoptionEnabled } from "./remote-workspace-base.js";
-import { resolveRunOwnGitHubGrant } from "./remote-workspace-base-grant.js";
+import { resolveRunOwnGitHubGrants } from "./remote-workspace-base-grant.js";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
@@ -482,9 +482,20 @@ export async function prepareRemoteWorkspace(input: {
     if (adopted) { initial.snapshotId = adopted; adoptedBase = true; }
   }
   // A base adopted by an earlier attempt whose provision command has not yet succeeded (its restore failed, say) runs it
-  // now: the adopted version records that until it does.
+  // now: the adopted version records that until it does. Its files have not reached any run yet, and THIS run may be another
+  // (a retry, the task's next run): before anything is restored or a warm root is used, this run must hold its own grant
+  // for every repository of the base and of the workspace's source, as adoption required of the run that adopted it. When
+  // it does not, the preparation is refused and the adopted version is kept as it is.
   if (!adoptedBase && initial.snapshotId
-    && input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY] === initial.snapshotId) adoptedBase = true;
+    && input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY] === initial.snapshotId) {
+    const repoUrls = await pendingAdoptionRepositories(input.db, input.workspace, initial.snapshotId, input.source ?? initial.source);
+    if (!repoUrls || !await runMayReceiveRepositories(input.db, { companyId: input.workspace.companyId, runId: input.runId, target, repoUrls })) {
+      throw conflict("This workspace starts from a project's base that this run has no access of its own to. Connect a GitHub "
+        + "identity that covers the base's repositories, or set the task's Workspace to \"New isolated workspace\".",
+      { code: "remote_workspace_base_grant_required" });
+    }
+    adoptedBase = true;
+  }
   const hasRetainedRecoveredFiles = Array.isArray(input.workspace.metadata?.remoteWorkspaceRecoveredFiles)
     && input.workspace.metadata.remoteWorkspaceRecoveredFiles.length > 0;
   let retiredOperationIds: ReadonlySet<string> = new Set();
@@ -756,6 +767,38 @@ async function settleBaseProvision(db: Db, companyId: string, workspaceId: strin
 }
 
 /**
+ * Ours: whether a run may receive the checked-out trees of these repositories: its own grant for each, all resolved before
+ * any is used (remote-workspace-base-grant.ts), and each repository host then lists the repository's refs with it from the
+ * run's sandbox. No host is asked anything unless every repository is granted.
+ */
+async function runMayReceiveRepositories(db: Db, input: { companyId: string; runId: string;
+  target: ReturnType<typeof requireRemoteWorkspaceTarget>; repoUrls: string[] }) {
+  if (!input.repoUrls.length) return true;
+  const grants = await resolveRunOwnGitHubGrants(db, { companyId: input.companyId, runId: input.runId, repoUrls: input.repoUrls });
+  if (!grants) return false;
+  for (const { repoUrl, grant } of grants) {
+    if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth: async () => grant })) return false;
+  }
+  return true;
+}
+
+/** The repositories an unfinished adoption would deliver: the base's source's (its marker) and the workspace's source's. */
+async function pendingAdoptionRepositories(db: Db, workspace: Workspace, snapshotId: string, source: RemoteWorkspaceSource) {
+  const [adopted] = await db.select({ metadata: executionWorkspaceSnapshots.metadata }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+    eq(executionWorkspaceSnapshots.id, snapshotId)));
+  const baseId = adopted?.metadata?.adoptedFrom;
+  if (typeof baseId !== "string") return null;
+  const [base] = await db.select({ metadata: executionWorkspaceSnapshots.metadata }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.id, baseId)));
+  const marked = remoteWorkspaceSourceSchema.safeParse((base?.metadata?.remoteWorkspaceBase as { source?: unknown } | undefined)?.source);
+  if (!marked.success) return null;
+  const urls = (value: RemoteWorkspaceSource) => [...(value.kind === "git" ? [value.repoUrl] : []),
+    ...(value.repositories ?? []).map(repository => repository.repoUrl)];
+  return [...new Set([...urls(marked.data), ...urls(source)])];
+}
+
+/**
  * Ours: adopt the project workspace's base as this workspace's first saved version, in the authority transaction, or
  * return null. A committed generation-1 record of this workspace names the base's object and key, sealed under the base's
  * identity (sealedAs); nothing is captured or copied. Only the marked base of THIS workspace's project workspace source
@@ -789,16 +832,7 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
   // nothing is asked of the host; preparation takes its ordinary path. Outside the transaction.
   const repositoryUrls = [...(input.source.kind === "git" ? [input.source.repoUrl] : []),
     ...(input.source.repositories ?? []).map(repository => repository.repoUrl)];
-  // Every repository's grant is resolved first: one without leaves the repository host unasked for all of them.
-  const grants: Array<{ repoUrl: string; grant: NonNullable<Awaited<ReturnType<typeof resolveRunOwnGitHubGrant>>> }> = [];
-  for (const repoUrl of repositoryUrls) {
-    const grant = await resolveRunOwnGitHubGrant(input.db, { companyId, runId: input.runId, repoUrl });
-    if (!grant) return null;
-    grants.push({ repoUrl, grant });
-  }
-  for (const { repoUrl, grant } of grants) {
-    if (!await verifyRemoteRepositoryAccess({ target: input.target, repoUrl, resolveGitAuth: async () => grant })) return null;
-  }
+  if (!await runMayReceiveRepositories(input.db, { companyId, runId: input.runId, target: input.target, repoUrls: repositoryUrls })) return null;
   return input.db.transaction(async tx => {
     const issueId = await lockWorkspaceRunParents(tx, companyId, input.runId);
     const workspace = await currentWorkspace(tx, companyId, input.workspace.id);
