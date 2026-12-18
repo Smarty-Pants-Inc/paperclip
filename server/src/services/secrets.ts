@@ -1473,7 +1473,14 @@ export function secretService(db: Db | DbTransaction) {
     const accessContext = options?.accessContext ?? bindingContext;
     const secret = preloaded && preloaded.secret.id === secretId ? preloaded.secret : await getById(secretId);
     if (!secret) throw notFound("Secret not found");
-    if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+    if (secret.companyId !== companyId) {
+      const refusal = unprocessable("Secret must belong to same company");
+      // Let verification distinguish a binding mismatch from an outage without changing the HTTP response.
+      if (bindingContext?.consumerType === "environment") {
+        Object.defineProperty(refusal, "code", { value: "environment_secret_company_mismatch" });
+      }
+      throw refusal;
+    }
     const instanceOwned = secret.scope === "instance" && options?.instanceOwner &&
       secret.ownerAgentId === (options.instanceOwner.agentId ?? null) &&
       secret.ownerProjectId === (options.instanceOwner.projectId ?? null) && secret.ownerPluginId === options.instanceOwner.pluginId;

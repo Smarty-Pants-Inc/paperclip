@@ -301,6 +301,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         applyCustomImageTemplate: true,
       });
     } catch (err) {
+      // Retrying the same company and binding cannot resolve this refusal. Keep the manual Test diagnostic intact.
+      if (input.lifecycleVerification && err instanceof HttpError && "code" in err && err.code === "environment_secret_company_mismatch") {
+        throw err;
+      }
       return {
         executionTarget: null,
         environmentName: environment.name,
