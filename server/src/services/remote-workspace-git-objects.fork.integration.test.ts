@@ -118,7 +118,7 @@ describe("registered project repository saves (fork)", () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  async function fixture() {
+  async function fixture(layout: "nested" | "root" | "both" | "local" = "nested") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID();
     const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(root, "objects"))), provider: "s3" as const };
     await configureWorkspaceSnapshotArchiveCacheForTests(storage, { maxBytes: 0 });
@@ -137,7 +137,10 @@ describe("registered project repository saves (fork)", () => {
         provider: "daytona", providerLeaseId: `fixture-${runId}`, status: "active" }).returning();
       const lease = row! as EnvironmentLease, box = target(remoteCwd, lease);
       const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, runId, agentId, environmentId,
-        projectId: null, projectWorkspaceId: null, existingWorkspaceId, source: { kind: "empty", repositories: [descriptor] } });
+        projectId: null, projectWorkspaceId: null, existingWorkspaceId,
+        source: layout === "nested" ? { kind: "empty", repositories: [descriptor] }
+          : { kind: "git", repoUrl: layout === "local" ? origin.repo : repoUrl, ref: "main",
+            repositories: layout === "both" ? [descriptor] : [] } });
       const prepared = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease, target: box });
       return { ...prepared, runId, box, repo: path.join(prepared.remoteRoot, relativePath) };
     };
@@ -215,6 +218,47 @@ describe("registered project repository saves (fork)", () => {
   it("does not create a delta for an untouched full generation", async () => {
     const f = await fixture();
     expect(await f.save()).toMatchObject({ unchanged: true, snapshotId: f.baseId });
+  }, 90_000);
+
+  it.each(["root", "both"] as const)("reuses the registered root pack and restores unpushed work offline (%s)", async layout => {
+    const f = await fixture(layout), base = await f.inspect(f.baseId);
+    const roots = layout === "both" ? ["", `${f.relativePath}/`] : [""];
+    const heads = new Map<string, string>();
+    for (const prefix of roots) heads.set(prefix, await edit(path.join(f.remoteRoot, prefix)));
+    const saved = await f.save(), delta = await f.inspect(saved.snapshotId);
+    for (const prefix of roots) {
+      const pack = packs(base).find(entry => entry.path.startsWith(`${prefix}.git/objects/pack/`) && entry.size >= 1024 * 1024)!;
+      expect(pack).toBeDefined();
+      expect.soft(packs(delta).map(file => file.path)).not.toContain(pack.path);
+      expect.soft(delta.gitObjectBase?.files ?? []).toContainEqual(pack);
+    }
+    console.info("Registered Git roots (bytes)", { layout, base: base.bytes, delta: delta.bytes });
+    expect.soft(delta.bytes).toBeLessThan(base.bytes - roots.length * 1024 * 1024 + 65_536);
+    const restored = await f.replace();
+    for (const [prefix, head] of heads) {
+      const repo = path.join(restored.remoteRoot, prefix);
+      expect(await git(repo, "rev-parse", "HEAD")).toBe(head);
+      expect(await fs.readFile(path.join(repo, "note"), "utf8")).toBe("local commit\nuncommitted\n");
+    }
+  }, 90_000);
+
+  it("keeps a local root clone self-contained on a changed save", async () => {
+    await git(origin.repo, "repack", "-ad");
+    const f = await fixture("local"), head = await edit(f.remoteRoot);
+    const full = await f.inspect((await f.save()).snapshotId);
+    expect(full.schema).toBe("paperclip.remote-workspace-archive.v1");
+    expect(full.gitObjectBase).toBeUndefined();
+    expect(packs(full).some(file => file.path.startsWith(".git/objects/pack/") && file.size >= 1024 * 1024)).toBe(true);
+    expect(await git((await f.replace()).remoteRoot, "rev-parse", "HEAD")).toBe(head);
+  }, 90_000);
+
+  it("carries an unrecognized root origin in full without losing a registered nested repository's savings", async () => {
+    const f = await fixture("both");
+    await git(f.remoteRoot, "remote", "set-url", "origin", `${origin.repoUrl}-other`);
+    await fs.appendFile(path.join(f.remoteRoot, "note"), "changed\n");
+    const delta = await f.inspect((await f.save()).snapshotId);
+    expect(packs(delta).some(entry => entry.path.startsWith(".git/objects/pack/"))).toBe(true);
+    expect(delta.gitObjectBase?.files.every(entry => entry.path.startsWith(`${f.relativePath}/.git/objects/`))).toBe(true);
   }, 90_000);
 
   it("references exact base pack bytes once, keeps new objects, and skips an identical re-save", async () => {
