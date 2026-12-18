@@ -3,6 +3,7 @@ import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
+import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
@@ -825,12 +826,13 @@ export interface WakeupOptions {
   contextSnapshot?: Record<string, unknown>;
   issueStateGuard?: {
     statuses: string[];
-    assigneeAgentId: string;
+    assigneeAgentId: string | null;
     statusVersion?: number;
     monitorNextCheckAt?: string;
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
+    workspaceWait?: StrandedWorkspaceRetry;
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;
   };

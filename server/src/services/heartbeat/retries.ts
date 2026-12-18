@@ -73,6 +73,7 @@ import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
+import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -541,6 +542,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
@@ -941,6 +943,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed"
+            | "workspace_wait_changed"
             | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
@@ -963,9 +966,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON &&
           retryReason !== INTERACTION_CONTINUATION_INFRA_RETRY_REASON
         ) {
-          if (issueId)
+          const lockIssueId = issueId ?? opts?.workspaceWait?.issueId;
+          if (lockIssueId)
             await tx.execute(
-              sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
+              sql`select id from issues where company_id = ${run.companyId} and id = ${lockIssueId} for update`,
             );
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
@@ -989,8 +993,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
+            return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
+              reason: "The task or its shared workspace wait changed before the retry was scheduled." };
+          }
           if (transientIssueId !== null) {
-            if (transientIssueId !== issueId)
+            if (transientIssueId !== lockIssueId)
               await tx.execute(
                 sql`select id from issues where company_id = ${run.companyId} and id = ${transientIssueId} for update`,
               );
