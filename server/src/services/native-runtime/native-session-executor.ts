@@ -408,6 +408,7 @@ import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNat
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
+import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -873,6 +874,8 @@ type WarmNativeSession = {
   sessionCheckpointPersisted?: (snapshot: PersistedNativeSession) => void;
   checkpointWarm?: (runId: string, isIdle: () => boolean) => Promise<boolean>;
   checkpointInFlight?: Promise<void>;
+  /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
+  handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number } };
   pluginTaskId?: string;
   /** The sandbox that holds this owner's Runner, when it runs in one. */
   providerLeaseId?: string;
@@ -1265,6 +1268,16 @@ function warmHarnessCheckpointEnabled(execution: NativeExecutionInput, target?: 
   return process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true"
     && execution.provider.kind === "pi_rpc" && execution.session.lifecyclePolicy.mode === "warm"
     && target?.kind === "remote" && target.transport === "sandbox" && !!target.runner && !target.runnerTask;
+}
+
+function currentHandoverCapture(scope: string) {
+  const entry = warmNativeSessions.get(scope);
+  const capture = entry?.handoverCapture;
+  if (!entry || !capture || entry.ownerToken !== capture.ownerToken || entry.runId !== capture.runId
+    || sessionToolAuthorityEpochs.get(scope) !== capture.epoch || capture.epoch.runId !== capture.runId
+    || !entry.busy || entry.released || entry.controllerDetachedForRestart || entry.preparingRunId
+    || entry.instructionPreparationRunId || executingRunnerdSessionScopes.has(scope) || !closingWarmNativeSessions.has(scope)) return;
+  return capture;
 }
 
 function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): void {
@@ -10537,7 +10550,12 @@ function armWarmNativeSessionIdleTimer(
     }
     current.busy = true;
     const released = current.released === true;
+    if (armOrigin === "handover" && current.checkpointInFlight && !released && !current.closeOnReleaseReason) {
+      const epoch = sessionToolAuthorityEpochs.get(sessionId);
+      if (epoch) current.handoverCapture = { runId: current.runId, ownerToken: current.ownerToken, epoch };
+    }
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
+    let retry: "agent_directory_busy" | "close_retry" | undefined;
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
@@ -10548,7 +10566,7 @@ function armWarmNativeSessionIdleTimer(
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
-          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), "agent_directory_busy");
+          retry = "agent_directory_busy";
           return;
         }
         logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
@@ -10564,13 +10582,23 @@ function armWarmNativeSessionIdleTimer(
             forgetWarmNativeSession(sessionId, current);
             return;
           }
-          armWarmIdleCloseRetry(sessionId, current);
+          retry = "close_retry";
         });
       })
-      .finally(() => {
+      .finally(async () => {
+        const staging = current.handoverCapture?.staging?.root;
+        delete current.handoverCapture;
+        if (staging) await removeNativeHarnessBackup(staging).catch(() => {
+          logger.warn({ runId: current.runId }, "warm hand-over staging cleanup failed");
+        });
         current.busy = false;
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
+        // A timer that fires while cleanup still holds busy would drop the retry.
+        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current);
+        else if (retry === "agent_directory_busy" && warmNativeSessions.get(sessionId) === current) {
+          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), retry);
+        }
       });
     // Admission waits for this checkpoint like a restart sweep's close.
     closingWarmNativeSessions.set(sessionId, closing);
@@ -18247,6 +18275,8 @@ export async function retryTransientRemoteCheckpointRead<T>(
  */
 export async function syncRemoteRunnerDirectoryOut(input: {
   onArchiveFailure?: (error: Error) => void;
+  /** Defer a provider's file-mode mapping only for a private warm snapshot. */
+  onDeferredMode?: (mode: number) => void;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
   targetPath: string;
@@ -18288,7 +18318,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
           `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
-            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
+            // Preserve child modes for comparison, but never widen the 0700 staging root.
+            `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
         timeoutMs: 120_000,
@@ -18324,7 +18355,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
               sourcePath: syncSourcePath,
               targetPath: input.targetPath,
               kind: "directory",
-              mode: input.mode,
+              ...(snapshotPath && input.onDeferredMode ? {} : { mode: input.mode }),
               ...(providerExclude ? { exclude: providerExclude } : {}),
               ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
             },
@@ -18337,6 +18368,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         }
         throw error;
       });
+      if (snapshotPath) input.onDeferredMode?.(input.mode);
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
@@ -21275,7 +21307,8 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState,
       providerSessionIdentity,
       incompleteReason: null,
-      ...(accept !== "suspended" ? { runnerBytes, providerBytes } : {}),
+      ...(accept !== "suspended" ? { runnerBytes, providerBytes }
+        : currentHandoverCapture(sessionScopeId)?.staging ? { runnerBytes } : {}),
     };
   };
 
@@ -22188,6 +22221,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended");
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
+    const captureToken = warm?.custody ? warmNativeSessions.get(sessionScopeId)?.ownerToken : undefined;
     const backupOwner = durableStorage
       ? sessionHarnessBackupOwners.get(currentAuthority) ?? sessionHarnessBackupOwners.get(authorityEpoch) ?? null
       : null;
@@ -22260,7 +22294,10 @@ async function createRunnerdBackendWithinSessionClaim(
               // read. Without this, one reset loses the only copy of the
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
+              let handedOver = false;
               const captureSettledState = async () => {
+                let publishMode: number | undefined;
+                const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
@@ -22279,7 +22316,24 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!sourcePath)
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
+                  const owner = !warm && directory.location === "runner" ? warmNativeSessions.get(sessionScopeId) : undefined;
+                  const handover = owner?.handoverCapture;
+                  if (handover?.staging && handover.ownerToken === owner?.ownerToken && handover.epoch === currentAuthority) {
+                    if (settlement === "settled" && currentHandoverCapture(sessionScopeId) === handover
+                      && verified.runnerState.runId === handover.runId && verified.runnerBytes && await tryWarmHandoverCapture({
+                        runner: remoteCommandRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
+                        staging: handover.staging.root, publishMode: handover.staging.publishMode,
+                        target: targetPath, suspendedJournal: verified.runnerBytes,
+                        current: () => currentHandoverCapture(sessionScopeId) === handover,
+                      })) continue;
+                    // A rejected private copy must not compete with the replacement for disk space.
+                    await removeNativeHarnessBackup(handover.staging.root);
+                    delete handover.staging;
+                  }
                   await syncRemoteRunnerDirectoryOut({
+                    // Boat maps every regular file to 0700. Preserve the original modes until we
+                    // know whether this private transfer must match the suspended source.
+                    onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
                     onArchiveFailure: error => {
                       if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
@@ -22302,10 +22356,21 @@ async function createRunnerdBackendWithinSessionClaim(
                 if (warm) {
                   const after = await inspectCheckpointState();
                   completedAt = new Date().toISOString();
-                  if (!warm.isIdle() || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
+                  // The hand-over timer reserves this owner before awaiting its copy. That reservation
+                  // is not a new turn. It can take the staging, but never bypass either journal check.
+                  const waiting = warm.custody ? currentHandoverCapture(sessionScopeId) : undefined;
+                  const handover = waiting && waiting.runId === warm.runId && waiting.ownerToken === captureToken
+                    && waiting.epoch === currentAuthority && (!mapsFileModes || publishMode !== undefined) ? waiting : undefined;
+                  if ((!warm.isIdle() && !handover) || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") !== verified.runnerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", runnerProviderStateFilename(input.execution)), REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== verified.providerBytes) {
                     throw new Error("runner_warm_checkpoint_state_changed");
+                  }
+                  if (handover) {
+                    handover.staging = { root: pendingRoot, publishMode };
+                    handedOver = true;
+                  } else if (publishMode !== undefined) {
+                    await applyWarmSnapshotMode(resolve(pendingRoot, "runner"), publishMode);
                   }
                 }
                 return verified.providerSessionIdentity;
@@ -22318,6 +22383,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ),
                 );
+                // Only the real suspended save publishes a transferred directory.
+                if (handedOver) return;
                 const manifest = await buildNativeHarnessBackupManifestStreamed({
                   backupRoot: pendingRoot,
                   execution: input.execution,
@@ -22409,7 +22476,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   });
                 }
               } finally {
-                await removeNativeHarnessBackup(pendingRoot);
+                if (!handedOver) await removeNativeHarnessBackup(pendingRoot);
                 if (custodyRoot) await removeNativeHarnessBackup(custodyRoot);
               }
             },
