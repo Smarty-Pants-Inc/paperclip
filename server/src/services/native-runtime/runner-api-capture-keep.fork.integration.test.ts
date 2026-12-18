@@ -98,6 +98,18 @@ describe("saved action results under capture pressure", () => {
     return new PaperclipRunnerToolAuthority(server.db, { ...f.authority.binding, runId });
   }
 
+  // Grow the existing writer's object with a sparse tail, without allocating
+  // a GiB of padding. Charge the corresponding size to its real reservation.
+  async function fillStore(f: Fixture, id: string, remaining = 0) {
+    const saved = (await f.snapshot()).assets.find(row => row.id === id)!;
+    const byteSize = RUNNER_API_RESPONSE_MAX_BYTES - remaining;
+    await truncate(join(server.root, "storage", saved.objectKey), byteSize);
+    await server.db.update(assets).set({ byteSize }).where(eq(assets.id, id));
+    await server.db.update(runnerApiResponseReservations).set({ reservedBytes: byteSize })
+      .where(eq(runnerApiResponseReservations.assetId, id));
+    return saved.objectKey;
+  }
+
   it("keeps the first PATCH and saves the next PATCH for both caller and replay at the 1 GiB limit", async () => {
     vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
     const f = await project();
@@ -125,13 +137,7 @@ describe("saved action results under capture pressure", () => {
     vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
     const f = await project();
     const firstId = artifactId(await f.authority.execute(patch(f.projectId, "Kept action")));
-    const saved = (await f.snapshot()).assets.find(row => row.id === firstId)!;
-    // Fill the test store with the real writer's retained object. A sparse tail
-    // avoids writing a GiB of padding to disk; the prefix remains readable.
-    await truncate(join(server.root, "storage", saved.objectKey), RUNNER_API_RESPONSE_MAX_BYTES);
-    await server.db.update(assets).set({ byteSize: RUNNER_API_RESPONSE_MAX_BYTES }).where(eq(assets.id, firstId));
-    await server.db.update(runnerApiResponseReservations).set({ reservedBytes: RUNNER_API_RESPONSE_MAX_BYTES })
-      .where(eq(runnerApiResponseReservations.assetId, firstId));
+    await fillStore(f, firstId);
     const next = await nextRun(f, [firstId]);
     const change = patch(f.projectId, "Committed at capacity");
     const result = await next.execute(change);
@@ -144,6 +150,73 @@ describe("saved action results under capture pressure", () => {
     expect(await read(next, firstId)).toMatchObject({ status: 206, data: expect.stringContaining("Kept action") });
     const inline = { ...change, callId: randomUUID(), arguments: { ...change.arguments, body: { description: "Small" } } };
     expect(await next.execute(inline)).toMatchObject({ ok: true, status: 200, data: { name: "Committed at capacity", description: "Small" } });
+  });
+
+  it("reclaims an old GET only when the PATCH result actually needs its space", async () => {
+    for (const remaining of [0, 32 * 1024]) {
+      vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
+      const f = await project();
+      const getId = artifactId(await f.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+        operationId: "GET /api/projects/{id}", pathParams: { id: f.projectId },
+      } }));
+      const key = await fillStore(f, getId, remaining);
+      const next = await nextRun(f, [getId]);
+      const change = patch(f.projectId, "Changed once");
+      const inline = { ...change, arguments: { ...change.arguments, body: { description: "Small" } } };
+      const call = remaining ? change : inline;
+      const result = await next.execute(call);
+      expect(await next.execute(call)).toEqual(result);
+      expect((await f.snapshot()).activity.filter(row => row.action === "project.updated")).toHaveLength(1);
+      const exists = (await server.storage.headObject(f.companyId, key)).exists;
+      if (!remaining) {
+        expect(result).toMatchObject({ ok: true, data: { description: "Small" } });
+        expect.soft(exists).toBe(true);
+        expect.soft(await read(next, getId)).toMatchObject({ status: 206 });
+      } else {
+        expect.soft(exists).toBe(false);
+        expect(await read(next, artifactId(result))).toMatchObject({ status: 206, data: expect.stringContaining("Changed once") });
+      }
+    }
+  });
+
+  it("saves concurrent results while two assigned actions are still executing", async () => {
+    const f = await project();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let count = 0;
+    const assigned = new PaperclipRunnerToolAuthority(server.db, { ...f.authority.binding,
+      assignedToolResultPresentation: "claude", assignedMcpTools: {
+        definitions: () => [{ name: "rename_project", description: "Rename the project", inputSchema: { type: "object" } }],
+        has: name => name === "rename_project",
+        execute: async () => {
+          const n = ++count;
+          const [row] = await server.db.update(projects).set({ name: `Action ${n}` }).where(eq(projects.id, f.projectId))
+            .returning({ name: projects.name, description: projects.description });
+          if (n <= 2) {
+            if (n === 2) started.resolve();
+            await finish.promise;
+          }
+          return row;
+        },
+        close() {},
+      },
+    });
+    const run = () => assigned.execute({ tool: "rename_project", callId: randomUUID(), arguments: {} });
+    const inFlight = Promise.all([run(), run()]);
+    try {
+      await started.promise;
+      const action = patch(f.projectId, "Concurrent PATCH");
+      const response = await f.authority.execute(action);
+      expect(await f.authority.execute(action)).toEqual(response);
+      expect.soft(response).toMatchObject({ status: 200, artifact: { artifactId: expect.any(String) } });
+      const third = artifactId(await run());
+      expect(await assigned.execute({ tool: "read_tool_result", callId: randomUUID(), arguments: { artifactId: third, offsetBytes: 0 } }))
+        .toMatchObject({ ok: true, data: expect.stringContaining("Action 3") });
+    } finally {
+      finish.resolve();
+      expect((await inFlight).map(artifactId)).toHaveLength(2);
+    }
+    expect(count).toBe(3);
   });
 
   it("evicts the finished GET from disk but keeps the PATCH and assigned tool result counted and readable", async () => {
