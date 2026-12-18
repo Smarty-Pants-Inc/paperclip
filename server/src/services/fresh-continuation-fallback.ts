@@ -502,6 +502,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.id, input.runId))).for("update");
   if (!issue || !run) return { kind: "not_applicable", reason: "run_missing" };
   if (!UNFINISHED_STATUSES.includes(run.status) || !run.finishedAt) return { kind: "not_applicable", reason: "run_not_unfinished" };
+  // Fork: a GitHub review the system stopped as superseded is never continued: a continuation would deliver the old
+  // review to an old head. The newer review continues the task; the work that follows settles the old run's holds.
+  if (run.status === "cancelled" && run.errorCode === "github_review_superseded") return { kind: "not_applicable", reason: "superseded_review" };
   if (!issue.assigneeAgentId || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
     || ["done", "cancelled"].includes(issue.status)) return { kind: "not_applicable", reason: "task_changed" };
 

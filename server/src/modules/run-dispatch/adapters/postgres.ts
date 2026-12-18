@@ -16,6 +16,10 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { foldNewerReviewRequestInto, inheritsSupersededDelivery, isSupersededReviewSource, retainNewerReviewRequest, newerReviewWaiting, runCarriesOnFrom,
+  settledSupersededHoldOnIssue,
+  settleSupersededReviewHold, supersededReviewHoldRefusing }
+  from "../../../services/superseded-review-hold.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -1140,6 +1144,25 @@ export function createPostgresRunDispatchAdapter(
     return null;
   }
 
+  /**
+   * Fork: a person's input whose run was refused because it would carry a superseded review's delivery stays saved and
+   * visible, never delivered or dropped: its wake goes back to deferred, with the wait named. It is admitted once the
+   * task no longer inherits that delivery (the newer review has run), by the ordinary deferred-wake promotion.
+   */
+  async function keepPersonInputBehindSupersededReview(tx: Db, run: HeartbeatRun, now: Date) {
+    if (!run.wakeupRequestId) return null;
+    const [kept] = await tx.update(agentWakeupRequests).set({
+      status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
+      payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ executionWait: { reason: "execution_recovery",
+        message: "Waiting for the newer review to start. Your message is saved." } })}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+      eq(agentWakeupRequests.requestedByActorType, "user"), inArray(agentWakeupRequests.status, ["queued", "claimed"])))
+      .returning({ id: agentWakeupRequests.id });
+    return kept?.id ?? null;
+  }
+
   async function deferUnstartedUserComment(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
     if (!run.wakeupRequestId || !await isPreDispatchExecutionWaitVerified(tx, run)) return null;
     const wait = parseObject(run.resultJson?.executionWait);
@@ -1291,7 +1314,14 @@ export function createPostgresRunDispatchAdapter(
       if (expectedStatus === "running") wakeWorkspaceWaitersAfterCommit(db, run.id);
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
-        ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
+        ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await retainNewerReviewRequest(tx, { companyId: row.companyId,
+          issueId, runId: row.id, commentId: readNonEmptyString(parseObject(row.contextSnapshot).wakeCommentId),
+          recoveryActionId: readNonEmptyString(parseObject(decision.details).recoveryActionId),
+          executionWait: parseObject(decision.details), now })
+          ?? (parseObject(decision.details).inheritsSupersededDelivery === true
+            ? await keepPersonInputBehindSupersededReview(tx, row, now) : null)
+        : null;
+      if (deferredWakeRequestId) await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: deferredWakeRequestId });
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
@@ -1386,11 +1416,12 @@ export function createPostgresRunDispatchAdapter(
     }
     // A native run's own scheduled resume is not a hold against that run: the
     // same-run attempt is how its saved state (e.g. a governed wait) settles.
-    const [recovery, facts] = await Promise.all([
-      getExecutionBlocker(tx, run.companyId, issueId, {
-        conversationResetCommentId: deriveCommentId(contextSnapshot),
-        resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
-      }),
+    const blockerFor = () => getExecutionBlocker(tx, run.companyId, issueId, {
+      conversationResetCommentId: deriveCommentId(contextSnapshot),
+      resumingNativeRunId: run.runtimeMode === "native" ? run.id : null,
+    });
+    let [recovery, facts] = await Promise.all([
+      blockerFor(),
       loadStalenessFacts(
         {
           runId: run.id,
@@ -1406,11 +1437,53 @@ export function createPostgresRunDispatchAdapter(
         tx,
       ),
     ]);
+    // Fork: a superseded GitHub review's no-replay hold does not hold the work that follows it (this run), unless
+    // this run carries on from the superseded run itself. Bounded: each pass settles a distinct hold or stops.
+    let settledSupersededHoldId: string | null = null;
+    for (let pass = 0; pass < 4 && recovery?.recoveryActionId && recovery.runId && !runCarriesOnFrom(run, recovery.runId); pass += 1) {
+      if (!await settleSupersededReviewHold(tx, { companyId: run.companyId, issueId, recoveryActionId: recovery.recoveryActionId,
+        sourceRunId: recovery.runId, followingRunId: run.id, now })) break;
+      settledSupersededHoldId = recovery.recoveryActionId;
+      recovery = await blockerFor();
+    }
+    // Behind a superseded review's hold, a run that would inherit the superseded run's delivery (no message or parent
+    // of its own, and the task's continuation identity is that run's) never runs: it would carry the old review to an
+    // old head, which the base's hold also refused. It yields. The newer review's saved request is the follower: its
+    // inbound owner is hinted now to release it (the deferred-execution receipt pass), with its own delivery.
+    const supersededHoldId = recovery ? null
+      : settledSupersededHoldId ?? await settledSupersededHoldOnIssue(tx, { companyId: run.companyId, issueId });
+    if (supersededHoldId && await inheritsSupersededDelivery(tx, { companyId: run.companyId, issueId, run })) {
+      const newerReview = await newerReviewWaiting(tx, { companyId: run.companyId, issueId });
+      if (newerReview) await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: newerReview.id, immediate: true });
+      return { issueId, facts: null, executionBlocker: null, decision: { stale: true as const,
+        errorCode: "execution_reconciliation_required" as const,
+        reason: newerReview ? "A newer review request is waiting for this task. It continues the task with its own delivery."
+          : "This run would carry the superseded review's delivery. A newer review request or a person's message continues the task.",
+        details: { issueId, recoveryActionId: supersededHoldId, inheritsSupersededDelivery: true,
+          ...(newerReview ? { waitingRequestId: newerReview.id } : {}) },
+      } };
+    }
+    // A retry, resume or continuation of the superseded review itself would deliver the old review: its settled hold
+    // still refuses it.
+    const supersededSource = recovery ? null : await supersededReviewHoldRefusing(tx, { companyId: run.companyId, issueId, run });
+    if (supersededSource) return { issueId, facts: null, executionBlocker: null, decision: { stale: true as const,
+      errorCode: "execution_reconciliation_required" as const,
+      reason: "A newer review superseded the review this run carries on from. The newer review continues the task.",
+      details: { issueId, recoveryActionId: supersededSource.id },
+    } };
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
       details: { issueId, recoveryActionId: recovery.recoveryActionId },
     } };
-    return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
+    const decision = decideQueuedRunStaleness(facts, now);
+    // The run carrying the newer review's comment delivers it once it may run: a request still saved for that comment
+    // is folded into it, so its inbound owner does not deliver the comment twice.
+    const ownComment = readNonEmptyString(contextSnapshot.wakeCommentId);
+    if (!decision.stale && ownComment && (settledSupersededHoldId ?? await settledSupersededHoldOnIssue(tx, { companyId: run.companyId, issueId })))
+      await foldNewerReviewRequestInto(tx, { companyId: run.companyId, issueId, runId: run.id, commentId: ownComment, now,
+        carriedCommentIds: [ownComment, ...queuedCommentIdsFromRunContext(contextSnapshot),
+          ...(Array.isArray(contextSnapshot.wakeCommentIds) ? contextSnapshot.wakeCommentIds.filter((id): id is string => typeof id === "string") : [])] });
+    return { issueId, facts, executionBlocker: null, decision };
   }
 
   /**
@@ -1478,6 +1551,9 @@ export function createPostgresRunDispatchAdapter(
   async function settleOlderRunHold(tx: Db, run: HeartbeatRun, issueId: string,
     blocker: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, now: Date) {
     if (!blocker.recoveryActionId || !blocker.runId || blocker.runId === run.id) return;
+    // Fork: a GitHub review the system stopped as superseded is never continued automatically (a continuation would
+    // deliver the old review); the work that follows it settles its hold instead (settleSupersededReviewHold).
+    if (await isSupersededReviewSource(tx, { companyId: run.companyId, runId: blocker.runId })) return;
     const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
     if (!issue || issue.conversationAgentId) return;

@@ -155,6 +155,37 @@ function processStopped(pid: number): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
+/**
+ * Ours: an expected SERVER supersession of a GitHub review. The control plane cancelled the native review run because a
+ * newer review replaced it (github_review_superseded), as a system cancellation it expected, and no person or agent asked
+ * for the stop. Such a run is never continued (a continuation could carry the old review's GitHub delivery to an old
+ * head), and its stop is not anyone's decision to make, so its recovery is never handed to the board either.
+ */
+export function isServerSupersededGitHubReview(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  return isServerSupersessionCancellation(run) && supersededReviewPersonStop(run) === null;
+}
+
+/** The server's own cancellation of a superseded GitHub review, read from the run's cancellation record and its cancelling actor. */
+export function isServerSupersessionCancellation(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  const result = (run.resultJson ?? {}) as Record<string, unknown>;
+  return Boolean(cancellation?.expected) && cancellation!.source === "control_plane" && cancellation!.initiator.type === "system"
+    && result.cancelledByActorType == null && result.cancelledByUserId == null;
+}
+
+/**
+ * Ours: a person's Stop pressed in Pi is recorded on its own (personStop, native-person-stop-delivery.ts), not as the run's
+ * cancelling actor. A confirmed or held one is the person's move ("stopped"). One whose press is still settling is decided once
+ * it settles ("settling"); a press that found no turn leaves no Stop.
+ */
+export function supersededReviewPersonStop(run: Pick<Run, "resultJson">): "stopped" | "settling" | null {
+  const result = run.resultJson;
+  if (result?.personStopHeld != null) return "stopped";
+  const outcome = personStopOutcome(result);
+  return outcome === "confirmed" ? "stopped" : outcome === "pending" ? "settling" : null;
+}
+
 // GitHub supersession stops the stale review after it has a separate queued wake.
 // That authorized wake can predate the system cancellation.
 async function isSavedGitHubReviewReplacement(
@@ -165,6 +196,8 @@ async function isSavedGitHubReviewReplacement(
   const cancellation = readRunCancellation(run.resultJson);
   if (!cancellation?.expected || cancellation.source !== "control_plane" ||
       cancellation.initiator.type !== "system") return false;
+  // Ours: never past a person's Pi Stop (confirmed, held or still settling): that stop is the person's to continue.
+  if (supersededReviewPersonStop(run) !== null) return false;
   if ((run.contextSnapshot?.source !== "chat:github" ||
       readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) &&
       !(await runGitHubSourceInConversation(db, run, savedGitHubConversationId))) return false;

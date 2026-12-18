@@ -415,6 +415,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     state: "resolved", nextRetryAt: null, canRetry: false, userAction: null,
     sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status };
   if (["done", "cancelled"].includes(issue.status)) return base;
+  // Ours: a superseded review the system settled (nothing to recover) is the run's outcome, not a failure to retry: Retry
+  // names the stopped review as its source run, so it would run that review again. Newer input is still projected.
+  if (action?.evidence?.supersededReviewSettledRunId === run.id) return base;
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
