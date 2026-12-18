@@ -24,7 +24,7 @@ export function completedGithubAction(a: string): string {
             OR (publication.state IN ('failed', 'cancelled') AND publication.next_attempt_at IS NULL))))
     OR (${a}.kind = 'github_response_comment' AND ${a}.result->>'final' = 'true'
       AND (${a}.status = 'processed' OR (${a}.status = 'cancelled' AND ${a}.result->>'code'
-        IN ('run_already_answered', 'passive_response_wait', 'response_deleted'))))
+        IN ('run_already_answered', 'passive_response_wait', 'response_deleted', 'stale_head'))))
     OR (${a}.kind = 'github_pr_response_comment' AND ${a}.status = 'processed'
       AND (${a}.result IS NULL OR (${a}.result->>'final' = 'true' AND length(${a}.result->>'id') > 0
         AND length(${a}.result->>'url') > 0))
