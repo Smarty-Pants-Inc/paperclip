@@ -50,6 +50,7 @@ import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
+import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
@@ -250,6 +251,7 @@ type RecoveryLaneRow = {
 type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
+  systemHeld: boolean;
 };
 
 async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
@@ -277,6 +279,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       ownerType: issueRecoveryActions.ownerType,
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       ownerUserId: issueRecoveryActions.ownerUserId,
+      // The blocker reader needs this fact even when the Inbox omits system-owned evidence.
+      systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
@@ -306,6 +310,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
+      systemHeld: row.systemHeld,
     });
     if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
