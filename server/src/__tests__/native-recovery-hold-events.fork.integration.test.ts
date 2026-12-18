@@ -12,6 +12,7 @@ import { recordFreshContinuationCheck } from "../services/fresh-continuation-fal
 import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
@@ -97,7 +98,9 @@ const handedOff = "issue.execution_recovery_handed_off";
     const { issueId, runId } = await nativeRun("observed");
     await heartbeatService(db).cancelRun(runId, "The controller stopped", { errorCode: "cancelled", suppressImmediateRecovery: true });
     expect(received(issueId, assigned)).toEqual([]);
-    const pass = () => mode === "timed" ? handOffAgedNativeTerminalHolds(db, new Date(Date.now() + 86_400_000))
+    const [initial] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    const due = new Date(initial!.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS);
+    const pass = () => mode === "timed" ? handOffAgedNativeTerminalHolds(db, due)
       : settleUnrecoverableExecutions(db, new Date());
     await pass();
     await pass();
@@ -118,13 +121,22 @@ const handedOff = "issue.execution_recovery_handed_off";
     await recordFreshContinuationCheck(db, { companyId, actionId: held!.id }, { kind: "backoff", retryAt: new Date(due + 60_000) });
     await settleUnrecoverableExecutions(db, new Date(due - 1));
     expect(received(issueId, assigned)).toEqual([]);
-    await db.update(issues).set(change === "reassigned" ? { assigneeAgentId: null, assigneeUserId: "recipient" } : { status: change })
-      .where(eq(issues.id, issueId));
+    if (change === "cancelled") {
+      const tree = issueTreeControlService(db);
+      const { hold } = await tree.createHold(companyId, issueId, { mode: "cancel", actor: { actorType: "user", actorId: "board-user" } });
+      expect((await tree.cancelIssueStatusesForHold(companyId, issueId, hold.id)).updatedIssueIds).toEqual([issueId]);
+    } else {
+      await db.update(issues).set(change === "reassigned" ? { assigneeAgentId: null, assigneeUserId: "recipient" } : { status: change })
+        .where(eq(issues.id, issueId));
+    }
     await settleUnrecoverableExecutions(db, new Date(due));
     expect(received(issueId, assigned)).toEqual([]);
     expect(await rows(issueId, handedOff)).toEqual([]);
     const [retired] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held!.id));
     expect(retired).toMatchObject({ status: "resolved", outcome: "cancelled", ownerType: "system" });
+    expect(await rows(issueId, "issue.execution_recovery_settled")).toMatchObject([
+      { companyId, runId, details: { recoveryActionId: held!.id, outcome: "cancelled" } },
+    ]);
   });
 
   it("does not announce a retired hold when the task no longer needs a person", async () => {
@@ -133,7 +145,7 @@ const handedOff = "issue.execution_recovery_handed_off";
     await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
     await settleUnrecoverableExecutions(db, new Date());
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    expect(hold).toMatchObject({ status: "resolved", outcome: "cancelled" });
+    expect(hold).toMatchObject({ status: "resolved", outcome: "cancelled", ownerType: "system" });
     expect(await rows(issueId, handedOff)).toEqual([]);
     expect(received(issueId, assigned)).toEqual([]);
   });

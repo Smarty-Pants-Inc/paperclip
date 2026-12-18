@@ -11,7 +11,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
-import { logRecoveryAssignment } from "./issue-recovery-actions.js";
+import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
@@ -826,26 +826,49 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .limit(limit);
 }
 
-/**
- * A native terminal hold the system has kept past its bound goes to the board, whatever the fresh continuation is
- * still waiting for, so a stopped task is never held without anyone told.
- */
+function recoveryStillCurrent(task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
+  action: typeof issueRecoveryActions.$inferSelect) {
+  return !isSupersededConversationRun(task, run) && !isSupersededGitHubReviewRun(run) &&
+    action.returnOwnerAgentId !== null && task.assigneeAgentId === action.returnOwnerAgentId &&
+    !["done", "cancelled"].includes(task.status) &&
+    (!task.executionRunId || task.executionRunId === run.id) && (!task.checkoutRunId || task.checkoutRunId === run.id);
+}
+
+/** Backoff cannot postpone a handoff past the bound, but the task can change while the system waits. */
 export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
-  await db.transaction(async tx => {
-    const handedOff = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-      .where(and(systemHeldNativeTerminalHoldCondition(),
-        // Milliseconds, as the pass's deadline reads the creation time.
-        sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
-          <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`))
-      .returning({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
-        sourceIssueId: issueRecoveryActions.sourceIssueId, kind: issueRecoveryActions.kind, cause: issueRecoveryActions.cause,
-        ownerType: issueRecoveryActions.ownerType, ownerUserId: issueRecoveryActions.ownerUserId });
-    for (const action of handedOff) {
-      // The stall sweep wakes whoever waits on the task: tell it now, as a quiet server sweeps nothing by itself.
-      await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
-      await logRecoveryAssignment(tx, action, { ownerType: "system", ownerUserId: null }, "recovery_time_bound");
-    }
-  });
+  const due = and(systemHeldNativeTerminalHoldCondition(),
+    sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+      <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`);
+  const candidates = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+    sourceIssueId: issueRecoveryActions.sourceIssueId, runId: canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`) })
+    .from(issueRecoveryActions).where(due);
+  for (const { id, companyId, sourceIssueId, runId } of candidates) {
+    if (!runId) continue;
+    await db.transaction(async tx => {
+      // Match the disposition pass's lock order. A competing settlement or adoption wins before the last read.
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, sourceIssueId))).for("update");
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
+      const [action] = await tx.select().from(issueRecoveryActions).where(and(due, eq(issueRecoveryActions.id, id),
+        eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
+        sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
+      if (!task || !run || !action || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id) return;
+      if (!recoveryStillCurrent(task, run, action)) {
+        const sourceTerminal = ["done", "cancelled"].includes(task.status);
+        const settled = await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId, sourceIssueId, actionId: id,
+          status: "resolved", outcome: "cancelled", sourceTerminal,
+          resolutionNote: sourceTerminal ? SOURCE_TERMINAL_RESOLUTION : "The stopped run no longer owns this task." });
+        if (settled) await persistActivity(tx, {
+          companyId, actorType: "system", actorId: "execution-recovery", runId,
+          action: "issue.execution_recovery_settled", entityType: "issue", entityId: sourceIssueId,
+          details: { recoveryActionId: id, outcome: settled.outcome, reason: "recovery_no_longer_current" },
+        });
+        return;
+      }
+      await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now }).where(eq(issueRecoveryActions.id, id));
+      await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
+      await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_time_bound");
+    });
+  }
 }
 
 /** Open native terminal holds whose run's status decision the finalizer has since committed and let go of. */
@@ -1086,14 +1109,7 @@ export async function settleUnrecoverableExecutions(
           return;
         // A GitHub review the system stopped as superseded is never continued automatically: a continuation would
         // carry the old review's GitHub delivery to an old head. Its hold is settled under the no-replay policy.
-        const current =
-          !isSupersededConversationRun(task, run) &&
-          !isSupersededGitHubReviewRun(run) &&
-          action.returnOwnerAgentId !== null &&
-          task.assigneeAgentId === action.returnOwnerAgentId &&
-          !["done", "cancelled"].includes(task.status) &&
-          (!task.executionRunId || task.executionRunId === run.id) &&
-          (!task.checkoutRunId || task.checkoutRunId === run.id);
+        const current = recoveryStillCurrent(task, run, action);
         // A completed save is decided here only when that leaves a route: the run continues from its saved work.
         // Settling any other completed save would only trade the hold for a Blocked task that nothing continues, so it
         // stays with its owner.
@@ -1147,7 +1163,7 @@ export async function settleUnrecoverableExecutions(
           }
         }
         // The system gave up on its own native terminal hold: the stopped task is the board's now.
-        const handOff = action.ownerType === "system" && action.cause === NATIVE_TERMINAL_HOLD_CAUSE;
+        const handOff = current && action.ownerType === "system" && action.cause === NATIVE_TERMINAL_HOLD_CAUSE;
         await tx
           .update(issueRecoveryActions)
           .set({
@@ -1176,7 +1192,7 @@ export async function settleUnrecoverableExecutions(
           })
           .where(eq(issueRecoveryActions.id, action.id));
         // A superseded or cancelled task has no work for a person, even though the hold is retired.
-        if (handOff && current) {
+        if (handOff) {
           await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_refused");
         }
         await persistActivity(tx as unknown as Db, {
