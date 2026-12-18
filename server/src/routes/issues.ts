@@ -22,7 +22,7 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
-import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
+import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
@@ -148,6 +148,7 @@ import {
   documents,
   executionWorkspaces,
   heartbeatRuns,
+  storedObjectDeletions,
   issueApprovals,
   issueAccessGrants,
   issueComments,
@@ -24061,24 +24062,21 @@ export function issueRoutes(
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
 
-    let mcpCleanup: McpAttachmentCleanup | null = null;
-    // Ours (a shared AI connection): removing the file withdraws it from the task. Recorded before its bytes are deleted, which cannot be undone,
-    // so a failure after that (the row kept) still leaves the withdrawal: a conversation on the task never continues for another person.
+    // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
-    try {
-      await storage.deleteObject(attachment.companyId, attachment.objectKey);
-      mcpCleanup = await confirmMcpAttachmentCleanup(db, storage, attachment);
-    } catch (err) {
-      logger.warn(
-        { err, attachmentId },
-        "storage delete failed while removing attachment",
-      );
-    }
-
-    const removed = await svc.removeAttachment(attachmentId, { mcpCleanup, actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
     if (!removed) {
       res.status(404).json({ error: "Attachment not found" });
       return;
+    }
+
+    try {
+      await storage.deleteObject(removed.companyId, removed.objectKey);
+      await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
+      await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
+        eq(storedObjectDeletions.id, removed.cleanupId)));
+    } catch {
+      logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
     }
 
     const actor = getActorInfo(req);

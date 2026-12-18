@@ -6,6 +6,7 @@ import { RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
 import { currentNativeControllerIdentity, type NativeControllerIdentity } from "./native-restart-recovery.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-recovery.js";
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
+import type { NativeExecutionBinding } from "./native-active-runs.js";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { recordMissedLeaseRenewal } from "../server-metrics.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -921,4 +922,16 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
     await owned.loss;
     if (owned.lost) throw owned.lost;
   } };
+}
+
+/** Whether this controller (its boot) still holds the run's execution lease, by the database clock. */
+export async function nativeExecutionLeaseHeldByThisController(db: Pick<Db, "select">, binding: NativeExecutionBinding): Promise<boolean> {
+  const [held] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.runId, binding.runId),
+    eq(nativeRunFinalizations.controllerBootId, currentControllerBootId()),
+    eq(nativeRunFinalizations.leaseOwner, binding.leaseOwner),
+    eq(nativeRunFinalizations.controllerGeneration, binding.controllerGeneration),
+    sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`,
+  )).limit(1);
+  return Boolean(held);
 }

@@ -685,12 +685,14 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     : undefined;
   if (preparedState) installPreparedQueries(sql, preparedState);
   const key = hostPortKeyOrNull(url);
-  if (key) registerClient(key, sql);
   // A disconnect can lose the response after a statement has committed.
   // postgres.js calls that error "write CONNECTION_CLOSED" too, so the
   // message cannot establish that replay is safe. Leave retries to callers
   // that know the complete operation is idempotent.
-  const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema), owner);
+  const control = () => postgres(url, postgresJsOptions({ ...resolved, maxConnections: 1,
+    connectTimeoutSeconds: 2, statementTimeoutMs: 2_000 }));
+  const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema, control), owner);
+  if (key) registerClient(key, db.$client);
   installDatabaseResponseCapture(db, schema);
   markOpenTransactions(db);
   if (preparedState) preparedQueryStates.set(db, preparedState);

@@ -1,6 +1,6 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
-import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
+import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
@@ -680,17 +680,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       });
     }
 
-    const nativeRunIds = activeRuns
+    const nativeOwners = activeRuns
       .filter(
         ({ run, adapterType }) =>
           adapterType === "paperclip_runner" &&
           isNativeSessionId(run.nativeSessionId),
       )
-      .map(({ run }) => run.id);
+      .map(({ run }) => ({ companyId: run.companyId, runId: run.id }));
+    const nativeRunIds = nativeOwners.map(owner => owner.runId);
     abort?.throwIfAborted();
     for (const runId of nativeRunIds) markHandedOffByThisController(runId);
     const detachedNativeSessions =
       await detachNativeSessionsForRestart(nativeRunIds);
+    // Admitted calls of these runs finish (bounded) before their leases are released to the next server.
+    if (!await admittedRunCallsSettled(nativeOwners)) {
+      logger.warn({ runIds: nativeRunIds }, "admitted calls of handed-over native runs did not finish within their bound; releasing the runs");
+    }
 
     logger.info(
       {
@@ -1277,6 +1282,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     markHandedOffByThisController(run.id);
     const detachStartedAt = performance.now();
     await detachNativeSessionsForRestart([run.id]);
+    // A call of this run admitted before the hand-over may still be served here: the lease is released only once
+    // it has finished (bounded), so the next controller never takes the run while this one still serves it.
+    if (!await admittedRunCallsSettled([{ companyId: run.companyId, runId: run.id }])) {
+      logger.warn({ runId: run.id }, "an admitted call of a handed-over native run did not finish within its bound; releasing the run");
+    }
     if (timing) timing.detachMs = Math.round(performance.now() - detachStartedAt);
     const recoveryHistoryEntry = JSON.stringify({
       at: now.toISOString(),
