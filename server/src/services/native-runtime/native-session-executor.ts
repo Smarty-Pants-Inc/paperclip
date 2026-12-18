@@ -40,7 +40,7 @@ import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
-import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
+import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -8149,7 +8149,7 @@ async function readAndSavePluginRunnerCheckpoint(
 type UnsentAttachReceipt = {
   identity: { runId: string; runnerInstanceId: string; normalizedSessionId: string; environmentLeaseId: string };
   owner: { bootId: string; controllerGeneration: number; leaseOwner: string; retirementCommandId: string };
-  leaseId: string; providerLeaseId: string; leasePolicy: string; predecessorRunId: string; providerSessionId: string;
+  leaseId: string; provider: string | null; providerLeaseId: string; leasePolicy: string; predecessorRunId: string; providerSessionId: string;
   backupRoot: string; manifestSha256: string; scopeDigest: string; history: { bytes: number; sha256: string };
   publication: { runId: string; manifestSha256: string } | null;
   followUpPublication?: { publicationId: string; handoffId: string; markerSha256: string };
@@ -8320,7 +8320,8 @@ async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
       environmentLeaseId: identity.environmentLeaseId },
     owner: { bootId: owner.controllerBootId, controllerGeneration: owner.controllerGeneration, leaseOwner: claim.leaseOwner,
       retirementCommandId: retirement.commandId },
-    leaseId: claim.leaseId, providerLeaseId: claim.providerLeaseId, leasePolicy: lease.leasePolicy, predecessorRunId: prior.id, providerSessionId,
+    leaseId: claim.leaseId, provider: lease.provider, providerLeaseId: claim.providerLeaseId, leasePolicy: lease.leasePolicy,
+    predecessorRunId: prior.id, providerSessionId,
     backupRoot: backup.root, manifestSha256, scopeDigest, history: { bytes: history.bytes, sha256: history.sha256 },
     publication: published ? { runId: published.runId, manifestSha256: published.manifestSha256 } : null,
     ...(followUpPublication ? { followUpPublication } : {}),
@@ -8347,6 +8348,12 @@ export function withRetiredAttachLaunch<T>(input: {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${receipt.scopeDigest}`}, 0))`);
     await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
       eq(heartbeatRuns.companyId, companyId))).for("share");
+    // Match the lease writers before taking any lease row locks. A writer that
+    // got here first must be visible to the fresh holder scan below.
+    if (receipt.leasePolicy === "reuse_by_environment") {
+      if (!receipt.provider || !receipt.providerLeaseId) throw changed();
+      await lockLeaseAllocation(tx, { companyId, provider: receipt.provider, providerLeaseId: receipt.providerLeaseId });
+    }
     const now = await readUnsentAttachReceipt(tx, { execution: input.execution, root, identity: receipt.identity,
       claim: { leaseOwner: receipt.owner.leaseOwner, controllerGeneration: receipt.owner.controllerGeneration,
         retirementCommandId: receipt.owner.retirementCommandId, leaseId: receipt.leaseId, providerLeaseId: receipt.providerLeaseId } })

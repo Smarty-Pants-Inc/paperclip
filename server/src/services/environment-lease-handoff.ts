@@ -8,6 +8,17 @@ type Binding = Pick<Lease, "id" | "companyId" | "environmentId" | "executionWork
 const outgoingKey = "reusableLeaseSuccessor";
 const incomingKey = "reusableLeasePredecessor";
 
+/** Serialize a holder scan through dispatch with inserts for that allocation.
+ * Row locks alone cannot exclude a new lease id, even in another environment. */
+export async function lockLeaseAllocation(tx: Pick<Db, "execute">, key: {
+  companyId: string; provider?: string | null; providerLeaseId?: string | null;
+}) {
+  if (!key.provider || !key.providerLeaseId) return;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+    'environment-allocation'::text, ${key.companyId}::uuid, ${key.provider}::text, ${key.providerLeaseId}::text
+  )::text, 0))`);
+}
+
 export function withoutReusableLeaseHandoff(metadata: Record<string, unknown> | null | undefined) {
   if (metadata == null) return null;
   const result = { ...metadata };

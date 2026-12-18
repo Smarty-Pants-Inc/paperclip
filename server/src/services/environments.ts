@@ -1,4 +1,4 @@
-import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import { createReusableLeaseHandoff, lockLeaseAllocation, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
@@ -1642,6 +1642,7 @@ export function environmentService(db: Db) {
               if (input.assertCompanyBinding) {
                 await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
               }
+              await lockLeaseAllocation(tx, values);
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
@@ -1757,6 +1758,7 @@ export function environmentService(db: Db) {
               if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
                 companyId: input.companyId, runId: input.heartbeatRunId,
               });
+              await lockLeaseAllocation(tx, values);
               return tx.insert(environmentLeases).values(values).returning().then(rows => rows[0] ?? null);
             });
       if (!row) {
@@ -1899,6 +1901,7 @@ export function environmentService(db: Db) {
           .where(eq(environments.id, input.environmentId))
           .for("update");
         const environmentIdForRow = environmentRows[0]?.id ?? null;
+        await lockLeaseAllocation(tx, input);
         await notifyEnvironmentCleanup(tx, { companyId: input.companyId, runId: input.heartbeatRunId ?? undefined });
         return tx
           .insert(environmentLeases)

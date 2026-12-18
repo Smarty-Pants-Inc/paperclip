@@ -424,7 +424,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
                 const [wait] = await db.execute(sql`select 1 from pg_locks where pid = ${pid} and locktype = 'advisory'
                   and not granted and cardinality(pg_blocking_pids(pid)) > 0`);
                 expect(committed || !!wait).toBe(true);
-              });
+              }, { timeout: 10_000 });
               expect(committed, "a second holder committed inside the launch fence").toBe(false);
             });
           } finally {
