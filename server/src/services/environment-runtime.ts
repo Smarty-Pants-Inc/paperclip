@@ -47,6 +47,7 @@ import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourcePro
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, PiHandoffChanged, refusePiResume, reservePiResume, settlePiResumeFailure, waitForPiCustody } from "./pi-custody-debts.js";
 import { pluginIdleManifestGeneration } from "./plugin-idle-catalog.js";
+import { currentRunnerReadLease } from "./native-runtime/retained-runner-read.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
@@ -3375,6 +3376,10 @@ function createSandboxEnvironmentDriver(
     async execute(input) {
       // Plugin-backed sandbox providers: delegate command execution.
       if (input.lease.metadata?.sandboxProviderPlugin && pluginWorkerManager) {
+        // A retained Runner keeps its original callbacks across handoffs. Resolve only its two trusted reads
+        // before choosing the plugin/config; the current owner and all custody fences are still checked below.
+        const current = await currentRunnerReadLease(db, input.lease, input);
+        if (current) input = { ...input, lease: toEnvironmentLeaseSnapshot(current) };
         // Read the active run-parent context once. The host mints the plugin
         // RPC `traceparent` from this same context, so a provider `session.setup`
         // span parents to the run trace only when this context is present.

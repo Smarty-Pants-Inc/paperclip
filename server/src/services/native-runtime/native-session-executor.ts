@@ -209,6 +209,7 @@ import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { containUnsupervisedPi } from "../pi-custody-containment.js";
+import { retainedRunnerReadArgs, type RunnerReadOwner } from "./retained-runner-read.js";
 import {
   boundedExecutionCleanup,
   EXECUTION_CONTROL_DEADLINE_MS,
@@ -20328,6 +20329,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
 export async function readRemoteRunnerState(input: {
   runner: CommandManagedRuntimeRunner;
   stateDirectory: string;
+  retainedOwner?: RunnerReadOwner;
   recoveryDeadline?: number;
   stall?: RemoteRunnerPluginStall;
 }): Promise<Record<string, unknown>> {
@@ -20335,7 +20337,7 @@ export async function readRemoteRunnerState(input: {
   const escapedPath = statePath.replaceAll("'", "'\\''");
   const request = {
     command: "sh",
-    args: ["-c", `test -f '${escapedPath}' && base64 < '${escapedPath}'`],
+    args: retainedRunnerReadArgs(["-c", `test -f '${escapedPath}' && base64 < '${escapedPath}'`], input.retainedOwner),
     bypassSession: true,
     timeoutMs: 10_000,
   };
@@ -21589,7 +21591,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             readOnly: true,
             request: {
               command: "sh",
-              args: [
+              args: retainedRunnerReadArgs([
                 "-c",
                 REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
                 "paperclip-runner-monitor",
@@ -21598,7 +21600,8 @@ export function createRemoteRunnerProcessLauncher(input: {
                 input.runnerInstanceId,
                 String(identity.pid),
                 ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
-              ],
+              ], input.target.transport === "sandbox" && input.target.leaseId
+                ? { leaseId: input.target.leaseId, runnerInstanceId: input.runnerInstanceId } : undefined),
               bypassSession: true,
             },
           });
@@ -25490,6 +25493,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     readRemoteRunnerState({
                       runner: remoteCommandRunner,
                       stateDirectory: remoteStateDirectory,
+                      retainedOwner: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId
+                        ? { leaseId: remoteTarget.leaseId, runnerInstanceId: stagedRecovery?.targetIdentity.runnerInstanceId ?? effectiveRunnerInstanceId }
+                        : undefined,
                     })
                 : undefined,
             prepareExternalRunnerState,
