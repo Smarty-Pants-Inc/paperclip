@@ -86,6 +86,11 @@ function pickDefaultVault(
   return (eligible.find((vault) => vault.isDefault) ?? eligible[0]).id;
 }
 
+/** Whether the chosen vault's provider names imported secrets itself (1Password: from the field's ids). */
+function fixedIdentityProvider(configs: CompanySecretProviderConfig[], vaultId: string | null): boolean {
+  return configs.find((vault) => vault.id === vaultId)?.provider === "onepassword";
+}
+
 function importVaultOptions(configs: CompanySecretProviderConfig[]): CompanySecretProviderConfig[] {
   return configs.filter((vault) => IMPORT_PROVIDERS.has(vault.provider));
 }
@@ -400,14 +405,21 @@ export function ImportFromVaultDialog({
 
   const draftList = useMemo(() => Array.from(selection.values()), [selection]);
 
+  // A 1Password secret's name and key are built by the server from the field's ids, so they are shown, not edited.
+  const fixedIdentity = fixedIdentityProvider(providerConfigs, vaultId);
   const reviewErrors = useMemo<Map<string, DraftError>>(() => {
     const errors = new Map<string, DraftError>();
     for (const draft of draftList) {
-      const error = validateDraftRow(draft, existingSecrets, draftList);
+      // A name and key the person cannot edit are not theirs to fix; only the description is checked.
+      const error = fixedIdentity
+        ? draft.description.length > 500
+          ? { field: "description" as const, message: "Use 500 characters or fewer for the description." }
+          : null
+        : validateDraftRow(draft, existingSecrets, draftList);
       if (error) errors.set(draft.candidate.externalRef, error);
     }
     return errors;
-  }, [draftList, existingSecrets]);
+  }, [draftList, existingSecrets, fixedIdentity]);
 
   const blockedReviewCount = reviewErrors.size;
   const vaultName =
@@ -620,7 +632,9 @@ export function ImportFromVaultDialog({
     step === "select"
       ? "Import secrets from a vault"
       : step === "review"
-        ? `Name ${draftList.length} ${secretNoun(draftList.length)}`
+        ? fixedIdentity
+          ? `Link ${draftList.length} ${secretNoun(draftList.length)}`
+          : `Name ${draftList.length} ${secretNoun(draftList.length)}`
         : importedTotal > 0
           ? `${importedTotal} ${secretNoun(importedTotal)} imported`
           : "Nothing new was imported";
@@ -628,7 +642,9 @@ export function ImportFromVaultDialog({
     step === "select"
       ? "Paperclip links to the secrets you pick. Their values stay in your vault."
       : step === "review"
-        ? "These are the names your team and agents will see in Paperclip."
+        ? fixedIdentity
+          ? "Paperclip names a 1Password secret from its vault, item and field ids. You can add a description."
+          : "These are the names your team and agents will see in Paperclip."
         : importedTotal > 0
           ? "They are linked to your vault and ready to use."
           : "These secrets were already in Paperclip.";
@@ -706,6 +722,7 @@ export function ImportFromVaultDialog({
               updateDraft={updateDraft}
               removeDraft={removeDraft}
               importing={importing}
+              fixedIdentity={fixedIdentity}
             />
           )}
           {step === "result" && <ResultList rows={completedRows} />}
@@ -1120,6 +1137,8 @@ interface ReviewStepProps {
   updateDraft: (externalRef: string, patch: Partial<DraftSelection>) => void;
   removeDraft: (externalRef: string) => void;
   importing: boolean;
+  /** The server names these secrets itself: the name and key are shown, and only the description is edited. */
+  fixedIdentity?: boolean;
 }
 
 function ReviewStep({
@@ -1131,6 +1150,7 @@ function ReviewStep({
   updateDraft,
   removeDraft,
   importing,
+  fixedIdentity = false,
 }: ReviewStepProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [doneOpen, setDoneOpen] = useState(false);
@@ -1204,17 +1224,27 @@ function ReviewStep({
                       <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
                         {remoteName}
                       </span>
-                      <Input
-                        value={draft.name}
-                        onChange={(e) => updateDraft(ref, { name: e.target.value })}
-                        className="sm:w-64"
-                        spellCheck={false}
-                        autoComplete="off"
-                        aria-label={`Name for ${remoteName}`}
-                        aria-invalid={rowProblem?.field === "name"}
-                        disabled={importing}
-                        data-testid={`review-name-${ref}`}
-                      />
+                      {fixedIdentity ? (
+                        <span
+                          className="min-w-0 truncate font-mono text-xs sm:w-64"
+                          aria-label={`Name for ${remoteName}`}
+                          data-testid={`review-name-${ref}`}
+                        >
+                          {draft.name}
+                        </span>
+                      ) : (
+                        <Input
+                          value={draft.name}
+                          onChange={(e) => updateDraft(ref, { name: e.target.value })}
+                          className="sm:w-64"
+                          spellCheck={false}
+                          autoComplete="off"
+                          aria-label={`Name for ${remoteName}`}
+                          aria-invalid={rowProblem?.field === "name"}
+                          disabled={importing}
+                          data-testid={`review-name-${ref}`}
+                        />
+                      )}
                     </div>
                     <Button
                       type="button"
@@ -1230,22 +1260,31 @@ function ReviewStep({
                   </div>
                   {showDetails && (
                     <div className="grid gap-2 sm:grid-cols-2">
-                      <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                        Key
-                        <Input
-                          value={draft.key}
-                          onChange={(e) => updateDraft(ref, { key: e.target.value })}
-                          onBlur={(e) =>
-                            updateDraft(ref, { key: normalizeDraftKey(e.target.value) })
-                          }
-                          className="font-mono text-foreground"
-                          spellCheck={false}
-                          autoComplete="off"
-                          aria-invalid={rowProblem?.field === "key"}
-                          disabled={importing}
-                          data-testid={`review-key-${ref}`}
-                        />
-                      </label>
+                      {fixedIdentity ? (
+                        <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                          Key
+                          <span className="truncate font-mono text-foreground" data-testid={`review-key-${ref}`}>
+                            {draft.key}
+                          </span>
+                        </div>
+                      ) : (
+                        <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                          Key
+                          <Input
+                            value={draft.key}
+                            onChange={(e) => updateDraft(ref, { key: e.target.value })}
+                            onBlur={(e) =>
+                              updateDraft(ref, { key: normalizeDraftKey(e.target.value) })
+                            }
+                            className="font-mono text-foreground"
+                            spellCheck={false}
+                            autoComplete="off"
+                            aria-invalid={rowProblem?.field === "key"}
+                            disabled={importing}
+                            data-testid={`review-key-${ref}`}
+                          />
+                        </label>
+                      )}
                       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                         Description (optional)
                         <Input

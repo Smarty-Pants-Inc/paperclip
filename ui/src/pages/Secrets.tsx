@@ -1778,6 +1778,12 @@ export function Secrets() {
     );
   }
 
+  // A 1Password pointer keeps the field it was linked to and reads its latest value on every use: it has nothing to
+  // replace or re-point, and the server refuses both.
+  function secretCanRotate(secret: CompanySecret) {
+    return secret.provider !== "onepassword";
+  }
+
   function rotateActionLabel(secret: CompanySecret) {
     return secret.managedMode === "external_reference" && !secretSupportsExternalValueWrite(secret)
       ? "Change reference"
@@ -1849,10 +1855,12 @@ export function Secrets() {
           </DropdownMenuItem>
           {row.kind === "company" ? (
             <>
-              <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
-                <RefreshCw className="h-4 w-4" />
-                {rotateActionLabel(row.secret)}
-              </DropdownMenuItem>
+              {secretCanRotate(row.secret) ? (
+                <DropdownMenuItem onSelect={() => openRotateSecret(row.secret)}>
+                  <RefreshCw className="h-4 w-4" />
+                  {rotateActionLabel(row.secret)}
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={statusMutation.isPending}
@@ -2639,10 +2647,12 @@ export function Secrets() {
                   </Button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
-                    <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                    {rotateActionLabel(selectedSecret)}
-                  </Button>
+                  {secretCanRotate(selectedSecret) ? (
+                    <Button variant="outline" size="sm" onClick={() => openRotateSecret(selectedSecret)}>
+                      <RefreshCw className="mr-1 h-3.5 w-3.5" />
+                      {rotateActionLabel(selectedSecret)}
+                    </Button>
+                  ) : null}
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="ghost" size="icon-sm" aria-label={`More actions for ${selectedSecret.name}`}>

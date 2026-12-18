@@ -1,11 +1,16 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { closeRegisteredClients, companySecretProviderConfigs, createDb } from "../../packages/db/src/index.ts";
+import {
+  closeRegisteredClients, companySecretProviderConfigs, companySecrets, companySecretVersions, createDb,
+} from "../../packages/db/src/index.ts";
 
 /**
  * Linking a 1Password field by hand from the Secrets page, on an install whose default store is Paperclip's own and
  * which has a 1Password vault. 1Password links fields that already exist and never stores a value, so choosing its
  * vault, or the link offered beside the value field, opens the link form instead of falling back to the default store.
+ *
+ * A linked pointer has nothing to re-point or replace, so neither its row menu nor its details offer it.
  *
  * The vault is set up straight in the database: the server these specs share has no 1Password settings, so its API
  * refuses to add one. For the same reason the server refuses the link itself with its fixed "not ready" error: the link
@@ -17,21 +22,46 @@ const VAULT_OPTION = `${VAULT_NAME} · 1Password`;
 const REFERENCE = `op://${"v".repeat(26)}/${"i".repeat(26)}/credential`;
 const NOT_READY = "The 1Password provider is not ready on this server.";
 
+async function withDatabase<T>(run: (db: ReturnType<typeof createDb>) => Promise<T>): Promise<T> {
+  const config = JSON.parse(await readFile(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const connectionString = config.database.connectionString as string;
+  try {
+    return await run(createDb(connectionString));
+  } finally {
+    await closeRegisteredClients(connectionString, { scope: "database" });
+  }
+}
+
 async function companyWithOnePasswordVault(page: Page, name: string) {
   const res = await page.request.post("/api/companies", { data: { name } });
   expect(res.ok(), `create company failed ${res.status()}: ${await res.text()}`).toBe(true);
   const company = await res.json();
-  const config = JSON.parse(await readFile(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
-  const connectionString = config.database.connectionString as string;
-  const db = createDb(connectionString);
-  try {
+  return await withDatabase(async (db) => {
     const [vault] = await db.insert(companySecretProviderConfigs).values({
       companyId: company.id, provider: "onepassword", displayName: VAULT_NAME, status: "ready", config: { vaultId: "v".repeat(26) },
     }).returning();
     return { id: company.id as string, prefix: company.issuePrefix as string, vaultId: vault!.id };
-  } finally {
-    await closeRegisteredClients(connectionString, { scope: "database" });
-  }
+  });
+}
+
+/** A pointer the company linked earlier, as a link writes it: named and keyed from the field's ids. */
+async function linkedPointer(company: { id: string; vaultId: string }) {
+  const itemId = "p".repeat(26);
+  const reference = `op://${"v".repeat(26)}/${itemId}/credential`;
+  const digest = createHash("sha256").update(reference, "utf8").digest("hex");
+  const fingerprint = createHash("sha256").update(`onepassword:${reference}`, "utf8").digest("hex");
+  return await withDatabase(async (db) => {
+    const [secret] = await db.insert(companySecrets).values({
+      companyId: company.id, scope: "company", provider: "onepassword", providerConfigId: company.vaultId, status: "active",
+      managedMode: "external_reference", externalRef: reference, name: reference, key: `op.${itemId}.credential.${digest.slice(0, 12)}`,
+      latestVersion: 1,
+    }).returning();
+    await db.insert(companySecretVersions).values({
+      secretId: secret!.id, version: 1, status: "current", providerVersionRef: null, valueSha256: fingerprint, fingerprintSha256: fingerprint,
+      material: { scheme: "onepassword_reference_v1", provider: "onepassword", reference },
+    });
+    return { id: secret!.id, name: reference, folder: `op:/${"v".repeat(26)}/${itemId}` };
+  });
 }
 
 async function openNewSecret(page: Page, prefix: string) {
@@ -79,4 +109,18 @@ test("the value form offers linking a 1Password field on its own", async ({ page
   await expect(dialog.getByLabel("Value", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: `Link a field that already exists in ${VAULT_OPTION} instead` }).click();
   await linkAndExpectServerRefusal(page, dialog, company);
+});
+
+test("a 1Password pointer offers no reference change, in its row menu or its details", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password pointer actions");
+  const pointer = await linkedPointer(company);
+  await page.goto(`/${company.prefix}/company/settings/secrets?path=${encodeURIComponent(pointer.folder)}`);
+  await page.getByRole("button", { name: `Actions for ${pointer.name}` }).click();
+  await expect(page.getByRole("menuitem", { name: "Details and agent access" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: /Change reference|Replace value/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await page.goto(`/${company.prefix}/company/settings/secrets?secret=${pointer.id}`);
+  await expect(page.getByRole("button", { name: `More actions for ${pointer.name}` })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Change reference|Replace value/ })).toHaveCount(0);
 });
