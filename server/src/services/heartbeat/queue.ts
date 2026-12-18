@@ -4816,7 +4816,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
           if (continuationToDeliver)
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
-          const mayKeepSession = (sourceRunId: string) => personMessageKeepsSession(tx as unknown as Db, {
+          // An Interrupt authorizes sending the queue, not inheriting its session. The clicker may not
+          // have written the queued input, and even matching authors cannot prove the whole session's provenance.
+          const mayKeepSession = (sourceRunId: string) => !opts.queuedCommentInterruptId && personMessageKeepsSession(tx as unknown as Db, {
             companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId,
             actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
           });
