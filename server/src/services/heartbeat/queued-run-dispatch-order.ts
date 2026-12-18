@@ -191,24 +191,26 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
 export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
   runs: readonly T[],
   input: QueuedRunDispatchInput,
+  // A priority pass selects only these runs except when the agent owes its oldest ready run a start.
+  priorityRunIds?: ReadonlySet<string>,
 ) {
   const remaining = sortForDispatch(runs, input.now);
   let sinceRecovery = input.startsSinceRecovery;
   let sinceOldest = input.startsSinceOldest ?? 0;
   return {
     next(): T | null {
-      if (!remaining.length) return null;
+      const candidates = priorityRunIds ? remaining.filter(run => priorityRunIds.has(run.id)) : remaining;
+      if (!candidates.length) return null;
       const oldest = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? oldestShareCandidate(remaining, input.now) : null;
       if (oldest) return remaining.splice(remaining.indexOf(oldest), 1)[0]!;
       // Recovery's share comes out of agent work, never out of the turn of a run a person asked for.
-      const personWaiting = remaining.some(holdsRecoveryShare);
+      const personWaiting = candidates.some(holdsRecoveryShare);
       // The share goes to the longest-waiting recovery run once one has waited
       // past the aging bound, so fresh recovery cannot keep an old one waiting.
-      const agedRecovery = oldestReadyQueuedRun(remaining, run => isSystemRecoveryRun(run) && hasQueuedRunAged(run, input.now));
-      const recoveryIndex = personWaiting || sinceRecovery < RECOVERY_DISPATCH_SHARE - 1 ? -1
-        : agedRecovery ? remaining.indexOf(agedRecovery)
-        : remaining.findIndex(run => isReady(run) && isSystemRecoveryRun(run));
-      return remaining.splice(recoveryIndex < 0 ? 0 : recoveryIndex, 1)[0]!;
+      const agedRecovery = oldestReadyQueuedRun(candidates, run => isSystemRecoveryRun(run) && hasQueuedRunAged(run, input.now));
+      const recovery = personWaiting || sinceRecovery < RECOVERY_DISPATCH_SHARE - 1 ? null
+        : agedRecovery ?? candidates.find(run => isReady(run) && isSystemRecoveryRun(run));
+      return remaining.splice(remaining.indexOf(recovery ?? candidates[0]!), 1)[0]!;
     },
     claimed(run: T) {
       sinceRecovery = countsAsRecoveryStart(run) ? 0 : sinceRecovery + 1;
