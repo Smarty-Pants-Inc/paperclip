@@ -10,8 +10,10 @@ import request from "supertest";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import { githubReviewCheckService } from "../services/chat-github-checks.js";
+import { githubReviewCheckState } from "../services/chat-channels/github/review-check-state.js";
+import { closedBeforeRun } from "../services/chat-channels/github/response-run-state.js";
 import { githubResponseCommentService } from "../services/chat-github-response-comments.js";
-import { agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatEndpointLeases, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -32,10 +34,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
 
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
-  async function savedThenClosed(closeAs: "cancelled" | "done", providerCase?: "review" | "paused") {
+  async function savedThenClosed(closeAs: "cancelled" | "done", providerCase?: "review" | "same-head" | "paused") {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
-    const thread = makeThread({ channelId: "paperclipai/paperclip", id: providerCase === "review"
+    const automatic = providerCase === "review" || providerCase === "same-head";
+    const thread = makeThread({ channelId: "paperclipai/paperclip", id: automatic
       ? "github:paperclipai/paperclip:427" : "github:paperclipai/paperclip:issue:427" }).thread;
     const say = (id: string, text: string) => h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id,
       provider: "github", thread, trigger: "mention",
@@ -59,7 +62,25 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     const before = new Set((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, f.companyId))).map(row => row.id));
     const writes: { head_sha: string; status: string; conclusion?: string }[] = [];
-    if (providerCase === "review") {
+    const saved = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(row => !before.has(row.id));
+    const deferred = async () => (await saved()).filter(row => row.status === "deferred_issue_execution");
+    // The receipt is visible before the webhook finishes its acknowledgement.
+    // The check writer uses the same publication lease and yields if it is busy.
+    const waitForReview = async (count: number) => {
+      await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(count);
+      await expect.poll(async () => {
+        const actions = await db.select().from(chatActions).where(eq(chatActions.endpointId, f.endpoint.id));
+        const settled = (await deferred()).every(wake => {
+          const source = actions.find(a => a.id === wake.id && a.status === "processed");
+          return source && actions.some(a => a.deliveryId === source.deliveryId && a.kind === "github_response_comment" && a.status === "processed");
+        });
+        const leases = await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases).where(and(
+          eq(chatEndpointLeases.endpointId, f.endpoint.id), eq(chatEndpointLeases.leaseKey, "github-publication:97531:427")));
+        return settled && leases.length === 0;
+      }, { timeout: 10_000 }).toBe(true);
+    };
+    if (automatic) {
       const pull = { number: 427, title: "Review", body: "", state: "open", draft: false,
         base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] };
       f.setSupplementalProviderFetch(async (input, init) => {
@@ -72,19 +93,24 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         }
         return undefined;
       });
-      const delivery = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
-        payload: { action: "synchronize", installation: { id: 2468 },
-          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
-          sender: { id: 42, login: "octocat" }, pull_request: pull } });
-      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", delivery)).status).toBe(202);
+      const send = async (action: "synchronize" | "reopened") => {
+        const delivery = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+          payload: { action, installation: { id: 2468 },
+            repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+            sender: { id: 42, login: "octocat" }, pull_request: pull } });
+        expect((await f.service.handleWebhook(f.endpoint.publicId, "github", delivery)).status).toBe(202);
+      };
+      await send("synchronize");
+      await waitForReview(1);
+      if (providerCase === "same-head") {
+        await send("reopened");
+        await waitForReview(2);
+      }
     } else {
       await say("42702", "please also check the migration");
     }
-    const saved = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
-      .filter(row => !before.has(row.id));
-    await expect.poll(async () => (await saved()).map(row => row.status), { timeout: 10_000 })
-      .toContain("deferred_issue_execution");
-    const receipt = (await saved()).find(row => row.status === "deferred_issue_execution")!;
+    await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(providerCase === "same-head" ? 2 : 1);
+    const receipt = (await deferred())[0]!;
     const [source] = await db.select().from(chatActions).where(eq(chatActions.id, receipt.id));
     const responses = githubResponseCommentService(db, f.providerFetch);
     const response = async () => (await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
@@ -119,7 +145,10 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(response.status).toBe(200);
       return (response.body.entries as { comment: { id: string } }[]).map(entry => entry.comment.id);
     };
-    return { f, heartbeat, issueId, receipt, readReceipt, state, commentId, queuedCommentIds, board, writes, responses, response };
+    const checkActions = () => db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
+      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"))).orderBy(chatActions.createdAt);
+    return { f, heartbeat, issueId, receipt, readReceipt, state, commentId, queuedCommentIds, board, writes, responses, response,
+      saved, checkActions, deliveryId: source!.deliveryId! };
   }
 
   it("completes the check for a cancelled automatic review without starting the review", async () => {
@@ -135,6 +164,45 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(check).toMatchObject({ status: "processed", result: { state: "error" } });
       await checks.processPending();
       expect(s.writes).toHaveLength(1);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("retires only the older cancelled review at the same head without writing over the current check", async () => {
+    const s = await savedThenClosed("cancelled", "same-head");
+    try {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect((await s.saved()).map(wake => [wake.status, wake.error])).toEqual([
+        ["skipped", "task_closed"], ["skipped", "task_closed"],
+      ]);
+      const checks = githubReviewCheckService(db, s.f.providerFetch);
+      await checks.processPending();
+      expect((await s.checkActions()).map(action => [action.status, action.result?.code ?? action.result?.state]))
+        .toEqual([["processed", "superseded"], ["processed", "error"]]);
+      await checks.processPending();
+      expect(s.writes).toMatchObject([{ head_sha: "b".repeat(40), status: "completed", conclusion: "action_required" }]);
+      expect(await s.state()).toMatchObject({ status: "cancelled", runs: [] });
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("does not read a skipped receipt or settle the same pull and head in another company", async () => {
+    const a = await savedThenClosed("cancelled", "review");
+    const b = await savedThenClosed("cancelled", "review");
+    try {
+      const [check] = await a.checkActions();
+      const other = await b.checkActions();
+      const otherReceipt = await b.readReceipt();
+      await a.heartbeat.resumeDeferredExecutionReceipts({ companyId: a.f.companyId });
+      const scope = { companyId: a.f.companyId, endpointId: a.f.endpoint.id, issueId: a.issueId,
+        deliveryId: a.deliveryId, agentId: a.f.assignedAgentId };
+      expect(await closedBeforeRun(db, scope)).toBe(true);
+      expect(await closedBeforeRun(db, { ...scope, companyId: b.f.companyId })).toBe(false);
+      expect(await githubReviewCheckState(db, { ...check!, companyId: b.f.companyId }))
+        .toMatchObject({ disposition: "connection_changed" });
+      expect(await githubReviewCheckState(db, check!)).toMatchObject({ state: "error", status: "completed" });
+      expect(await githubReviewCheckState(db, other[0]!)).toMatchObject({ state: "queued", status: "in_progress" });
+      expect(await b.readReceipt()).toEqual(otherReceipt);
+      expect(await b.checkActions()).toEqual(other);
+      expect(b.writes).toHaveLength(0);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
