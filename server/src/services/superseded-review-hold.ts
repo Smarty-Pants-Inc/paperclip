@@ -1,6 +1,7 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, statusDecisionEffects } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, runIdentityContexts,
+  statusDecisionEffects } from "@paperclipai/db";
 import { uncertainExternalAction } from "./workspace-recovery-fallback.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
@@ -95,11 +96,16 @@ export async function settleSupersededReviewHold(tx: Db, input: {
   // hold, even after a final refusal, and resumes that input (workspace-recovery.ts, waitingInput). The hold stays.
   // A saved inbound chat delivery (the newer review's request) is not: its inbound owner releases it once the hold is
   // settled and the task is free (newerReviewWaiting), whichever actor type it carries.
-  const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`)).limit(1);
-  if (waitingInput) return false;
+  // Purity is read from the receipt's comment ids, never inferred from its key: a person's board comment can join a
+  // chat-inbound receipt as a coalesced pointer, and its owner requeues only the chat comment.
+  const waiting = await tx.select({ id: agentWakeupRequests.id, idempotencyKey: agentWakeupRequests.idempotencyKey,
+    payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      // A system-actor chat receipt (an unlinked GitHub actor) can carry a person's joined comment too.
+      or(eq(agentWakeupRequests.requestedByActorType, "user"), sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'`),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+  for (const wake of waiting) if (!await isPureChatInboundReceipt(tx, { companyId, ...wake })) return false;
   // Pending or uncertain external effects of the stopped run keep their reconciliation fence. The fallback refuses
   // workspace_authority_changed before it reaches these checks, so they are made here: a status decision effect
   // still pending or failed, or a write (API receipt or non-read tool call) whose outcome is unknown.
@@ -194,4 +200,125 @@ export async function settledSupersededHoldOnIssue(tx: Db, input: { companyId: s
     sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = ${SUPERSEDED_REVIEW_REPLAY}`))
     .orderBy(sql`${issueRecoveryActions.updatedAt} desc`).limit(1);
   return hold?.id ?? null;
+}
+
+/**
+ * Whether this run, once started, would inherit a superseded review's delivery. A run without a message of its own
+ * and with no parent of its own takes the task's continuation identity, else its origin identity, as its parent
+ * (heartbeat.ts, initializeRunIdentity's parentContextId), and so that run's chat source. It is the superseded
+ * review's when that identity belongs to a run the system stopped as superseded.
+ */
+export async function inheritsSupersededDelivery(tx: Db, input: { companyId: string; issueId: string; run: {
+  retryOfRunId: string | null; triggerDetail: string | null; contextSnapshot: unknown } }) {
+  const context = (input.run.contextSnapshot ?? {}) as Record<string, unknown>;
+  if (input.run.retryOfRunId || context.retryOfRunId || input.run.triggerDetail === "manual"
+    || context.parentRunId || context.originIdentityContextId) return false;
+  // A run's chat source is its own chat message when it has one; any other message (a board comment, a status note)
+  // leaves the source to the inherited parent (chat-channels/run-origin.ts).
+  if (await runCarriesChatMessage(tx, { companyId: input.companyId, issueId: input.issueId, contextSnapshot: context })) return false;
+  const [issue] = await tx.select({ continuation: issues.continuationIdentityContextId, origin: issues.originIdentityContextId })
+    .from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
+  const contextId = issue?.continuation ?? issue?.origin;
+  if (!contextId) return false;
+  const [identity] = await tx.select({ runId: runIdentityContexts.runId }).from(runIdentityContexts).where(and(
+    eq(runIdentityContexts.companyId, input.companyId), eq(runIdentityContexts.id, contextId)));
+  return Boolean(identity && await isSupersededReviewSource(tx, { companyId: input.companyId, runId: identity.runId }));
+}
+
+const chatInboundKey = sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'`;
+const wakeCommentOf = sql`coalesce(${agentWakeupRequests.payload}->>'wakeCommentId', ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentId}')`;
+
+/**
+ * Keep the newer review's request when the gate cancels a run carrying it behind a superseded review's hold that still
+ * owes work (the stopped run's save is being recovered). Without this the cancel marks the request skipped, and once
+ * recovery settles nothing re-delivers the newer push (the Dec 17 record: each request ended skipped). The request goes
+ * back to deferred, with the wait named, for its inbound owner (resumeDeferredChatWake from the deferred-execution
+ * receipt pass) to release once the task is free. Not when another live run already carries the same comment.
+ * Returns the request's id, or null.
+ */
+export async function retainNewerReviewRequest(tx: Db, input: { companyId: string; issueId: string; runId: string;
+  commentId: string | null; recoveryActionId: string | null; executionWait: Record<string, unknown>; now: Date }) {
+  const { companyId, issueId, runId, commentId, recoveryActionId, now } = input;
+  if (!commentId || !recoveryActionId) return null;
+  const [hold] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, recoveryActionId),
+    eq(issueRecoveryActions.sourceIssueId, issueId)));
+  const sourceRunId = hold && typeof hold.evidence.runId === "string" ? hold.evidence.runId : null;
+  if (!sourceRunId || !await isSupersededReviewSource(tx, { companyId, runId: sourceRunId })) return null;
+  const [carrier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${runId}`,
+    inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${commentId}`)).limit(1);
+  if (carrier) return null;
+  const [request] = await tx.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
+    payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ executionWait: { ...input.executionWait,
+      reason: "execution_recovery", message: "A newer review is waiting for the stopped review's recovery." } })}::jsonb`,
+    updatedAt: now,
+  }).where(and(eq(agentWakeupRequests.companyId, companyId), chatInboundKey,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${wakeCommentOf} = ${commentId}`,
+    inArray(agentWakeupRequests.status, ["queued", "claimed", "skipped", "cancelled"]),
+    sql`(${agentWakeupRequests.runId} is null or ${agentWakeupRequests.runId} = ${runId}
+      or exists (select 1 from heartbeat_runs prior where prior.id = ${agentWakeupRequests.runId}
+        and prior.status in ('cancelled', 'failed', 'timed_out', 'interrupted') and prior.started_at is null))`))
+    .returning({ id: agentWakeupRequests.id });
+  return request?.id ?? null;
+}
+
+/**
+ * A run that carries the newer review's comment is that request's delivery: a request still saved for the same
+ * comment is folded into it (coalesced), so its inbound owner does not deliver the comment twice.
+ */
+export async function foldNewerReviewRequestInto(tx: Db, input: { companyId: string; issueId: string; runId: string;
+  commentId: string; carriedCommentIds: string[]; now: Date }) {
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), chatInboundKey,
+      eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, sql`${wakeCommentOf} = ${input.commentId}`)).for("update");
+  // Only a request whose every comment the carrier delivers; one with a person's joined comment stays saved.
+  const carried = new Set(input.carriedCommentIds);
+  const folded = saved.filter(request => commentIdsOf(request.payload ?? {}).every(id => carried.has(id))).map(request => request.id);
+  if (!folded.length) return;
+  await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: input.runId, updatedAt: input.now,
+    payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ coalescedIntoRunId: input.runId })}::jsonb` })
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId), inArray(agentWakeupRequests.id, folded)));
+}
+
+function commentIdsOf(payload: Record<string, unknown>): string[] {
+  const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+  const ids = [payload.commentId, payload.wakeCommentId, context.wakeCommentId,
+    ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []),
+    ...(Array.isArray(payload.queuedCommentIds) ? payload.queuedCommentIds : []),
+    ...(Array.isArray(context.queuedCommentIds) ? context.queuedCommentIds : [])];
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0))];
+}
+
+/**
+ * A chat-inbound receipt carrying nothing but its own chat comment. The own comment is the saved chat action's (the
+ * receipt shares its id), never read from the receipt's payload: a person's board comment that joins the receipt
+ * overwrites the payload's commentId (wake-queue mergeIntoExistingDeferredWake) and leaves a coalesced pointer row,
+ * and the inbound owner requeues only the chat comment. Any other comment id, or any pointer row, makes it mixed.
+ */
+export async function isPureChatInboundReceipt(tx: Db, wake: { companyId: string; id: string; idempotencyKey: string | null;
+  payload: Record<string, unknown> | null }) {
+  if (!wake.idempotencyKey?.startsWith("chat-inbound:")) return false;
+  const [action] = await tx.select({ payload: chatActions.payload }).from(chatActions).where(and(
+    eq(chatActions.companyId, wake.companyId), eq(chatActions.id, wake.id), eq(chatActions.kind, "inbound_wakeup")));
+  const own = action && typeof action.payload.commentId === "string" ? action.payload.commentId : null;
+  if (!own || commentIdsOf(wake.payload ?? {}).some(id => id !== own)) return false;
+  const [joined] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.status, "coalesced"),
+    sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${wake.id}`)).limit(1);
+  return !joined;
+}
+
+/** Whether one of the run's own comments is a chat delivery's comment (an inbound chat message on this task). */
+export async function runCarriesChatMessage(tx: Db, input: { companyId: string; issueId: string; contextSnapshot: Record<string, unknown> }) {
+  const ids = commentIdsOf(input.contextSnapshot);
+  if (!ids.length) return false;
+  const [action] = await tx.select({ id: chatActions.id }).from(chatActions).where(and(
+    eq(chatActions.companyId, input.companyId), eq(chatActions.kind, "inbound_wakeup"),
+    sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, inArray(sql<string>`${chatActions.payload}->>'commentId'`, ids))).limit(1);
+  return Boolean(action);
 }

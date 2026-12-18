@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, companies, createDb, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
+import { activityLog, agentWakeupRequests, agents, approvals, chatActions, chatEndpoints, companies, createDb, toolApplications, toolConnections, environmentLeases, heartbeatRuns, runIdentityContexts, issueApprovals, issueRecoveryActions,
   issueThreadInteractions, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
@@ -23,13 +23,20 @@ import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 describe("the stale-run gate's cancel of a task's last queued retry (fork)", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
-  const companyId = randomUUID(), agentId = randomUUID(), previousAgentId = randomUUID();
+  const companyId = randomUUID(), agentId = randomUUID(), previousAgentId = randomUUID(), endpointId = randomUUID();
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("stale-run-gate-last-retry-");
     db = createDb(temporary.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Gate cancels", issuePrefix: "GTC" });
     await db.insert(agents).values([{ id: agentId, companyId, name: "Fork Reviewer", status: "idle", adapterType: "paperclip_runner" },
       { id: previousAgentId, companyId, name: "Previous Reviewer", status: "idle", adapterType: "paperclip_runner" }]);
+    const applicationId = randomUUID(), connectionId = randomUUID();
+    await db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: `chat:github:${endpointId}`,
+      name: "Reviews", type: "chat", status: "active" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Reviews",
+      uid: `chat-github-${endpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "github", publicId: randomUUID(),
+      providerAccountId: "fixture", status: "active", assignedAgentId: agentId });
   }, 180_000);
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
@@ -51,9 +58,9 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     | "exhausted-new-generation" | "exhausted-late-receipt";
   async function heldTask(options: { superseded?: boolean; ownerType?: "board" | "user"; retryOfSource?: boolean;
     continuationOfSource?: boolean; personTookHold?: boolean; waitingInput?: boolean; uncertainWrite?: boolean;
-    newerReview?: "user" | "system";
+    newerReview?: "user" | "system"; commentless?: boolean;
     orphanCheck?: boolean; workspaceSave?: WorkspaceSave; otherQueuedRun?: boolean } = {}) {
-    const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID();
+    const issueId = randomUUID(), sourceRunId = randomUUID(), followingId = randomUUID(), followerComment = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Review pull request", status: "todo", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: options.superseded ? agentId : previousAgentId,
       status: options.superseded ? "cancelled" : "failed",
@@ -69,6 +76,10 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
         runId: sourceRunId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() } }) },
     }).returning();
     if (options.superseded) {
+      // The superseded review ran under its own identity, which became the task's continuation identity (run-identity.ts).
+      const [identity] = await db.insert(runIdentityContexts).values({ companyId, runId: sourceRunId, revision: 1, cause: "chat_message",
+        correlationId: randomUUID(), messageId: randomUUID(), acceptedAt: new Date() }).returning();
+      await db.update(issues).set({ continuationIdentityContextId: identity!.id }).where(eq(issues.id, issueId));
       await settleUnrecoverableExecutions(db, new Date());
       const [settled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
       expect(settled).toMatchObject({ status: "resolved", outcome: "cancelled",
@@ -114,8 +125,9 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       // The newer push's review request, saved behind the task by its inbound owner (chat-channels/inbound/wakeups.ts):
       // keyed chat-inbound, with the new delivery's comment; 'user' when the GitHub actor maps to a linked person.
       if (options.newerReview) {
-        const commentId = randomUUID();
-        await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+        const commentId = randomUUID(), requestId = randomUUID();
+        await chatMessage(issueId, commentId, requestId);
+        await db.insert(agentWakeupRequests).values({ id: requestId, companyId, agentId, source: "automation", triggerDetail: "system",
           reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: options.newerReview,
           requestedByActorId: options.newerReview === "user" ? "user-pusher" : "github", idempotencyKey: `chat-inbound:${randomUUID()}`,
           payload: { issueId, wakeCommentId: commentId, _paperclipWakeContext: { issueId, wakeReason: "issue_commented",
@@ -133,14 +145,24 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
     }
     await db.insert(heartbeatRuns).values({ id: followingId, companyId, agentId, status: "queued",
       ...(options.retryOfSource ? { retryOfRunId: sourceRunId, scheduledRetryReason: "transient_failure_retry", scheduledRetryAttempt: 1 } : {}),
-      contextSnapshot: { issueId, wakeReason: options.retryOfSource ? "transient_failure_retry" : "issue_continuation_needed",
+      // As in the record, the follower is the newer review's promoted request, carrying its own comment; a commentless
+      // follower (the assigned-work sweep's) only where a cell asks for one.
+      contextSnapshot: { issueId, wakeReason: options.retryOfSource ? "transient_failure_retry" : options.commentless
+        ? "issue_continuation_needed" : "External chat message received",
+        ...(options.commentless || options.retryOfSource ? {} : { wakeCommentId: followerComment, wakeCommentIds: [followerComment] }),
         ...(options.continuationOfSource ? { previousRunId: sourceRunId } : {}) } });
     await db.update(issues).set({ executionRunId: followingId }).where(eq(issues.id, issueId));
+    if (!options.commentless && !options.retryOfSource) await chatMessage(issueId, followerComment);
     if (options.otherQueuedRun) await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, status: "queued",
       contextSnapshot: { issueId, wakeReason: "issue_commented" } });
     if (!options.workspaceSave) expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: hold!.id });
     return { issueId, sourceRunId, followingId, holdId: hold!.id };
   }
+
+  /** An inbound chat message on the task (the newer review's request), as inbound ingress records it. */
+  const chatMessage = (issueId: string, commentId: string, id: string = randomUUID()) => db.insert(chatActions).values({ id, companyId,
+    endpointId, kind: "inbound_wakeup", providerActionId: `inbound_wakeup:${randomUUID()}`, status: "processed",
+    payload: { version: 1, issueId, agentId, commentId } });
 
   const gate = (runId: string) => createRunDispatch(db).cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() });
   const cardsFor = async (issueId: string) => ({
@@ -265,7 +287,8 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
   it.each(["system", "user"] as const)(
     "yields a run without its own message to the newer review's saved request (%s actor), which then runs with its own delivery",
     async actor => {
-      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", newerReview: actor });
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", newerReview: actor,
+        commentless: true });
       const [request] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
       // The commentless follower would inherit the superseded run's delivery: it yields.
@@ -296,6 +319,106 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       const carryOn = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         or(eq(heartbeatRuns.retryOfRunId, sourceRunId), sql`${heartbeatRuns.contextSnapshot}::text like ${`%${sourceRunId}%`}`)));
       expect(carryOn).toEqual([]);
+      expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
+    }, 120_000);
+
+  it("never lets a run that would inherit the superseded review's delivery run, even with no newer request waiting", async () => {
+    const { issueId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", commentless: true });
+    expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, followingId));
+    expect(String(run!.error)).toMatch(/superseded review's delivery/);
+    // A person's board note would also take the old delivery as its chat source: it is refused before use, and the
+    // person's message stays saved and visible (its wake deferred, never delivered or dropped).
+    const note = randomUUID(), noteComment = randomUUID();
+    const [noteWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_commented", status: "claimed", requestedByActorType: "user", requestedByActorId: "user-reviewer",
+      runId: note, payload: { issueId, commentId: noteComment } }).returning();
+    await db.insert(heartbeatRuns).values({ id: note, companyId, agentId, status: "queued", wakeupRequestId: noteWake!.id,
+      contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: noteComment, wakeCommentIds: [noteComment] } });
+    await db.update(issues).set({ executionRunId: note }).where(eq(issues.id, issueId));
+    expect(await gate(note)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, noteWake!.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { executionWait: { reason: "execution_recovery" } } });
+    // A run carrying an inbound chat message of its own (the newer review's) still runs.
+    const own = randomUUID(), comment = randomUUID();
+    await chatMessage(issueId, comment);
+    await db.insert(heartbeatRuns).values({ id: own, companyId, agentId, status: "queued",
+      contextSnapshot: { issueId, wakeReason: "External chat message received", wakeCommentId: comment, wakeCommentIds: [comment] } });
+    await db.update(issues).set({ executionRunId: own }).where(eq(issues.id, issueId));
+    expect(await gate(own)).toMatchObject({ outcome: "not_stale" });
+  }, 120_000);
+
+  it.each(["user", "system"] as const)(
+    "keeps the hold when a person's board comment joined the newer review's saved request (%s actor): the comment stays saved",
+    async actor => {
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused",
+        newerReview: actor, commentless: true });
+      const [request] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+      const own = (request!.payload as { wakeCommentId: string }).wakeCommentId, note = randomUUID();
+      // As the wake queue merges a board comment into a saved deferred wake: the payload's commentId becomes the person's,
+      // the context gains its id, and a coalesced pointer row names it (wake-queue mergeIntoExistingDeferredWake).
+      await db.update(agentWakeupRequests).set({ payload: { ...request!.payload, commentId: note, mutation: "comment",
+        _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentId: note, wakeCommentIds: [own, note] } } })
+        .where(eq(agentWakeupRequests.id, request!.id));
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "coalesced", requestedByActorType: "user", requestedByActorId: "owner-user",
+        payload: { issueId, commentId: note, coalescedIntoWakeupRequestId: request!.id } });
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      // Mixed: the hold is not settled (its owner would requeue only the chat comment and drop the person's).
+      const [workspace] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.fingerprint, `native-workspace:${sourceRunId}`)));
+      expect(workspace!.evidence.supersededReview).toBeUndefined();
+      // A run carrying only the newer review's comment does not take the request: it stays saved with the person's comment.
+      const carrier = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: carrier, companyId, agentId, status: "queued",
+        contextSnapshot: { issueId, wakeReason: "External chat message received", wakeCommentId: own, wakeCommentIds: [own] } });
+      await db.update(issues).set({ executionRunId: carrier }).where(eq(issues.id, issueId));
+      await gate(carrier);
+      const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request!.id));
+      expect(kept).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { commentId: note } });
+      expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
+    }, 120_000);
+
+  it.each(["owner", "retry"] as const)(
+    "keeps the newer review's request through the stopped run's recovery, then delivers it once (%s)", async path => {
+      const { issueId, sourceRunId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted", newerReview: "system" });
+      const [request] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+      const comment = (request!.payload as { wakeCommentId: string }).wakeCommentId;
+      // As in the record: the request was promoted into the follower, which carries its comment.
+      await db.update(agentWakeupRequests).set({ status: "claimed", runId: followingId }).where(eq(agentWakeupRequests.id, request!.id));
+      await db.update(heartbeatRuns).set({ wakeupRequestId: request!.id, contextSnapshot: { issueId, wakeReason: "External chat message received",
+        wakeCommentId: comment, wakeCommentIds: [comment] } }).where(eq(heartbeatRuns.id, followingId));
+      // The stopped run's save is still owed (the fallback has not checked it): the follower is cancelled, and the request
+      // is kept for its owner, not skipped.
+      expect(await gate(followingId)).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request!.id));
+      expect(kept).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // Recovery settles: the fallback refuses for good (a newer writer owns the workspace).
+      const [workspace] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.fingerprint, `native-workspace:${sourceRunId}`)));
+      const generationId = (workspace!.evidence.systemRecovery as { generationId: string }).generationId;
+      await db.update(issueRecoveryActions).set({ evidence: { ...workspace!.evidence, retainedSourceFallbackCheck: { generationId,
+        reason: "workspace_authority_changed", checks: 3, checkedAt: Date.now(), nextCheckAt: null } } })
+        .where(eq(issueRecoveryActions.id, workspace!.id));
+      const carrier = randomUUID();
+      if (path === "owner") {
+        // The inbound owner releases the kept request: it queues the run with the new comment and claims the request.
+        await db.insert(heartbeatRuns).values({ id: carrier, companyId, agentId, status: "queued", wakeupRequestId: request!.id,
+          contextSnapshot: { issueId, wakeReason: "External chat message received", wakeCommentId: comment, wakeCommentIds: [comment] } });
+        await db.update(agentWakeupRequests).set({ status: "claimed", runId: carrier }).where(eq(agentWakeupRequests.id, request!.id));
+      } else {
+        // A transient retry of the cancelled follower carries the same comment.
+        await db.insert(heartbeatRuns).values({ id: carrier, companyId, agentId, status: "queued", retryOfRunId: followingId,
+          scheduledRetryReason: "transient_failure_retry", scheduledRetryAttempt: 1,
+          contextSnapshot: { issueId, wakeReason: "transient_failure_retry", wakeCommentId: comment, wakeCommentIds: [comment] } });
+      }
+      await db.update(issues).set({ executionRunId: carrier }).where(eq(issues.id, issueId));
+      expect(await gate(carrier)).toMatchObject({ outcome: "not_stale" });
+      // Delivered once: the request is the carrier's (claimed by it, or folded into it), never saved for a second run.
+      const [after] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request!.id));
+      expect(after).toMatchObject({ status: path === "owner" ? "claimed" : "coalesced", runId: carrier });
       expect(await cardsFor(issueId)).toEqual({ interactions: [], approvals: [] });
     }, 120_000);
 
