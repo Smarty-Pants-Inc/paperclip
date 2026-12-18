@@ -40,8 +40,7 @@ import {
 } from "./run-state.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE } from "./run-preparation.js";
 import { WORKSPACE_VALIDATION_FAILURE_CODE } from "./workspaces.js";
-import { sanitizeStructuredRunEventContent } from "./run-log.js";
-import { latestRunSpanAtSql, runSpanCountSql } from "./run-span-index.js";
+import { boundHeartbeatRunEventPayloadForStorage } from "./run-log.js";
 import { preserveWorkspaceRestoreRecoveryMetadata } from "../workspace-restore-recovery-state.js";
 import { pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
@@ -82,7 +81,6 @@ import {
   notInArray,
   or,
   sql,
-  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -192,9 +190,13 @@ import { resolveRequiredSuccessfulRunHandoffOnValidPath } from "../successful-ru
 import { escalateExhaustedIssueReviewPathRecovery } from "../recovery/review-path-recovery-escalation.js";
 import {
   redactCurrentUserText,
+  redactCurrentUserValue,
   type CurrentUserRedactionOptions,
 } from "../../log-redaction.js";
-import { redactSensitiveText } from "../../redaction.js";
+import {
+  redactEventPayload,
+  redactSensitiveText,
+} from "../../redaction.js";
 import {
   type RuntimeStatusUpdate,
 } from "@paperclipai/adapter-utils";
@@ -370,7 +372,7 @@ type HeartbeatRunRuntimeStatusRunLike = {
   contextSnapshot?: Record<string, unknown> | null;
 };
 
-export function readRuntimeStatusIssueIdCandidate(
+function readRuntimeStatusIssueIdCandidate(
   run: HeartbeatRunRuntimeStatusRunLike,
 ): string | null | undefined {
   if ("issueId" in run) return readNonEmptyString(run.issueId) ?? null;
@@ -1270,11 +1272,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; writeCondition?: SQL },
-    terminalStderrExcerpt?: string,
+    options?: { setupFailure: true },
   ) {
-    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
-      terminalStderrExcerpt === undefined ? options : { ...options, terminalStderrExcerpt });
+    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
 
   // Move a run to a new status only when its current status is one of
@@ -1291,8 +1291,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
-      writeCondition?: SQL;
-      terminalStderrExcerpt?: string;
       /**
        * Write only while no native executor lease on the run is live. Locks the
        * coordinator row first, the order the owner takes back a lapsed lease in
@@ -1376,7 +1374,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             reconcileIfNeeded: true,
             writeConditions: [nativeRunnerOwnershipNotHeldCondition(),
               ...(cancellationCondition ? [cancellationCondition] : []),
-              ...(options?.writeCondition ? [options.writeCondition] : []),
               ...(rowFence ? [rowFence] : []),
             ],
           })
@@ -1408,7 +1405,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                   ]
                   : []),
                 cancellationCondition,
-                options?.writeCondition,
                 rowFence,
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
@@ -1441,14 +1437,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
       publishRunLifecyclePluginEvent(updated);
-      const expected = patch?.logExcerptRef;
-      const committed = updated.logExcerptRef;
-      const stderrExcerpt = options?.terminalStderrExcerpt;
-      const telemetryRun = updated.status === "succeeded" && stderrExcerpt !== undefined &&
-        expected?.offset !== undefined && expected.sha256 !== undefined && committed &&
-        committed.attemptId === expected.attemptId && committed.offset === expected.offset && committed.sha256 === expected.sha256
-        ? { ...updated, stderrExcerpt } : updated;
-      emitTerminalAgentTaskRun(telemetryRun, previousStatus?.status ?? null, failureReport);
+      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
       return { run: updated, updated: true as const };
     }
 
@@ -2379,8 +2368,23 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     eventAt: Date,
     currentUserRedactionOptions: CurrentUserRedactionOptions,
   ) {
-    const { message: sanitizedMessage, payload: sanitizedPayload } =
-      sanitizeStructuredRunEventContent(event, currentUserRedactionOptions);
+    const sanitizedMessage = event.message
+      ? redactSensitiveText(
+          redactCurrentUserText(event.message, currentUserRedactionOptions),
+        )
+      : event.message;
+    const boundedPayload = event.payload
+      ? boundHeartbeatRunEventPayloadForStorage(event.payload)
+      : event.payload;
+    const secretSanitizedPayload = boundedPayload
+      ? redactEventPayload(boundedPayload)
+      : boundedPayload;
+    const sanitizedPayload = secretSanitizedPayload
+      ? redactCurrentUserValue(
+          secretSanitizedPayload,
+          currentUserRedactionOptions,
+        )
+      : secretSanitizedPayload;
     const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
@@ -3272,34 +3276,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ),
       );
 
-    // Only a run with a span index has spans in its S3 log to count.
-    const [eventStats] = await (run.logSpanIndex != null
-      ? db
-        .select({
-          count: sql<number>`count(${heartbeatRunEvents.runId}) + ${runSpanCountSql}`.mapWith(Number),
-          latestAt: sql<Date | null>`greatest(max(${heartbeatRunEvents.createdAt}), ${latestRunSpanAtSql})`,
-        })
-        .from(heartbeatRuns)
-        .leftJoin(heartbeatRunEvents, and(
-          eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
-          eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+    const [eventStats] = await db
+      .select({
+        count: sql<number>`count(*)::int`,
+        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
+      })
+      .from(heartbeatRunEvents)
+      .where(
+        and(
+          eq(heartbeatRunEvents.companyId, run.companyId),
+          eq(heartbeatRunEvents.runId, run.id),
           notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-        ))
-        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
-        .groupBy(heartbeatRuns.id)
-      : db
-        .select({
-          count: sql<number>`count(*)::int`,
-          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
-        })
-        .from(heartbeatRunEvents)
-        .where(
-          and(
-            eq(heartbeatRunEvents.companyId, run.companyId),
-            eq(heartbeatRunEvents.runId, run.id),
-            notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-          ),
-        ));
+        ),
+      );
 
     return {
       runStatus: run.status,
