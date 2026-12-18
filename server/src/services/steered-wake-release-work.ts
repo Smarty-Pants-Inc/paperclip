@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
@@ -35,12 +35,11 @@ export function steeredWakeReleaseWork(db: Db) {
     companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     presented: sql<boolean>`${heartbeatRuns.resultJson} ? 'presentationDecision'` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), undecided,
-    runId ? eq(heartbeatRuns.id, runId) : undefined, afterRunId ? gt(heartbeatRuns.id, afterRunId) : undefined))
+    runId !== null ? eq(heartbeatRuns.id, runId) : undefined, afterRunId ? gt(heartbeatRuns.id, afterRunId) : undefined))
     .orderBy(asc(heartbeatRuns.id)).limit(limit);
-  /** The next company (in id order, after `after`) that has a run to decide: its id only. It reads the runs' index, never the companies
-   * table, so the work's startup reload does not scan companies. */
-  const nextCompany = (after: string | null) => db.select({ id: heartbeatRuns.companyId }).from(heartbeatRuns)
-    .where(and(undecided, after ? gt(heartbeatRuns.companyId, after) : undefined)).orderBy(asc(heartbeatRuns.companyId)).limit(1);
+  // Reconstruct from the company directory, never by asking the runs table who has private work.
+  const nextCompany = (after: string | null) => db.select({ id: companies.id }).from(companies)
+    .where(after ? gt(companies.id, after) : undefined).orderBy(asc(companies.id)).limit(1);
   return {
     /** With a scope, only that run (a signal from the write that made it eligible); without one, every run still undecided, one company's page at a time. */
     load: async (scope?: SteeredWakeReleaseScope): Promise<{ rows: Entry[]; complete: boolean }> => {
@@ -48,7 +47,7 @@ export function steeredWakeReleaseWork(db: Db) {
       let complete = true;
       if (scope) rows = await companyRuns(scope.companyId, scope.runId, null, 1);
       else {
-        // Companies with runs to decide, in id order; each page reads one company's runs only.
+        // Each page reads one company's runs only.
         for (;;) {
           const [company] = cursor?.afterRunId ? [{ id: cursor.companyId }] : await nextCompany(cursor?.companyId ?? null);
           if (!company) { cursor = null; complete = true; break; }
@@ -112,13 +111,21 @@ export function steeredWakeReleaseWork(db: Db) {
 
 export function registerSteeredWakeReleaseWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
   const work = steeredWakeReleaseWork(db);
-  // A signal names its run (the writes that make a run eligible: a terminal status with acknowledgements, a release that failed), so it reloads at once; the unscoped reload keeps its gap.
+  // Registration subscribes immediately. Leave directory reconstruction to the scheduler's first
+  // deadline instead of walking companies inline during server startup. A run signal never needs it.
+  let registering = true;
   return registerScopedDeadlineWork<Entry, SteeredWakeReleaseScope>(coordinator, {
     queue: DELIVERY_QUEUES.steeredWakeReleases,
     reconstructionIntervalMs: scope => scope ? 0 : 30_000,
     decodeScope: decodeSteeredWakeReleaseScope,
     matches: (entry, scope) => !scope || (entry.id === scope.runId && entry.companyId === scope.companyId),
-    load: work.load,
+    load: async scope => {
+      if (!scope && registering) {
+        registering = false;
+        return { rows: [], complete: false };
+      }
+      return work.load(scope);
+    },
     check: work.check,
   }, canRun);
 }
