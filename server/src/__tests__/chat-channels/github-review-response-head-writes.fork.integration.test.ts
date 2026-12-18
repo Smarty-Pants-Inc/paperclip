@@ -7,6 +7,7 @@ import { describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.j
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
+import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 
 describeEmbeddedPostgres("GitHub review response head", () => {
   const h = createChatChannelHarness();
@@ -103,6 +104,7 @@ describeEmbeddedPostgres("GitHub review response head", () => {
       eq(chatActions.deliveryId, f.review.deliveryId), eq(chatActions.kind, "github_response_comment"),
     ));
     expect(response).toMatchObject({ status: "cancelled", result: { code: "stale_head", final: true, retryable: false } });
+    expect(await chatHistoryActionBlocks(h.db, response.id)).toBe(false);
     expect(f.reads()).toBe(1);
   });
 
@@ -138,6 +140,7 @@ describeEmbeddedPostgres("GitHub review response head", () => {
       eq(chatActions.deliveryId, f.review.deliveryId), eq(chatActions.kind, "github_response_comment"),
     ));
     expect(sibling).toMatchObject({ status: "cancelled", result: { code: "stale_head", final: true, retryable: false } });
+    expect(await chatHistoryActionBlocks(h.db, sibling.id)).toBe(false);
     expect(f.reads() - reads).toBe(1);
   });
 
