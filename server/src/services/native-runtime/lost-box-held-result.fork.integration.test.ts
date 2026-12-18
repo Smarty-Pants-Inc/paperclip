@@ -313,6 +313,11 @@ suite("a Pi turn cut after it filed its result: the next run delivers the filed 
       expect(finalState.runId, "the Runner is now the third run's").toBe(thirdId);
     } catch (error) {
       process.stdout.write(`CASE5_FAILED ${(error as Error).message.slice(0, 1500)}\nstack=${((error as Error).stack ?? "").split("\n").slice(0, 6).join(" | ")}\nlogs=${logs.join("").slice(-9000)}\n`);
+      // The Runner's own record of the commands it processed (the stop and the drain are the ones to read) and where its lifecycle stands, as the failed attach left them.
+      try {
+        const st = JSON.parse(await readFile(join(box.runtime, "sessions", hash(normalizedSessionId), "runner", "runner-state.json"), "utf8"));
+        process.stdout.write(`CASE5_RUNNER_STATE lifecycle=${st.lifecycle} runId=${st.runId === ownerId ? "owner" : st.runId} processedCommands=${JSON.stringify(Object.fromEntries(Object.entries(st.processedCommands ?? {}).map(([id, c]) => [id.slice(0, 40), (c as { status?: string }).status])))} outbox=${JSON.stringify((st.outbox ?? []).map((item: { eventType: string }) => item.eventType))}\n`);
+      } catch (stateError) { process.stdout.write(`CASE5_RUNNER_STATE unreadable: ${(stateError as Error).message}\n`); }
       try { process.stdout.write(`CASE5_CALLLOG ${(await box.callLog()).join(" | ").slice(-1500)}\n`); } catch { /* box closed */ }
       throw error;
     } finally { await box.close(); }
