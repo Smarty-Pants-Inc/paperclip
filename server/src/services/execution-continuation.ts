@@ -23,6 +23,7 @@ import { readTaskRetryIntent } from "./task-retry.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
+import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
@@ -568,11 +569,16 @@ export async function buildExecutionContinuation(input: {
   const readOmitted = readEnvelope === priorEnvelope ? omitted
     : readCoverage.nativeSessionId === input.nativeSessionId && readCoverage.providerSessionId === input.nativeProviderSessionId
       && Array.isArray(readCoverage.omitted) ? readCoverage.omitted.map(object) : [];
+  // Ours: a saved snapshot keeps its messages masked (withheld-answers.ts storedContinuationProjection), with the digest of
+  // each stored body beside them: an unchanged message is recognised by that digest, never by the text.
+  const sameStoredBody = (envelope: Record<string, unknown> | null, prior: Record<string, unknown>,
+    message: ExecutionContinuationEnvelope["messages"][number]) => prior.body === message.body
+    || object(object(envelope?.[STORED_REVISIONS_KEY]).messages)[message.id] === storedRevisionSha256(message.body);
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
     const prior = deliveredById.get(message.id);
     return readOmitted.some(prior => prior.id === message.id && prior.updatedAt === message.updatedAt)
-      || !!(prior && prior.updatedAt === message.updatedAt && prior.body === message.body
+      || !!(prior && prior.updatedAt === message.updatedAt && sameStoredBody(readEnvelope, prior, message)
       && prior.deleted === message.deleted && prior.authorId === message.authorId
       && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust));
   };
@@ -589,7 +595,7 @@ export async function buildExecutionContinuation(input: {
                 (prior) =>
                   prior.id === message.id &&
                   prior.updatedAt === message.updatedAt &&
-                  prior.body === message.body &&
+                  sameStoredBody(priorEnvelope, prior, message) &&
                   prior.deleted === message.deleted &&
                   prior.authorId === message.authorId &&
                   (prior.createdByRunId ?? null) === message.createdByRunId &&
