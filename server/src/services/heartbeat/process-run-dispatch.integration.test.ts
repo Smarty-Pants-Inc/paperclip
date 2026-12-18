@@ -100,7 +100,12 @@ describe("warm follow-up placement", () => {
     return { companyId, agentId, issueId, sessionId, user, runId, prior, busy, createdAt: now - age };
   }
 
-  it.each(["live", "closed", "different session"])("places a parked retry after suppressed publication: %s", async mode => {
+  function workspaceWait(holderRunId: string) {
+    return { key: `execution:${randomUUID()}`, holderRunId, waitingSince: new Date(Date.now() - 20_000).toISOString(),
+      issueProjectWorkspaceId: null, issueExecutionWorkspaceId: null };
+  }
+
+  it.each(["live", "closed", "different session", "missing wait", "reset"])("places a parked retry after suppressed publication: %s", async mode => {
     const f = await followUp("parked");
     const { companyId, agentId, issueId, runId, user } = f;
     const previous = randomUUID(), runner = randomUUID(), contractId = randomUUID(), cancelled = randomUUID();
@@ -131,7 +136,8 @@ describe("warm follow-up placement", () => {
       createdAt: new Date(now - 21_000), finishedAt: new Date(now - 20_000) });
     await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "scheduled_retry", createdAt: new Date(now - 20_000),
       retryOfRunId: cancelled, scheduledRetryReason: "workspace_busy", scheduledRetryAt: new Date(now), scheduledRetryAttempt: 1,
-      contextSnapshot: { issueId, taskId: issueId, wakeReason: "workspace_busy_retry", retryReason: "workspace_busy", retryOfRunId: cancelled },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "workspace_busy_retry", retryReason: "workspace_busy", retryOfRunId: cancelled,
+        ...(mode === "missing wait" ? {} : { workspaceBusyWait: workspaceWait(previous) }), ...(mode === "reset" ? { forceFreshSession: true } : {}) },
       runnerProfileJson: { nativeExecutionInput } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "test-turn" });
@@ -151,6 +157,29 @@ describe("warm follow-up placement", () => {
         expect(first).toMatchObject({ claimed: null, status: "queued", nextAt: finishedAt.getTime() + 12_000 });
         expect(await owner.request(f)).toMatchObject({ claimed: owner.bootId, status: "running", sourceRunId: previous, waitingOn: null });
       } else expect(first).toMatchObject({ claimed: peer.bootId, status: "running" });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    }
+  });
+
+  it.each(["other task", "other agent", "malformed", "other retry"])("keeps ordinary placement for an unrelated workspace holder: %s", async mode => {
+    const f = await followUp("workspace");
+    const { companyId, agentId, issueId, runId, sessionId } = f;
+    const holder = randomUUID();
+    const task = mode === "other task" ? randomUUID() : issueId;
+    const agent = mode === "other agent" ? randomUUID() : agentId;
+    if (task !== issueId) await db.insert(issues).values({ companyId, id: task, title: "Other" });
+    if (agent !== agentId) await db.insert(agents).values({ companyId, id: agent, name: "Other" });
+    // Even a matching session id is not enough. This holder would direct the claim to the wrong boot.
+    await db.insert(heartbeatRuns).values({ id: holder, companyId, agentId: agent, issueId: task, nativeIssueId: task, runtimeMode: "native",
+      status: "succeeded", nativeSessionId: sessionId, createdAt: new Date(f.createdAt - 2_000), finishedAt: new Date(),
+      runnerProfileJson: { nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } } } });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: task, runId: holder, phase: "committed", controllerBootId: peer.bootId });
+    await db.update(heartbeatRuns).set({ scheduledRetryReason: mode === "other retry" ? "agent_directory_busy" : "workspace_busy",
+      contextSnapshot: { issueId, workspaceBusyWait: workspaceWait(mode === "malformed" ? "not-an-id" : holder) } }).where(eq(heartbeatRuns.id, runId));
+    try {
+      expect(await peer.request(f)).toMatchObject({ status: "queued", claimed: null });
+      expect(await owner.request(f)).toMatchObject({ status: "running", claimed: owner.bootId });
     } finally {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     }
