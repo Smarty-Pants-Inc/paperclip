@@ -799,6 +799,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
+              ...(phase.attributes ? { attributes: phase.attributes } : {}),
             })));
             nativeRunnerPreparationSpans.push(
               ...buildNativeHeartbeatPreparationSpans({
