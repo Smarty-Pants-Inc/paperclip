@@ -2,6 +2,7 @@ import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure,
@@ -133,7 +134,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return probeGeminiQuota(db, agent, run, probeBinding);
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
-      logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
+      logger.warn({ ...boundedErrorFields(err), runId: run.id }, "provider limit evidence unavailable before dispatch");
       return null;
     });
     if (!cooldown) return false;
@@ -196,7 +197,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
             eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.idempotencyKey, `quota-fallback:${run.id}`),
             eq(agentWakeupRequests.requestedByActorId, "quota-fallback"))).limit(1);
           reassigned = Boolean(receipt);
-          logger.warn({ err, runId: run.id, reassigned }, "provider limit handoff failed; checked assignment receipt");
+          logger.warn({ ...boundedErrorFields(err), runId: run.id, reassigned }, "provider limit handoff failed; checked assignment receipt");
         }
         if (reassigned) {
           await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: "Quota exhausted; reassigned before dispatch." });
