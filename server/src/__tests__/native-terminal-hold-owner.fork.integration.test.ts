@@ -51,7 +51,11 @@ suite("a native run's terminal hold while the system can still recover it", () =
       createdAt: new Date(), updatedAt: new Date() });
   }, 60_000);
 
-  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
+  afterAll(async () => {
+    if (db) await heartbeatService(db).drainActiveRunExecutions();
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
+  });
 
   let seq = 0;
   async function company() {
@@ -62,8 +66,9 @@ suite("a native run's terminal hold while the system can still recover it", () =
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: PERSON,
       status: "active", membershipRole: "owner" });
     await db.insert(agents).values([
-      { id: leadId, companyId, name: "Lead", role: "engineer", status: "idle", adapterType: "codex_local",
-        adapterConfig: {}, runtimeConfig: {}, permissions: {} },
+      // The stall sweep really dispatches the parent. Keep its work local and finite.
+      { id: leadId, companyId, name: "Lead", role: "engineer", status: "idle", adapterType: "process",
+        adapterConfig: { command: "true" }, runtimeConfig: {}, permissions: {} },
       { id: workerId, companyId, name: "Worker", role: "engineer", status: "running", adapterType: "codex_local",
         adapterConfig: {}, runtimeConfig: {}, permissions: {}, reportsTo: leadId },
     ]);
