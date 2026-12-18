@@ -1,9 +1,11 @@
 import { alias, QueryBuilder } from "drizzle-orm/pg-core";
 import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
-import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
+import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations as finalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 
+// Keep the scoped evidence query within the prepared-statement text budget.
+const nativeRunFinalizations = alias(finalizations, "coord");
 const decision = alias(statusDecisions, "decision");
 const laterDecisions = alias(statusDecisions, "later_decision");
 export const laterTurns = alias(heartbeatRuns, "later_conversation_turns");
