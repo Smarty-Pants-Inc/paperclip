@@ -1,6 +1,6 @@
 // Fork-only REDs: a new task's workspace starts from its project workspace's base instead of capturing the prepared folder.
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
-  connectionGrants, issueRecoveryActions, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
+  connectionGrants, issueRecoveryActions, secretAccessEvents, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
 import { secretService } from "./secrets.js";
 import { initializeRunIdentity } from "./run-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -73,7 +73,8 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
   afterEach(() => { intercept = undefined; });
 
   async function target(name: string, leaseId: string): Promise<Extract<AdapterExecutionTarget, { transport: "sandbox" }>> {
-    const remoteCwd = path.join(root, name); await fs.mkdir(remoteCwd);
+    // The same name is the same sandbox: an allocation a later run resumes.
+    const remoteCwd = path.join(root, name); await fs.mkdir(remoteCwd, { recursive: true });
     const transfer = async (operations: Parameters<NonNullable<CommandManagedRuntimeRunner["syncIn"]>>[0]) => ({ operations: await Promise.all(
       operations.map(async operation => {
         let bytes = 0;
@@ -379,6 +380,62 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
       .toEqual({ outcome: { adopted: null }, adoptedRows: 0, adoptionHostReads: 0 });
   }, 120_000);
 
+  /** A GitHub App connection the company installed and shared (its organization grant, held as the App's private key in a
+   * company secret), whose saved repositories are `repositories`. A new connection: nothing about it is cached. */
+  async function sharedAppGrant(status: "active" | "revoked", repositories: string) {
+    const key = randomUUID();
+    const [application] = await db.insert(toolApplications).values({ companyId: ids.company, name: "GitHub App", type: "rest_api",
+      applicationKey: `github-app-${key}` }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: ids.company, applicationId: application!.id, name: "GitHub App",
+      uid: `github-app-${key}`, transport: "rest_api", status: "active", enabled: true, credentialPolicy: "shared",
+      config: { sourceTemplateKey: "github", connectionMethodKey: "app-installation",
+        methodConfig: { appId: "1234", installationId: "5678", repositories } } }).returning();
+    await db.insert(toolConnectionInstalls).values({ companyId: ids.company, connectionId: connection!.id, targetType: "company", targetId: ids.company });
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" } });
+    const secret = await secretService(db).create(ids.company, { name: `github-app-key-${key}`, provider: "local_encrypted", value: privateKey });
+    await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: connection!.id, kind: "organization", status,
+      credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.privateKey", versionSelector: "latest" }] });
+    // Every read of the App's key: the read that signs a request to GitHub (an installation lookup or a token).
+    return { keyReads: async () => (await db.select().from(secretAccessEvents).where(eq(secretAccessEvents.secretId, secret.id))).length };
+  }
+
+  /** A task whose source is `source` tries to adopt (the base's own source need not match: the grant is decided first). */
+  async function adoptionAttempt(source: RemoteWorkspaceSource) {
+    const made = await task("base");
+    await end(made);
+    expect(await mark(made.first.id)).toBe("accepted");
+    intercept = input => (input.args ?? []).join(" ").includes("github.com/")
+      ? { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" } : undefined;
+    return task("next", { source }).then(next => ({ adopted: next.first.metadata?.adoptedFrom ?? null }), () => ({ adopted: null }));
+  }
+
+  it("RED: a revoked shared App grant is never used for a base: its key is not read and GitHub is not asked", async () => {
+    const app = await sharedAppGrant("revoked", "example-org/private-base");
+    const outcome = await adoptionAttempt({ kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null });
+    const observed = { outcome, keyReads: await app.keyReads() };
+    process.stdout.write(`BASE_REVOKED_APP ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ outcome: { adopted: null }, keyReads: 0 });
+  }, 120_000);
+
+  it("RED: a grant covering only some of a source's repositories acquires nothing: no key is read for the covered one", async () => {
+    const app = await sharedAppGrant("active", "example-org/private-base");
+    const outcome = await adoptionAttempt({ kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null,
+      repositories: [{ id: "other", relativePath: "other", repoUrl: "https://github.com/example-org/not-covered.git", ref: null }] });
+    const observed = { outcome, keyReads: await app.keyReads() };
+    process.stdout.write(`BASE_PARTIAL_APP ${JSON.stringify(observed)}\n`);
+    expect(observed).toEqual({ outcome: { adopted: null }, keyReads: 0 });
+  }, 120_000);
+
+  it("guard: a grant covering every repository of the source is the one whose key is read (the witness sees a read)", async () => {
+    const app = await sharedAppGrant("active", "example-org/private-base");
+    const outcome = await adoptionAttempt({ kind: "git", repoUrl: "https://github.com/example-org/private-base.git", ref: null });
+    const observed = { outcome, keyRead: await app.keyReads() > 0 };
+    process.stdout.write(`BASE_COVERED_APP ${JSON.stringify(observed)}\n`);
+    // Here GitHub refuses the test App's request (or cannot be reached): no token, so nothing is adopted.
+    expect(observed).toEqual({ outcome: { adopted: null }, keyRead: true });
+  }, 120_000);
+
   it("RED: an unfinished adoption is never delivered to another run without its own grant for the base's repositories", async () => {
     // The base: a real clone of a private repository (reached by path), prepared and named.
     const repo = await repository();
@@ -473,24 +530,89 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     return { repo, first, issueId, workspaceId: reserved.id, s1: s1!.id, s2: s2!.id };
   }
 
-  /** Another run of the task, with no grant of its own, prepared the way the run orchestrator prepares it. */
-  async function anotherRun(state: Awaited<ReturnType<typeof unfinishedAdoptionAfterRecoverySave>>, name: string,
-    workspace: { existingWorkspaceId: string | null; recoverySourceRunIds?: string[] }) {
+  /** A run of the task, prepared the way the run orchestrator prepares it, in the sandbox `name` (an allocation of its own,
+   * or `resume`'s, which it takes over as that allocation's next lease). */
+  async function runOn(state: Awaited<ReturnType<typeof unfinishedAdoptionAfterRecoverySave>>, name: string,
+    workspace: { existingWorkspaceId: string | null; recoverySourceRunIds?: string[]; fresh?: true }, resume?: { providerLeaseId: string }) {
     const run = randomUUID(), leaseId = randomUUID();
+    // A fresh workspace (the task's Retry in a new isolated workspace) replaces the task's bound one, as the Retry asks.
+    const [bound] = await db.select().from(issues).where(eq(issues.id, state.issueId));
+    const fresh = workspace.fresh ? { attemptId: randomUUID(), previousWorkspaceId: bound!.executionWorkspaceId,
+      expectedBindingRevision: bound!.workspaceBindingRevision } : undefined;
     await db.insert(heartbeatRuns).values({ id: run, companyId: ids.company, agentId: ids.agent, nativeIssueId: state.issueId, runtimeMode: "native", status: "running" });
     await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: run,
-      issueId: state.issueId, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
+      issueId: state.issueId, provider: "daytona", providerLeaseId: resume?.providerLeaseId ?? `allocation-${leaseId}`, status: "active" });
     const taken = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: state.issueId, runId: run, agentId: ids.agent,
-      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, source: state.repo.source, ...workspace });
+      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, source: state.repo.source,
+      existingWorkspaceId: workspace.existingWorkspaceId, recoverySourceRunIds: workspace.recoverySourceRunIds, fresh });
+    if (workspace.fresh) expect(taken.id).not.toBe(state.workspaceId);
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
     const sandbox = await target(name, leaseId);
     const outcome = await prepareRemoteWorkspace({ db, storage, workspace: taken, runId: run, lease: lease as EnvironmentLease, target: sandbox,
       provisionCommand: PROVISION }).then(prepared => ({ prepared: true as const, root: prepared.remoteRoot }),
       (error: { details?: { code?: string }; message?: string }) => ({ prepared: false as const, code: error.details?.code ?? error.message ?? null }));
     const files = (await exec("find", [sandbox.remoteCwd, "-name", "README.md"]).catch(() => ({ stdout: "" }))).stdout.trim().split("\n").filter(Boolean);
-    const delivered = (await Promise.all(files.map(file => fs.readFile(file, "utf8").catch(() => "")))).filter(text => text.includes("private source"));
-    return { outcome: outcome.prepared ? { prepared: true } : outcome, delivered: delivered.length };
+    const readable = await Promise.all(files.map(async file => ({ file, text: await fs.readFile(file, "utf8").catch(() => "") })));
+    const delivered = readable.filter(entry => entry.text.includes("private source"));
+    return { run, lease: lease as EnvironmentLease, sandbox, workspaceId: taken.id, outcome: outcome.prepared ? { prepared: true } : outcome,
+      delivered: delivered.length,
+      // The base's files as a recovered copy (a fresh workspace's own clone of a repository this run may read is not one).
+      copied: delivered.filter(entry => entry.file.includes(`${path.sep}.paperclip-recovered${path.sep}`)).length };
   }
+
+  /** Another run of the task, with no grant of its own, prepared the way the run orchestrator prepares it. */
+  async function anotherRun(state: Awaited<ReturnType<typeof unfinishedAdoptionAfterRecoverySave>>, name: string,
+    workspace: { existingWorkspaceId: string | null; recoverySourceRunIds?: string[]; fresh?: true }) {
+    const { outcome, delivered, copied } = await runOn(state, name, workspace);
+    return workspace.fresh ? { outcome, copied } : { outcome, delivered };
+  }
+
+  /**
+   * A fresh workspace B holding a recovered copy of the unfinished adoption's workspace S: a permitted Retry (a run that
+   * holds its own grant) recovered the first run's work into B, saved, and failed. The permitted run's grant is stood in
+   * for by S's record being absent while it is prepared (the check a granted run passes; nothing else differs), and put
+   * back at once; everything else is the product's own: the import, B's records, its save.
+   */
+  async function retainedCopyOfUnfinishedAdoption() {
+    const state = await unfinishedAdoptionAfterRecoverySave();
+    const [s] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, state.workspaceId));
+    await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} - 'remoteWorkspaceBaseProvisionPending'` })
+      .where(eq(executionWorkspaces.id, state.workspaceId));
+    const permitted = await runOn(state, "permitted", { existingWorkspaceId: null, recoverySourceRunIds: [state.first], fresh: true });
+    await db.update(executionWorkspaces).set({ metadata: s!.metadata }).where(eq(executionWorkspaces.id, state.workspaceId));
+    expect(permitted.outcome).toEqual({ prepared: true });
+    const [b] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, permitted.workspaceId));
+    await saveRemoteWorkspace({ db, storage, workspace: b!, runId: permitted.run, lease: permitted.lease, target: permitted.sandbox,
+      assertOwned: async () => undefined, boundary: "final" });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "adapter_failed" }).where(eq(heartbeatRuns.id, permitted.run));
+    await db.update(environmentLeases).set({ status: "released", heartbeatRunId: null }).where(eq(environmentLeases.id, permitted.lease.id));
+    const [saved] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, permitted.workspaceId));
+    const copies = (saved!.metadata?.remoteWorkspaceRecoveredFiles as unknown[] | undefined) ?? [];
+    expect(copies.length).toBe(1);
+    return { state, permitted, workspaceId: permitted.workspaceId };
+  }
+
+  it("RED: a retained recovered copy of an unfinished adoption is not reused warm by a later run without its own grant", async () => {
+    const { state, permitted, workspaceId } = await retainedCopyOfUnfinishedAdoption();
+    // The same allocation resumes for the next run, which holds no grant of its own.
+    const next = await runOn(state, "permitted", { existingWorkspaceId: workspaceId }, { providerLeaseId: permitted.lease.providerLeaseId! });
+    const [after] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+    const shown = ((after!.metadata?.remoteWorkspaceRecoveredFiles as Array<{ presentedToRunId?: string }> | undefined) ?? [])
+      .filter(item => item.presentedToRunId === next.run).length;
+    process.stdout.write(`BASE_RETAINED_COPY_WARM ${JSON.stringify({ outcome: next.outcome, shown })}\n`);
+    expect({ outcome: next.outcome, shown }).toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, shown: 0 });
+    // The copy's source stays recorded on the workspace through its save, whatever becomes of the copy's own record.
+    expect(after!.metadata?.remoteWorkspaceRecoverySourceWorkspaces).toEqual([state.workspaceId]);
+  }, 180_000);
+
+  it("RED: a retained recovered copy of an unfinished adoption is not restored for a later run without its own grant", async () => {
+    const { state, workspaceId } = await retainedCopyOfUnfinishedAdoption();
+    // Another allocation: the workspace's save, recovered copy included, is restored there.
+    const next = await runOn(state, "cold", { existingWorkspaceId: workspaceId });
+    process.stdout.write(`BASE_RETAINED_COPY_COLD ${JSON.stringify(next.outcome)} copied=${next.copied}\n`);
+    expect({ outcome: next.outcome, copied: next.copied })
+      .toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, copied: 0 });
+  }, 180_000);
 
   it("RED: after a failed provision and a recovery save, another run without its own grant is denied the unfinished adoption", async () => {
     const state = await unfinishedAdoptionAfterRecoverySave();
@@ -503,9 +625,9 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
 
   it("RED: a fresh workspace's recovered copy of an unfinished adoption is denied to a run without its own grant", async () => {
     const state = await unfinishedAdoptionAfterRecoverySave();
-    const observed = await anotherRun(state, "fresh", { existingWorkspaceId: null, recoverySourceRunIds: [state.first] });
+    const observed = await anotherRun(state, "fresh", { existingWorkspaceId: null, recoverySourceRunIds: [state.first], fresh: true });
     process.stdout.write(`BASE_RECOVERY_COPY ${JSON.stringify(observed)}\n`);
-    expect(observed).toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, delivered: 0 });
+    expect(observed).toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, copied: 0 });
   }, 120_000);
 
   it("RED: a run that may no longer read the base's private repository is not given its checked-out tree", async () => {
