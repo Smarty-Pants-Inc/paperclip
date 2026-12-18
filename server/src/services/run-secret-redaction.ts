@@ -212,6 +212,9 @@ export function createRunOutputSecretStore(db: Db) {
   };
 }
 
+/** ctid also changes when two updates share the same transaction id. */
+export const runRegistryVersion = sql<string>`${heartbeatRuns}.xmin::text || ':' || ${heartbeatRuns}.ctid::text`;
+
 /**
  * Both registries of runs, exactly as stored, with whether each key is PRESENT on the run's context. A key that is
  * present must be an array of entries the product can read (a fingerprint with material). Anything else, including
@@ -219,18 +222,21 @@ export function createRunOutputSecretStore(db: Db) {
  * therefore never treats a malformed registry as empty. The product's other readers skip such an entry silently.
  * runIds null reads every run of the company that carries either key.
  */
-async function readBothRegistries(db: Db, companyId: string, runIds: readonly string[] | null) {
+async function readBothRegistries(db: Db, companyId: string, runIds: readonly string[] | null, versioned = false) {
   const context = heartbeatRuns.contextSnapshot;
   const carries = sql`(jsonb_exists(${context}, 'paperclipSecretRedactions') or jsonb_exists(${context}, 'paperclipOutputSecretRedactions'))`;
   const rows = await db.select({
     id: heartbeatRuns.id,
+    ...(versioned ? { version: runRegistryVersion } : {}),
     registries: sql<Record<string, unknown>>`jsonb_build_object(
       'paperclipSecretRedactions', ${context} -> 'paperclipSecretRedactions',
       'paperclipOutputSecretRedactions', ${context} -> 'paperclipOutputSecretRedactions',
       'present', jsonb_build_array(jsonb_exists(${context}, 'paperclipSecretRedactions'),
         jsonb_exists(${context}, 'paperclipOutputSecretRedactions')))`,
   }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), carries, runIds ? inArray(heartbeatRuns.id, [...runIds]) : undefined));
+    // A versioned refresh must distinguish a present row with no keys from a deleted row.
+    .where(and(eq(heartbeatRuns.companyId, companyId), versioned ? undefined : carries,
+      runIds ? inArray(heartbeatRuns.id, [...runIds]) : undefined));
   return rows.map((row) => {
     const registries = asRecord(row.registries) ?? {};
     const present = Array.isArray(registries.present) ? registries.present : [];
@@ -242,7 +248,7 @@ async function readBothRegistries(db: Db, companyId: string, runIds: readonly st
       if (!Array.isArray(raw) || parsed.length !== raw.length) throw new Error("run_secret_registry_unreadable");
       entries.push(...parsed);
     });
-    return { id: row.id, entries };
+    return { id: row.id, version: row.version, entries };
   });
 }
 
@@ -271,6 +277,19 @@ export async function companyRegisteredSecretValues(db: Db, companyId: string): 
     .map((entry) => [entry.fingerprintSha256, entry] as const));
   const values = await Promise.all([...entries.values()].map(resolve));
   return values.sort((left, right) => right.length - left.length);
+}
+
+/** Re-read changed rows and their versions in one snapshot. Further metadata writes
+ * need not settle, but a missing or unreadable historical row still fails closed. */
+export async function refreshRunRegistries(db: Db, companyId: string, ids: string[]) {
+  const rows = await readBothRegistries(db, companyId, ids, true);
+  if (rows.length !== ids.length) throw new Error("run_secret_registry_unreadable");
+  const resolve = resolveEntries();
+  return Promise.all(rows.map(async row => {
+    if (!row.version) throw new Error("run_secret_registry_unreadable");
+    const values = await Promise.all(row.entries.map(resolve));
+    return { id: row.id, version: row.version, values: [...new Set(values)].sort((a, b) => b.length - a.length) };
+  }));
 }
 
 /**

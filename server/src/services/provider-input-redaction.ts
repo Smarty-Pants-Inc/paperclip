@@ -1,7 +1,7 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
-import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretValuesForRuns, refreshRunRegistries, runRegistryVersion } from "./run-secret-redaction.js";
 
 type ProviderInputScope = { companyId: string; runId?: string | null; issueId?: string | null };
 type RegistryHistory = Map<string, { version: string; values: string[] }>;
@@ -50,11 +50,9 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), and the live run.
-  // ctid also changes when two updates share the same transaction id.
-  const version = sql<string>`${heartbeatRuns}.xmin::text || ':' || ${heartbeatRuns}.ctid::text`;
   const issueRuns = issueId ? await executor.select({
     id: heartbeatRuns.id,
-    ...(history ? { version } : {}),
+    ...(history ? { version: runRegistryVersion } : {}),
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
@@ -70,25 +68,12 @@ async function readProviderInputRedactor(db: Db, input: ProviderInputScope, hist
   // be read afresh, but rediscovery after removal would silently drop its protection.
   if (history && changed.length < prior.length) {
     const reusedIds = prior.filter(row => !fresh.has(row.id)).map(row => row.id);
-    const checkVersions = async (ids: string[]) => {
-      const rows = await executor.select({ id: heartbeatRuns.id, version }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, ids)));
-      if (rows.length !== ids.length) throw new Error("run_secret_registry_unreadable");
-      return rows;
-    };
-    const checked = await checkVersions(reusedIds);
-    const moved = checked.filter(row => row.version !== history.get(row.id)?.version);
+    const checked = await executor.select({ id: heartbeatRuns.id, version: runRegistryVersion }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, reusedIds)));
+    if (checked.length !== reusedIds.length) throw new Error("run_secret_registry_unreadable");
+    const moved = checked.filter(row => row.version !== history.get(row.id)?.version).map(row => row.id);
     if (moved.length) {
-      // Keep the original membership. A purge between the mismatch and a new
-      // discovery would otherwise drop the vanished row from both reads.
-      const ids = moved.map(row => row.id);
-      const refreshed = await registeredSecretValuesForRuns(db, input.companyId, ids);
-      const versions = new Map(moved.map(row => [row.id, row.version]));
-      for (const row of await checkVersions(ids)) {
-        const values = refreshed.get(row.id);
-        if (!values || row.version !== versions.get(row.id)) throw new Error("run_secret_registry_unreadable");
-        history.set(row.id, { version: row.version, values });
-      }
+      for (const row of await refreshRunRegistries(db, input.companyId, moved)) history.set(row.id, row);
     }
   }
   // Reassemble in discovery order, live run first, including ties in the longest-first sort.
