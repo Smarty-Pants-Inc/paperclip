@@ -12,7 +12,11 @@ export function createPaperclipHttpServer(
 ) {
   const server = createServer(options.httpOptions ?? {});
   // After the shutdown signal, only the live runs' own calls are served until the run drain ends.
-  server.on("request", withLiveRunCallAdmission(server, listener));
+  const admit = withLiveRunCallAdmission(server, listener);
+  // Intercept dispatch, not the listener's properties. Launchers inspect the registered Express app's locals.
+  server.on("request", new Proxy(listener, {
+    apply: (_listener, _receiver, [request, response]) => admit(request, response),
+  }));
   // A WebSocket upgrade is new work too. After the signal only a Runner's own tunnel reconnect goes on, to its handler,
   // which admits only a run registered in this process after its own authentication. Registered here, before every
   // other upgrade handler of this listener, so it runs first.
