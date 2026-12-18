@@ -122,7 +122,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,
         environmentSelectionSnapshot: null, resolvedInstanceSettings, persistedNativeExecutionInput: null },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db),
-        appendRunEvent: async (runRow: { companyId: string; id: string; agentId: string }, event: Record<string, unknown>) => {
+        appendRunEvent: async (runRow: { companyId: string; id: string; agentId: string }, event: object) => {
           await appendHeartbeatRunEvent(db, { companyId: runRow.companyId, runId: runRow.id, agentId: runRow.agentId, ...event } as never);
         },
         finalizeAiConnectionBusyDeferral: async () => { throw new Error("no shared AI connection is bound in this fixture"); } },
