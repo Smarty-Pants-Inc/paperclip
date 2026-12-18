@@ -248,8 +248,8 @@ export async function runCarriesChatMessage(tx: Db, input: { companyId: string; 
 /**
  * Whether the run delivers the veto owner's own later direction: a board comment (never a chat message, and never a
  * chat-inbound request, which an automatic review files under its configured responsible user) written by the person
- * who requested the wake, after the task was blocked, and by the block's owner when one is known (the person named in
- * its unblock description, else the person who set the block).
+ * who requested the wake, after the task was blocked, and by the block's owner (the person named in its unblock
+ * description, any person when it names the board, else the person who set the block); with no person as owner, none.
  */
 async function runIsVetoOwnersDirection(tx: Db, input: { companyId: string; issueId: string; runId: string }) {
   const [row] = await tx.select({ actorType: agentWakeupRequests.requestedByActorType, actorId: agentWakeupRequests.requestedByActorId,
@@ -263,9 +263,14 @@ async function runIsVetoOwnersDirection(tx: Db, input: { companyId: string; issu
   const [task] = await tx.select({ blockedAt: issues.blockedTransitionAt, descriptor: issues.unblockDescriptor })
     .from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
   if (!task) return false;
-  const owner = task.descriptor && typeof task.descriptor.owner === "object" && "userId" in task.descriptor.owner
-    ? task.descriptor.owner.userId : await blockSetterUserId(tx, { companyId: input.companyId, issueId: input.issueId, blockedAt: task.blockedAt });
-  if (owner && owner !== row.actorId) return false;
+  // The owner: the person named in the description, any person when it names the board, else the person who set the
+  // block. With no person as owner (an agent named, or only an open blocking task), no message lifts the veto: it stands
+  // until a person clears it. Never any user by default.
+  const named = task.descriptor?.owner;
+  const owner = named === "board" ? "board" : named && typeof named === "object"
+    ? ("userId" in named ? named.userId : null)
+    : await blockSetterUserId(tx, { companyId: input.companyId, issueId: input.issueId, blockedAt: task.blockedAt });
+  if (!owner || (owner !== "board" && owner !== row.actorId)) return false;
   const comments = await tx.select({ id: issueComments.id, authorType: issueComments.authorType, authorUserId: issueComments.authorUserId,
     createdAt: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids)));

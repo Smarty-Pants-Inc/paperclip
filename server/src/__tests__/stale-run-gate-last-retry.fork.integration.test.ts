@@ -450,7 +450,7 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
   }, 120_000);
 
   it.each(["descriptor", "blocker"] as const)(
-    "never settles a superseded review's holds over a person's veto on the task (%s), unless the run is that person's message",
+    "never settles a superseded review's holds over a person's veto on the task (%s), unless the run is its owner's later message",
     async veto => {
       const { issueId, followingId } = await heldTask({ superseded: true, workspaceSave: "exhausted-refused", commentless: true });
       await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(Date.now() - 120_000),
@@ -490,10 +490,10 @@ describe("the stale-run gate's cancel of a task's last queued retry (fork)", () 
       if (veto === "descriptor") await gate(await messageRun("someone-else"));
       await gate(await messageRun("user-reviewer", { at: new Date(blocked.getTime() - 60_000) }));
       expect(await replays()).toEqual(["blocked", "blocked"]);
-      // That person's own later message settles the holds (whether it then runs is the inherited-delivery check's).
+      // The owner's own later message settles the holds (whether it then runs is the inherited-delivery check's). With no
+      // person as the veto's owner (only an open blocking task), no message does: the veto stands until it is cleared.
       await gate(await messageRun("user-reviewer"));
-      const after = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-      expect(after.map(hold => (hold.evidence.automaticRecovery as { replay?: string }).replay)).toEqual(["superseded", "superseded"]);
+      expect(await replays()).toEqual(veto === "descriptor" ? ["superseded", "superseded"] : ["blocked", "blocked"]);
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked" });
     }, 120_000);
 
