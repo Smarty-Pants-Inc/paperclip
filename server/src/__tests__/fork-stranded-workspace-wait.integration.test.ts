@@ -214,24 +214,44 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
   });
 
-  it.each([false, true])("does not wake a reviewer over a newly saved check (monitor: %s)", async monitored => {
+  it.each(["holder Stop", "waiter Stop", "monitor"] as const)("assigned-work admission rechecks a late %s", async change => {
+    const f = await seed("retry");
+    await occupyAgent(f);
+    const heartbeat = heartbeatService(db);
+    const recovery = recoveryService(db, {
+      enqueueWakeup: async (agentId, options) => {
+        if (change === "monitor") await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 60_000) }).where(eq(issues.id, f.issueId));
+        else await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"personStop":{"userId":"board"}}'::jsonb` })
+          .where(eq(heartbeatRuns.id, change === "holder Stop" ? f.holderId : f.retryId));
+        return heartbeat.wakeup(agentId, options);
+      },
+    });
+    const check = await recovery.assignedWork.checkIssue(f);
+    expect(check?.outcome).toBe("enqueue_refused");
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
+  });
+
+  it.each(["unchanged", "monitor", "stage", "participant"] as const)("checks reviewer admission under lock: %s", async change => {
     const f = await seed("retry");
     await occupyAgent(f);
     const ownerId = randomUUID();
     await db.insert(agents).values({ id: ownerId, companyId: f.companyId, name: "Owner", adapterType: "paperclip_runner", status: "idle" });
-    await db.update(issues).set({ status: "in_review", assigneeAgentId: ownerId, executionState: {
+    const executionState = {
       status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
       currentParticipant: { type: "agent", agentId: f.agentId, userId: null },
       returnAssignee: { type: "agent", agentId: ownerId, userId: null },
       reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null, monitor: null,
-    } }).where(eq(issues.id, f.issueId));
+    };
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: ownerId, executionState }).where(eq(issues.id, f.issueId));
     await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
     const heartbeat = heartbeatService(db);
     const run = () => heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
-    const result = monitored ? await atIssueLock(f.issueId, run, { monitorNextCheckAt: new Date(Date.now() + 60_000) }) : await run();
-    expect(result.reviewParticipantRequeued).toBe(monitored ? 0 : 1);
+    const update = change === "monitor" ? { monitorNextCheckAt: new Date(Date.now() + 60_000) } : { executionState: { ...executionState,
+      ...(change === "stage" ? { currentStageId: randomUUID() } : { currentParticipant: { ...executionState.currentParticipant, agentId: ownerId } }) } };
+    const result = change === "unchanged" ? await run() : await atIssueLock(f.issueId, run, update);
+    expect(result.reviewParticipantRequeued).toBe(change === "unchanged" ? 1 : 0);
     const successors = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.holderId));
-    expect(successors).toEqual(monitored ? [] : [{ agentId: f.agentId }]);
+    expect(successors).toEqual(change === "unchanged" ? [{ agentId: f.agentId }] : []);
   }, 15_000);
 
   it("preserves the failed waiter's Stop when the productive holder finishes last", async () => {
@@ -315,7 +335,8 @@ describe("a stranded task waiting for a shared workspace", () => {
     if (scenario === "during claim") expect(result?.outcome).toBe("changed");
   }, 15_000);
 
-  it.each([false, true])("does not lose independent Pi input behind an older superseded board response (parked: %s)", async parked => {
+  it.each(["none", "parked", "monitored", "receipt only"] as const)("does not lose independent Pi input behind an older superseded board response: %s", async input => {
+    const parked = input !== "none";
     const f = await responseWait(false);
     const { companyId, issueId, agentId, holderId: runId, retryId, decisionId } = f;
     const binding = { companyId, issueId, agentId, runId };
@@ -337,7 +358,8 @@ describe("a stranded task waiting for a shared workspace", () => {
       .where(eq(statusDecisions.id, decisionId));
     if (parked) {
       const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board",
-        body: "Now check the changes", createdAt: new Date("2026-12-17T05:43:25Z") }).returning();
+        body: "Now check the changes", createdAt: new Date(input === "receipt only" ? "2026-12-17T05:42:31Z" : "2026-12-17T05:43:25Z") }).returning();
+      if (input === "monitored") await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 60_000) }).where(eq(issues.id, issueId));
       await db.update(heartbeatRuns).set({ responsibleUserId: "board",
         contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentId: message.id, wakeCommentIds: [message.id] })}::jsonb`,
         resultJson: sql`${heartbeatRuns.resultJson} || '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false}}'::jsonb`,
@@ -352,10 +374,10 @@ describe("a stranded task waiting for a shared workspace", () => {
     const heartbeat = heartbeatService(db);
     await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
     const backstop = await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
-    if (parked) expect(backstop?.outcome).toBe("repaired");
+    if (parked && input !== "monitored") expect(backstop?.outcome).toBe("repaired");
     const work = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
-    expect(work).toEqual(parked ? [{ status: "queued" }] : []);
+    expect(work).toEqual(parked ? [{ status: input === "monitored" ? "scheduled_retry" : "queued" }] : []);
   });
 
   it.each(["refused", "stopped"] as const)("does not strand a refused retry or override a person's Stop: %s", async scenario => {
