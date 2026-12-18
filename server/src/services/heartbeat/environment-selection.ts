@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
@@ -552,6 +553,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
         context.paperclipTaskMarkdownAssignment,
       );
+      // The note is part of the brief a kept session receives (task-context.ts records the brief's digest).
+      if (typeof context.paperclipTaskBriefSha256 === "string") {
+        context.paperclipTaskBriefSha256 = createHash("sha256").update(`${context.paperclipTaskBriefSha256}\n${concurrentWorkspaceNote}`).digest("hex");
+      }
       if (typeof context.paperclipTaskMarkdownCompact === "string") {
         context.paperclipTaskMarkdownCompact =
           appendConcurrentWorkspaceNote(
