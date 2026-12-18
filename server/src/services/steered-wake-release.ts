@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -133,15 +133,15 @@ export const STEERED_WAKE_RELEASE_MAX_FAILURES = 5;
 
 /**
  * A failed release's stored reason: a fixed code, never an error's text (a driver's message can quote a connection string or
- * a value). A database error keeps its SQLSTATE; an error whose whole message is one of our snake_case codes keeps that code.
+ * a value). Only an attested database SQLSTATE or a known internal failure can supply a more specific code.
  */
 export function steeredWakeReleaseFailureCode(error: unknown): string {
   for (let current: unknown = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth += 1) {
-    const code = (current as { code?: unknown }).code;
+    const code = databaseClientErrorCode(current);
     if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return `sqlstate_${code}`;
   }
   const message = error instanceof Error ? error.message : "";
-  return /^[a-z][a-z0-9_]{2,80}$/.test(message) ? message : "steered_wake_release_failed";
+  return message === "lock_timeout" || message === "connection_reset" ? message : "steered_wake_release_failed";
 }
 
 /** Whether the run's open failure record says the work gave up on it (a person or a repair takes it from there). */
