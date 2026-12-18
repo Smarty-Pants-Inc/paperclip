@@ -9,7 +9,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces,
-  toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
+  connectionGrants, toolApplications, toolConnectionInstalls, toolConnections, workspaceOperations } from "@paperclipai/db";
+import { secretService } from "./secrets.js";
 import { initializeRunIdentity } from "./run-identity.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -332,6 +333,94 @@ suite("a new task's workspace and its project workspace's base, with real Postgr
     process.stdout.write(`BASE_UNAVAILABLE_GRANT ${JSON.stringify({ outcome, adoptedRows: adoptedRows.length, hostReads })}\n`);
     expect({ outcome, adoptedRows: adoptedRows.length, adoptionHostReads: hostReads.filter(read => read === "ls-remote").length })
       .toEqual({ outcome: { adopted: null }, adoptedRows: 0, adoptionHostReads: 0 });
+  }, 120_000);
+
+  /** A GitHub connection the company installed, and this agent's own (dedicated) grant of it: an identity token, held in a
+   * company secret, with no list of the repositories it covers. Acquiring it reads only the secret. */
+  async function dedicatedIdentityGrant(agentId: string) {
+    const [application] = await db.insert(toolApplications).values({ companyId: ids.company, name: "GitHub identity", type: "rest_api",
+      applicationKey: `github-identity-${agentId}` }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: ids.company, applicationId: application!.id, name: "GitHub",
+      uid: `github-identity-${agentId}`, transport: "rest_api", status: "active", enabled: true, config: { sourceTemplateKey: "github" } }).returning();
+    await db.insert(toolConnectionInstalls).values({ companyId: ids.company, connectionId: connection!.id, targetType: "company", targetId: ids.company });
+    const secret = await secretService(db).create(ids.company, { name: `github-identity-${agentId}`, provider: "local_encrypted",
+      value: "agent-identity-token-value" });
+    const [grant] = await db.insert(connectionGrants).values({ companyId: ids.company, connectionId: connection!.id, kind: "agent",
+      subjectAgentId: agentId, status: "active", credentialSecretRefs: [{ secretId: secret.id, configPath: "oauth.access_token" }],
+      providerTenant: { github: { userId: "1001", login: "agent-identity", installationCount: 1, repositoryCount: 1, repositorySelection: "selected",
+        installationIds: ["1"], installationOwnerLogins: ["example-org-a"] },
+        oauth: { accessTokenExpiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(), refreshedAt: new Date().toISOString() } } }).returning();
+    return grant!;
+  }
+
+  it("RED: a grant whose reach over the base's repository is not known (an identity token, no saved list) never adopts it, and the host is not asked", async () => {
+    await dedicatedIdentityGrant(ids.agent);
+    // Repository B: public, and not one the grant was made for.
+    const source: RemoteWorkspaceSource = { kind: "git", repoUrl: "https://github.com/example-org-b/public-source.git", ref: null };
+    const made = await task("base");
+    await end(made);
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,source}', ${JSON.stringify(source)}::jsonb)` })
+      .where(eq(executionWorkspaces.id, made.workspaceId));
+    expect(await mark(made.first.id)).toBe("accepted");
+    // The repository host, reached from the sandbox: the repository is public, so any request may list its refs.
+    const hostReads: string[] = [];
+    intercept = input => {
+      const args = (input.args ?? []).join(" ");
+      if (!args.includes("github.com/example-org-b/public-source")) return undefined;
+      hostReads.push(args.includes("ls-remote") ? "ls-remote" : "other");
+      if (args.includes("ls-remote")) return { exitCode: 0, stdout: JSON.stringify({ readable: true }), stderr: "" };
+      return { exitCode: 1, stdout: "", stderr: "remote_workspace_prepare_failed: stage=clone" };
+    };
+    const outcome = await task("next", { source }).then(next => ({ adopted: next.first.metadata?.adoptedFrom ?? null }), () => ({ adopted: null }));
+    const adoptedRows = (await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.companyId, ids.company)))
+      .filter(row => row.metadata?.adoptedFrom !== undefined);
+    process.stdout.write(`BASE_GRANT_SCOPE ${JSON.stringify({ outcome, adoptedRows: adoptedRows.length, hostReads })}\n`);
+    expect({ outcome, adoptedRows: adoptedRows.length, adoptionHostReads: hostReads.filter(read => read === "ls-remote").length })
+      .toEqual({ outcome: { adopted: null }, adoptedRows: 0, adoptionHostReads: 0 });
+  }, 120_000);
+
+  it("RED: an unfinished adoption is never delivered to another run without its own grant for the base's repositories", async () => {
+    // The base: a real clone of a private repository (reached by path), prepared and named.
+    const repo = await repository();
+    const made = await base({ source: repo.source });
+    // A first run's adoption committed (the adopted version and its pending marker), as adoption writes it before the first
+    // restore, and that restore then failed; the run ended.
+    const first = randomUUID(), issueId = randomUUID(), leaseId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: ids.company, title: "next", status: "in_progress", assigneeAgentId: ids.agent });
+    await db.insert(heartbeatRuns).values({ id: first, companyId: ids.company, agentId: ids.agent, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+    const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId, runId: first, agentId: ids.agent,
+      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, existingWorkspaceId: null, source: repo.source });
+    await db.update(executionWorkspaces).set({ metadata: { ...reserved.metadata, config: { provisionCommand: PROVISION } } }).where(eq(executionWorkspaces.id, reserved.id));
+    const authority = readRemoteWorkspaceAuthority(reserved.metadata)!;
+    const [operation] = await db.insert(workspaceOperations).values({ companyId: ids.company, executionWorkspaceId: reserved.id,
+      heartbeatRunId: first, issueId, phase: "remote_workspace_base_adoption", status: "succeeded", finishedAt: new Date(),
+      metadata: { epoch: authority.epoch, generation: 1, baseSnapshotId: made.first.id } }).returning();
+    const [adopted] = await db.insert(executionWorkspaceSnapshots).values({ companyId: ids.company, executionWorkspaceId: reserved.id,
+      sourceOperationId: operation!.id, sourceRunId: first, parentSnapshotId: null, generation: 1, epoch: authority.epoch, status: "committed",
+      format: made.first.format, objectKey: made.first.objectKey, sha256: made.first.sha256, byteSize: made.first.byteSize, key: made.first.key,
+      manifestDigest: made.first.manifestDigest, deleteAfter: null,
+      metadata: { adoptedFrom: made.first.id, sealedAs: { workspaceId: made.workspaceId, id: made.first.id, generation: made.first.generation } } }).returning();
+    await db.update(executionWorkspaces).set({ metadata: { ...reserved.metadata, config: { provisionCommand: PROVISION },
+      remoteWorkspace: { ...authority, snapshotId: adopted!.id, writerRunId: null }, remoteWorkspaceBaseProvisionPending: adopted!.id } })
+      .where(eq(executionWorkspaces.id, reserved.id));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "remote_workspace_restore_failed" }).where(eq(heartbeatRuns.id, first));
+    // The task's next run: another run, with no grant of its own for that repository.
+    const next = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: next, companyId: ids.company, agentId: ids.agent, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment, heartbeatRunId: next,
+      issueId, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
+    const taken = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId, runId: next, agentId: ids.agent,
+      environmentId: ids.environment, projectId: ids.project, projectWorkspaceId: ids.source, existingWorkspaceId: reserved.id, source: repo.source });
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    const sandbox = await target("successor", leaseId);
+    const outcome = await prepareRemoteWorkspace({ db, storage, workspace: taken, runId: next, lease: lease as EnvironmentLease, target: sandbox,
+      provisionCommand: PROVISION }).then(prepared => ({ prepared: true, root: prepared.remoteRoot }),
+      (error: { details?: { code?: string } }) => ({ prepared: false, code: error.details?.code ?? null }));
+    const delivered = "root" in outcome ? await fs.readFile(path.join(outcome.root as string, "README.md"), "utf8").catch(() => null) : null;
+    const [kept] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, reserved.id));
+    process.stdout.write(`BASE_PENDING_SUCCESSOR ${JSON.stringify({ outcome, delivered })}\n`);
+    expect({ outcome, delivered, kept: readRemoteWorkspaceAuthority(kept!.metadata)?.snapshotId, pending: kept!.metadata?.remoteWorkspaceBaseProvisionPending })
+      .toEqual({ outcome: { prepared: false, code: "remote_workspace_base_grant_required" }, delivered: null, kept: adopted!.id, pending: adopted!.id });
   }, 120_000);
 
   it("RED: a run that may no longer read the base's private repository is not given its checked-out tree", async () => {
