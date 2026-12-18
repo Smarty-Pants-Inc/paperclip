@@ -23,6 +23,7 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./native-runtime/native-runner-checkpoint.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { initialSaveDispatch } from "./remote-workspace-initial-save.js";
 import { reusableSandboxReplacementPlan } from "./reusable-sandbox-resume-replacement.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
@@ -154,6 +155,32 @@ describe("first save of a new repository workspace", () => {
     const input = { db, storage, runId, target, workspace, lease, deferInitialSave: true };
     return { input, read, uploading, release, repositories, companyId, issueId, agentId, environmentId };
   }
+
+  it.each(["native", "legacy"] as const)("uses the resolved runtime at dispatch: %s", async mode => {
+    const { input, read, uploading, release } = await fresh(true);
+    // This is how new tasks reach preparation: the default mode is not the selected runtime.
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runtimeModeResolvedAt: null }).where(eq(heartbeatRuns.id, input.runId));
+    const ready = await prepareRemoteWorkspace(input);
+    const dispatch = initialSaveDispatch(db, ready.workspace, input.runId, mode);
+    try {
+      await uploading.promise;
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+      if (mode === "native") {
+        expect(await dispatch).toBe("overlap");
+        // Change a file after capture but before publication. A mixed or unproved version must not become the baseline.
+        await fs.writeFile(path.join(ready.remoteRoot, "first-turn"), "changed");
+      }
+    } finally { release.resolve(); }
+    if (mode === "legacy") {
+      expect(await dispatch).toBe("joined");
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toEqual(expect.any(String));
+    }
+    const final = await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    const workspace = await read();
+    expect(workspace.metadata?.remoteWorkspaceInitialRecipe).toMatchObject({ runId: input.runId, clearedAt: expect.any(String),
+      publication: { state: mode === "native" ? "first_boundary" : "pre_turn" } });
+    expect(readRemoteWorkspaceAuthority(workspace.metadata)).toMatchObject({ snapshotId: final.snapshotId, dirty: false });
+  }, 120_000);
 
   it("writes and reads the native control checkpoint while the workspace's first put is outstanding", async () => {
     const { input, companyId, issueId, read, uploading, release } = await fresh(true);

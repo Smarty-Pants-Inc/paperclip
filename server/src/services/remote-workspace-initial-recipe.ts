@@ -16,6 +16,7 @@ const recipeSchema = z.object({
   createdAt: z.string().datetime(), sealedAt: z.string().datetime().nullable(), seedId: z.null(),
   repositories: z.array(z.object({ path: z.string(), repoUrl: z.string(), commit: head, clean: z.literal(true) })).min(1),
   provisions: z.array(z.object({ index: z.number().int(), digest: z.string().regex(/^[a-f0-9]{64}$/), exitCode: z.literal(0).nullable() })),
+  admittedAt: z.string().datetime().optional(), clearedAt: z.string().datetime().optional(),
   publication: z.object({ snapshotId: z.string().uuid(), state: z.enum(["pre_turn", "first_boundary"]) }).optional(),
 }).strict();
 export type InitialRecipe = z.infer<typeof recipeSchema>;
