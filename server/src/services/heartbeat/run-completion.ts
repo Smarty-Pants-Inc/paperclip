@@ -10,6 +10,7 @@ import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-atte
 import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
+import { endUnstartedNativeCoordinator } from "../native-runtime/native-failed-workspace-recovery.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import {
@@ -1642,7 +1643,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logger.warn({ err: error, runId: run.id }, "could not prove the failed run left its workspace unchanged");
       return false;
     });
-    if (!released) return { outcome: "workspace_preservation_required" as const };
+    if (!released) {
+      // The files stay held, and the caller records their save. Nothing ran under this run's
+      // coordinator either way: end it, or its spent claim leaves that save busy for good.
+      if (run.runtimeMode === "native") await endUnstartedNativeCoordinator(db, run).catch(error => {
+        logger.warn({ err: error, runId: run.id }, "could not close the native coordinator of a run that did no provider work");
+      });
+      return { outcome: "workspace_preservation_required" as const };
+    }
     try {
       // Recorded only once the workspace is settled: it makes the run eligible for retry.
       if (!readPredecessorRetirementFallback(run.resultJson)) {

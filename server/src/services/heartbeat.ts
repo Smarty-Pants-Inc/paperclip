@@ -42,6 +42,7 @@ import { registerUnsafeWorkspaceExportWork } from "./native-runtime/native-works
 import { registerAutomaticCompletionReviewWork } from "./native-runtime/automatic-completion-reviews.js";
 import { registerObsoletePolicyReviewWork } from "./native-runtime/obsolete-policy-reviews.js";
 import { registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
+import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
@@ -2370,6 +2371,9 @@ export function heartbeatService(
           const busy = recoveryError instanceof NativeWorkspaceFinalizationBusyError;
           if (busy || runOptions.nativeResumeClaim) nativeOwnershipHeld = true;
           if (!busy) logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
+          // The durable preservation work records the save once its owner or the contention is gone.
+          await db.transaction(tx => notifyCancelledWorkspacePreservation(tx, { companyId: failureRun.companyId, runId: failureRun.id }))
+            .catch(error => logger.warn({ err: error, runId: run.id }, "could not hand the failed run's workspace save to the durable preservation work"));
         }
       }
       return !nativeOwnershipHeld;
