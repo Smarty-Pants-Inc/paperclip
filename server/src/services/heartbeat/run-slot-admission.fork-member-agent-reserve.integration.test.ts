@@ -1,11 +1,13 @@
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companies, companyMemberships, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issues, userCompanyPreferences } from "@paperclipai/db";
+import { agents, authUsers, chatEndpoints, companies, companyMemberships, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns, issues, toolApplications, toolConnections, userCompanyPreferences } from "@paperclipai/db";
+import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
+import { retainGitHubReviewReceipt } from "../chat-channels/github/task-preparation.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
 import { processRunDispatch } from "./process-run-dispatch.js";
@@ -292,6 +294,57 @@ describe.skipIf(!support.supported)("a full server and the runs of a member's ow
         await f.queue.resumeQueuedRunsAfterDrain();
         await f.settle();
         expect(f.deps.executeRun.mock.calls.map(([id]) => id)).toEqual([own.id, earlier.id]);
+      }, 120_000);
+
+      it("gives the next free server slot to the GitHub review after reserved work, not older ordinary runs", async () => {
+        const f = await server(arm, { fill: 1 });
+        const [a, b, reviewer] = [f.others[0]!, f.others[1]!, f.others[2]!];
+        const busy = await f.running(b.id);
+        const companyId = f.company.id;
+        const ordinary: Array<typeof heartbeatRuns.$inferSelect> = [];
+        for (const [index, agent] of [a, b, reviewer].entries()) {
+          const task = await f.task(agent);
+          ordinary.push(await f.queued(agent.id, { issueId: task.id, createdAt: new Date(Date.now() - (3 - index) * 60_000),
+            contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: agent === reviewer ? "task_retry" : "issue_assigned" } }));
+        }
+
+        // A new head has a receipt before a run is bound. The recovery wake need not have the original chat comment.
+        const [app] = await db.insert(toolApplications).values({ companyId, name: "GitHub", type: "chat" }).returning();
+        const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: app!.id, name: "GitHub",
+          uid: randomUUID(), transport: "chat_sdk", connectionPurpose: "channel", enabled: true, status: "active" }).returning();
+        const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, provider: "github",
+          publicId: randomUUID(), assignedAgentId: reviewer.id }).returning();
+        const task = await f.task(reviewer);
+        await db.transaction(tx => retainGitHubReviewReceipt(tx, endpoint!, task.id, randomUUID(), { revision: 1, policy: defaultGitHubReviewPolicy(),
+          context: { event: "synchronize", deliveryId: randomUUID(), repositoryId: "42", repository: "example/project",
+            pullNumber: 7, title: "Update", body: "", headSha: "1".repeat(40), baseSha: "0".repeat(40), baseBranch: "main",
+            author: { id: "1", login: "author", isBot: false }, sender: { id: "1", login: "author" }, draft: false, labels: [] } }));
+        await f.queue.enqueueWakeup(reviewer.id, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
+          payload: { issueId: task.id }, requestedByActorType: "system", requestedByActorId: null,
+          contextSnapshot: { issueId: task.id, taskId: task.id, wakeReason: "issue_assigned", forceFreshSession: true } });
+        const review = await f.runOf(reviewer.id, task.id);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(await f.status(review.id)).toBe("queued");
+        expect(f.deps.executeRun).not.toHaveBeenCalled();
+
+        const ownTask = await f.task(f.own);
+        const reserved = await f.queued(f.own.id, { contextSnapshot: { issueId: ownTask.id, wakeReason: "issue_assigned" } });
+        const finish = (id: string) => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+          .where(eq(heartbeatRuns.id, id));
+        await finish(busy.id);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        const starts = () => f.deps.executeRun.mock.calls.map(([id]) => id === reserved.id ? "reserved" :
+          id === review.id ? "review" : `ordinary ${ordinary.findIndex(run => run.id === id)}`);
+        expect(starts()).toEqual(["reserved", "review"]);
+        expect(await f.status(review.id)).toBe("running");
+        for (const run of ordinary) expect(await f.status(run.id)).toBe("queued");
+
+        await finish(review.id);
+        await f.queue.resumeQueuedRunsAfterDrain();
+        await f.settle();
+        expect(starts()).toEqual(["reserved", "review", "ordinary 0"]);
       }, 120_000);
 
       // Reserved first means reserved RUNS first, not every run of an agent that has one. Agent A has a person's chat
