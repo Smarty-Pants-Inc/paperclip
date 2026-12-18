@@ -17,6 +17,7 @@ import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-no
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
+import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
@@ -42,6 +43,8 @@ import {
   agentWakeupRequests,
   agents,
   chatActions,
+  chatDeliveries,
+  chatEndpoints,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -266,6 +269,35 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
     getRoutineEnv: deps.getRoutineEnv,
     resolveSessionBeforeForWakeup: deps.resolveSessionBeforeForWakeup,
   };
+}
+
+// A linked user can sponsor an automatic review. Only the connector's delivery
+// record distinguishes that wake from a message the person sent. A manual input
+// steered into the same turn still owns its explicit recovery path.
+async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
+  const cancellation = readRunCancellation(run.resultJson);
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || !run.nativeIssueId || !run.wakeupRequestId ||
+    cancellation?.source !== "unknown" || cancellation.expected || cancellation.initiator.type !== "system" ||
+    nativeRunHasStopRequest(run.resultJson) || run.resultJson?.personStop || run.resultJson?.pauseTurnStop ||
+    run.resultJson?.startupCancellation || run.resultJson?.reassignmentStopRequested) return false;
+
+  const sources = await tx.select({ id: chatActions.id, automatic: sql<boolean>`
+      ${chatActions.kind} = 'inbound_wakeup' and ${chatActions.status} = 'processed'
+      and ${chatEndpoints.provider} = 'github' and ${chatDeliveries.state} = 'processed'
+      and jsonb_typeof(${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context') = 'object'
+      and not (${chatDeliveries.normalizedEvent} ? 'githubManual')` })
+    .from(chatActions)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, chatActions.id),
+      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId)))
+    .leftJoin(chatEndpoints, and(eq(chatEndpoints.companyId, run.companyId), eq(chatEndpoints.id, chatActions.endpointId)))
+    .leftJoin(chatDeliveries, and(eq(chatDeliveries.companyId, run.companyId), eq(chatDeliveries.id, chatActions.deliveryId),
+      eq(chatDeliveries.endpointId, chatActions.endpointId), eq(chatDeliveries.conversationId, chatActions.conversationId),
+      eq(chatDeliveries.principalId, chatActions.principalId)))
+    .where(and(eq(chatActions.companyId, run.companyId), sql`${chatActions.payload}->>'issueId' = ${run.nativeIssueId}`,
+      inArray(chatActions.kind, ["inbound_wakeup", "failed_run_retry"]), or(eq(agentWakeupRequests.runId, run.id),
+        sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${run.wakeupRequestId}`)));
+  return sources.some(source => source.id === run.wakeupRequestId) && sources.every(source => source.automatic)
+    && !await personStoppedRun(tx, run);
 }
 
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
@@ -774,9 +806,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             .then((rows) => rows[0] ?? null)
         : null;
       return (
-        Boolean(failedChatRequestOwner) ||
         run.errorCode === "chat_failed_run_retry_not_authorized" ||
-        classifyContinuationFailure(run).kind === "non_retryable"
+        classifyContinuationFailure(run).kind === "non_retryable" ||
+        (Boolean(failedChatRequestOwner) && !await cancelledAutomaticReview(tx, run))
       );
     },
 
