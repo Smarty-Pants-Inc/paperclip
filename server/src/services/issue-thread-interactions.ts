@@ -5018,20 +5018,23 @@ export function issueThreadInteractionService(
       // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
       resultRevisions?: Map<string, string>,
     ) => {
-      const [rows, issue] = await Promise.all([
-        db
+      const scope = known?.companyId
+        ? and(eq(issueThreadInteractions.companyId, known.companyId), eq(issueThreadInteractions.issueId, issueId))
+        : eq(issueThreadInteractions.issueId, issueId);
+      const order = [asc(issueThreadInteractions.createdAt), asc(issueThreadInteractions.id)] as const;
+      // Ours: only a caller that keeps the receipt digest reads it; every other read keeps the plain row query.
+      const interactionRows: PromiseLike<Array<typeof issueThreadInteractions.$inferSelect & { resultSha256?: string }>> = resultRevisions
+        ? db
           .select({
             ...getTableColumns(issueThreadInteractions),
-            ...(resultRevisions ? { resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`) } : {}),
+            resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`),
           })
           .from(issueThreadInteractions)
-          .where(known?.companyId
-            ? and(eq(issueThreadInteractions.companyId, known.companyId), eq(issueThreadInteractions.issueId, issueId))
-            : eq(issueThreadInteractions.issueId, issueId))
-          .orderBy(
-            asc(issueThreadInteractions.createdAt),
-            asc(issueThreadInteractions.id),
-          ),
+          .where(scope)
+          .orderBy(...order)
+        : db.select().from(issueThreadInteractions).where(scope).orderBy(...order);
+      const [rows, issue] = await Promise.all([
+        interactionRows,
         known ? { status: known.status, companyId: known.companyId, executionWorkspaceId: known.executionWorkspaceId } : db
           .select({
             status: issues.status,
