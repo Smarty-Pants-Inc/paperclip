@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, documentAnnotationComments, documentAnnotationThreads, documents, heartbeatRuns, issueComments,
+  issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { expect, it } from "vitest";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "../__tests__/helpers/route-test-harness.js";
-import { createHeartbeatRunPreparation } from "./heartbeat/run-preparation.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "./heartbeat/run-preparation.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { issueService } from "./issues.js";
 import { nativeCompletionRequestsWithSources } from "./native-runtime/completion-contracts.js";
+import { buildNativeSessionHandoff } from "./native-runtime/native-session-handoff.js";
 import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
 import { createRunOutputSecretStore } from "./run-secret-redaction.js";
 
@@ -25,6 +27,53 @@ describeEmbeddedPostgres("provider input excerpts", () => {
     const register = (value: string) => createRunOutputSecretStore(db).registerAll(companyId, runId, [value]);
     return { ...scope, scope, agent: agent!, userId, register };
   }
+
+  it("masks both edges of history before inserting the omission marker", async () => {
+    const f = await task();
+    const value = `Z${randomUUID()}Q`;
+    await f.register(value);
+    const body = `${"x".repeat(2_890)}${value}${"y".repeat(800)}${value}${"w".repeat(896)}`;
+    await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId, body });
+    const handoff = await buildNativeSessionHandoff({ db: ctx.db, ...f.scope, agentId: f.agent.id, before: new Date() });
+    expect({ clipped: handoff?.includes("[content omitted]"), left: handoff?.includes("xxZ"), right: handoff?.includes("Qww"),
+      kept: handoff?.includes("w".repeat(896)) }).toEqual({ clipped: true, left: false, right: false, kept: true });
+  });
+
+  it("masks the addressed prompt, annotation, summary and review excerpts before their distinct cuts", async () => {
+    const f = await task();
+    const { companyId, issueId } = f;
+    const { db } = ctx;
+    const value = `Z${randomUUID()}`;
+    await f.register(value);
+    const crossing = (limit: number) => `${"x".repeat(limit - 3)}${value} after`;
+    const [other] = await db.insert(agents).values({ companyId, name: "Reviewer", adapterType: "paperclip_runner" }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, addresseeAgentId: other!.id,
+      kind: "ask_user_questions", title: crossing(1_000), continuationPolicy: "none", payload: { version: 1, questions: [] } }).returning();
+    let annotationCommentId: string | undefined;
+    for (const documentKey of ["plan", "notes"]) {
+      const [doc] = await db.insert(documents).values({ companyId, latestBody: "Document" }).returning();
+      const documentId = doc!.id;
+      await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: documentKey });
+      const position = { normalizedStart: 0, normalizedEnd: 1, markdownStart: 0, markdownEnd: 1 };
+      const [thread] = await db.insert(documentAnnotationThreads).values({ companyId, issueId, documentId, documentKey,
+        originalRevisionNumber: 1, currentRevisionNumber: 1, selectedText: crossing(500), ...position,
+        anchorSelector: { quote: { exact: "D", prefix: "", suffix: "ocument" }, position } }).returning();
+      const [comment] = await db.insert(documentAnnotationComments).values({ companyId, issueId, documentId,
+        threadId: thread!.id, authorType: "user", authorUserId: f.userId,
+        body: crossing(1_200).padEnd(3_997, "x") + value }).returning();
+      annotationCommentId = comment!.id;
+    }
+    const wake = await buildPaperclipWakePayload({ db, companyId, runId: f.runId, agentId: other!.id,
+      contextSnapshot: { issueId, wakeReason: "interaction_pending", interactionId: card!.id, annotationCommentId },
+      continuationSummary: { key: "summary", title: "Summary", body: crossing(4_000), updatedAt: new Date() } });
+    const safe = (text?: string | null) => Boolean(text?.startsWith("xxx") && !text.includes("xxZ"));
+    const review = (thread?: { selectedText: string; comments: { body: string }[] }) =>
+      safe(thread?.selectedText) && safe(thread?.comments[0]?.body);
+    expect({ prompt: safe(wake?.addressedInteraction?.prompt), annotation: safe(wake?.annotationDeltas[0]?.body),
+      summary: safe(wake?.continuationSummary?.body), plan: review(wake?.planReviewContext?.threads[0]),
+      notes: review(wake?.documentReviewContext?.documents[0]?.threads[0]) })
+      .toEqual({ prompt: true, annotation: true, summary: true, plan: true, notes: true });
+  });
 
   it("cuts a chat completion and markdown from the masked comment even when the environment registers it late", async () => {
     const { db } = ctx;
