@@ -40,7 +40,8 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await ready(placed!)).toBe(false);
   });
 
-  it.each(["browser_start", "browser_continue"])("keeps %s authorized after placement and attributes the hold to the live project", async name => {
+  it.each(["browser_start", "browser_continue"].flatMap(name => [false, true].map(limited => ({ name, limited }))))(
+    "keeps $name authorized after placement and attributes the hold to the live project (one slot: $limited)", async ({ name, limited }) => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const binding = { companyId: company.id, agentId: agent.id, issueId: issue.id, runId: run.id };
@@ -62,22 +63,38 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     await toolAccessService(db).finishGalleryAppConnection(companyId, connectionId, {
       enabledCatalogEntryIds: [entry!.id], askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
     });
-    // Stop exactly at the provider boundary after both real admission checks, without creating paid work.
-    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async () => { throw new Error("No external dispatch"); } });
+    // The provider boundary is local. Exercise receipt checks after both a lost response and a confirmed start.
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async () => {
+      if (!limited) throw new Error("No external dispatch");
+      return Response.json({ id: randomUUID(), sessionId: randomUUID(), status: "running", model: "fixture" });
+    } });
     const session = await gateway.createSession(binding);
     const tool = (await gateway.listToolsForSession(session.token)).find(t => t.upstreamToolName === name);
     expect(tool).toBeDefined();
     const [prior] = name === "browser_continue" ? await db.insert(browserUseSessions).values({ ...binding, connectionId,
       grantId: grant!.id, providerSessionId: randomUUID(), status: "idle" }).returning() : [];
+    if (limited) {
+      await db.insert(toolPolicies).values({ companyId, name: "Allow browser", policyType: "allow", selectors: { connectionId } });
+      await db.insert(toolPolicies).values({ companyId, name: "One browser", policyType: "rate_limit",
+        selectors: { connectionId, projectId: b!.id }, config: { limit: 1, windowSeconds: 3600 } });
+    }
     await db.update(issues).set({ projectId: b!.id }).where(eq(issues.id, issue.id));
-    const attempt = gateway.executeTool({ sessionToken: session.token, tool: tool!.name,
-      parameters: { task: "Check the fixture", ...(prior ? { sessionId: prior.id } : {}) } });
-    await expect.soft(attempt).rejects.toThrow(/could not be confirmed/);
+    const call = (task: string) => gateway.executeTool({ sessionToken: session.token, tool: tool!.name,
+      parameters: { task, ...(prior ? { sessionId: prior.id } : {}) } });
+    const attempt = call("Check the fixture");
+    if (limited) await expect(attempt).resolves.toMatchObject({ status: "completed" });
+    else await expect.soft(attempt).rejects.toThrow(/could not be confirmed/);
     const [work] = await db.select().from(browserUseRuns).where(eq(browserUseRuns.companyId, companyId));
     expect.soft(work?.result).toMatchObject({ paperclipBudgetHold: { projectId: b!.id, dispatchCommittedAt: expect.any(String) } });
     const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId));
     const scope = { ...binding, connectionId, grantId: grant!.id, invocationId: invocation!.id };
     expect.soft(await gateway.browserUseSessionAuthorized(scope)).toBe(true);
+    if (limited) {
+      expect(await gateway.browserUseSessionAuthorized({ ...scope, grantId: randomUUID() })).toBe(false);
+      await expect(call("Another request")).rejects.toMatchObject({ reasonCode: "rate_limited" });
+      const counters = await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.companyId, companyId));
+      expect(counters.map(row => row.remaining)).toEqual([0]);
+    }
     await db.insert(toolPolicies).values({ companyId, name: "Disable browsing", policyType: "block", selectors: { connectionId, projectId: b!.id } });
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });

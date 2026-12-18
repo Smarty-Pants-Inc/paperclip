@@ -40,6 +40,7 @@ describeEmbeddedPostgres("staged bot replies after a project move", () => {
     const read = () => githubChatReviewService(db, f.providerFetch).readPublicationReceipt(f.session, "comment", parameters,
       String(action!.payload.invocationId));
     await expect(read()).resolves.toMatchObject({ status: "processed" });
+    await expect(post(parameters)).resolves.toMatchObject({ status: "completed" });
     await expect(post({ body: "Second comment", idempotencyKey: "second" })).rejects.toMatchObject({ reasonCode: "rate_limited" });
     expect(f.responseWrites).toHaveLength(1);
     const counters = await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.policyId, limit!.id));
