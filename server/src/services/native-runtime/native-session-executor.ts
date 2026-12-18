@@ -12283,7 +12283,9 @@ export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
   if (!active || active.cancelRequested || active.holdCloseRequested) return false;
   active.holdCloseIntent = true;
   if (activeNativeSessions.get(runId) !== active || active.cancelRequested || active.holdCloseRequested) return false;
-  active.holdEndPending = true;
+  // Only the close that is really under way fences new steering (holdCloseRequested, down again below unless the interrupt went out). A close that finds the turn still working leaves just its
+  // intent (holdCloseIntent): it happens at the next idle, and a message steered in meanwhile is pending work that the idle waits for. Latching holdEndPending here refused every later message as
+  // "closing" for as long as the turn worked. (holdEndPending stays the configuration end's latch, set by refreshHeldTurnWork.)
   active.holdCloseRequested = true;
   try {
     const pending = await active.refreshHeldTurnWork?.();
