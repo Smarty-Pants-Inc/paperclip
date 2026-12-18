@@ -46,7 +46,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await db.insert(heartbeatRuns).values([runId, successor].map(id => ({ id, companyId, issueId, agentId, status: "running",
       runtimeMode: "native", driverKind: "pi_rpc", nativeSessionId: randomUUID() })));
     const environment = (await environmentService(db).getById(environmentId))!;
-    const calls: string[] = [], resume: unknown[] = [], reads: string[] = [];
+    const calls: string[] = [], resume: unknown[] = [], reads: string[] = [], renewalSent: boolean[] = [];
     const debt = async () => (await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId),
       eq(piCustodyDebts.providerLeaseId, box))))[0];
     const loaded = pluginIdleManifestGeneration(declaration(scenario !== "old worker" && scenario !== "old declaration") as never);
@@ -55,10 +55,11 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
       isRunning: () => true, getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
       loadedManifestGeneration: () => loaded,
-      call: async (_id: string, method: string, params: { requireLive?: boolean; lease?: { metadata?: { reusableLeasePredecessor?: { successorRunId: string } } } }) => {
+      call: async (_id: string, method: string, params: { requireLive?: boolean; lease?: { metadata?: { reusableLeasePredecessor?: { successorRunId: string }; runLeaseRenewal?: unknown } } }) => {
         calls.push(method);
         if (method === "environmentExecute") {
           reads.push(params.lease?.metadata?.reusableLeasePredecessor?.successorRunId ?? runId);
+          renewalSent.push(params.lease?.metadata?.runLeaseRenewal !== undefined);
           return { stdout: Buffer.from('{"lifecycle":"suspended"}').toString("base64"), stderr: "", exitCode: 0, timedOut: false };
         }
         if (method === "environmentAcquireLease") return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace" } };
@@ -70,7 +71,8 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
             unavailableUntil: new Date(Date.now() + 120_000).toISOString() } } });
         if (scenario === "read failure" || scenario === "uncertain") throw new Error("provider state unavailable");
         if (params.requireLive && scenario !== "running") return { providerLeaseId: null, metadata: { resumeRefusal: "box_not_live" } };
-        return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace", resumedFromState: scenario } };
+        return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace", resumedFromState: scenario,
+          runLeaseRenewal: { runId: (params as { runId?: string }).runId } } };
       },
     } as unknown as PluginWorkerManager });
     const replacement = scenario === "replace", workspaceId = randomUUID(), snapshotId = randomUUID();
@@ -96,7 +98,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     if (replacement) await db.update(environmentLeases).set({ metadata: { ...lease.metadata,
       replaceBeforeReuse: { schema: "paperclip.replace-before-reuse.v1", runId, predecessorRunId: runId, recordedAt: new Date().toISOString() } } })
       .where(eq(environmentLeases.id, lease.id));
-    return { calls, resume, reads, runtime, environment, acquire, agentId, issueId, runId, debt,
+    return { calls, resume, reads, renewalSent, runtime, environment, acquire, agentId, issueId, runId, debt,
       next: () => acquire(successor), lease, successor, box, companyId };
   }
 
@@ -129,6 +131,7 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
     await db.insert(piCustodyDebts).values({ companyId, provider: "boat", providerLeaseId: f.box, leaseId: current.lease.id });
     await expect(readRemoteRunnerState(read)).rejects.toMatchObject({ status: 409 });
     expect(f.reads).toEqual([f.runId, f.successor, third]);
+    expect(f.renewalSent).toEqual([false, false, false]); // these reads cannot auto-resume a cold box
   });
 
   it("never-OK: a stale command cannot fence the new owner after a successful live handoff", async () => {
@@ -168,6 +171,21 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
       expect(held!.epoch).not.toBe(epoch);
       expect(held!.evidence.pin).toBeUndefined();
     }
+  });
+
+  it("never-OK: fingerprint retirement cannot allocate around the hold it just opened", async () => {
+    const f = await retained("running");
+    const original = f.lease.metadata!.reusableSandboxLease as Record<string, unknown>;
+    await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata,
+      reusableSandboxLease: { ...original, leaseFingerprint: { ...original.leaseFingerprint as object, fingerprint: "0".repeat(64) } } } })
+      .where(eq(environmentLeases.id, f.lease.id));
+    const refused = await f.next().catch(pendingPiEpoch);
+    const debt = await f.debt();
+    expect(debt).toMatchObject({ status: "open", leaseId: f.lease.id });
+    expect(f.calls.filter(m => m === "environmentAcquireLease")).toHaveLength(1);
+    expect(f.resume).toHaveLength(0);
+    expect(refused).toBe(debt!.epoch);
+    expect(await f.next().catch(pendingPiEpoch)).toBe(debt!.epoch);
   });
 
   it("never-OK: replacement of an unretired owner carries the actual blocking epoch to the queued run", async () => {
