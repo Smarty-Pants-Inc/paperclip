@@ -28,6 +28,7 @@ import {
   type RecordChangeIssueUpdateRef,
   type RecordDocumentSummary,
   type RecordExternalRef,
+  type RecordHydratedAttachment,
   type RecordHydratedRelationItem,
   type RecordIssueLinkRelationship,
   type RecordLinkedIssueSummary,
@@ -78,7 +79,7 @@ export async function loadActiveColumnsForDatabase(
     .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt));
 }
 
-async function loadHydratedRelationsForRecords(params: {
+export async function loadHydratedRelationsForRecords(params: {
   tx: DbOrTx;
   companyId: string;
   recordIds: readonly string[];
@@ -296,7 +297,7 @@ async function loadHydratedRelationsForRecords(params: {
   return result;
 }
 
-async function buildVisibleLinkedIssueJoinCondition(
+export async function buildVisibleLinkedIssueJoinCondition(
   tx: DbOrTx,
   companyId: string,
   actor?: RecordServiceActor,
@@ -311,7 +312,7 @@ async function buildVisibleLinkedIssueJoinCondition(
   );
 }
 
-function projectHydratedCompanyRecord(params: {
+export function projectHydratedCompanyRecord(params: {
   row: CompanyRecordRow;
   databasePath: string;
   activeColumns: readonly RecordColumnRow[];
@@ -325,6 +326,7 @@ function projectHydratedCompanyRecord(params: {
       ? T
       : never
   >;
+  attachments?: RecordHydratedAttachment[];
   docMeta?: { hasBody: boolean; body: string | null };
   includeBody: boolean;
   linkedIssueCount: number;
@@ -335,6 +337,7 @@ function projectHydratedCompanyRecord(params: {
     activeColumns,
     relationsByColumnId,
     attachmentsByColumnId,
+    attachments,
     docMeta,
     includeBody,
     linkedIssueCount,
@@ -357,6 +360,7 @@ function projectHydratedCompanyRecord(params: {
     rawValues,
     relationsByColumnId,
     attachmentsByColumnId,
+    ...(attachments !== undefined ? { attachments } : {}),
     recordKey: row.recordKey ?? null,
     naturalKeyHash: row.naturalKeyHash ?? null,
     documentId: row.documentId ?? null,
@@ -462,11 +466,68 @@ export async function hydrateCompanyRecordsInTx(params: {
       activeColumns,
       relationsByColumnId: relationsByRecordId.get(row.id) ?? {},
       attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(row.id) ?? {},
+      attachments: attachmentsResult.allAttachmentsByRecordId.get(row.id) ?? [],
       docMeta: row.documentId ? docById.get(row.documentId) : undefined,
       includeBody,
       linkedIssueCount: issueCounts.get(row.id) ?? 0,
     }),
   );
+}
+
+export function assembleCompanyRecordDetail(params: {
+  row: CompanyRecordRow;
+  database: Pick<RecordDatabaseRow, "path"> & Partial<Pick<RecordDatabaseRow, "accessMode">>;
+  activeColumns: readonly RecordColumnRow[];
+  relationsByColumnId: Record<string, RecordHydratedRelationItem[]>;
+  attachmentsByColumnId: Record<
+    string,
+    Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>["attachmentsByRecordId"] extends Map<
+      string,
+      Record<string, infer T>
+    >
+      ? T
+      : never
+  >;
+  attachments: RecordHydratedAttachment[];
+  documentSummary: RecordDocumentSummary | null;
+  linkedIssues: RecordLinkedIssueSummary[];
+  effectivePermissions?: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+}): CompanyRecordDetail {
+  const {
+    row,
+    database,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    attachments,
+    documentSummary,
+    linkedIssues,
+    effectivePermissions,
+  } = params;
+
+  const hydratedBase = projectHydratedCompanyRecord({
+    row,
+    databasePath: database.path,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    docMeta: {
+      hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
+      body: documentSummary?.body ?? null,
+    },
+    includeBody: true,
+    linkedIssueCount: linkedIssues.length,
+  });
+
+  return {
+    ...hydratedBase,
+    body: documentSummary?.body ?? null,
+    document: documentSummary,
+    linkedIssues,
+    attachments,
+    ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
+    ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
+  };
 }
 
 export async function hydrateCompanyRecordDetailInTx(params: {
@@ -477,10 +538,19 @@ export async function hydrateCompanyRecordDetailInTx(params: {
   recordRow: CompanyRecordRow;
   activeColumns?: readonly RecordColumnRow[];
   actor?: RecordServiceActor;
+  /** Permission rows for `database` the caller already loaded in this transaction. */
+  permissionRows?: readonly RecordDatabasePermissionRow[];
+  /** The record's current document summary when the caller just wrote or read it. */
+  documentSummary?: RecordDocumentSummary | null;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, actor } = params;
   const activeColumns =
     params.activeColumns ?? (await loadActiveColumnsForDatabase(tx, companyId, database.id));
+  const preloadedDocument =
+    params.documentSummary !== undefined &&
+    (params.documentSummary?.documentId ?? null) === (recordRow.documentId ?? null)
+      ? params.documentSummary
+      : undefined;
 
   const [relationsByRecordId, attachmentsResult, permRows, documentSummary, issueRows] =
     await Promise.all([
@@ -498,9 +568,13 @@ export async function hydrateCompanyRecordDetailInTx(params: {
         activeColumns,
       }),
       database.accessMode
-        ? loadDatabasePermissionRows(tx, companyId, database.id)
+        ? params.permissionRows
+          ? Promise.resolve(params.permissionRows)
+          : loadDatabasePermissionRows(tx, companyId, database.id)
         : Promise.resolve(undefined),
-      recordRow.documentId
+      preloadedDocument !== undefined
+        ? Promise.resolve<RecordDocumentSummary | null>(preloadedDocument)
+        : recordRow.documentId
         ? tx
             .select({
               id: documents.id,
@@ -571,29 +645,17 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     createdAt: row.createdAt.toISOString(),
   }));
 
-  const hydratedBase = projectHydratedCompanyRecord({
+  return assembleCompanyRecordDetail({
     row: recordRow,
-    databasePath: database.path,
+    database,
     activeColumns,
     relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
     attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
-    docMeta: {
-      hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
-      body: documentSummary?.body ?? null,
-    },
-    includeBody: true,
-    linkedIssueCount: linkedIssues.length,
-  });
-
-  return {
-    ...hydratedBase,
-    body: documentSummary?.body ?? null,
-    document: documentSummary,
-    linkedIssues,
     attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
-    ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
-    ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
-  };
+    documentSummary,
+    linkedIssues,
+    effectivePermissions,
+  });
 }
 
 async function resolveValidRunIdInTx(
@@ -949,7 +1011,8 @@ export async function linkIssueToRecordInTx(params: {
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const now = new Date();
   const { added, updated } = await linkIssuesToRecordInTx({
@@ -1006,6 +1069,7 @@ export async function linkIssueToRecordInTx(params: {
     database,
     recordRow: effectiveRecordRow,
     actor,
+    permissionRows,
   });
 }
 
@@ -1018,7 +1082,8 @@ export async function unlinkIssueFromRecordInTx(params: {
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, issueRef, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
   const deleted = await tx
@@ -1077,6 +1142,7 @@ export async function unlinkIssueFromRecordInTx(params: {
     database,
     recordRow: effectiveRecordRow,
     actor,
+    permissionRows,
   });
 }
 

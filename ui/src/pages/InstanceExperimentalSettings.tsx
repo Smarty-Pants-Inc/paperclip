@@ -265,6 +265,7 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableCloudTrialInference === true;
   const enableQueuedMessageSteerCountdown =
     experimentalQuery.data?.enableQueuedMessageSteerCountdown === true;
+  const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
   const enableSmokeLab = experimentalQuery.data?.enableSmokeLab === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
@@ -382,6 +383,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableCloudTrialInference"
           managed={managedKeys.enableCloudTrialInference}
           ariaLabel="Toggle Cloud starter inference experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Code Mode"
+          description="Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step."
+          footnote="Turning this off hides run_paperclip_script from agent tool definitions and refuses new script executions."
+          checked={enableCodeMode}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableCodeMode: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableCodeMode"
+          managed={managedKeys.enableCodeMode}
+          ariaLabel="Toggle Code Mode experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -535,6 +548,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableFirstTaskPlanProposal"
           managed={managedKeys.enableFirstTaskPlanProposal}
           ariaLabel="Toggle first task plan proposal experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Dreamdata connector"
+          description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
+          footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
+          checked={experimentalQuery.data?.enableDreamdataConnector === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableDreamdataConnector: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableDreamdataConnector"
+          managed={managedKeys.enableDreamdataConnector}
+          ariaLabel="Toggle Dreamdata connector experimental setting"
         />
 
         <ExperimentalToggleCard
