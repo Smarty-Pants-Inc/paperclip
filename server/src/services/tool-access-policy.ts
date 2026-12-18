@@ -219,7 +219,8 @@ export type ToolAccessDecisionOptions = {
   recheckDispatchedRequest?: boolean;
   admittedPreviewHash?: string;
   sharedRateDecision?: ToolAccessDecision;
-  requireConnectorProfile?: boolean;
+  /** The name-side decision for the same legacy call. Only the connector can restrict it further. */
+  legacyNameDecision?: ToolAccessDecision;
 };
 
 type DecisionCacheState = {
@@ -694,6 +695,11 @@ function requireApproval(
   matchedPolicyIds: string[],
   extra: Partial<ToolAccessDecision> = {},
 ): ToolAccessDecision {
+  // A moved legacy action has no bound execute-on-approve path outside its originating run.
+  if (ctx.providerType === "paperclip_plugin" && ctx.movedToProjectId !== undefined) {
+    return decision("deny", "deny_policy_block", "This plugin action cannot be approved after a project move.",
+      effectiveProfileIds, matchedPolicyIds, extra);
+  }
   return ctx.connectionTransport === "rest_api" && ONEPASSWORD_VALUE_READS.has(ctx.upstreamToolName ?? "")
     ? decision("deny", "deny_ask_first_secret_read", "Reads of 1Password values cannot use Ask first; allow or deny this action.",
       effectiveProfileIds, matchedPolicyIds, extra)
@@ -2723,7 +2729,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
     const permittedByProfile = permittingProfiles.length > 0;
     // Legacy name grants and approval policies cannot turn an action on in its implicit connector.
-    if (options.requireConnectorProfile && !permittingProfiles.some(profile => isConnectionAccessProfile(profile, ctx.connectionId))) {
+    if (options.legacyNameDecision && !permittingProfiles.some(profile => isConnectionAccessProfile(profile, ctx.connectionId))) {
       return decision("deny", "deny_default", "This connector action is not enabled.", effectiveProfileIds, [],
         { redactionPlan: redaction.redactionPlan });
     }
@@ -2835,6 +2841,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             );
           }
           const versionHash = ratePolicyVersionHash(policy);
+          // A legacy call is one operation seen through two selectors. Keep the original name-side
+          // bucket for a rule that already charged it; spend only additional connector rules here.
+          const nameRates = options.legacyNameDecision?.policyExplanation?.consumedRateAdmissions;
+          if (Array.isArray(nameRates) && nameRates.some(item => isRecord(item)
+            && item.policyId === policy.id && item.versionHash === versionHash)) continue;
           const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
           if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash
             && admission.bucketKey === bucketKey)) continue;

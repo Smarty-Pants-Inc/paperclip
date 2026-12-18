@@ -1928,9 +1928,7 @@ export function createToolGatewayService(
   /**
    * A legacy plugin tool keeps today's access decision (its name, grants and
    * policies), and the action rules saved on its implicit connector can only
-   * restrict it further: Off hides it and Ask first requires approval. The
-   * connector check uses a name no existing rule can match, so it never
-   * grants anything a legacy rule did not.
+   * restrict it further. Both views share a single set of rate admissions.
    */
   async function decideWithLegacyPluginRules(
     input: ToolAccessDecisionInput,
@@ -1944,17 +1942,19 @@ export function createToolGatewayService(
     const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
     if (!binding) return decision;
     const restricted = await decideGatewayPolicy({
-      ...input,
-      consumeRateLimit: false,
-      request: {
-        ...input.request,
-        toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
-        applicationId: binding.applicationId,
-        connectionId: binding.connectionId,
-        catalogEntryId: binding.catalogEntryId,
-      },
-    }, { ...decisionOptions, cache: undefined, requireConnectorProfile: true });
-    return restricted.decision === "allow" ? decision : restricted;
+      ...input, request: { ...input.request, ...binding },
+    }, { ...decisionOptions, cache: undefined, legacyNameDecision: decision });
+    const result = restricted.decision === "allow" ? decision : restricted;
+    if (!input.consumeRateLimit) return result;
+    const policyExplanation = { ...result.policyExplanation };
+    for (const key of ["consumedRateAdmissions", "delegatedCallerConsumedRateAdmissions"]) {
+      const charges = [decision, restricted].flatMap(side => {
+        const values = side.policyExplanation?.[key];
+        return Array.isArray(values) ? values : [];
+      });
+      if (charges.length) policyExplanation[key] = charges;
+    }
+    return { ...result, policyExplanation };
   }
 
   const policyService = {
