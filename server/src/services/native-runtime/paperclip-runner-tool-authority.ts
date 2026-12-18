@@ -3579,7 +3579,8 @@ export class PaperclipRunnerToolAuthority {
     if (!Array.isArray(input.blockedByTaskIds)) {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
-    const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
+    // Match PostgreSQL's UUID spelling before the issue service computes the change receipt.
+    const blockedByIssueIds = input.blockedByTaskIds.map(id => requiredString(id).toLowerCase());
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
       if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
@@ -3599,14 +3600,15 @@ export class PaperclipRunnerToolAuthority {
       if (change && Array.isArray(change.from) && Array.isArray(change.to)) {
         const previous = new Set<string>(change.from);
         const next = new Set<string>(change.to);
-        // Activity on a readable task must not disclose a private dependency.
-        const summaries = await tx.select({ id: issues.id, identifier: issues.identifier, title: issues.title })
+        // A blocker can become private later. Keep only identifier stubs in
+        // the dependent's history, never a snapshot of another task's title.
+        const summaries = await tx.select({ id: issues.id, identifier: issues.identifier })
           .from(issues).where(and(
             eq(issues.companyId, this.binding.companyId),
             eq(issues.visibility, "open"),
             await issueReadSqlCondition(tx, { type: "none" }),
             inArray(issues.id, [...previous, ...next]),
-          )).orderBy(issues.title);
+          )).orderBy(issues.id);
         const blockedByIssues = summaries.filter(issue => next.has(issue.id));
         const addedBlockedByIssues = blockedByIssues.filter(issue => !previous.has(issue.id));
         const removedBlockedByIssues = summaries.filter(issue => !next.has(issue.id));
