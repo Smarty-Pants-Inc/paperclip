@@ -228,7 +228,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
-      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
+      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId,
+          adapterType: agent.adapterType, environmentId, lifecycleVerification: true });
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
