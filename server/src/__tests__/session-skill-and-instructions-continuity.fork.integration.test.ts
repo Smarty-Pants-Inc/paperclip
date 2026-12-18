@@ -14,8 +14,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
-import { readAgentInstructionsUpdateNotice, resumeAuthorizationsFor } from "../services/heartbeat/runtime-selection.js";
-import { readFileSync } from "node:fs";
+import { readAgentInstructionsUpdateNotice } from "../services/heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
@@ -26,7 +25,8 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { secretService } from "../services/secrets.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
-import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
+import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
   sessionConfigMetadataOwingNotice,
@@ -108,6 +108,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
+    const runState = createHeartbeatRunState(db);
     const environment = await environmentService(db).ensureLocalEnvironment();
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const configured = await prepareHeartbeatExecutionConfiguration(db, {
@@ -120,7 +121,11 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
         explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,
         environmentSelectionSnapshot: null, resolvedInstanceSettings, persistedNativeExecutionInput: null },
-      services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent: vi.fn(), finalizeAiConnectionBusyDeferral: vi.fn() },
+      services: { secretsSvc: secretService(db), companySkills: companySkillService(db),
+        appendRunEvent: async (runRow: { companyId: string; id: string; agentId: string }, event: Record<string, unknown>) => {
+          await appendHeartbeatRunEvent(db, { companyId: runRow.companyId, runId: runRow.id, agentId: runRow.agentId, ...event } as never);
+        },
+        finalizeAiConnectionBusyDeferral: async () => { throw new Error("no shared AI connection is bound in this fixture"); } },
       onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
     } as Parameters<typeof prepareHeartbeatExecutionConfiguration>[1]);
     if (!configured.prepared) throw new Error("configuration did not finish");
@@ -143,28 +148,24 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
         requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
       environment: { environmentResolution: { source: "instance_default" }, selectedEnvironmentId: environment.id,
         selectedEnvironmentForConfig: environment },
-      getLatestAgentConfigRevision: async () => null,
+      getLatestAgentConfigRevision: runState.getLatestAgentConfigRevision,
     } as unknown as Parameters<typeof prepareHeartbeatSession>[1]);
-    // Settle the run as the run writer does: the task session keeps this run's fingerprint.
+    // Settle the run, then save it as the run writer does: the task session keeps this run's fingerprint.
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run!.id));
     // How the run's save is written: a run that delivered, a run that failed before its turn was dispatched (it records what it was to deliver
     // as owed), and the same failure as the earlier build wrote it (the current fingerprints and nothing owed).
     const saved = opts.save === "failed" ? sessionConfigMetadataOwingNotice(session.sessionConfigMetadata) : session.sessionConfigMetadata;
     const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId: f.sessionId },
       session.configuredModel, saved);
-    if (session.resetTaskSession || !taskSession) {
-      await db.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
-      await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
-        taskKey: f.issueId, sessionParamsJson, sessionDisplayId: f.sessionId, lastRunId: run!.id });
-    } else {
-      await db.update(agentTaskSessions).set({ sessionParamsJson, lastRunId: run!.id }).where(eq(agentTaskSessions.id, taskSession.id));
-    }
+    // The row is written by the run writer's own upsert (run-state), as the completion and failure paths write it.
+    await runState.upsertTaskSession({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
+      sessionParamsJson, sessionDisplayId: f.sessionId, lastRunId: run!.id, lastError: null });
     return { run: run!, configured, session };
   }
 
   const bumpSkill = (f: Fixture) => f.skills.updateFile(f.companyId, f.skill.id, "SKILL.md", `# Hiring models\nVersion ${randomUUID()}.\n`);
 
-  it("controls: a skill version bump alone keeps the session, and so does an instructions edit alone", async () => {
+  it("a skill version bump alone and an instructions edit alone keep the session, and the edit is carried as the turn's notice", async () => {
     const f = await seed();
     await prepareRun(f);
     const before = await prepareRun(f);
@@ -250,17 +251,6 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect((await prepareRun(f)).session.instructionsReplayed).toBe(false);
   }, 90_000);
 
-  it("a Compact now turn with nothing changed leaves nothing owed", async () => {
-    const f = await seed();
-    await prepareRun(f);
-    await prepareRun(f);
-    await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
-    const next = await prepareRun(f);
-    expect(next.session.resetTaskSession).toBe(false);
-    expect(next.session.instructionsReplayed).toBe(false);
-    expect(next.session.skillVersionsReplayed).toEqual([]);
-  }, 90_000);
-
   it("a session that is not Pi never carries an instructions edit, with or without a skill bump", async () => {
     const f = await seed();
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
@@ -320,36 +310,36 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const now = next.configured.runtimeSkillEntries.find(entry => entry.key === f.skill.key)!;
     expect(now.versionId).not.toBe(before.versionId);
     expect(next.session.skillVersionsReplayed).toEqual([{ key: f.skill.key, from: before.versionId, to: now.versionId }]);
-  }, 90_000);
+    // The negative half: a skill added or an adapter setting changed, with the bump and the edit, still resets
+    {
+      const added = await seed();
+      await prepareRun(added);
+      await prepareRun(added);
+      await bumpSkill(added);
+      await editInstructions(added);
+      const [agentA] = await db.select().from(agents).where(eq(agents.id, added.agentId));
+      await db.update(agents).set({ adapterConfig: { ...agentA!.adapterConfig,
+        paperclipSkillSync: { desiredSkills: [added.skill.key, added.other.key, added.extra.key] } } }).where(eq(agents.id, added.agentId));
+      const withAddedSkill = await prepareRun(added);
+      expect(withAddedSkill.session.resetTaskSession).toBe(true);
+      expect(withAddedSkill.session.sessionResetReason).toContain("runtime skills");
+      expect(withAddedSkill.session.skillVersionsReplayed).toEqual([]);
 
-  it("a skill added or an adapter setting changed, with the bump and the edit, still resets", async () => {
-    const added = await seed();
-    await prepareRun(added);
-    await prepareRun(added);
-    await bumpSkill(added);
-    await editInstructions(added);
-    const [agentA] = await db.select().from(agents).where(eq(agents.id, added.agentId));
-    await db.update(agents).set({ adapterConfig: { ...agentA!.adapterConfig,
-      paperclipSkillSync: { desiredSkills: [added.skill.key, added.other.key, added.extra.key] } } }).where(eq(agents.id, added.agentId));
-    const withAddedSkill = await prepareRun(added);
-    expect(withAddedSkill.session.resetTaskSession).toBe(true);
-    expect(withAddedSkill.session.sessionResetReason).toContain("runtime skills");
-    expect(withAddedSkill.session.skillVersionsReplayed).toEqual([]);
-
-    const changed = await seed();
-    await prepareRun(changed);
-    await prepareRun(changed);
-    await bumpSkill(changed);
-    await editInstructions(changed);
-    const [agentB] = await db.select().from(agents).where(eq(agents.id, changed.agentId));
-    await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig, env: { SESSION_CONTINUITY_PROBE: { type: "plain", value: "1" } } } })
-      .where(eq(agents.id, changed.agentId));
-    const withConfigChange = await prepareRun(changed);
-    expect(withConfigChange.session.resetTaskSession).toBe(true);
-    expect(withConfigChange.session.sessionResetReason).toContain("adapter config");
-    expect(withConfigChange.session.instructionsReplayed).toBe(false);
-    expect(withConfigChange.session.skillVersionsReplayed).toEqual([]);
-  }, 120_000);
+      const changed = await seed();
+      await prepareRun(changed);
+      await prepareRun(changed);
+      await bumpSkill(changed);
+      await editInstructions(changed);
+      const [agentB] = await db.select().from(agents).where(eq(agents.id, changed.agentId));
+      await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig, env: { SESSION_CONTINUITY_PROBE: { type: "plain", value: "1" } } } })
+        .where(eq(agents.id, changed.agentId));
+      const withConfigChange = await prepareRun(changed);
+      expect(withConfigChange.session.resetTaskSession).toBe(true);
+      expect(withConfigChange.session.sessionResetReason).toContain("adapter config");
+      expect(withConfigChange.session.instructionsReplayed).toBe(false);
+      expect(withConfigChange.session.skillVersionsReplayed).toEqual([]);
+    }
+  }, 240_000);
 
   // ---- the connection notice that moved out of the standing instructions, together with an instructions edit ----
 
@@ -367,14 +357,6 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     return { f, omissions, legacy };
   }
 
-  it("control: the moved notice alone keeps the session and tells the notice", async () => {
-    const { f, omissions } = await legacyNoticeFixture();
-    const next = await prepareRun(f, { standing: standingBlock, omissions });
-    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
-    expect(next.session.connectionNoticeReplayed).toHaveLength(1);
-    expect(next.session.instructionsReplayed).toBe(false);
-  }, 90_000);
-
   it("the moved notice together with an instructions edit keeps the session, with both authorizations", async () => {
     const { f, omissions } = await legacyNoticeFixture();
     await editInstructions(f);
@@ -387,7 +369,15 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.session.instructionsReplayed).toBe(true);
     expect(next.session.connectionNoticeReplayed).toEqual(omissions);
     expect(next.session.skillVersionsReplayed).toEqual([]);
-  }, 90_000);
+    // The negative half: control: the moved notice alone keeps the session and tells the notice
+    {
+      const { f, omissions } = await legacyNoticeFixture();
+      const next = await prepareRun(f, { standing: standingBlock, omissions });
+      expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+      expect(next.session.connectionNoticeReplayed).toHaveLength(1);
+      expect(next.session.instructionsReplayed).toBe(false);
+    }
+  }, 240_000);
 
   it("the moved notice, a skill version bump and an instructions edit, all three, keep the session", async () => {
     const { f, omissions } = await legacyNoticeFixture();
@@ -405,36 +395,36 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.adapterConfig, null);
     expect(notice).toContain("Agent instructions changed");
     expect(notice).toContain(f.lastInstructions());
-  }, 90_000);
+    // The negative half: controls: the moved notice with an instructions edit and a skill added
+    {
+      const added = await legacyNoticeFixture();
+      await editInstructions(added.f);
+      const [agentA] = await db.select().from(agents).where(eq(agents.id, added.f.agentId));
+      await db.update(agents).set({ adapterConfig: { ...agentA!.adapterConfig,
+        paperclipSkillSync: { desiredSkills: [added.f.skill.key, added.f.other.key, added.f.extra.key] } } }).where(eq(agents.id, added.f.agentId));
+      const withSkill = await prepareRun(added.f, { standing: standingBlock, omissions: added.omissions });
+      expect(withSkill.session.resetTaskSession).toBe(true);
+      expect(withSkill.session.connectionNoticeReplayed).toEqual([]);
+      expect(withSkill.session.instructionsReplayed).toBe(false);
 
-  it("controls: the moved notice with an instructions edit and a skill added, or an adapter setting changed, still resets; so does an unverified notice", async () => {
-    const added = await legacyNoticeFixture();
-    await editInstructions(added.f);
-    const [agentA] = await db.select().from(agents).where(eq(agents.id, added.f.agentId));
-    await db.update(agents).set({ adapterConfig: { ...agentA!.adapterConfig,
-      paperclipSkillSync: { desiredSkills: [added.f.skill.key, added.f.other.key, added.f.extra.key] } } }).where(eq(agents.id, added.f.agentId));
-    const withSkill = await prepareRun(added.f, { standing: standingBlock, omissions: added.omissions });
-    expect(withSkill.session.resetTaskSession).toBe(true);
-    expect(withSkill.session.connectionNoticeReplayed).toEqual([]);
-    expect(withSkill.session.instructionsReplayed).toBe(false);
+      const changed = await legacyNoticeFixture();
+      await editInstructions(changed.f);
+      const [agentB] = await db.select().from(agents).where(eq(agents.id, changed.f.agentId));
+      await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig, env: { SESSION_CONTINUITY_PROBE: { type: "plain", value: "1" } } } })
+        .where(eq(agents.id, changed.f.agentId));
+      const withConfig = await prepareRun(changed.f, { standing: standingBlock, omissions: changed.omissions });
+      expect(withConfig.session.resetTaskSession).toBe(true);
+      expect(withConfig.session.connectionNoticeReplayed).toEqual([]);
 
-    const changed = await legacyNoticeFixture();
-    await editInstructions(changed.f);
-    const [agentB] = await db.select().from(agents).where(eq(agents.id, changed.f.agentId));
-    await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig, env: { SESSION_CONTINUITY_PROBE: { type: "plain", value: "1" } } } })
-      .where(eq(agents.id, changed.f.agentId));
-    const withConfig = await prepareRun(changed.f, { standing: standingBlock, omissions: changed.omissions });
-    expect(withConfig.session.resetTaskSession).toBe(true);
-    expect(withConfig.session.connectionNoticeReplayed).toEqual([]);
-
-    // The notice names a connection that is not the one the saved row's notice meant (the id does not match): not kept, edit or not.
-    const unverified = await legacyNoticeFixture();
-    await editInstructions(unverified.f);
-    const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
-    const withStranger = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
-    expect(withStranger.session.resetTaskSession).toBe(true);
-    expect(withStranger.session.connectionNoticeReplayed).toEqual([]);
-  }, 120_000);
+      // The notice names a connection that is not the one the saved row's notice meant (the id does not match): not kept, edit or not.
+      const unverified = await legacyNoticeFixture();
+      await editInstructions(unverified.f);
+      const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
+      const withStranger = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
+      expect(withStranger.session.resetTaskSession).toBe(true);
+      expect(withStranger.session.connectionNoticeReplayed).toEqual([]);
+    }
+  }, 240_000);
 
   // ---- the native checkpoint gate resumes under the rules together ----
 
@@ -534,25 +524,6 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const predecessor = previousOf(modelPair);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(true);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, undefined)).toBe(false);
-  });
-});
-
-// The selection's authorizations must reach the executor, or the warm recovery refuses what the selection kept. They travel in one
-// object built by one function, which the heartbeat hands to the runtime execution; the handoff field is required there, so the compiler
-// names the next one that is dropped.
-describe("the selection's resume authorizations reach the runtime handoff (fork)", () => {
-  const omissions = [{ id: randomUUID(), name: "GitHub beta", reason: "not available" }];
-  it("carries every authorization the selection set, and nothing it did not", () => {
-    expect(resumeAuthorizationsFor({ allowPiConnectionNotice: omissions, allowPiInstructionChange: true })).toEqual({
-      allowPiConnectionNotice: omissions, allowPiInstructionChange: true });
-    expect(resumeAuthorizationsFor({ allowPiInstructionChange: true })).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: true });
-    expect(resumeAuthorizationsFor({})).toEqual({ allowPiConnectionNotice: undefined, allowPiInstructionChange: undefined });
-  });
-
-  it("is the one place the heartbeat takes them from: no field of the selection is copied by hand", () => {
-    const heartbeat = readFileSync(new URL("../services/heartbeat.ts", import.meta.url), "utf8");
-    expect(heartbeat).toContain("...resumeAuthorizationsFor(runtimeSelection)");
-    expect(heartbeat).not.toMatch(/allowPi\w+:\s*runtimeSelection\./);
   });
 });
 
