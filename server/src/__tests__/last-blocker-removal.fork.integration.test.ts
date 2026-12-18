@@ -14,6 +14,7 @@ import {
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
+import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
 import { attentionService } from "../services/attention.js";
 import { decisionService } from "../services/decisions.js";
@@ -100,7 +101,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       await issueService(h.db).update(blockerId, { status: "done" });
       return heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
     };
-    const patch = async (body: Record<string, unknown>, db = h.db, expected = 200) => {
+    const boardApp = (db = h.db) => {
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
@@ -109,8 +110,12 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         next();
       });
       app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+      app.use("/api", approvalRoutes(db));
       app.use(errorHandler);
-      const response = await request(app).patch(`/api/issues/${issueId}`).send(body);
+      return app;
+    };
+    const patch = async (body: Record<string, unknown>, db = h.db, expected = 200) => {
+      const response = await request(boardApp(db)).patch(`/api/issues/${issueId}`).send(body);
       expect(response.status, response.body.error).toBe(expected);
       return response.body;
     };
@@ -121,7 +126,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         .where(eq(issues.id, blockerId));
       return nativeDecision(companyId, blockerId, reviewerId, "done");
     };
-    return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch };
+    return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch, boardApp };
   }
 
   it.each(["continue", "park", "comment first", "comment last"])("handles the deferred set_dependencies wake after the editing run ends: %s", async action => {
@@ -685,21 +690,28 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await wakes()).toHaveLength(cachedOutcome === "met" ? 1 : 0);
   });
 
-  it.each(["prerequisite", "prerequisite removed again", "approval", "confirmation", "requirement"])("withholds provider work when a new %s arrives after checkout", async kind => {
-    const { companyId, issueId, agentId, blockerId, patch } = await fixture();
+  it.each(["prerequisite", "prerequisite removed again", "manual unblock", "approval", "confirmation", "confirmation with wake", "requirement"])(
+    "withholds provider work when a new %s arrives after checkout", async kind => {
+    const { companyId, issueId, agentId, blockerId, patch, boardApp } = await fixture();
     await patch({ blockedByIssueIds: [] });
     let checkedOut: string | undefined;
+    let cardId: string | undefined;
     const heartbeat = heartbeatService(h.db, { beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
       if (stage !== "dispatch" || checkedOut) return;
       const [task] = await h.db.select().from(issues).where(eq(issues.id, issueId));
       expect(task).toMatchObject({ status: "in_progress", checkoutRunId: runId, executionRunId: runId });
       if (kind === "requirement") await linkRequirement(companyId, issueId, "unmet");
-      else if (kind === "confirmation") await issueThreadInteractionService(h.db).create({ id: issueId, companyId, goalId: null, projectId: null }, {
-        kind: "request_confirmation", continuationPolicy: "none", payload: { version: 1, prompt: "Release?" },
-      }, { agentId });
-      else if (kind === "approval") {
-        const [approval] = await h.db.insert(approvals).values({ companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
-        await issueApprovalService(h.db).link(issueId, approval!.id, { userId });
+      else if (kind.startsWith("confirmation")) {
+        const card = await issueThreadInteractionService(h.db).create({ id: issueId, companyId }, {
+          kind: "request_confirmation", continuationPolicy: kind === "confirmation" ? "none" : "wake_assignee_on_accept",
+          payload: { version: 1, prompt: "Release?" },
+        }, { agentId });
+        cardId = card.id;
+      } else if (kind === "approval") {
+        const [approval] = await h.db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+          requestedByAgentId: agentId, payload: { title: "Release?" } }).returning();
+        cardId = approval!.id;
+        await issueApprovalService(h.db).link(issueId, cardId, { userId });
       } else await patch({ blockedByIssueIds: [blockerId] });
       checkedOut = runId;
     } });
@@ -720,18 +732,30 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect.soft(await h.db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
     expect.soft(await h.db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, issueId))).toEqual([]);
-    if (kind.startsWith("prerequisite")) {
-      if (kind === "prerequisite") {
-        await issueService(h.db).update(blockerId, { status: "done" });
-        await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
-      } else {
-        await patch({ blockedByIssueIds: [] });
-        await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
-      }
-      await heartbeat.drainActiveRunExecutions();
-      const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
-      expect(runs.filter(r => r.contextSnapshot?.wakeReason === reason && r.stdoutExcerpt?.includes("dependency-ready"))).toHaveLength(1);
+    expect(await h.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "kept_task_blocked")))).toEqual([]);
+    if (kind === "requirement") return;
+    if (kind === "prerequisite") {
+      await issueService(h.db).update(blockerId, { status: "done" });
+      await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
+    } else if (kind === "prerequisite removed again") {
+      await patch({ blockedByIssueIds: [] });
+    } else if (kind === "manual unblock") {
+      await patch({ status: "todo", blockedByIssueIds: [] });
+    } else {
+      const path = kind === "approval" ? `/api/approvals/${cardId}/approve` : `/api/issues/${issueId}/interactions/${cardId}/accept`;
+      const response = await request(boardApp()).post(path).send({});
+      expect(response.status, response.body.error).toBe(200);
     }
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    const starts = runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair");
+    const expected = kind === "approval" ? "approval_approved" : kind === "confirmation with wake" ? "issue_commented"
+      : kind === "manual unblock" ? "issue_status_changed" : reason;
+    expect(starts.map(r => r.contextSnapshot?.wakeReason)).toEqual(kind === "confirmation" ? [] : [expected]);
+    if (kind === "confirmation with wake") expect(starts[0]?.contextSnapshot?.interactionId).toBe(cardId);
+    if (kind === "approval") expect(starts[0]?.contextSnapshot?.approvalId).toBe(cardId);
   });
 
   it.each(["backlog", "replacement human block"])("does not restart work after a later %s", async change => {
