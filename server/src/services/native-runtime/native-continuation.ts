@@ -135,8 +135,10 @@ export function buildNativeContinuationPrompt(input: {
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
-  // Model-facing, as the full framing's history is: internal run ids are hidden (an agent comment's createdByRunId).
-  const compact = JSON.stringify(withoutModelHiddenRunIds(events));
+  // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
+  // shows only that it came from a run). A message from no run is sent as it is.
+  const compact = JSON.stringify({ ...events, messages: events.messages.map((message) =>
+    message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)) });
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The
   // delta is serialized twice more (model envelope, then the PRP command), and
