@@ -21,10 +21,8 @@ import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import {
-  ISSUE_DETAIL_CONTENT_PAINT_MARK,
-  ISSUE_DETAIL_CONTENT_MEASURE,
-  scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
+  useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
@@ -33,6 +31,7 @@ import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
+import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { recordedTaskHandoffs, type RecordedTaskHandoff } from "@/components/task-chat/task-creation-records";
@@ -77,6 +76,7 @@ import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
@@ -780,6 +780,8 @@ function durableInputLabel(
     return interaction.title ?? "Choose options";
   if (interaction.kind === "request_item_verdicts")
     return interaction.title ?? "Review items";
+  if (interaction.kind === "request_decision_view")
+    return interaction.title ?? "Interactive review";
   if (interaction.kind === "connection_intent")
     return interaction.title ?? "Connect service";
   if (interaction.kind === "suggest_routine")
@@ -953,6 +955,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onCancelInteraction,
     onSkipInteraction,
     onSubmitInteractionVerdicts,
+    onSubmitInteractionDecision,
     externalReferences,
     threadHeader,
     pinnedThreadHeader,
@@ -1146,6 +1149,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
+  const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
   const createdTaskItems = useMemo(() => {
     const representedTaskIds = new Set(taskHandoffs.handoffs.map((handoff) => handoff.issueId));
     for (const interaction of interactions ?? []) {
@@ -3044,6 +3048,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const item of createdSkillItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
     }
+    for (const item of recordActivityItems) {
+      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
+    }
     for (const item of createdTaskItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 3 });
     }
@@ -3075,6 +3082,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     conversationMode,
     createdProjectItems,
     createdSkillItems,
+    recordActivityItems,
     createdTaskItems,
     browsers,
     hasOlderComments,
@@ -3221,7 +3229,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         animateEntry: liveHandoffIds.has(handoff.id) }));
   }, [creationScope, conversationMode, recordedHandoffs, deletedTaskIds, props.createdTasks,
     taskHandoffs.handoffs, taskHandoffs.isSuccess, taskHandoffs.hasNextPage, interactions, conversationWindowStart, liveHandoffIds]);
-  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, cutLogNoteRunIds, stopMarkerCommentIds, stopMarkerRunIds } = useMemo(() => {
+  const { items, settledRunIds, settledReplyRunIds, emptyStoppedRunIds, runnerSegmentsById, runnerSegmentRunIdByItemId, cutLogNoteRunIds, stopMarkerCommentIds, stopMarkerRunIds } = useMemo(() => {
     const stopMarkerCommentIds = new Set(savedStopMarkerOwners.keys());
     const stopMarkerRunIds = new Set(savedStopMarkerOwners.values());
     const embeddedHandoffIds = new Set<string>();
@@ -3792,6 +3800,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             turn: {
               id: turnId,
               kind: "turn",
+              sourceRunId: source.id,
               settled: true,
               historical,
               agentName:
@@ -4311,6 +4320,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turn: {
             id: turnId,
             kind: "turn",
+            sourceRunId: source.id,
             settled: true,
             historical,
             agentName:
@@ -4503,6 +4513,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       settledReplyRunIds,
       emptyStoppedRunIds,
       runnerSegmentsById,
+      // Each runner segment mounts its own run's plugin embeds (TaskChatRunnerTurn), so the
+      // thread view must not give the same run a second embed owner.
+      runnerSegmentRunIdByItemId: new Map(
+        [...runnerSegmentsById].flatMap(([itemId, segment]) => segment.runId ? [[itemId, segment.runId] as const] : []),
+      ),
       cutLogNoteRunIds,
       stopMarkerCommentIds,
       stopMarkerRunIds,
@@ -5773,6 +5788,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onSubmitInteractionAnswers={onSubmitInteractionAnswers}
         onCancelInteraction={onCancelInteraction}
         onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+        onSubmitInteractionDecision={onSubmitInteractionDecision}
         onUploadImage={imageUploadHandler}
         mentions={mentions}
         externalReferences={externalReferences}
@@ -5787,6 +5803,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       onSubmitInteractionAnswers,
       onCancelInteraction,
       onSubmitInteractionVerdicts,
+      onSubmitInteractionDecision,
       imageUploadHandler,
       mentions,
       externalReferences,
@@ -5850,12 +5867,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onRejectInteraction={onRejectInteraction}
         onSubmitInteractionAnswers={onSubmitInteractionAnswers}
         onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+        onSubmitInteractionDecision={onSubmitInteractionDecision}
         onUploadImage={imageUploadHandler}
         mentions={mentions}
         externalReferences={externalReferences}
       />
     )
   ) : null;
+  const isQuestion = selectedPendingInput?.kind === "durable"
+    ? selectedPendingInput.interaction.kind === "ask_user_questions"
+    : selectedPendingInput?.item.requestType === "input" && Boolean(selectedPendingInput.item.questionSet);
   const composerTakeover =
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
@@ -5863,6 +5884,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           openRequests,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
+          isQuestion,
           hideLabel:
             selectedPendingInput.kind === "durable" &&
             selectedPendingInput.interaction.kind === "request_confirmation" &&
@@ -5892,14 +5914,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           },
           onSkip: () => skipPendingInput(selectedPendingInput),
           onShowNext: showNextPendingInput,
-          inlineSkip:
-            selectedPendingInput.kind === "durable"
-              ? selectedPendingInput.interaction.kind ===
-                  "ask_user_questions" ||
-                selectedPendingInput.interaction.kind ===
-                  "request_item_verdicts"
-              : selectedPendingInput.item.requestType === "input" &&
-                Boolean(selectedPendingInput.item.questionSet),
+          inlineSkip: isQuestion || (
+            selectedPendingInput.kind === "durable" &&
+            selectedPendingInput.interaction.kind === "request_item_verdicts"
+          ),
           hideSkip:
             selectedPendingInput.kind === "durable"
               ? interactionReplacesComposerSkip(
@@ -6134,10 +6152,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     frame = requestAnimationFrame(revealWhenSettled);
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
-  useEffect(() => {
-    if (!historyRevealed || !issueId) return;
-    scheduleIssueDetailPaintMeasure(ISSUE_DETAIL_CONTENT_PAINT_MARK, ISSUE_DETAIL_CONTENT_MEASURE);
-  }, [historyRevealed, issueId]);
+  useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();
@@ -6231,7 +6246,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 <TaskChatSessionLogContext.Provider value={statusLineRun?.id ?? null}><TaskChatAnswerNoticeContext.Provider value={answerNotice}>
                 {prepareInitialContent ? (
                   <>
-                    {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !scrollingHistory?.hasMore ? (
+                    {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !(conversationMode && queuedMessageQueue) && !scrollingHistory?.hasMore ? (
                       <div
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
@@ -6287,6 +6302,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
+                        runnerSegmentRunIdByItemId={runnerSegmentRunIdByItemId}
                         renderStoppedRunPause={renderStoppedRunPause}
                         executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}
                         onTryAgainNoLiveExecutionPath={
@@ -6307,6 +6323,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         retryFailedRunId={retryFailedRunId}
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
+                        companyId={companyId}
+                        activeTailRunId={tailRunId}
                         tail={
                           (tailRunId && !tailSegmentSettled && !recoveryOwnsStatus &&
                             (!tailUsesRunner || visibleThreadItems.length < threadItems.length || taskChatRunHasContent(paperclipRunnerTimelineItems(tailItems)) ||
@@ -6401,6 +6419,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                         state={answerEndState({ duration: formatAnswerDuration(tailStartedAtMs == null || tailFinishedAtMs == null ? null : tailFinishedAtMs - tailStartedAtMs),
                                           failed: tailStatus !== "succeeded", cancelled: tailStatus === "cancelled", personStopped: isUserStop(tailRunId ?? "") })}
                                         at={tailFinishedAtMs} copyText={answerCopyText(tailItems)} /> : null}
+                                      <PluginChatTurnEmbeds runId={tailRunId} />
                                     </TaskChatShimmerScope>
                                   )}
                                   </TaskChatShimmerScope>

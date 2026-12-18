@@ -31,6 +31,7 @@ import type {
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  nativeRunnerCheckpointError,
   normalizePrpResultSignals,
   validatePrpEvent,
   validatePrpStructuredRunResult,
@@ -150,6 +151,8 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
 
 /** The coordinator no longer names this checkpoint owner's boot and generation. */
 class CheckpointOwnerTakenError extends Error {
+  // The same code as upstream's nativeRunnerCheckpointError, so its ownership-loss checks read it.
+  readonly code = "native_runner_checkpoint_owner_lost" as const;
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
 

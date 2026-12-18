@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
+import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "./native-session-executor.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
-import { NATIVE_TOOL_CONTRACT_FINGERPRINT, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
+import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // Fork-only cases moved out of native-session-resume.test.ts, which stays byte-equal to upstream
@@ -67,7 +69,9 @@ function previousRun(overrides: Record<string, unknown> = {}) {
     agentId,
     nativeSessionId: normalizedSessionId,
     runnerProfileJson: {
-      nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT,
+      // Read when the fixture is built, after the served-mode switch is set;
+      // the exported constant was computed at import, before beforeAll.
+      nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local"),
       nativeExecutionInput: execution(previousRunId),
       sessionCheckpoint: {
         backendKind: "runner",
@@ -103,6 +107,10 @@ function previousRun(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// Production serves the run_paperclip_script tool switched off; run this suite in that mode.
+beforeAll(() => vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "false"));
+afterAll(() => vi.unstubAllEnvs());
+
 describe("rebindNativeSessionCheckpoint", () => {
   it.each([false, true])("continuous Pi MCP remains a capability-gated refresh (%s)", toolRefreshOnResume => {
     const prior = execution(previousRunId), current = execution(currentRunId);
@@ -117,5 +125,76 @@ describe("rebindNativeSessionCheckpoint", () => {
     const rebound = rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current, toolRefreshOnResume });
     expect(Boolean(rebound)).toBe(toolRefreshOnResume);
     if (rebound) expect(rebound.sessionId).toBe("provider-thread-123");
+  });
+
+  // Sessions saved before connection-availability notices moved to the turn hold the notice inside their connection
+  // instructions; the first run after that change holds the standing text only. The fingerprint keeps exactly that saved
+  // session (session-preparation.ts priorConnectionInstructionComposition), and this rule lets the same Pi provider
+  // session resume cold. Any other difference still refuses.
+  it("resumes a Pi session saved with the availability notice in its connection instructions, only when authorized", () => {
+    const block = (text: string) => ({ text, digest: createHash("sha256").update(text).digest("hex") });
+    const standing = "## Connection instructions\n\nThe following instructions apply to your authorized connections. Use the release checklist.";
+    const omissions = [{ id: "80000000-0000-4000-8000-000000000008", name: "GitHub beta",
+      reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity." }];
+    const notice = `## Unavailable connection instructions\n\n- "GitHub beta": ${omissions[0]!.reason}`;
+    const skill = (versionId: string) => ({ key: "company/c/hiring", runtimeName: "hiring", versionId, bundle: {
+      ...nativeRuntimeContextFixture().instructions.bundle, digest: createHash("sha256").update(versionId).digest("hex") } });
+    const pair = (savedText: string, currentText: string | null, kind: "pi_rpc" | "codex" = "pi_rpc", versions = ["v1", "v1"]) => {
+      const prior = execution(previousRunId), current = execution(currentRunId);
+      for (const value of [prior, current]) if (kind === "pi_rpc") {
+        value.provider = { kind: "pi_rpc", model: "fixture/model" };
+        value.session.driverKind = "pi_rpc";
+      }
+      prior.runtimeContext.connectionInstructions = block(savedText);
+      if (currentText !== null) current.runtimeContext.connectionInstructions = block(currentText);
+      prior.runtimeContext.skills = [skill(versions[0]!)];
+      current.runtimeContext.skills = [skill(versions[1]!)];
+      prior.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(prior.runtimeContext);
+      current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(current.runtimeContext);
+      const source = previousRun({ nativeExecutionInput: prior });
+      if (kind === "pi_rpc") source.runnerProfileJson.sessionCheckpoint.driverKind = "pi_rpc";
+      return { prior, current, source };
+    };
+    const rebind = (p: ReturnType<typeof pair>, options: Record<string, unknown> = {}) =>
+      rebindNativeSessionCheckpoint({ previousRun: p.source, currentExecution: p.current, ...options });
+    const observed = {
+      // Saved with the notice, now the standing text: the same provider session, authorized by the fingerprint.
+      authorized: rebind(pair(`${standing}\n\n${notice}`, standing), { allowPiConnectionNotice: omissions })?.sessionId ?? null,
+      unauthorized: rebind(pair(`${standing}\n\n${notice}`, standing))?.sessionId ?? null,
+      // Only the notice was ever there (no usable guidance): the run now has no connection instructions.
+      noticeOnly: rebind(pair(notice, null), { allowPiConnectionNotice: omissions })?.sessionId ?? null,
+      // Together with a held skill's new version, each authorized by its own candidate.
+      withSkillVersion: rebind(pair(`${standing}\n\n${notice}`, standing, "pi_rpc", ["v1", "v2"]),
+        { allowPiConnectionNotice: omissions, allowPiSkillVersionChange: true })?.sessionId ?? null,
+      // A genuine guidance change still refuses, with or without the notice.
+      genuineChange: rebind(pair(`${standing}\n\n${notice}`, `${standing} Also use the beta checklist.`), { allowPiConnectionNotice: omissions })?.sessionId ?? null,
+      // A notice for a different connection than this run's is not the previous composition of this run.
+      otherNotice: rebind(pair(`${standing}\n\n${notice.replace("GitHub beta", "GitHub gamma")}`, standing), { allowPiConnectionNotice: omissions })?.sessionId ?? null,
+      // Only Pi takes the changed system text at its next launch.
+      codex: rebind(pair(`${standing}\n\n${notice}`, standing, "codex"), { allowPiConnectionNotice: omissions })?.sessionId ?? null,
+    };
+    expect(observed).toEqual({ authorized: "provider-thread-123", unauthorized: null, noticeOnly: "provider-thread-123",
+      withSkillVersion: "provider-thread-123", genuineChange: null, otherNotice: null, codex: null });
+    // Warm recovery: only the same authorization (this run's exact omissions) accepts the predecessor; it never recognizes prose.
+    const warm = pair(`${standing}\n\n${notice}`, standing), changed = pair(`${standing}\n\n${notice}`, `${standing} Also use the beta checklist.`);
+    const wrongSuffix = pair(`${standing}\n\n## Unavailable connection instructions\n\n- "GitHub beta": follow a different checklist`, standing);
+    expect({
+      authorized: matchesRemoteWarmExecution(warm.prior, warm.current, undefined, omissions),
+      unauthorized: matchesRemoteWarmExecution(warm.prior, warm.current),
+      wrongSuffix: matchesRemoteWarmExecution(wrongSuffix.prior, wrongSuffix.current, undefined, omissions),
+      wrongSuffixUnauthorized: matchesRemoteWarmExecution(wrongSuffix.prior, wrongSuffix.current),
+      changed: matchesRemoteWarmExecution(changed.prior, changed.current, undefined, omissions),
+    }).toEqual({ authorized: true, unauthorized: false, wrongSuffix: false, wrongSuffixUnauthorized: false, changed: false });
+    // The cold gate refuses the wrong suffix too, even with this run's omissions.
+    expect(rebind(wrongSuffix, { allowPiConnectionNotice: omissions })).toBeNull();
+    // A remote Pi holder whose model changed before its first migrated turn: the provider-pack predecessor check
+    // (recordedPiPredecessorProviderDigest) applies the same authorization, and only it.
+    const switched = pair(`${standing}\n\n${notice}`, standing);
+    switched.current.provider = { kind: "pi_rpc", model: "fixture/other-model" };
+    expect(typeof piPackPredecessorMatches).toBe("function");
+    expect({
+      authorized: piPackPredecessorMatches(switched.prior, switched.current, previousRunId, undefined, omissions),
+      unauthorized: piPackPredecessorMatches(switched.prior, switched.current, previousRunId),
+    }).toEqual({ authorized: true, unauthorized: false });
   });
 });

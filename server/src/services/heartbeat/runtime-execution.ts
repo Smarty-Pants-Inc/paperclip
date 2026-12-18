@@ -21,6 +21,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { ConfigurationSupersededFailure } from "./execution-configuration-fence.js";
+import { boundRunIssueId } from "../run-task-binding.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -41,6 +43,7 @@ import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recover
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
+import { sharedAudienceForSaveOrNone } from "../managed-ai-session-personal-use.js";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { restoreNativeWorkspaceBestEffort } from "../native-runtime/native-workspace-best-effort.js";
@@ -155,7 +158,7 @@ export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
   options: {
-    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup" }) => NativeSessionBackend;
+    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> }) => NativeSessionBackend;
     pluginWorkerManager?: PluginWorkerManager;
   };
   task: Pick<Selection["task"], "issueContext" | "context" | "executionContinuation"> & {
@@ -164,6 +167,8 @@ export interface HeartbeatRuntimeExecutionInput {
     taskKey: string | null;
   };
   runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
+    /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
+    allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     nativeRuntimeResolution: Selection["nativeRuntimeResolution"];
     adapter: ServerAdapterModule;
     runtimeForAdapter: AdapterExecutionContext["runtime"];
@@ -220,6 +225,10 @@ export interface HeartbeatRuntimeExecutionInput {
     dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
+    /** Guarded admission for a replacement Runner that a reattach claim launches after the gate. */
+    admitReplacementRunnerLaunch?: () => Promise<void>;
+    /** The dispatch fence again, just before a fresh Runner is spawned with the consumed environment. */
+    admitFreshRunnerLaunch?: () => Promise<void>;
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
@@ -702,6 +711,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runId: run.id,
               expectedAssignmentDigest: expectedNativeMcpDigest,
+              runIdentity: {
+                issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
+                responsibleUserId: run.responsibleUserId ?? null,
+                activeIdentityContextId: run.activeIdentityContextId ?? null,
+              },
             })),
         sessionGoalControl !== null && taskKey !== null
           ? isRunnerGoalActionCompleted(
@@ -758,6 +772,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               configuredModel,
               sessionConfigMetadata,
             ),
+            // The publication computes this run's audience record when it writes the row (native-task-session-publication.ts).
+            ...(sessionConfigMetadata.sharedAudience ? { sharedAudience: sessionConfigMetadata.sharedAudience } : {}),
           }
         : undefined;
       input.effects.onTaskSessionPublicationReady(taskSessionPublication);
@@ -794,28 +810,34 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 nativeDispatchAtMs,
               }),
             );
+            let nativeRunnerEnvironment: Record<string, string> = {};
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              codeModeEnabled: context.paperclipCodeModeEnabled === true,
               db,
               execution: nativeExecution,
               observability,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
+              allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
               conversationMode: isConversation(issueContext),
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
               runnerInstanceId: nativeRunnerInstanceId,
               pluginTaskDescription: input.runtime.pluginTaskDescription,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
+              admitReplacementRunnerLaunch: input.control.admitReplacementRunnerLaunch,
+              admitFreshRunnerLaunch: input.control.admitFreshRunnerLaunch,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:
                 stopCleanup
                   ? options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "stop_cleanup" })
-                  : options.nativeSessionBackendFactory?.(nativeExecution),
+                  // A test backend stands in for the Runner: it sees the environment the Runner is launched with.
+                  : options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "execution", runnerEnvironment: () => nativeRunnerEnvironment }),
               useRunnerd: agent.adapterType === "paperclip_runner",
               adapterType: agent.adapterType,
               sessionGoalControl,
@@ -835,6 +857,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                     },
                     configuredModel,
                     sessionConfigMetadata,
+                    sessionConfigMetadata.sharedAudience ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId,
+                      runId: run.id, carry: sessionConfigMetadata.sharedAudience }) : null,
                   )!;
                 const displayId =
                   snapshot.providerSessionId ?? snapshot.sessionId;
@@ -872,7 +896,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
-              runnerEnvironment: {
+              runnerEnvironment: nativeRunnerEnvironment = {
                 ...configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys ?? []),
                 ...buildNativeProviderEnvironment(
                   adapterEnv,
@@ -1001,6 +1025,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         db,
         agent,
         runId: run.id,
+        runIdentity: {
+          issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
+          responsibleUserId: run.responsibleUserId ?? null,
+          activeIdentityContextId: run.activeIdentityContextId ?? null,
+        },
       });
       const runtimeToolDelivery =
         adapter.runtimeToolDelivery ?? "invocation_context";
@@ -1248,6 +1277,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
+    if (thrown instanceof ConfigurationSupersededFailure && thrown.beforeRunnerLaunch) {
+      // Refused before any Runner was spawned: no provider work, no output. Ownership is decided only by the
+      // heartbeat's owner-checked park, and another controller may already hold the run. Until then nothing
+      // run-wide is written or revoked here; the heartbeat revokes the run's tokens once the park proves it owned them.
+      preserveRunGatewayTokens = true;
+      throw thrown;
+    }
     // Control-only signals hand the run to another owner and publish nothing; keep them as they are.
     // Any other error's text can hold the run's output: without the masks keep only the fixed one.
     const controlOnly = [NativeCancellationPendingRecoveryError, NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError,

@@ -1,4 +1,5 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { providerInputRedactor } from "../../../services/provider-input-redaction.js";
 import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { logger } from "../../../middleware/logger.js";
@@ -67,6 +68,16 @@ export async function steerCommittedQueuedComment(
   db: Db,
   scope: SteeringScope & { commentId?: string },
 ) {
+  // Every message this can steer is named by a deferred wake of this issue's assignee: the heads of
+  // findAutomaticSteeringHead and findPendingManualSteer come only from such wakes, and the delivery re-reads one.
+  // The join below holds the assignee to scope.agentId. Without one there is nothing to steer, so do not read the
+  // whole issue and run rows. A tool boundary of every live turn asks this, and almost always nothing waits.
+  const [deferred] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+  )).limit(1);
+  if (!deferred) return;
   const [row] = await db.select({ issue: issues, run: heartbeatRuns }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
@@ -125,6 +136,11 @@ export async function steerCommittedQueuedComment(
         entry.comment.authorUserId !== answeredByUserId || entry.comment.authorAgentId) return;
   } else if (entry.source?.kind === "interaction") return;
   if (comment?.authorUserId && (await instanceSettingsService(db).getExperimental()).enableQueuedMessageSteerCountdown) return;
+  // Ours: an automatic steer goes only when the live run's input can be masked (provider-input-redaction.ts). Otherwise
+  // the message stays queued for the next run, whose preparation masks it or fails; a goal-comment steer refused for
+  // the same reason is not sent here instead.
+  if (!await providerInputRedactor(db, { companyId: scope.companyId, issueId: scope.issueId, runId: row.run.id })
+    .then(() => true, () => false)) return;
   const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
     targetRunId: row.run.id, commentId: head.commentId });
   const accepted = split
