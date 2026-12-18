@@ -153,7 +153,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   let home: string;
   let server: Awaited<ReturnType<typeof startServerProcess>>;
   // The agents named in the setting: one per company the tests make, fixed before the server starts.
-  const caseAgentIds = Array.from({ length: 32 }, () => randomUUID());
+  const caseAgentIds = Array.from({ length: 40 }, () => randomUUID());
   let nextCaseAgent = 0;
   // One agent is named in the setting in capital letters; the database keeps every id in lowercase.
   const capitalizedCaseAgentId = randomUUID();
@@ -387,6 +387,13 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     expect(feed.status).toBe(200);
     expect(JSON.stringify(feed.body)).not.toContain(f.connectionId);
     expect(JSON.stringify(feed.body)).not.toContain("content_deletion_case");
+    // So does the all-actors audit feed the activity page reads, as a list and as CSV.
+    for (const path of [`/companies/${f.companyId}/audit/agent-actions?actorScope=all`, `/companies/${f.companyId}/audit/agent-actions.csv?actorScope=all`]) {
+      const audit = await server.api("GET", path);
+      expect(audit.status).toBe(200);
+      expect(JSON.stringify(audit.body)).not.toContain(f.connectionId);
+      expect(JSON.stringify(audit.body)).not.toContain("content_deletion_case");
+    }
     expect(await tasksOf(f.companyId)).toHaveLength(2);
     // The second request is recorded on the connection as repeated, with the open case's task.
     const repeated = await recordedOn(f.connectionId, REPEATED);
@@ -542,6 +549,24 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     expect(skipped).toMatchObject({ skippedAgentIds: [pendingId], assigneeAgentId: nextId });
     expect(server.lines.filter((line) => line.connectionId === f.connectionId && typeof line.msg === "string"
       && (line.msg === MANY_LOG || line.msg.includes("first named")))).toEqual([]);
+    await expectNothingDeleted(f);
+  }, 120_000);
+
+  it("skips a paused named agent, whose runs would not start, and raises the case to the next named agent", async () => {
+    const pausedId = caseAgentIds[nextCaseAgent++]!;
+    const nextId = caseAgentIds[nextCaseAgent++]!;
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Deletion default", issuePrefix: `DD${companyId.slice(0, 6).toUpperCase()}` });
+    const [, next, reader] = await db.insert(agents).values([
+      { id: pausedId, companyId, name: "Case owner, paused", role: "general", status: "paused", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+      { id: nextId, companyId, name: "Case owner", role: "general", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+      { companyId, name: "Reader", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+    ]).returning();
+    const f = { companyId, caseAgent: next!, reader: reader!, ...(await googleConnection(companyId, reader!.id)) };
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    await expectCases(f, "requested", 1);
+    const [skipped] = await server.waitForLines((line) => line.msg === SKIPPED_LOG && line.connectionId === f.connectionId);
+    expect(skipped).toMatchObject({ skippedAgentIds: [pausedId], assigneeAgentId: nextId });
     await expectNothingDeleted(f);
   }, 120_000);
 
