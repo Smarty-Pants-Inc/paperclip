@@ -10,6 +10,7 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
+import { attentionService } from "../attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions, handOffAgedNativeTerminalHolds } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -135,13 +136,17 @@ child.on('exit', code => process.exit(code ?? 0));
     const checkpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string; providerSessionId: string };
     const resume = `thread/resume:${checkpoint.sessionId}`;
     const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;
+    const cards = async () => {
+      const feed = await attentionService(db).list(companyId, { userId: owner, view: "all" });
+      return feed.items.filter(item => item.subject.id === issueId || item.subject.metadata?.sourceIssueId === issueId);
+    };
     const settle = async () => {
       await writeFile(mode, "ok");
       await settleUnrecoverableExecutions(db, new Date());
       expect(await holds()).toMatchObject([{ status: "resolved", ownerType: "system", evidence: {
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
-    return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, drain, checkpoint, resume, status, settle,
+    return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
       async recover(fault: string) {
         await writeFile(mode, fault);
@@ -154,6 +159,7 @@ child.on('exit', code => process.exit(code ?? 0));
   realProcessIt.each(["system", "move_forward", "message", "/new"])("%s takes the recorded crash continuation once", async carrier => {
     const t = await task();
     expect(await t.status()).toBe("in_progress");
+    expect(await t.cards()).toHaveLength(0);
     expect(await t.holds()).toMatchObject([{ cause: "native_provider_process_crashed", ownerType: "system", status: "active" }]);
     await t.settle();
     if (carrier === "move_forward") {
@@ -198,6 +204,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(runs[2]).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId, errorCode: "native_provider_process_crashed" });
     if (fault === "timeout") expect(runs[2]!.error).toMatch(/response timed out|exceeded its bounded response deadline/);
     expect(await t.status()).toBe("blocked");
+    expect((await t.cards()).filter(item => item.subject.kind === "recovery_action")).toHaveLength(1);
     // Recovery of this run's files can finish after the crash. It does not authorize a third turn.
     const runId = runs[2]!.id;
     await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog",
@@ -211,13 +218,16 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.opens()).toHaveLength(3);
   }, 180_000);
 
-  realProcessIt.each(["changed contract", "different session", "non-Pi", "other source", "wrong delivery"])(
+  realProcessIt.each(["changed contract", "different session", "non-Pi", "other source", "wrong delivery", "missing keep"])(
     "refuses a superseded source before dispatch: %s", async mismatch => {
     const t = await task();
     await t.settle();
     const profile = t.crashed.runnerProfileJson!;
     const execution = profile.nativeExecutionInput as NativeExecutionInput;
-    if (mismatch === "wrong delivery") {
+    if (mismatch === "missing keep") {
+      await t.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,session}'` })
+        .where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    } else if (mismatch === "wrong delivery") {
       await t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
         '{crashSession,nativeSessionId}', to_jsonb(${randomUUID()}::text))` }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
     } else {
