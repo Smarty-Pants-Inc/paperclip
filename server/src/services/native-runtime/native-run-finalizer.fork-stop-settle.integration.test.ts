@@ -5,6 +5,8 @@ import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
+  agentWakeupRequests,
+  issueComments,
   companies,
   completionContracts,
   createDb,
@@ -29,6 +31,8 @@ import { reconcileNativeFinalizations } from "./native-finalization-reconciler.j
 import { admitPersonStop } from "./native-person-stop-delivery.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { issueService } from "../issues.js";
 
 describe("Native finalization after Stop or a dependency change", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -50,7 +54,8 @@ describe("Native finalization after Stop or a dependency change", () => {
     await temporary?.cleanup();
   });
 
-  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean } = {}) {
+  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean;
+    board?: { answer: string; blocked: boolean } } = {}) {
     seq += 1;
     const issueId = randomUUID(), contractId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: `Finalize saved result ${seq}`, status: "in_progress",
@@ -76,13 +81,31 @@ describe("Native finalization after Stop or a dependency change", () => {
     });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN,
       identity: { companyId, issueId, runId, agentId, sessionId: runId }, sourceInstanceId: contractId });
+    if (options.board) {
+      const [question] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+        authorUserId: userId, body: "Is the report ready?" }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, source: "automation",
+        reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, status: "claimed",
+        payload: { issueId, commentId: question!.id } }).returning();
+      await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, startedAt: sql`now()` }).where(eq(heartbeatRuns.id, runId));
+      await issueService(db).checkout(issueId, agentId, ["in_progress"], runId);
+      if (options.board.blocked) {
+        const [blocker] = await db.insert(issues).values({ companyId, title: "Input", status: "todo", assigneeAgentId: agentId }).returning();
+        await new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId }).execute({
+          tool: "set_dependencies", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(), blockedByTaskIds: [blocker!.id] },
+        });
+        expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual([blocker!.id]);
+      }
+    }
     await port.completeRun({
-      result: options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+      result: options.board ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+        summary: options.board.answer, continuation: { kind: "response_wake", summary: "Wait for reply", idempotencyKey: `answer-${seq}` },
+      } : options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false, criteria: [],
           remainingWork: [{ description: "Finish the task", blocksCompletion: true }] },
         continuation: { kind: "same_agent", summary: "Continue the task", idempotencyKey: `continue-${seq}` },
       } : CONTROL_PLANE_CONFORMANCE_RESULT,
-      terminal: options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }
+      terminal: options.yielded || options.board ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }
         : CONTROL_PLANE_CONFORMANCE_TERMINAL,
       callerResultId: `exhausted-result-${seq}`,
     });
@@ -116,6 +139,20 @@ describe("Native finalization after Stop or a dependency change", () => {
   const issueRow = (issueId: string) => db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
   const runCount = (issueId: string) => db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))).then(rows => rows[0]!.count);
+
+  it.each([false, true])("delivers the Board answer exactly once after set_dependencies (blocked: %s)", async blocked => {
+    const answer = "The report is ready. Would you like a copy?";
+    const { issueId, runId } = await seedAcceptedRun({ board: { answer, blocked } });
+    for (let pass = 0; pass < 2; pass++) {
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      await expect(coordinator(runId)).resolves.toMatchObject({ phase: "committed" });
+      const replies = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+        eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, agentId)));
+      expect(replies).toEqual([{ body: answer }]);
+    }
+    await expect(db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))
+      .resolves.toMatchObject([{ reasonCode: "board_response_waiting", decisionJson: { boardResponseWait: { runId } } }]);
+  });
 
   it("logs the status change when an unstopped task moves to review", async () => {
     const { issueId, runId } = await seedAcceptedRun({ brokenResult: true });
