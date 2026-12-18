@@ -1278,9 +1278,12 @@ export function IssuesList({
   );
   // Rows the hierarchy adds (a matched task's parents and children) can reference workspaces no page row does.
   // Read just those, so such a row shows its workspace name and filter button.
-  const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
-  const hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchyEnabled ? hierarchy.issues : [])
-    .filter((id) => !pageWorkspaceIds.has(id));
+  let hierarchyOnlyWorkspaceIds: string[] = [];
+  if (hierarchyEnabled && isolatedWorkspacesEnabled && hierarchy.issues.length > 0) {
+    const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
+    hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchy.issues)
+      .filter((id) => !pageWorkspaceIds.has(id));
+  }
   const hierarchyOnlyWorkspaceIdsKey = hierarchyOnlyWorkspaceIds.join(",");
   const hierarchyWorkspaceLookupEnabled =
     !!selectedCompanyId && isolatedWorkspacesEnabled && hierarchyOnlyWorkspaceIds.length > 0;
