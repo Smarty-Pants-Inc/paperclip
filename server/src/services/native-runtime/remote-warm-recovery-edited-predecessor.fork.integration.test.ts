@@ -104,7 +104,7 @@ describeEmbeddedPostgres("warm recovery of a predecessor whose instructions were
     const inspect = (allowPiInstructionChange: boolean | undefined) => inspectRemoteWarmSessionRecovery({
       db, identity, target, execution: current,
       matchesExecution: previous => matchesRemoteWarmExecution(previous, current, undefined, undefined, allowPiInstructionChange),
-      canReuseProcess: previous => JSON.stringify(previous.runtimeContext.aggregateDigest) === JSON.stringify(current.runtimeContext.aggregateDigest),
+      canReuseProcess: previous => "runtimeContext" in previous && previous.runtimeContext.aggregateDigest === current.runtimeContext.aggregateDigest,
       readControlState: () => ({ identity, commands: [], committedEvents: [{ eventType: "run.terminal", envelope: identity }] }),
       loadCheckpoint: () => ({ identity: { runId: priorRunId, companyId, issueId, agentId: options.predecessorAgent ?? agentId, sessionId },
         driverKind: "pi_rpc", providerSessionId: THREAD, activeTurnId: null, pendingRuntimeRequests: [] }) as never,
