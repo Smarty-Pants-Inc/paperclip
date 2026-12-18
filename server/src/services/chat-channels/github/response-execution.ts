@@ -13,6 +13,7 @@ export type GitHubResponseExecutionInput = {
   sourceMessageId: string | null;
   issueStatus: string;
   pausedNoticeVersionAt?: string;
+  checkClosedPause?: boolean;
   deliveryCreatedAt: Date;
   /** The request's conversation thread, such as `github:owner/repo:12` or `github:owner/repo:12:rc:34`. */
   threadId: string;
@@ -29,6 +30,7 @@ const STATUS_TEXT = {
 } as const;
 /** The status of a request whose run published its review check (githubRunPublishedReviewCheck). */
 export const GITHUB_HANDLED_CHECK_STATUS_TEXT = STATUS_TEXT.handled_check;
+export const GITHUB_PAUSED_STATUS_TEXT = STATUS_TEXT.paused;
 
 const finished = (status: string | undefined) => (FINISHED_RUN_STATUSES as readonly string[]).includes(status ?? "");
 
@@ -70,8 +72,8 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const requestRun = settlesFromRequestRun(state, input.issueStatus) ? finishedRequestRun : null;
   const answersRequest = ownsLatestRequest || !!requestRun;
   // A later block for unrelated work cannot pause an already skipped request again.
-  const closedPause = !answersRequest && input.pausedNoticeVersionAt && await closedBeforeRun(db, input)
-    ? new Date(input.pausedNoticeVersionAt) : null;
+  const closedPause = !answersRequest && (input.pausedNoticeVersionAt || input.checkClosedPause) && await closedBeforeRun(db, input)
+    ? (input.pausedNoticeVersionAt ? new Date(input.pausedNoticeVersionAt) : input.deliveryCreatedAt) : null;
   const run = closedPause ? null : requestRun ?? (terminal && (ownsLatestRequest || input.issueStatus === "blocked") ? latestRun : null);
 
   const reply = run && answersRequest ? await githubRunReplyState(db, {
@@ -108,7 +110,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
-    body, outcome, paused, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    body, outcome, paused, closingPause: !!closedPause, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
     /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
     runCreatedAt: run?.createdAt,

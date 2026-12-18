@@ -6,7 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
-import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
+import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, GITHUB_PAUSED_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
 import { closedBeforeRun, FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
 import { reconcileClosedGitHubResponse } from "./chat-channels/github/closed-delivery.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
@@ -62,6 +62,10 @@ const responseCommentDeleted = (error: unknown) => {
   return details?.code === "github_response_deleted";
 };
 const responseMarker = (source: Source) => isMainPullResponse(source) ? pullResponseMarker(source) : requestResponseMarker(source);
+const providerResponseVersion = (comment: Comment | null) => comment?.body?.match(/<!-- paperclip-response-version:([^ ]+) -->/)?.[1];
+const isRequestPause = (source: Source, comment: Comment) =>
+  comment.body?.startsWith(`${GITHUB_PAUSED_STATUS_TEXT}\n\n`) && comment.body.includes(requestResponseMarker(source)) &&
+  comment.body.includes(statusMarker) && !comment.body.includes("<!-- paperclip-response-state:final -->");
 
 async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = []): Promise<Comment | null> {
   const list = source.replyId ? `/pulls/${source.number}/comments` : `/issues/${source.number}/comments`;
@@ -118,7 +122,7 @@ export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
   input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
-    status?: boolean },
+    status?: boolean; closingPause?: boolean },
   assertCurrent: () => Promise<void>,
 ) {
   await assertCurrent();
@@ -196,7 +200,14 @@ export async function writeGitHubResponseComment(
     previous = await findResponseComment(source, api, shared ? await legacyPullResponseMarkers(db, source) : []);
   }
   await assertCurrent();
-  const providerVersion = previous?.body?.match(/<!-- paperclip-response-version:([^ ]+) -->/)?.[1];
+  // Re-read the actual publication before editing. A newer request may have
+  // taken the shared comment, or the recovered pause may have disappeared.
+  if (input.closingPause) {
+    if (!previous) throw conflict("GitHub response comment was deleted", { code: "github_response_deleted" });
+    if (!isRequestPause(source, previous))
+      return settleStatus({ id: String(previous.id), url: previous.html_url }, "status_superseded");
+  }
+  const providerVersion = providerResponseVersion(previous);
   const keepsResponse = holdsPublishedResponse(previous?.body);
   if (shared && input.status && previous && (keepsResponse || (providerVersion && Date.parse(providerVersion) > versionAt.getTime())))
     return settleStatus({ id: String(previous.id), url: previous.html_url }, keepsResponse ? "published_response_kept" : "status_superseded");
@@ -291,6 +302,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       };
       await assertCurrent();
       let onlyExisting = false;
+      let closingPause = false;
       let finalVersionAt: Date | undefined;
       let requestPaused = false;
       let preserveFinal = false;
@@ -301,6 +313,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
           agentId: source.endpoint.assignedAgentId!, issueId: source.conversation.issueId!, deliveryId,
           sourceMessageId: source.sourceMessageId, issueStatus: source.issueStatus,
+          checkClosedPause: existing.result?.checkClosedPause === true,
           pausedNoticeVersionAt: existing.result?.id && existing.result.pausedVersion && !existing.result.final
             ? String(existing.result.versionAt ?? source.delivery.createdAt.toISOString()) : undefined,
           deliveryCreatedAt: source.delivery.createdAt, threadId: source.conversation.externalThreadId,
@@ -347,7 +360,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         pausedVersion = execution.paused ? execution.version : undefined;
         requestPaused = execution.paused;
         preserveFinal = execution.reply === "confirmed" || execution.reviewCheck;
-        onlyExisting = preserveFinal && !existing.result?.id;
+        closingPause = execution.closingPause;
+        onlyExisting = (closingPause || preserveFinal) && !existing.result?.id;
         finalBody = execution.body;
         finalVersionAt = execution.versionAt;
         if (finalBody === undefined && existing.result?.id && (!isMainPullResponse(source) ||
@@ -401,7 +415,9 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }
       }
-      if (isMainPullResponse(source)) {
+      // For a skipped request, a newer staged acknowledgement alone does not
+      // own the shared comment. The writer checks its marker and version instead.
+      if (isMainPullResponse(source) && !closingPause) {
         const versionAt = finalVersionAt ?? new Date();
         const [newer] = await db.select({ id: chatActions.id }).from(chatActions)
           .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatActions.deliveryId), eq(chatDeliveries.companyId, chatActions.companyId)))
@@ -432,10 +448,13 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       const github = await githubBotRepositoryClient(db, source.endpoint.companyId, source.endpoint.id, source.repositoryId, lease.fetch);
       const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
       const api: Api = { request: (path, options) => github(`${prefix}${path}`, options) };
-      if (onlyExisting && !(await findResponseComment(source, api))) {
+      const recovered = onlyExisting ? await findResponseComment(source, api) : null;
+      if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
         const existing = await stageResponse(db, source);
         await lease.commit(async tx => {
-          await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id));
+          await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
+            result: closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
+          }).where(and(eq(chatActions.id, existing.id), sql`${chatActions.result}->>'final' is distinct from 'true'`));
           await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
             companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
             conversationId: source.conversation.id, deliveryId: source.delivery.id,
@@ -443,8 +462,12 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         });
         return;
       }
+      if (closingPause && recovered) {
+        const version = Date.parse(providerResponseVersion(recovered) ?? "");
+        if (Number.isFinite(version)) finalVersionAt = new Date(version);
+      }
       return writeGitHubResponseComment(db, source, api, lease,
-        { body: finalBody, final: !requestPaused,
+        { body: finalBody, final: !requestPaused, closingPause,
           acknowledgement: false, status: true, preserveFinal, pausedVersion,
           versionAt: finalVersionAt ?? new Date() }, assertCurrent);
     });

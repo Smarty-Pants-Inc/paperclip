@@ -1,6 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { chatActions, chatEndpoints, type Db } from "@paperclipai/db";
-import { stageGitHubDeliveryReceiptRemoval } from "../../chat-receipt-reactions.js";
+import { chatActions, chatEndpoints } from "@paperclipai/db";
 import { notifyChatResponseAvailability } from "../../chat-response-availability.js";
 import type { DbOrTransaction } from "../runtime-types.js";
 import { notifyGitHubReviewChecks } from "./review-check-work.js";
@@ -10,24 +9,18 @@ import { notifyGitHubReviewChecks } from "./review-check-work.js";
 export async function reconcileClosedGitHubResponse(tx: DbOrTransaction, scope: {
   companyId: string; endpointId: string; deliveryId: string;
 }) {
-  const [response] = await tx.select().from(chatActions).where(and(
+  // A missing ID can mean GitHub accepted the POST but the response was lost.
+  // Only the acknowledgement worker can check the provider under the lease.
+  const [pending] = await tx.update(chatActions).set({ status: "received", updatedAt: new Date(),
+    result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || '{"checkClosedPause":true}'::jsonb`,
+  }).where(and(
     eq(chatActions.companyId, scope.companyId), eq(chatActions.endpointId, scope.endpointId),
     eq(chatActions.deliveryId, scope.deliveryId), eq(chatActions.kind, "github_response_comment"),
     inArray(chatActions.status, ["received", "processed", "failed"]),
     sql`${chatActions.result}->>'final' is distinct from 'true'`,
-  )).for("update");
-  if (!response?.conversationId) return;
-  if (!response.result?.id) {
-    // No placeholder to edit. Retire the eyes receipt, not a new comment.
-    await tx.update(chatActions).set({ status: "processed", updatedAt: new Date(),
-      result: { final: true, statusNotice: false, code: "task_closed" },
-    }).where(eq(chatActions.id, response.id));
-    await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, { ...scope, conversationId: response.conversationId });
-  } else if (response.result.pausedVersion) {
-    // Only the acknowledgement worker may edit a pause under the publication lease.
-    await tx.update(chatActions).set({ status: "received", updatedAt: new Date() }).where(eq(chatActions.id, response.id));
-  } else return;
-  await notifyChatResponseAvailability(tx, { companyId: scope.companyId, deliveryId: scope.deliveryId });
+    sql`(${chatActions.result}->>'id' is null or ${chatActions.result}->>'pausedVersion' is not null)`,
+  )).returning({ id: chatActions.id });
+  if (pending) await notifyChatResponseAvailability(tx, { companyId: scope.companyId, deliveryId: scope.deliveryId });
 }
 
 export async function revisitClosedGitHubDelivery(tx: DbOrTransaction, scope: { companyId: string; issueId: string; requestId: string }) {
