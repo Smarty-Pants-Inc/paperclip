@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -39,8 +40,8 @@ export function blockerAttentionActiveWakeStatusCondition() {
  * blocked roots actually have an unresolved explicit `blocks` relation (or a
  * `done` blocker with an execution workspace that may still be pending
  * finalize) or an open non-hidden child task. Roots with no edges only depend
- * on whether the root itself has a live run or active wake, avoiding extra BFS
- * and evidence round-trips.
+ * on whether the root has a live run, an active wake or a system-held native
+ * recovery, avoiding extra BFS and evidence round-trips.
  */
 export async function probeBlockedRootsFastPath(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
@@ -110,6 +111,13 @@ export async function probeBlockedRootsFastPath(
               and ${blockerAttentionActiveWakeStatusCondition()}
               and (${agentWakeupRequests.runId} is null or ${activeBlockerRunStatusCondition()})
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
+          )
+          or exists (
+            select 1
+            from ${issueRecoveryActions}
+            where ${issueRecoveryActions.companyId} = ${companyId}
+              and ${issueRecoveryActions.sourceIssueId} = p.id
+              and ${systemHeldNativeTerminalHoldCondition()}
           )
         )
       end as has_active_work
