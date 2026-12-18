@@ -52,7 +52,7 @@ const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
 };
 
-import { authorizationService, issuePrivacyMode, type AuthorizationActor } from "../services/authorization.js";
+import { authorizationService, issuePrivacyMode, readActiveCompanyMembership, type AuthorizationActor } from "../services/authorization.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { canActorReadCase } from "../services/case-access.js";
@@ -416,12 +416,11 @@ export function setupLiveEventsWebSocketServer(
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
           return active.length > 0;
         }
-        const membership = await db.select({ id: companyMemberships.id }).from(companyMemberships)
-          .where(and(eq(companyMemberships.companyId, context!.companyId), eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, context!.actorId), eq(companyMemberships.status, "active"))).limit(1);
+        // Read as the company scope decision reads it, so a folded decision that checks both reads it once.
+        const membership = await readActiveCompanyMembership(db, context!.companyId, "user", context!.actorId);
         const admin = context!.actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
           .where(and(eq(instanceUserRoles.userId, context!.actorId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
-        return membership.length > 0 || admin;
+        return membership !== null || admin;
       };
       const principalActive = folded || foldedContext || await eventRead(reads, event, viewer, "principal", readPrincipal);
       if (!principalActive) return null;
@@ -449,20 +448,24 @@ export function setupLiveEventsWebSocketServer(
         readBindings.push(run);
         if (run.issueId) navigationTask = { id: run.issueId, parentId: run.parentId };
       }
-      // A folded transcript decision also checks the transcript's company scope, so it is kept apart from the others.
-      const decisionKey = `read:${foldedContext && transcriptEvent ? "transcript:" : ""}${issueId ?? ""}:${runId ?? ""}`;
+      // A folded decision of a board page (a cloud page) checks its company scope too, so its task decision is one
+      // SQL read, as a signed-in page's is. A folded transcript decision checks it for every context. A decision
+      // that checks the company scope is kept apart from one that does not.
+      const foldedScope = foldedContext && (transcriptEvent || context!.actor.type === "board");
+      const decisionKey = `read:${foldedScope ? "scope:" : ""}${issueId ?? ""}:${runId ?? ""}`;
       const decision = await eventRead(reads, event, viewer, decisionKey, async () => {
         let bindings = readBindings;
         let run: Awaited<ReturnType<typeof readRunBinding>> | undefined;
         if (folded || foldedContext) {
           if (foldedContext && !(await readPrincipal())) return null;
-          if ((folded || transcriptEvent) && !(await canReadCompany(event.companyId))) return null;
+          if ((folded || foldedScope) && !(await canReadCompany(event.companyId))) return null;
           run = runId ? await readRunBinding(runId) : undefined;
           if (runId && !run) return null;
           if (run) bindings = [...readBindings, run];
         }
+        const verifiedScope = useSessionReads || (foldedScope && context!.actor.type === "board");
         return (await getHeartbeatRunReadDecisions(db, access, context!.actor, bindings,
-          useSessionReads ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean) ? { run } : null;
+          verifiedScope ? { verifiedCompanyScopeReadId: event.companyId } : undefined)).every(Boolean) ? { run } : null;
       });
       if (!decision) return null;
       if (decision.run?.issueId) navigationTask = { id: decision.run.issueId, parentId: decision.run.parentId };
