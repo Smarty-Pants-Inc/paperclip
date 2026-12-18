@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentTaskSessions, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueRecoveryActions, issues,
+import { activityLog, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -40,7 +40,9 @@ describe("a first native provider process crash", () => {
   async function crashedRun(failure: Error = new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null),
     options: { beforeRun?: (f: { companyId: string; issueId: string }) => Promise<void> | void; pi?: boolean;
       /** A later run of the same task, on the given saved session (the task's earlier crash is `retryOfRunId`). */
-      on?: { companyId: string; agentId: string; issueId: string; boardUserId: string; sessionId: string; retryOfRunId: string } } = { pi: true }) {
+      on?: { companyId: string; agentId: string; issueId: string; boardUserId: string; sessionId: string; retryOfRunId: string };
+      /** More of the crashed run's own context (a person's Retry). */
+      context?: Record<string, unknown> } = { pi: true }) {
     const companyId = options.on?.companyId ?? randomUUID(), agentId = options.on?.agentId ?? randomUUID(),
       issueId = options.on?.issueId ?? randomUUID(), runId = randomUUID(), boardUserId = options.on?.boardUserId ?? `board-${companyId}`;
     if (!options.on) {
@@ -53,7 +55,8 @@ describe("a first native provider process crash", () => {
         assigneeAgentId: agentId, createdByUserId: boardUserId, responsibleUserId: boardUserId });
     }
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: boardUserId,
-      contextSnapshot: options.on ? { issueId, previousRunId: options.on.retryOfRunId, retryOfRunId: options.on.retryOfRunId } : { issueId },
+      contextSnapshot: { issueId, ...options.context,
+        ...(options.on ? { previousRunId: options.on.retryOfRunId, retryOfRunId: options.on.retryOfRunId } : {}) },
       ...(options.on ? { nativeSessionId: options.on.sessionId, retryOfRunId: options.on.retryOfRunId } : {}) });
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
@@ -148,7 +151,7 @@ describe("a first native provider process crash", () => {
       continuations: next.length,
       sessionContinued: next[0]?.sessionIdBefore ?? null,
       freshSession: snapshot?.forceFreshSession === true,
-      keptSession: snapshot?.keepSessionContinuation === true,
+      keptSession: ((await holdOf(f.issueId))?.evidence.freshContinuation as { session?: unknown } | undefined)?.session === "kept",
     }).toEqual({
       hold: { kind: "active_run_watchdog", cause: "native_provider_process_crashed", ownerType: "system" },
       taskAfterRelease: "in_progress",
@@ -226,6 +229,67 @@ describe("a first native provider process crash", () => {
     const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, repeat!.id));
     expect(after, "the system's pass leaves the repeat with the board").toMatchObject({ ownerType: "board", status: "active" });
   }, 120_000);
+
+  /** A person's message on the task and its wake, as the comment route makes them. */
+  async function say(f: { companyId: string; agentId: string; issueId: string; boardUserId: string }, body: string, reset = false) {
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.boardUserId, body } as typeof issueComments.$inferInsert).returning();
+    await heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: comment!.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: f.boardUserId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: comment!.id, wakeCommentId: comment!.id,
+        source: "issue.comment", wakeReason: "issue_commented", ...(reset ? { forceFreshSession: true } : {}) } });
+    return comment!;
+  }
+  /** The task's runs after the crash, each with whether it starts a new conversation or resumes the crashed run's. */
+  async function nextRuns(f: { companyId: string; agentId: string; runId: string }, crashedSession: string | null) {
+    return (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
+      .filter(run => run.id !== f.runId)
+      .map(run => ({ fresh: (run.contextSnapshot as Record<string, unknown> | null)?.forceFreshSession === true,
+        sameSession: run.sessionIdBefore === crashedSession }));
+  }
+  const personWakes = (f: { companyId: string; issueId: string }) => db.select({ status: agentWakeupRequests.status })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+
+  it("gives the board the crash of a person's Retry that already kept the session, never a fresh session", async () => {
+    const f = await crashedRun(undefined, { pi: true, context: { taskRetryRequestId: randomUUID() } });
+    const [crashed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await release(f);
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    expect({ hold: { ownerType: (await holdOf(f.issueId))?.ownerType, status: (await holdOf(f.issueId))?.status },
+      runs: await nextRuns(f, crashed!.nativeSessionId) }).toEqual({ hold: { ownerType: "board", status: "active" }, runs: [] });
+  }, 120_000);
+
+  it("gives the board a crash whose run left a person's message waiting, never a fresh session", async () => {
+    // The message arrives while the crashing run still holds the task, so it waits as saved input.
+    let message: { id: string } | undefined;
+    const f = await crashedRun(undefined, { pi: true, beforeRun: async g => {
+      const [task] = await db.select().from(issues).where(eq(issues.id, g.issueId));
+      message = await say({ ...g, agentId: task!.assigneeAgentId!, boardUserId: task!.createdByUserId! }, "Please also check March.");
+    } });
+    const [crashed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await release(f);
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    expect(message, "the person's message was saved").toBeDefined();
+    expect({ hold: { ownerType: (await holdOf(f.issueId))?.ownerType, status: (await holdOf(f.issueId))?.status },
+      runs: await nextRuns(f, crashed!.nativeSessionId), personWakes: (await personWakes(f)).map(wake => wake.status) })
+      .toEqual({ hold: { ownerType: "board", status: "active" }, runs: [], personWakes: ["deferred_issue_execution"] });
+  }, 120_000);
+
+  it.each([{ reset: false, outcome: "continues on the SAME session" }, { reset: true, outcome: "keeps the person's own reset to a new session" }])(
+    "a person's message after the system's pass joins its continuation, which $outcome", async ({ reset }) => {
+      const f = await crashedRun();
+      const [crashed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      await release(f);
+      await settleUnrecoverableExecutions(db, new Date());
+      await say(f, reset ? "/new Start over from the summary." : "Please also check March.", reset);
+      await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+      expect({ kept: ((await holdOf(f.issueId))?.evidence.freshContinuation as { session?: unknown } | undefined)?.session ?? null,
+        runs: await nextRuns(f, crashed!.nativeSessionId) })
+        .toEqual({ kept: "kept", runs: [{ fresh: reset, sameSession: true }] });
+    }, 120_000);
 
   it("keeps a person-owned stop of the same shape with the board (guard)", async () => {
     const f = await crashedRun();
