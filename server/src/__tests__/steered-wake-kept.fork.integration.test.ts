@@ -89,7 +89,7 @@ const support = await getEmbeddedPostgresTestSupport();
       payload: { prpEvent: { turnId: "turn-1", itemId, payload } } });
     await event(1, "turn.started", {}, "turn-1", 1);
     const entered = (seq: number) => event(seq, "item.started", { kind: "userMessage" }, `turn-1:input:${kiwiId}`, 61);
-    const finalMessage = (seq: number) => event(seq, "item.completed", { kind: "agentMessage", channel: "final" }, "turn-1:final", 62);
+    const finalMessage = (seq: number) => event(seq, "item.completed", { kind: "agentMessage", channel: "final", answers: [kiwiId] }, "turn-1:final", 62);
     if (input.noEntryEvent) { if (input.reply === "after_ack") await finalMessage(2); }
     else if (input.reply === "after_ack") { await entered(2); await finalMessage(3); }
     else if (input.reply === "before_ack" || input.reply === "late_save_early_write") { await finalMessage(2); await entered(3); }
@@ -534,7 +534,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.settle()).toMatchObject({ status: "in_progress", conversationState: "active" });
   }, 60_000);
 
-  it("a reply saved AFTER the acknowledgement covers it: no second delivery (never answered twice)", async () => {
+  it("a reply naming the message AFTER the acknowledgement covers it: no second delivery (never answered twice)", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack" });
     await f.end();
     expect(owners(await f.deliveries())).toBe(0);
@@ -547,9 +547,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries())).toBe(1);
   }, 60_000);
 
-  // The chat's state after the turn: a later message stays 'pending' (the chat keeps working) unless the run saved an exact reply to it. One reply saved AFTER the acknowledgement answers every
-  // message acknowledged before it, so the chat waits for the person; a reply saved BEFORE the acknowledgement answers nothing new.
-  it("one reply saved after the acknowledgement settles the chat to waiting: the steered message is not left pending", async () => {
+  it("a reply naming the steered message after its acknowledgement settles the chat to waiting", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack" });
     expect(await f.settle()).toMatchObject({ status: "in_review", conversationState: "waiting" });
   }, 60_000);

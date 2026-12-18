@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import * as native from "../services/native-runtime/native-session-executor.js";
+import { settleConversationTurn } from "../services/agent-conversations.js";
+import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
+import { steeredWakeReleaseWork } from "../services/steered-wake-release-work.js";
 import {
   agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   nativeRunFinalizations,
@@ -48,7 +52,8 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: issue!.id, invocationSource: "on_demand", createdAt: runCreatedAt, startedAt: runCreatedAt,
       runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
-      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: opening } });
+      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: opening,
+        conversationSessionGeneration: issue!.conversationSessionGeneration } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: "executing",
       controllerBootId: currentControllerBootId(), controllerGeneration: 0, leaseExpiresAt: new Date(Date.now() + 600_000) });
@@ -56,7 +61,7 @@ const support = await getEmbeddedPostgresTestSupport();
       payload: { prpEvent: { turnId: "turn-1" } } });
     if (input.activeTurn ?? true) await startTurn();
     if (input.reply) await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent",
-      authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(60_000) });
+      authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(20_000) });
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user",
       authorUserId: userId, body: "reply with KIWI", createdAt: at(30_000) });
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
@@ -79,6 +84,42 @@ const support = await getEmbeddedPostgresTestSupport();
   it("sends the message saved mid-first-turn at its save (the first-reply hold is gone)", async () => {
     const f = await seed();
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
+  }, 60_000);
+
+  it.each(["omitted", "empty", "opening", "follow-up"])("after an opening reply, final attribution: %s", async attribution => {
+    const f = await seed({ reply: true });
+    // Substitute only the attached transport. The worker reserves the input and writes the ACK and wake cancellation.
+    const transport = vi.spyOn(native, "steerNativeSession").mockResolvedValue({ turnId: "turn-1" });
+    try {
+      expect(await steerCommittedQueuedComment(db, f.scope)).toMatchObject({ turnId: "turn-1" });
+    } finally { transport.mockRestore(); }
+    const wakeStatus = async () => (await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, f.companyId)))[0]!.status;
+    expect(await wakeStatus()).toBe("cancelled");
+    const named = attribution === "follow-up";
+    const answers = attribution === "omitted" ? undefined : attribution === "empty" ? [] : [named ? f.kiwiId : f.alphaId];
+    const sourceEventId = `${f.runId}:3`;
+    const event = { companyId: f.companyId, runId: f.runId, agentId: f.agentId };
+    await db.insert(heartbeatRunEvents).values([
+      { ...event, seq: 2, eventType: "item.started", sourceEventId: `${f.runId}:2`,
+        payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${f.kiwiId}`, payload: { kind: "userMessage" } } } },
+      { ...event, seq: 3, eventType: "item.completed", sourceEventId,
+        payload: { prpEvent: { turnId: "turn-1", itemId: "turn-1:final", payload: { kind: "agentMessage", channel: "final", answers } } } },
+    ]);
+    const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.agentId, createdByRunId: f.runId, body: named ? "KIWI" : "More about ALPHA", createdAt: new Date(Date.now() + 1) }).returning();
+    const [run] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId)).returning();
+    await recordRunPresentationDecision(db, { companyId: f.companyId, runId: f.runId, issueId: f.issueId,
+      decision: { schema: "paperclip.run_presentation_decision.v1", resolverVersion: "1", chosenSource: "final_agent_message",
+        sourceEventId, commentAction: "create", commentId: reply!.id, activityDisposition: "collapse", reasonCodes: [] } });
+    await settleConversationTurn(db, run!);
+    const work = steeredWakeReleaseWork(db);
+    const { rows } = await work.load({ companyId: f.companyId, runId: f.runId });
+    await work.check(rows[0]!);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const owed = (await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId);
+    expect({ state: issue!.conversationState, wake: await wakeStatus(), owed: owed?.commentId === f.kiwiId && owed.deliveryOwner })
+      .toEqual(named ? { state: "waiting", wake: "cancelled", owed: false } : { state: "active", wake: "deferred_issue_execution", owed: true });
   }, 60_000);
 
   // B and C: the Pi driver drains EVERY steered id it holds into its next final, whatever that final's prose answers, so a
