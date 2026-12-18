@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
@@ -79,6 +80,46 @@ export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { company
     ? { ...holder, checkboxSelection: null } : holder;
   if (context.paperclipWake) context.paperclipWake = without(context.paperclipWake);
   return without(wakePayload);
+}
+
+/**
+ * Revision evidence for stored text: the digest of the stored (unmasked) value's canonical JSON. A masked projection keeps
+ * it beside the masked text, so a reader that must tell whether the stored text changed (a delivered snapshot, a receipt,
+ * a log line) compares digests and never holds or binds the text itself.
+ */
+export function storedRevisionSha256(value: unknown) {
+  return normalizedContentHash(value ?? null);
+}
+
+/** A masked projection of a list of stored items: the kept items masked, the ids of those left out, and per kept item the
+ * digest of its stored revision (storedRevisionSha256 of `revisionOf(item)`, the whole item by default). */
+export type MaskedItems<T> = { kept: T[]; left: string[]; revisions: Record<string, string> };
+
+/**
+ * Ours: the one masked projection of stored answer text that an agent is returned or a record keeps (a run's saved
+ * continuation, a card an agent reads or resolves, a question's metadata). It masks with the values registered for every
+ * run of the task and the reading run, both registries (providerInputRedactor), not only one run's tool registry. An item
+ * whose question or choice ids hold a registered value is left out whole (its id is returned): masking would rewrite an
+ * id. Each kept item carries the digest of its stored revision, kept apart from the masked text.
+ */
+export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string; runId: string | null }) {
+  const mask = await providerInputRedactor(db, scope);
+  const active = mask.values.length > 0;
+  return {
+    /** Whether anything is registered for the scope: with nothing registered, the stored text is returned as it is. */
+    active,
+    /** One value masked whole (it throws PROVIDER_INPUT_ID_HOLDS_VALUE when an id holds a registered value). */
+    value: <V>(value: V): V => active ? mask(value) : value,
+    /** Each item masked on its own; one whose ids hold a registered value is left out. */
+    items: <T extends Record<string, unknown>>(items: readonly T[], idOf: (item: T) => string,
+      revisionOf: (item: T) => unknown = item => item): MaskedItems<T> => {
+      const { kept, left } = active ? maskEachLeavingOutRefused(mask, [...items], idOf) : { kept: [...items], left: [] as string[] };
+      const leftIds = new Set(left);
+      const revisions: Record<string, string> = {};
+      for (const item of items) if (!leftIds.has(idOf(item))) revisions[idOf(item)] = storedRevisionSha256(revisionOf(item));
+      return { kept, left, revisions };
+    },
+  };
 }
 
 /** Each item masked on its own with `mask`: one whose ids hold a registered value is left out (its id is returned). */
