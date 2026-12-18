@@ -24,13 +24,14 @@ describe("a stranded task waiting for a shared workspace", () => {
   }, 30_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  async function sweep(scenario: "live" | "no retry" | "earlier row" | "own stale" | "other stale" | "not stale" | "secret" | "retry" | "spent") {
+  async function sweep(scenario: "live" | "no retry" | "earlier row" | "own stale" | "other stale" | "not stale" | "secret" | "retry" | "spent" | "refused" | "stopped") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const holderId = randomUUID(), retryId = randomUUID();
     const holderIssueId = scenario === "other stale" ? randomUUID() : issueId;
-    const checkAt = scenario === "retry" || scenario === "spent" ? null : new Date(Date.now() + 60 * 60_000);
+    const checkAt = ["retry", "spent", "refused", "stopped"].includes(scenario) ? null : new Date(Date.now() + 60 * 60_000);
     await db.insert(companies).values({ id: companyId, name: "Shared workspace", defaultResponsibleUserId: "board", issuePrefix: `SW${companyId.slice(0, 6)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle",
+      adapterConfig: scenario === "refused" ? { provider: "openai_dot" } : {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check progress", status: "in_progress", assigneeAgentId: agentId,
       monitorNextCheckAt: checkAt, executionPolicy: checkAt ? { mode: "normal", commentRequired: true, stages: [],
         monitor: { nextCheckAt: checkAt.toISOString(), notes: "check" } } : null });
@@ -44,13 +45,14 @@ describe("a stranded task waiting for a shared workspace", () => {
       const configurationIncomplete = scenario === "secret" ? { reason: "secret_binding_missing" }
         : { reason: "shared_realization_unsupported", issueId,
           ...(scenario === "not stale" ? {} : { holderStale: true, holderRunId: holderId }) };
-      const later = ["own stale", "not stale", "secret", "retry", "spent"].includes(scenario);
+      const later = !checkAt || ["own stale", "not stale", "secret"].includes(scenario);
       await db.insert(heartbeatRuns).values({ ...run, id: retryId, issueId, nativeIssueId: issueId, status: "failed",
         scheduledRetryReason: "workspace_busy", contextSnapshot: { issueId, retryReason: "workspace_busy",
           ...(scenario === "spent" ? { executionRetryAccounting: { version: 1, failureRetries: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
             maxTurnContinuations: 0 } } : {}) },
         createdAt: at(scenario === "earlier row" ? "05:42:30" : "05:43:30"), startedAt: at("06:54:20"),
-        finishedAt: at(later ? "06:55:31" : "06:54:21"), errorCode: "configuration_incomplete", resultJson: { configurationIncomplete } });
+        finishedAt: at(later ? "06:55:31" : "06:54:21"), errorCode: "configuration_incomplete", resultJson: { configurationIncomplete,
+          ...(scenario === "stopped" ? { personStop: { userId: "board", requestedAt: at("06:55:31").toISOString() } } : {}) } });
     }
     let selected: string | null = null;
     const heartbeat = heartbeatService(db);
@@ -86,6 +88,17 @@ describe("a stranded task waiting for a shared workspace", () => {
     expect(retries).toHaveLength(1);
     expect(retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure" });
     expect(f.actions).toHaveLength(0);
+  });
+
+  it.each(["refused", "stopped"] as const)("does not strand a refused retry or override a person's Stop: %s", async scenario => {
+    const f = await sweep(scenario);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId))).toHaveLength(0);
+    if (scenario === "stopped") {
+      expect(f.actions).toHaveLength(0);
+      return;
+    }
+    expect(f.actions).toMatchObject([{ ownerType: "board", cause: "configuration_incomplete", nextAction: expect.stringContaining("Stop the other run") }]);
+    expect(f.issue.status).toBe("blocked");
   });
 
   it.each([["other stale", "Stop the other run"], ["spent", "Stop the other run"], ["not stale", "Select an isolated task workspace"],

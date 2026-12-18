@@ -1089,6 +1089,8 @@ const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTabl
  * escalates the task once instead of trying again on every pass. */
 export type StrandedRecoveryOutcome = {
   retryExhausted?: boolean;
+  /** Stop won the scheduler's locked recheck after the sweep read the run. */
+  personStopped?: boolean;
   /** The person's original Retry or message no longer authorizes this run's
    * continuation (for example the task or its message changed since). */
   continuationRefused?: boolean;
@@ -5024,6 +5026,8 @@ export function recoveryService(
     const ordinary = { latest: run, ownWait: false };
     if (run?.status !== "failed" || run.errorCode !== "configuration_incomplete") return ordinary;
     const gap = readConfigurationIncompletePayload(run);
+    // The actual failure takes precedence: a missing secret on a workspace
+    // retry still needs the secret step, regardless of the earlier wait.
     if (gap?.reason !== "shared_realization_unsupported" || gap.holderStale !== true) return ordinary;
     const holderId = readNonEmptyString(gap.holderRunId);
     if (!holderId || !isUuidLike(holderId) || holderId === run.id) return ordinary;
@@ -5639,7 +5643,7 @@ export function recoveryService(
       // own run needs no configuration change. Honor an existing wait first;
       // otherwise use the same bounded scheduler and predecessor claim.
       if (executionRecoverySource?.agentId === agentId && (participant ?? stranded).ownWait) {
-        if (await hasPersistedDurableWaitPath(issue, latestRun, pass)) {
+        if (personStopOutcome(executionRecoverySource.resultJson) || await hasPersistedDurableWaitPath(issue, latestRun, pass)) {
           result.skipped += 1;
           continue;
         }
@@ -5649,7 +5653,9 @@ export function recoveryService(
           result.issueIds.push(issue.id);
           continue;
         }
-        if (!outcome.retryExhausted) {
+        // Only a person's Stop ends recovery here. Any other refusal, like
+        // exhaustion, leaves no successor and needs the normal workspace step.
+        if (outcome.personStopped) {
           result.skipped += 1;
           continue;
         }
