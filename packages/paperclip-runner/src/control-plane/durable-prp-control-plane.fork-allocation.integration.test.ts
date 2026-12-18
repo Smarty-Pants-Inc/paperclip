@@ -540,20 +540,27 @@ describe("completed tool results", () => {
     return { command, input };
   }
 
-  async function withPlane<T>(answers: Record<string, unknown>, body: (core: DurablePrpControlPlane, runner: Runner, records: Map<string, string>, root: string) => Promise<T>) {
+  /** The sha256 of a value's JSON, as the marker of a compacted answer carries it. */
+  const wireSha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+  /** `database` stands for the server's checkpoint rows; `loadable` is whether the persistence can read a record back; `failures.next` makes the next write fail. */
+  async function withPlane<T>(answers: Record<string, unknown>, body: (core: DurablePrpControlPlane, runner: Runner, records: Map<string, string>, root: string,
+    failures: { next: number; resets: number }) => Promise<T>, loadable = true) {
+    const failures = { next: 0, resets: 0 };
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-compaction-"));
     const records = new Map<string, string>();
     const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
       onSemanticToolInput: async call => ({ result: answers[call.callId] }) });
     core.setCheckpointPersistence(async saved => {
-      if (saved.reset) records.clear();
+      if (failures.next > 0) { failures.next -= 1; throw new Error("database unavailable"); }
+      if (saved.reset) { records.clear(); failures.resets += 1; }
       for (const [key, text] of saved.changedRecords) records.set(key, text);
       for (const key of saved.removedRecords) records.delete(key);
-    });
+    }, loadable ? { loadRecord: async (_runId, part) => records.get(part) ?? null } : undefined);
     try {
       await core.start();
       const runner = await connectRunner(core, core.issueBootstrapTicket());
-      const out = await body(core, runner, records, root);
+      const out = await body(core, runner, records, root, failures);
       runner.close();
       return out;
     } finally {
@@ -562,19 +569,62 @@ describe("completed tool results", () => {
     }
   }
 
-  it("retains a completed, acknowledged 300 KB tool result as its digest only, in the journal view and its checkpoint record", async () => {
+  it("holds a completed, acknowledged 300 KB tool result as its digest in memory while the persisted record stays whole", async () => {
     const result = { text: "r".repeat(BIG), rows: [1, 2, 3] };
     await withPlane({ "call-big": result }, async (core, runner, records) => {
       const { command } = await answeredCall(core, runner, { callId: "call-big", operationId: "get_task_context", sourceSeq: 1, result }, true);
       await core.flushCheckpoint();
       const journaled = core.store.state.commands.find(entry => entry.commandId === command.commandId)!;
       expect(JSON.stringify(journaled).length).toBeLessThan(4_096);
-      expect(JSON.stringify(journaled.payload.result)).toContain(sha(result));
-      // The checkpoint record (what the database holds) and every other field of the command are as they were.
-      const record = [...records].find(([key]) => key.startsWith("command:"))![1];
-      expect(record.length).toBeLessThan(4_096);
+      expect(journaled.payload.result).toEqual({ compacted: true, digest: wireSha(result), bytes: JSON.stringify(result).length });
       expect(journaled.payload).toMatchObject({ callId: "call-big", operationId: "get_task_context", isError: false, inputDigest: sha({ args: { id: "call-big" } }) });
       expect(journaled.status).toBe("completed");
+      // What the database holds, read back through the decoder the server uses: the command, completed, with its whole answer.
+      const decoded = decodeDurablePrpCheckpoint(new Map(records));
+      const stored = JSON.parse(decoded.records.get(`command:${journaled.controllerSeq}`)!) as { status: string; payload: { result: unknown; callId: string } };
+      expect(stored.status).toBe("completed");
+      expect(stored.payload.callId).toBe("call-big");
+      expect(stored.payload.result).toEqual(result);
+    });
+  }, 60_000);
+
+  it("writes the whole record again when the checkpoint is rewritten in full after a failed write", async () => {
+    const result = { text: "r".repeat(BIG) };
+    await withPlane({ "call-rewrite": result }, async (core, runner, records, _root, failures) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-rewrite", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      await core.flushCheckpoint();
+      const key = `command:${command.controllerSeq}`;
+      expect(JSON.parse(records.get(key)!).payload.result).toEqual(result);
+      // The next write fails; the one after it replaces the whole checkpoint, and must not write the view for the command.
+      failures.next = 1;
+      runner.send(eventFrame(2, "harness.diagnostic", { text: "forces a write" }));
+      await runner.next(3_000).catch(() => null);
+      await vi.waitFor(async () => { await core.flushCheckpoint().catch(() => undefined); expect(failures.next).toBe(0); }, { timeout: 10_000, interval: 20 });
+      await core.flushCheckpoint().catch(() => undefined);
+      await vi.waitFor(() => expect(failures.resets).toBeGreaterThan(1), { timeout: 10_000, interval: 20 });
+      expect(JSON.parse(records.get(key)!).payload.result).toEqual(result);
+      expect(core.store.state.commands.find(entry => entry.commandId === command.commandId)!.payload.result).toMatchObject({ compacted: true });
+    });
+  }, 60_000);
+
+  it("keeps the answer whole in memory when the persistence cannot read a record back", async () => {
+    const result = { text: "r".repeat(BIG) };
+    await withPlane({ "call-nolload": result }, async (core, runner) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-nolload", operationId: "get_task_context", sourceSeq: 1, result }, true);
+      expect(core.store.state.commands.find(entry => entry.commandId === command.commandId)!.payload.result).toEqual(result);
+    }, false);
+  }, 60_000);
+
+  it("compacts a result holding a Date and more than 10,000 values, and keeps the runner connected", async () => {
+    const result = { text: "r".repeat(BIG), when: new Date(0), many: Array.from({ length: 12_000 }, (_, index) => index) };
+    await withPlane({ "call-wide": result }, async (core, runner, records) => {
+      const { command } = await answeredCall(core, runner, { callId: "call-wide", operationId: "get_task_history", sourceSeq: 1, result }, true);
+      expect(core.commandOutcome(command.commandId)?.status).toBe("completed");
+      expect(core.store.state.commands.find(entry => entry.commandId === command.commandId)!.payload.result).toMatchObject({ compacted: true });
+      await core.flushCheckpoint();
+      expect(JSON.parse(records.get(`command:${command.controllerSeq}`)!).payload.result.many).toHaveLength(12_000);
+      runner.send(eventFrame(2, "harness.diagnostic", { text: "after" }));
+      expect(await runner.next()).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 2 } });
     });
   }, 60_000);
 
