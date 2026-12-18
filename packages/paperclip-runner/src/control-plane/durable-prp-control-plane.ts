@@ -838,7 +838,10 @@ type CheckpointRecord = {
 
 /** The text a checkpoint writes for this record: the whole record when memory holds only a view of it. */
 function persistedText(entry: CheckpointRecord): string {
-  return entry.whole ?? recordText(entry);
+  if (entry.whole !== undefined) return entry.whole;
+  // A view is never a record: its whole text was dropped once persisted, and is read back before any full rewrite.
+  if (holdsCompactedAnswer(entry)) throw new Error("native_runner_checkpoint_record_not_whole");
+  return recordText(entry);
 }
 /** Whether the entry holds record text that a persisted checkpoint lets go of. */
 function holdsText(entry: CheckpointRecord): boolean {
