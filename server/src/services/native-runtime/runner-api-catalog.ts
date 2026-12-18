@@ -261,26 +261,49 @@ export function withCompanyPagePaths<T>(value: T, prefix: string | null | undefi
 }
 
 export const runnerApiSearchSchema = z.object({ query: z.string().trim().min(1).max(500), limit: z.number().int().min(1).max(10).default(5), cursor: z.string().max(200).optional() }).strict();
-// A plain search returns short hits; an exact operationId returns the full
-// operation. `detail` tells them apart.
-export interface RunnerApiSearchResult {
-  results: RunnerApiSearchHit[];
+
+export interface RunnerApiSearchResult<Hit> {
+  results: Hit[];
   total: number;
   nextCursor: string | null;
   guidance: string;
 }
-export function searchRunnerApi(value: unknown): RunnerApiSearchResult {
+
+/**
+ * `shortHits` is for the agent-facing `search_api` tool: a plain search then
+ * returns short hits and an exact operationId the full operation, with
+ * `detail` telling them apart. Without it every hit is the full operation.
+ */
+export interface RunnerApiSearchOptions {
+  shortHits?: boolean;
+}
+
+// A cursor is an offset into one ranking of one catalog, rendered in one hit
+// shape. Its fingerprint covers all three, so a cursor issued by another
+// ranking (an older or newer server) or by the other shape is refused, and the
+// caller searches again, instead of paging an ordering it never saw.
+// Change SEARCH_RANKING_REVISION whenever words(), SYNONYMS or the scoring change.
+const SEARCH_RANKING_REVISION = "ranking-2";
+function searchCursorFingerprint(catalogDigest: string, shape: "full" | "short", query: string): string {
+  return createHash("sha256").update(catalogDigest).update(`\0${SEARCH_RANKING_REVISION}\0${shape}\0`).update(query)
+    .digest("hex").slice(0, 16);
+}
+
+export function searchRunnerApi(value: unknown, options: RunnerApiSearchOptions & { shortHits: true }): RunnerApiSearchResult<RunnerApiSearchHit>;
+export function searchRunnerApi(value: unknown, options?: RunnerApiSearchOptions & { shortHits?: false }): RunnerApiSearchResult<RunnerApiOperation>;
+export function searchRunnerApi(value: unknown, options: RunnerApiSearchOptions = {}): RunnerApiSearchResult<RunnerApiSearchHit | RunnerApiOperation> {
   const parsed = runnerApiSearchSchema.safeParse(value);
   if (!parsed.success) throw badRequest("Invalid API search query or limit");
   const input = parsed.data;
   const { query, limit } = input;
+  const shortHits = options.shortHits === true;
   const catalog = runnerApiCatalog();
   cachedDigest ??= createHash("sha256").update(JSON.stringify(catalog)).digest("hex");
-  const fingerprint = createHash("sha256").update(cachedDigest).update(query).digest("hex").slice(0, 16);
+  const fingerprint = searchCursorFingerprint(cachedDigest, shortHits ? "short" : "full", query);
   let offset = 0;
   if (input.cursor) {
     const match = /^([a-f0-9]{16}):(\d+)$/.exec(input.cursor);
-    if (!match || match[1] !== fingerprint) throw badRequest("Search cursor belongs to a different query or catalog");
+    if (!match || match[1] !== fingerprint) throw badRequest("Search cursor belongs to a different query, catalog or search version; search again without a cursor");
     offset = Number(match[2]);
     if (!Number.isSafeInteger(offset)) throw badRequest("Invalid search cursor");
   }
@@ -291,12 +314,12 @@ export function searchRunnerApi(value: unknown): RunnerApiSearchResult {
     const description = new Set(words(`${entry.description} ${entry.skillReference?.description ?? ""} ${entry.skillReference?.section ?? ""}`));
     return { entry, score: terms.reduce((sum, word) => sum + (title.has(word) ? 5 : description.has(word) ? 1 : 0), 0) };
   }).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || a.entry.operationId.localeCompare(b.entry.operationId)).map(({ entry }) => entry);
-  const results: RunnerApiSearchHit[] = exact
-    ? [{ ...exact, detail: "full" }]
-    : matches.slice(offset, offset + limit).map(runnerApiShortHit);
+  const page = matches.slice(offset, offset + limit);
+  const guidance = "Prefer an available dedicated tool when it supports the required operation and parameters. API permissions still apply. Protocol endpoints require their existing clients. Ask and Plan permit reads and active-task title updates; Plan also permits conversational confirmation recording. Check each operation's allowedModes.";
   return {
-    results, total: matches.length,
+    results: !shortHits ? page : page.map((entry): RunnerApiSearchHit => exact ? { ...entry, detail: "full" } : runnerApiShortHit(entry)),
+    total: matches.length,
     nextCursor: offset + limit < matches.length ? `${fingerprint}:${offset + limit}` : null,
-    guidance: "Prefer an available dedicated tool when it supports the required operation and parameters. API permissions still apply. Protocol endpoints require their existing clients. Ask and Plan permit reads and active-task title updates; Plan also permits conversational confirmation recording. Check each operation's allowedModes. Hits are short; search an exact operationId to get the full schema.",
+    guidance: shortHits ? `${guidance} Hits are short; search an exact operationId to get the full schema.` : guidance,
   };
 }
