@@ -1154,6 +1154,7 @@ export function heartbeatService(
     recoverNativeRunsAfterRestart,
     recoverActiveExecutions,
     reapOrphanedRuns,
+    settleEndedWarmOwnerWaiter,
     sweepOrphanedActiveLeases,
     drainRunningRunsForShutdown,
     handOffNativeRunsForShutdown,
@@ -1950,6 +1951,7 @@ export function heartbeatService(
           runnerInstanceId:
             runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
           runIds: [runId],
+          onEnded: settleEndedWarmOwnerWaiter,
           dispatch: (claim) => {
             const execution = executeRun(claim.runId, {
               nativeLeaseOwner: claim.leaseOwner,

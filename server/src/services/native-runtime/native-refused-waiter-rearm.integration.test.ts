@@ -65,9 +65,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
 
   it.each([
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
   ])("is looked at again 30 seconds after a refusal, not dropped ($refusal, waited $waited), and is left as it is", async refusal => {
     const seeded = await waiter({ status: refusal.status, waitedMs: refusal.waitedMs, executionRunIsWaiter: refusal.executionRunIsWaiter });
     const otherRunId = randomUUID();

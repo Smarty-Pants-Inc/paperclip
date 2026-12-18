@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
+import { issueService } from "../issues.js";
 import { deferNativeControllerRecovery, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -46,9 +47,9 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   /** Waiter A holds the task; its message A is its owed input; message B is saved behind it. */
-  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean } = {}) {
+  async function waiterWithMessages(mode: "executor" | "refusal", options: { leaseLive?: boolean; otherRunHoldsLock?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), ownerRunId = randomUUID(), ownerBootId = randomUUID(), ownBootId = randomUUID();
-    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: mode === "refusal" ? "blocked" : "in_progress", assigneeAgentId: agentId,
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: mode === "refusal" && !options.otherRunHoldsLock ? "blocked" : "in_progress", assigneeAgentId: agentId,
       conversationUserId: userId, conversationAgentId: agentId, conversationState: "active" } as typeof issues.$inferInsert);
     const say = async (body: string) => (await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
       authorUserId: userId, body } as typeof issueComments.$inferInsert).returning())[0]!;
@@ -74,12 +75,19 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
           providerSessionEstablished: false, providerEventsExist: false,
           waitingForOwner: { runId: ownerRunId, controllerBootId: ownerBootId, since } } });
     }
+    const otherRunId = randomUUID();
+    if (options.otherRunHoldsLock) {
+      // A scheduled retry of the task's earlier work holds the execution lock, as the stuck waiter's task showed.
+      await db.insert(heartbeatRuns).values({ id: otherRunId, companyId, agentId, status: "scheduled_retry", runtimeMode: "native", nativeIssueId: issueId,
+        issueId, contextSnapshot: { issueId }, invocationSource: "on_demand", scheduledRetryAt: new Date(Date.now() + 3_600_000) } as typeof heartbeatRuns.$inferInsert);
+      await db.update(issues).set({ executionRunId: otherRunId }).where(eq(issues.id, issueId));
+    }
     const b = await say("Reply with B");
     const heartbeat = heartbeatService(db);
     await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId, commentId: b.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { issueId, taskId: issueId, commentId: b.id, wakeCommentId: b.id, source: "issue.comment", wakeReason: "issue_commented" } });
-    return { issueId, runId, ownerRunId, ownerBootId, a, b, heartbeat };
+    return { issueId, runId, ownerRunId, ownerBootId, otherRunId, a, b, heartbeat };
   }
 
   const nextRuns = (issueId: string, sourceRunId: string) => db.select().from(heartbeatRuns).where(and(
@@ -126,18 +134,17 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await expectKeptSessionContinuation(f, [f.a.id, f.b.id]);
   }, 90_000);
 
-  it("refusal end: the same, when the task refuses the waiter's resume claim at the bound", async () => {
+  const dumpState = async (f: Awaited<ReturnType<typeof waiterWithMessages>>) => ({
+    run: (await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0],
+    holds: (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).map(h => ({ cause: h.cause, status: h.status, outcome: h.outcome })),
+    issue: (await db.select({ status: issues.status, executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, f.issueId)))[0],
+    wakes: (await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)).map(w => ({ r: w.reason, s: w.status })),
+    next: (await nextRuns(f.issueId, f.runId)).map(r => ({ s: r.status, ids: (r.contextSnapshot as { wakeCommentIds?: string[] }).wakeCommentIds })),
+  });
+
+  it("refusal end, task blocked by another decision: the lock is freed, the hold is recorded, and A, B and a later C stay saved", async () => {
     const f = await waiterWithMessages("refusal");
     // The boot-time recovery pass is the real caller of the resume claim (reapOrphanedRuns, unscoped).
-    await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-    await settleContinuation(f.heartbeat);
-    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    expect(source).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
-    await expectKeptSessionContinuation(f, [f.a.id, f.b.id]);
-  }, 90_000);
-
-  it("refusal end: a message C sent after the end, before the continuation starts, is delivered once as well", async () => {
-    const f = await waiterWithMessages("refusal");
     await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     const [c] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
       authorUserId: userId, body: "Reply with C" } as typeof issueComments.$inferInsert).returning();
@@ -145,7 +152,34 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
       payload: { issueId: f.issueId, commentId: c.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: c.id, wakeCommentId: c.id, source: "issue.comment", wakeReason: "issue_commented" } });
     await settleContinuation(f.heartbeat);
-    await expectKeptSessionContinuation(f, [f.a.id, f.b.id, c.id]);
+    const ended = await dumpState(f);
+    expect(ended.run).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+    expect(ended.issue).toEqual({ status: "blocked", executionRunId: null });
+    // The task is blocked by someone else's decision: the hold records it, and nothing starts on it.
+    expect(ended.holds).toEqual([{ cause: "native_continuation_requires_reconciliation", status: "resolved", outcome: "blocked" }]);
+    expect(ended.next).toEqual([]);
+    // B (saved before the end) and C (after it) wait, each once, with their messages; none was promoted or dropped.
+    expect(ended.wakes).toEqual([{ r: "issue_execution_deferred", s: "deferred_issue_execution" }, { r: "issue_commented", s: "deferred_issue_execution" }]);
+    const saved = (await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`))
+      .map(wake => (wake.payload as { commentId?: string }).commentId).sort();
+    expect(saved).toEqual([f.b.id, c.id].sort());
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(source.runnerProfileJson).toMatchObject({ sessionCheckpoint: { providerSessionId: "kept-provider-session" } });
+    const [co] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(co).toMatchObject({ phase: "terminal_failure", leaseOwner: null, nextAttemptAt: null });
+  }, 90_000);
+
+  it("refusal end, another run holds the task's lock: that run keeps it, unchanged, and B stays saved behind it", async () => {
+    const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true });
+    await f.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await settleContinuation(f.heartbeat);
+    const ended = await dumpState(f);
+    expect(ended.run).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+    expect(ended.issue).toEqual({ status: "in_progress", executionRunId: f.otherRunId });
+    expect(ended.next).toEqual([{ s: "scheduled_retry", ids: undefined }]);
+    expect(ended.wakes).toEqual([{ r: "issue_execution_deferred", s: "deferred_issue_execution" }]);
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(source.runnerProfileJson).toMatchObject({ sessionCheckpoint: { providerSessionId: "kept-provider-session" } });
   }, 90_000);
 
   it("never ends a waiter whose resume lease is live, whatever the task says", async () => {

@@ -119,6 +119,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { runAsRunAttemptOwner } from "../run-attempt-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../native-runtime/native-recovery-wait-codes.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
 import {
@@ -2435,6 +2436,25 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     onError?: (error: unknown) => void;
   };
 
+  /**
+   * A warm-owner waiter that ended at its bound (native-finalization-reconciler.ts refuseWarmOwnerWaiter wrote its run
+   * failed and its coordinator terminal): the ordinary settlement of a failed native run, so the release records the
+   * hold that continues the task on its kept session with its saved messages, and promotes nothing ahead of it.
+   */
+  async function settleEndedWarmOwnerWaiter(ended: typeof heartbeatRuns.$inferSelect) {
+    await setWakeupStatus(ended.wakeupRequestId, "failed", { finishedAt: new Date(), error: ended.error });
+    const finalized = (await getRun(ended.id)) ?? ended as unknown as HeartbeatRun;
+    await releaseEnvironmentLeasesForRun({ runId: finalized.id, companyId: finalized.companyId, agentId: finalized.agentId,
+      status: finalized.status, failureReason: finalized.error ?? undefined });
+    await releaseIssueExecutionAndPromote(finalized);
+    await appendRunEvent(finalized, { eventType: "lifecycle", stream: "system", level: "error",
+      message: "native continuation stopped waiting for the controller that holds its session; the task keeps its session",
+      payload: { code: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, retryReasonCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } });
+    await finalizeAgentStatus(finalized.agentId, "failed", finalized.error ?? NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, {
+      wasFirstHeartbeat: timerClaimWasFirstHeartbeat(finalized) });
+    await startNextQueuedRunForAgent(finalized.agentId);
+  }
+
   async function resumeRetryableNativeProcessSessions(scope: RecoveryScope = {}, beforeDispatch?: () => Promise<void>) {
     const now = new Date();
     // Retryable runs can retain process identifiers from the failed attempt.
@@ -2576,6 +2596,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             runIds: [...claimableNativeRunIds],
             deferIneligible: !scope.runId,
             onError: scope.onError,
+            onEnded: settleEndedWarmOwnerWaiter,
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
@@ -3404,6 +3425,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     reconcileHotRestartAdoption,
     recoverNativeRunsAfterRestart,
     reapOrphanedRuns,
+    settleEndedWarmOwnerWaiter,
     resumeRetryableNativeProcessSessions,
     recoverQuestionCancellationRequests,
     recoverActiveExecutions,
