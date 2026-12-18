@@ -486,6 +486,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (piSession) {
     const carried: SessionNoticeOwedCategory[] = [];
     if (instructionsReplayed) carried.push("instructions");
+    if (connectionGuidanceReplayed) carried.push("connectionInstructions");
     if (carried.length > 0) sessionConfigMetadata.noticeCarried = carried;
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
