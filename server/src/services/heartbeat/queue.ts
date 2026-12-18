@@ -90,6 +90,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
@@ -5297,15 +5298,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const replyUser = opts.requestedByActorType === "user" && wakeCommentId ? opts.requestedByActorId : null;
           const holderFields = {
             ...getTableColumns(heartbeatRuns),
-            ...(replyUser && agent.runtimeConfig?.quotaFallbackAgentId != null ? {
-              otherQuotaAuthor: sql<boolean>`case when ${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb then exists (
-                select 1 from ${issueComments} where ${issueComments.companyId} = ${issue.companyId}
-                and ${issueComments.issueId} = ${issue.id} and ${issueComments.authorType} = 'user'
-                and ${issueComments.authorUserId} is distinct from ${replyUser}
-                and (${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${issueComments.id}::text
-                  or ${issueComments.id}::text in (${heartbeatRuns.contextSnapshot}->>'wakeCommentId', ${heartbeatRuns.contextSnapshot}->>'commentId'))
-              ) else false end`,
-            } : {}),
+            ...(replyUser ? { otherQuotaAuthor: quotaInputHasOtherAuthor(issue.companyId, issue.id, replyUser) } : {}),
           };
           let activeExecutionRun = issue.executionRunId
             ? await tx
@@ -5988,8 +5981,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
-            const otherAuthor = holder.otherQuotaAuthor || (replyUser && holder.resultJson?.quotaInputHeld === true &&
-              holder.contextSnapshot?.annotationReactionUserId && holder.contextSnapshot.annotationReactionUserId !== replyUser);
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -6004,7 +5995,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold || otherAuthor ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,

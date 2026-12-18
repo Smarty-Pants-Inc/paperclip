@@ -108,6 +108,21 @@ export class ParkedOpeningNotSealedError extends Error {
   }
 }
 
+/** A quota retry belongs to the people whose input it holds, even if fallback
+ * is disabled after parking. Check the same saved input at admission and at
+ * the first-turn seal: the responsible user need not be the questioner. */
+export function quotaInputHasOtherAuthor(companyId: string, issueId: string, user: string | typeof heartbeatRuns.responsibleUserId) {
+  const context = heartbeatRuns.contextSnapshot;
+  return sql<boolean>`case when ${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb then
+    coalesce(${context}->>'annotationReactionUserId' <> ${user}, false) or exists (
+      select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
+      and ${issueComments.issueId} = ${issueId} and ${issueComments.authorType} = 'user'
+      and ${issueComments.authorUserId} is distinct from ${user}
+      and (${context}->'wakeCommentIds' ? ${issueComments.id}::text
+        or ${issueComments.id}::text in (${context}->>'wakeCommentId', ${context}->>'commentId'))
+    ) else false end`;
+}
+
 /**
  * Whether a deferred wake is plain user input that the run's first turn may
  * take. Interaction answers, interrupt intents, independent continuations and
@@ -123,7 +138,7 @@ export class ParkedOpeningNotSealedError extends Error {
  */
 export function deferredWakeJoinsFirstTurn(
   wake: { agentId: string; status: string; requestedByActorType: string | null; requestedByActorId: string | null; reason: string | null; payload: unknown },
-  run: { agentId: string; responsibleUserId: string | null },
+  run: { agentId: string; responsibleUserId: string | null; otherQuotaAuthor?: boolean },
   issue?: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },
 ): boolean {
   const payload = record(wake.payload);
@@ -134,7 +149,7 @@ export function deferredWakeJoinsFirstTurn(
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
-    Boolean(run.responsibleUserId) && requester &&
+    Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
     !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
@@ -280,6 +295,7 @@ export async function claimFirstTurnQueuedInput(
       runtimeMode: heartbeatRuns.runtimeMode, responsibleUserId: heartbeatRuns.responsibleUserId,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
+      otherQuotaAuthor: quotaInputHasOtherAuthor(binding.companyId, binding.issueId, heartbeatRuns.responsibleUserId),
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
@@ -424,6 +440,7 @@ export async function firstTurnQueuedCommentIds(
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
     runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
+    otherQuotaAuthor: quotaInputHasOtherAuthor(input.companyId, input.issueId, heartbeatRuns.responsibleUserId),
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,

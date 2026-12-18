@@ -42,6 +42,8 @@ import {
   agentWakeupRequests,
   agents,
   chatActions,
+  documentAnnotationCommentReactions,
+  documentAnnotationComments,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -79,7 +81,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -495,7 +497,37 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return hasConsumedInteractionResponse(tx, input);
     },
 
-    async owedInteractionAnswer({ companyId, issueId, payload }) {
+    async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
+      if (payload.mutation === "annotation_reaction") {
+        // Finishing a turn replaces its result. Verify the durable quota wait
+        // it retried, and the exact question receipt saved before completion.
+        const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+        const { annotationCommentId, annotationThreadId } = payload;
+        if (run.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON || !run.retryOfRunId || !actorId ||
+            payload.issueId !== issueId || payload.annotationReaction !== "question" ||
+            typeof annotationCommentId !== "string" || !isUuidLike(annotationCommentId) ||
+            typeof annotationThreadId !== "string" || !isUuidLike(annotationThreadId) ||
+            context.issueId !== issueId || context.annotationReactionUserId !== actorId || context.annotationReaction !== "question" ||
+            context.annotationCommentId !== annotationCommentId || context.annotationThreadId !== annotationThreadId) return null;
+        const reaction = documentAnnotationCommentReactions;
+        const comment = documentAnnotationComments;
+        const wake = agentWakeupRequests;
+        const [pending] = await tx.select({ id: wake.id }).from(wake)
+          .innerJoin(reaction, and(eq(reaction.companyId, companyId), eq(reaction.commentId, annotationCommentId),
+            eq(reaction.actorType, "user"), eq(reaction.actorId, actorId), eq(reaction.reaction, "question"), isNull(reaction.removedAt),
+            sql`${wake.idempotencyKey} = 'annotation-question-reaction:' || ${reaction.id}::text`))
+          .innerJoin(comment, and(eq(comment.id, reaction.commentId), eq(comment.companyId, companyId),
+            eq(comment.issueId, issueId), eq(comment.threadId, annotationThreadId)))
+          .innerJoin(issues, and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, run.agentId),
+            sql`${wake.requestedAt} <= ${issues.completedAt}`))
+          .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, run.retryOfRunId), eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.errorCode, "provider_limit_wait"),
+            sql`${heartbeatRuns.resultJson}#>>'{providerLimitWait,episodeRunId}' is not null`))
+          .where(and(eq(wake.id, wakeId), eq(wake.companyId, companyId), eq(wake.agentId, run.agentId),
+            eq(wake.status, DEFERRED_WAKE_STATUS), isNull(wake.runId), eq(wake.requestedByActorType, "user"),
+            eq(wake.requestedByActorId, actorId))).for("update", { of: wake });
+        return pending ? "question" : null;
+      }
       const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, issueId, payload);
       if (!response || response.toolActionOutcome || !response.comment.authorUserId) return null;
       const [task] = await tx.select({ completedAt: issues.completedAt }).from(issues)
