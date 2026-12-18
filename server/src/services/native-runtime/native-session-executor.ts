@@ -10555,6 +10555,7 @@ function armWarmNativeSessionIdleTimer(
       if (epoch) current.handoverCapture = { runId: current.runId, ownerToken: current.ownerToken, epoch };
     }
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
+    let retry: "agent_directory_busy" | "close_retry" | undefined;
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
@@ -10565,7 +10566,7 @@ function armWarmNativeSessionIdleTimer(
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
-          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), "agent_directory_busy");
+          retry = "agent_directory_busy";
           return;
         }
         logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
@@ -10581,7 +10582,7 @@ function armWarmNativeSessionIdleTimer(
             forgetWarmNativeSession(sessionId, current);
             return;
           }
-          armWarmIdleCloseRetry(sessionId, current);
+          retry = "close_retry";
         });
       })
       .finally(async () => {
@@ -10593,6 +10594,11 @@ function armWarmNativeSessionIdleTimer(
         current.busy = false;
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
+        // A timer that fires while cleanup still holds busy would drop the retry.
+        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current);
+        else if (retry === "agent_directory_busy" && warmNativeSessions.get(sessionId) === current) {
+          armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), retry);
+        }
       });
     // Admission waits for this checkpoint like a restart sweep's close.
     closingWarmNativeSessions.set(sessionId, closing);
@@ -22310,15 +22316,20 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!sourcePath)
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
-                  const handover = !warm && settlement === "settled" && directory.location === "runner"
-                    ? currentHandoverCapture(sessionScopeId) : undefined;
-                  if (handover?.staging && handover.epoch === currentAuthority && verified.runnerState.runId === handover.runId
-                    && verified.runnerBytes && await tryWarmHandoverCapture({
-                      runner: remoteCommandRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
-                      staging: handover.staging.root, publishMode: handover.staging.publishMode,
-                      target: targetPath, suspendedJournal: verified.runnerBytes,
-                      current: () => currentHandoverCapture(sessionScopeId) === handover,
-                    })) continue;
+                  const owner = !warm && directory.location === "runner" ? warmNativeSessions.get(sessionScopeId) : undefined;
+                  const handover = owner?.handoverCapture;
+                  if (handover?.staging && handover.ownerToken === owner?.ownerToken && handover.epoch === currentAuthority) {
+                    if (settlement === "settled" && currentHandoverCapture(sessionScopeId) === handover
+                      && verified.runnerState.runId === handover.runId && verified.runnerBytes && await tryWarmHandoverCapture({
+                        runner: remoteCommandRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
+                        staging: handover.staging.root, publishMode: handover.staging.publishMode,
+                        target: targetPath, suspendedJournal: verified.runnerBytes,
+                        current: () => currentHandoverCapture(sessionScopeId) === handover,
+                      })) continue;
+                    // A rejected private copy must not compete with the replacement for disk space.
+                    await removeNativeHarnessBackup(handover.staging.root);
+                    delete handover.staging;
+                  }
                   await syncRemoteRunnerDirectoryOut({
                     // Boat maps every regular file to 0700. Preserve the original modes until we
                     // know whether this private transfer must match the suspended source.
