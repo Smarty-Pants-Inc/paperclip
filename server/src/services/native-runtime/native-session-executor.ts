@@ -1346,8 +1346,8 @@ type WarmNativeSession = {
   idleCloseRetries?: number;
   /** The rejection of this owner's last failed idle close. A retry that returns the same one re-attempted nothing. */
   lastIdleCloseRejection?: unknown;
-  /** The failure event of this owner's failed close: being written, or written. Unset when no write succeeded. */
-  closeFailureEvent?: "writing" | "written";
+  /** While one append is pending, coalesce later failures into one request to check its receipt. */
+  closeFailureEvent?: { queued: boolean } | "written";
   /** Set by a terminal destroy's failed close: its retries never stop an unsaved Runner. */
   forbidUnsettledStop?: boolean;
   /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
@@ -1449,8 +1449,6 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   preserveInstructionsForRunId?: string;
   discardUnsettledSession?: boolean;
   onForcedStopFailed?: (error: unknown) => void;
-  /** Whether a failure leaves its error event on the owner run. A retry of a failed idle close adds none once one is written. */
-  recordFailure?: boolean;
 }) {
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   // Revoke before awaiting process retirement/checkpoint IO.
@@ -1488,7 +1486,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
       }
       if (!retiredWithoutCheckpoint) {
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
-        if (options?.recordFailure !== false) void recordWarmCloseFailure(entry, error, reason, entry.failedCloses);
+        void recordWarmCloseFailure(entry, error, reason, entry.failedCloses, origin === "idle_timer");
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
         catch (receiptError) { throw new AggregateError([error, receiptError], "Warm instruction retirement and receipt both failed"); }
         throw error;
@@ -1502,23 +1500,50 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
 /** Every failed close of a host-held warm session, from any caller, leaves one error event on
  * the owner run: the run's log is sealed by then, and a failed close means its last turn is not
  * saved yet. The payload carries an allowlisted code and the recovery stage, never the text. */
-async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, reason: string, closeAttempt: number): Promise<void> {
-  const db = entry.sandboxLeaseDb;
+async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, reason: string, closeAttempt: number, idle: boolean): Promise<void> {
+  const { sandboxLeaseDb: db, companyId, runId, agentId, ownerToken, inRunAttempt } = entry;
   if (!db) return;
-  // A close can fail after the owner run's attempt ended, in any context. The event is still that attempt's write:
-  // with cross-process work it commits only while the attempt's owner holds the run.
-  const append = () => appendHeartbeatRunEvent(db, {
-    companyId: entry.companyId, runId: entry.runId, agentId: entry.agentId,
-    eventType: "native.warm_session_close_failed", stream: "system", level: "error",
+  if (idle && entry.closeFailureEvent) {
+    if (entry.closeFailureEvent !== "written") entry.closeFailureEvent.queued = true;
+    return;
+  }
+  const event = {
+    companyId, runId, agentId, eventType: "native.warm_session_close_failed", stream: "system", level: "error",
     message: "The warm session's close failed, so its last turn is not saved yet.",
     payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
+  };
+  const pending = { queued: false };
+  entry.closeFailureEvent = pending;
+  const current = () => entry.closeFailureEvent === pending && entry.ownerToken === ownerToken && entry.runId === runId;
+  // A lost reply is not proof of rollback. Wait for the first append's run-row lock, then check its
+  // receipt in a new statement before reserving a sequence. Never put a wait on the close itself.
+  const appendUnlessRecorded = () => db.transaction(async tx => {
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId))).for("update");
+    const [receipt] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+      eq(heartbeatRunEvents.eventType, event.eventType), sql`${heartbeatRunEvents.payload}->>'reason' = ${reason}`)).limit(1);
+    if (!receipt && current()) await appendHeartbeatRunEvent(tx as unknown as Db, event);
   });
-  entry.closeFailureEvent ??= "writing";
-  const written = await (entry.inRunAttempt ? entry.inRunAttempt(append) : append()).then(() => true, () => false);
-  // Only a committed event counts: a refused write leaves the next failure to record it.
-  if (written) entry.closeFailureEvent = "written";
-  else if (entry.closeFailureEvent === "writing") entry.closeFailureEvent = undefined;
+  let checkReceipt = idle && closeAttempt > 1;
+  do {
+    pending.queued = false;
+    // Both attempts carry the original run's boot and generation, even after the idle timer has stopped.
+    const append = async () => {
+      if (checkReceipt) await appendUnlessRecorded();
+      else await appendHeartbeatRunEvent(db, event);
+    };
+    try {
+      await (inRunAttempt ? inRunAttempt(append) : append());
+      if (current()) entry.closeFailureEvent = "written";
+      return;
+    } catch (failure) {
+      if (failure instanceof RunEventOwnerLostError) break;
+      checkReceipt = true;
+    }
+  } while (pending.queued && current());
+  if (current()) entry.closeFailureEvent = undefined;
 }
 
 function warmSandboxRunner(target?: AdapterExecutionTarget | null): WarmNativeSession["sandboxRunner"] {
@@ -11332,9 +11357,8 @@ function armWarmNativeSessionIdleTimer(
     current.busy = true;
     const released = current.released === true;
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
-    // One failed idle close leaves one error event on the owner run. A retry records one only while none was written.
     const closing = (released ? detachReleasedWarmNativeSession(current)
-      : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer", { recordFailure: !current.closeFailureEvent }))
+      : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(() => { forgetWarmNativeSession(sessionId, current); if (!released) runAfterIdleClose(current); })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
