@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
-  heartbeatRuns, issues, piCustodyDebts, plugins } from "@paperclipai/db";
+  executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, piCustodyDebts, plugins, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
@@ -62,15 +62,41 @@ describe.skipIf(!support.supported)("Pi custody across real lease acquisition", 
         return { providerLeaseId: box, metadata: { remoteCwd: "/home/user/paperclip-workspace", resumedFromState: scenario } };
       },
     } as unknown as PluginWorkerManager });
+    const replacement = scenario === "replace", workspaceId = randomUUID(), snapshotId = randomUUID();
+    if (replacement) {
+      await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+        strategyType: "git_worktree", name: "Task workspace", providerType: "cloud_sandbox",
+        metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, dirty: false, source: { kind: "empty" },
+          snapshotId, writerRunId: null, location: null } } });
+      const [op] = await db.insert(workspaceOperations).values({ companyId, issueId, executionWorkspaceId: workspaceId,
+        heartbeatRunId: runId, phase: "remote_workspace_snapshot", status: "succeeded" }).returning();
+      await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+        sourceOperationId: op!.id, sourceRunId: runId, generation: 1, epoch: 1, status: "committed", objectKey: `workspace/${snapshotId}`,
+        sha256: "a".repeat(64), byteSize: 2048, key: { kind: "fixture" }, manifestDigest: "b".repeat(64) });
+    }
     const acquire = (heartbeatRunId: string | null) => runtime.acquireRunLease({ companyId, issueId, agentId, environment,
-      heartbeatRunId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null });
+      heartbeatRunId, adapterType: replacement ? null : "paperclip_runner",
+      persistedExecutionWorkspace: replacement ? { id: workspaceId, mode: "isolated_workspace" } : null });
     const runless = scenario === "probe";
     const { lease } = await acquire(runless ? null : runId);
     expect(lease.leasePolicy).toBe(runless ? "ephemeral" : "reuse_by_environment");
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     if (!runless) await environmentService(db).releaseLease(lease.id, "retained", { cleanupStatus: "success" });
+    if (replacement) await db.update(environmentLeases).set({ metadata: { ...lease.metadata,
+      replaceBeforeReuse: { schema: "paperclip.replace-before-reuse.v1", runId, predecessorRunId: runId, recordedAt: new Date().toISOString() } } })
+      .where(eq(environmentLeases.id, lease.id));
     return { calls, resume, debt, next: () => acquire(successor), lease, successor, box, companyId };
   }
+
+  it("never-OK: replacement of an unretired owner carries the actual blocking epoch to the queued run", async () => {
+    const f = await retained("replace");
+    const result = await f.next().catch(pendingPiEpoch);
+    const debt = await f.debt();
+    expect(debt?.status).toBe("open");
+    expect(f.resume).toHaveLength(0);
+    expect(f.calls.filter(m => m === "environmentAcquireLease")).toHaveLength(1);
+    expect(result).toBe(debt!.epoch);
+  });
 
   it("never-OK: a never-bound probe stays disposable; losing a run reference does not make a Pi box a probe", async () => {
     const probe = await retained("probe");
