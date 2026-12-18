@@ -1034,6 +1034,9 @@ export function Secrets() {
           : createForm.provider === "onepassword"
             ? "Paste the field's ids: op://<vaultId>/<itemId>/<fieldId>."
             : "Paste the secret's ARN or path.";
+  // A 1Password link's key is built by the server from the field's ids, so the form neither asks for one nor sends one.
+  const createKeyFromIds =
+    secretValueProvider === "company" && createMode === "external" && createForm.provider === "onepassword";
   const createKeyError =
     secretValueProvider === "user" && !editingDefinition && !createForm.key.trim()
       ? "Add the environment variable name agents will read."
@@ -1353,7 +1356,7 @@ export function Secrets() {
         managedMode: createMode === "external" ? "external_reference" : "paperclip_managed",
         description: createForm.description.trim() || null,
       };
-      if (createForm.key.trim()) input.key = createForm.key.trim();
+      if (createForm.key.trim() && !createKeyFromIds) input.key = createForm.key.trim();
       if (createMode === "managed") {
         input.value = createForm.value;
       } else {
@@ -3283,6 +3286,14 @@ export function Secrets() {
                       placeholder="What it is for"
                     />
                   </div>
+                  {createKeyFromIds ? (
+                    <div className="flex flex-col gap-1.5" data-testid="new-secret-key-from-ids">
+                      <span className="text-sm font-medium">Key</span>
+                      <p className="text-xs text-muted-foreground">
+                        Paperclip builds a 1Password secret's key from its vault, item and field ids.
+                      </p>
+                    </div>
+                  ) : (
                   <div className="flex flex-col gap-1.5">
                     <label className="text-sm font-medium" htmlFor="new-secret-key">
                       {secretValueProvider === "user" ? "Environment variable" : "Key"}
@@ -3315,6 +3326,7 @@ export function Secrets() {
                             : "A stable ID for the CLI and API. It follows the name unless you change it, and stays fixed after creation."}
                     </p>
                   </div>
+                  )}
                 </div>
               ) : null}
             </div>

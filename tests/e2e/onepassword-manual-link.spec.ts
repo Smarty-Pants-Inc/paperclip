@@ -10,7 +10,8 @@ import {
  * which has a 1Password vault. 1Password links fields that already exist and never stores a value, so choosing its
  * vault, or the link offered beside the value field, opens the link form instead of falling back to the default store.
  *
- * A linked pointer has nothing to re-point or replace, so neither its row menu nor its details offer it.
+ * A linked pointer has nothing to re-point or replace, so neither its row menu nor its details offer it. A link's key
+ * is built by the server from the field's ids, so the form neither asks for one nor sends one.
  *
  * The vault is set up straight in the database: the server these specs share has no 1Password settings, so its API
  * refuses to add one. For the same reason the server refuses the link itself with its fixed "not ready" error: the link
@@ -123,4 +124,23 @@ test("a 1Password pointer offers no reference change, in its row menu or its det
   await page.goto(`/${company.prefix}/company/settings/secrets?secret=${pointer.id}`);
   await expect(page.getByRole("button", { name: `More actions for ${pointer.name}` })).toBeVisible();
   await expect(page.getByRole("button", { name: /Change reference|Replace value/ })).toHaveCount(0);
+});
+
+test("a 1Password link asks for no key and sends none: Paperclip builds it from the field's ids", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password link without a key");
+  const dialog = await openNewSecret(page, company.prefix);
+  await dialog.getByRole("button", { name: "More options" }).click();
+  // A key typed for a value stored in Paperclip ...
+  await dialog.getByLabel("Key", { exact: true }).fill("a-key-the-server-would-discard");
+  // ... is neither asked for nor sent once the 1Password vault is chosen.
+  await dialog.getByLabel("Stored in", { exact: true }).selectOption(`onepassword:${company.vaultId}`);
+  await expect(dialog.getByLabel("Key", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByTestId("new-secret-key-from-ids")).toContainText("from its vault, item and field ids");
+  await dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`).fill(REFERENCE);
+  const response = page.waitForResponse((candidate) =>
+    candidate.request().method() === "POST" && new URL(candidate.url()).pathname === `/api/companies/${company.id}/secrets`);
+  await dialog.getByRole("button", { name: "Link secret" }).click();
+  const sent = (await response).request().postDataJSON();
+  expect(sent).toMatchObject({ provider: "onepassword", managedMode: "external_reference", externalRef: REFERENCE });
+  expect(sent).not.toHaveProperty("key");
 });
