@@ -3735,6 +3735,7 @@ function IssueDetailActivityTab({
         </div>
       )}
       <IssueScheduledRetryCard
+        key={issue.scheduledRetry?.runId}
         issueId={issue.id}
         scheduledRetry={issue.scheduledRetry ?? null}
       />
