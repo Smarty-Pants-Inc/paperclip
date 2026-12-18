@@ -45,7 +45,7 @@ import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatche
 import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
-import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, refusePiResume, reservePiResume } from "./pi-custody-debts.js";
+import { assertPiCommandOwner, checkPiCustody, consumeLifecyclePin, fencePiCandidate, piCustodyBlocksCleanupSql, piCustodyHeldSql, piCustodyPending, PiHandoffChanged, refusePiResume, reservePiResume, waitForPiCustody } from "./pi-custody-debts.js";
 import { pluginIdleManifestGeneration } from "./plugin-idle-catalog.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -2401,7 +2401,7 @@ function createSandboxEnvironmentDriver(
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           // Outside the resume catch: a custody refusal never requests a replacement.
           if (replacingUnretiredOwner) {
-            if (await checkPiCustody(db, reusableLease)) throw piCustodyPending();
+            if (await checkPiCustody(db, reusableLease)) return waitForPiCustody(db, reusableLease);
           } else piResumeReservation = await reservePiResume(db, reusableLease);
           let idleStartWaitSpent = false;
           if (replacingUnretiredOwner) {
@@ -2995,7 +2995,7 @@ function createSandboxEnvironmentDriver(
 
     async retryPendingSandboxTeardown(input) {
       const exportResume = hasStopOnlyCleanup(input.lease);
-      if (!exportResume && await checkPiCustody(db, input.lease)) throw piCustodyPending();
+      if (!exportResume && await checkPiCustody(db, input.lease)) return waitForPiCustody(db, input.lease);
       if (!exportResume && await nativeWorkspaceExportPendingForLease(db, input.lease)) {
         throw new Error("Native workspace export is pending; destructive cleanup is forbidden.");
       }
@@ -4925,6 +4925,7 @@ export function environmentRuntimeService(
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
       }).catch(async error => {
+        if (error instanceof PiHandoffChanged) return waitForPiCustody(db, error.box);
         if (input.heartbeatRunId) {
           // A late on-demand create may have a provider handle but no attached
           // lease: materialize its existing cleanup custody, then use stop-only.
@@ -5295,7 +5296,7 @@ export function environmentRuntimeService(
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.lease))) {
         throw new Error("Shutdown workspace settlement is still pending.");
       }
-      if (!hasStopOnlyCleanup(input.lease) && await checkPiCustody(db, input.lease)) throw piCustodyPending();
+      if (!hasStopOnlyCleanup(input.lease) && await checkPiCustody(db, input.lease)) return waitForPiCustody(db, input.lease);
       if (!hasStopOnlyCleanup(input.lease) && await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
         throw new Error("Unsaved files from an abandoned workspace are held on this sandbox; destructive cleanup is forbidden.");
       }

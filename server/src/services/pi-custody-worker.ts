@@ -62,6 +62,7 @@ const held = (reason: string): Outcome => ({ patch: { reason, submitted: false }
 
 async function askHistory(row: CustodyDebt): Promise<Outcome> {
   const { runs, runIds, acquiredAt, stopOperationId, dispatchedAt, pin, submitted, unknown, unquiesced_at_stop } = row.evidence;
+  if (row.evidence.manual) return held(row.evidence.unquiesced_at_stop ? "custody_workspace_frozen_copy_required" : "custody_owner_changed");
   if (row.evidence.reservation) return held("custody_resume_unconfirmed");
   if (!stopOperationId || !dispatchedAt) return held("custody_missing_stop");
   if (unknown || !Array.isArray(runs) || !runs.length) return held("custody_unknown_binding");
