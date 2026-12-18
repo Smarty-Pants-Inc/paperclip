@@ -151,7 +151,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   let home: string;
   let server: Awaited<ReturnType<typeof startServerProcess>>;
   // The agents named in the setting: one per company the tests make, fixed before the server starts.
-  const caseAgentIds = Array.from({ length: 12 }, () => randomUUID());
+  const caseAgentIds = Array.from({ length: 24 }, () => randomUUID());
   let nextCaseAgent = 0;
   // One agent is named in the setting in capital letters; the database keeps every id in lowercase.
   const capitalizedCaseAgentId = randomUUID();
@@ -315,8 +315,9 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   }
 
   const tasksOf = (companyId: string) => db.select().from(issues).where(eq(issues.companyId, companyId)).orderBy(issues.createdAt);
+  /** A connection's case rows of one action, by the connection's id, whatever entity type they are filed under. */
   const recordedOn = (connectionId: string, action: string) => db.select().from(activityLog)
-    .where(and(eq(activityLog.entityType, "tool_connection"), eq(activityLog.entityId, connectionId), eq(activityLog.action, action)));
+    .where(and(eq(activityLog.entityId, connectionId), eq(activityLog.action, action)));
   /** Closes a raised task through the API, as its assignee would once the case is decided. */
   const closeTask = async (issueId: string) => {
     const closed = await server.api("PATCH", `/issues/${issueId}`, { status: "cancelled" });
@@ -378,6 +379,12 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
     const [first] = await expectCases(f, "requested", 1);
     await expectCases(twin, "requested", 1);
+    // The case rows carry the connection's full id and link it to the case task: they stay out of the company
+    // activity feed, whose readers need not be allowed to see the connection.
+    const feed = await server.api("GET", `/companies/${f.companyId}/activity`);
+    expect(feed.status).toBe(200);
+    expect(JSON.stringify(feed.body)).not.toContain(f.connectionId);
+    expect(JSON.stringify(feed.body)).not.toContain("content_deletion_case");
     expect(await tasksOf(f.companyId)).toHaveLength(2);
     // The second request is recorded on the connection as repeated, with the open case's task.
     const repeated = await recordedOn(f.connectionId, REPEATED);
@@ -510,6 +517,26 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await expectNothingDeleted(read);
   }, 120_000);
 
+  it("skips a named agent that cannot be assigned work now, and raises the case to the next named agent", async () => {
+    // Both are named in the setting, the one pending approval first.
+    const pendingId = caseAgentIds[nextCaseAgent++]!;
+    const nextId = caseAgentIds[nextCaseAgent++]!;
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Deletion default", issuePrefix: `DD${companyId.slice(0, 6).toUpperCase()}` });
+    const [, next, reader] = await db.insert(agents).values([
+      { id: pendingId, companyId, name: "Case owner, pending", role: "general", status: "pending_approval", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+      { id: nextId, companyId, name: "Case owner", role: "general", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+      { companyId, name: "Reader", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} },
+    ]).returning();
+    const f = { companyId, caseAgent: next!, reader: reader!, ...(await googleConnection(companyId, reader!.id)) };
+    expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+    // The first outcome for this connection is the raised case, not a failed write held up by the pending agent.
+    const [first] = await server.waitForLines((line) => line.connectionId === f.connectionId && (line.msg === RAISED_LOG || line.msg === FAILED_LOG));
+    expect(first!.msg).toBe(RAISED_LOG);
+    await expectCases(f, "requested", 1);
+    await expectNothingDeleted(f);
+  }, 120_000);
+
   it("raises the case to the agent named in the setting, whatever the letter case of its id", async () => {
     const f = await fixture({ caseAgentId: capitalizedCaseAgentId });
     expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
@@ -639,12 +666,15 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     // A file a member uploaded, and a runner API response a run saved.
     const uploaded = await put(`${companyId}/uploads/notes.txt`);
     const savedResponse = await put(`${companyId}/runner-api-responses/response.json`);
+    // A runner API response known only by its object key's namespace, as the asset-content access check knows it.
+    const namespacedResponse = await put(`${companyId}/runner-api/namespaced.json`);
     const [run] = await db.insert(heartbeatRuns).values({
       companyId, agentId: reader.id, status: "succeeded", finishedAt: new Date(), logStore: "local_file", logRef: `${companyId}/run.ndjson`, logBytes: 64,
     }).returning();
     const [, saved] = await db.insert(assets).values([
       { companyId, provider: "local_disk", objectKey: uploaded, contentType: "text/plain", byteSize: READ.length, sha256: "uploaded" },
       { companyId, provider: "local_disk", objectKey: savedResponse, contentType: "application/json", byteSize: READ.length, sha256: "saved" },
+      { companyId, provider: "local_disk", objectKey: namespacedResponse, contentType: "application/json", byteSize: READ.length, sha256: "namespaced" },
     ]).returning();
     await db.insert(runnerApiResponseReservations).values({ companyId, runId: run!.id, assetId: saved!.id, reservedBytes: READ.length });
 
@@ -662,7 +692,8 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       "the uploaded file and its queue row deleted");
     const left = await queued();
     // The run log and the saved response stay queued, and the saved response's file stays.
-    expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse].sort());
+    expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse, namespacedResponse].sort());
+    expect(await exists(namespacedResponse)).toBe(true);
     expect(await exists(savedResponse)).toBe(true);
     // The earlier, ambiguous row stays queued and its object stays.
     expect((await db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, goneCompanyId)))
