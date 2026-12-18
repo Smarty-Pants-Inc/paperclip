@@ -122,7 +122,8 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     const otherRunId = randomUUID();
     if (options.otherRunHoldsLock) {
       // A scheduled retry of the task's earlier work holds the execution lock, as the stuck waiter's task showed.
-      await db.insert(heartbeatRuns).values({ id: otherRunId, companyId, agentId, status: "scheduled_retry", runtimeMode: "native", nativeIssueId: issueId,
+      await db.insert(heartbeatRuns).values({ id: otherRunId, companyId, agentId, status: "scheduled_retry",
+        ...(options.mutualWait ? {} : { runtimeMode: "native", nativeIssueId: issueId }),
         issueId, responsibleUserId: userId, invocationSource: "on_demand",
         scheduledRetryReason: options.mutualWait ? WORKSPACE_BUSY_RETRY_REASON : null,
         scheduledRetryAt: new Date(Date.now() + (options.mutualWait ? -1_000 : 3_600_000)),
@@ -355,8 +356,18 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     return c;
   }
 
-  it("a direct comment cannot overtake the board block between timeout and release", async () => {
+  async function boardBlock(issueId: string) {
+    await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+    expect(await db.select({ status: issues.status, execution: issues.executionRunId, checkout: issues.checkoutRunId })
+      .from(issues).where(taskRow(issueId))).toEqual([{ status: "blocked", execution: null, checkout: null }]);
+  }
+
+  it.each([false, true])("a direct comment cannot overtake the board block between timeout and release (cleared pointers: %s)", async cleared => {
     const f = await prepareWaiter("refusal");
+    if (cleared) {
+      await db.update(issues).set({ status: "in_progress", checkoutRunId: f.runId }).where(taskRow(f.issueId));
+      await boardBlock(f.issueId);
+    }
     await slot();
     let settle: Promise<void> | undefined;
     let laterId: string | undefined;
@@ -386,6 +397,44 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     await promoteDeferredWorkIntentsAfterCommit(db, { companyId, issueId: f.issueId, trigger: "lock_released" });
     await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
     expect(await nextRuns(f.issueId, f.runId)).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentId: laterId } }]);
+  }, 30_000);
+
+  it.each(["before", "after"])("a workspace retry waits for reopen on a board block %s claim", async when => {
+    const f = await waiterWithMessages("refusal", { otherRunHoldsLock: true, mutualWait: true });
+    await recoverPerRun(f.heartbeat);
+    await confirmStop(f.runId);
+    const dispatch = createRunDispatch(db);
+    expect((await dispatch.promoteScheduledRetry({ companyId, runId: f.otherRunId })).outcome).toBe("promoted");
+    const [queued] = await db.select().from(heartbeatRuns).where(runRow(f.otherRunId));
+    expect(queued).toMatchObject({ status: "queued", contextSnapshot: { workspaceBusyWait: { holderRunId: f.runId } } });
+    if (when === "before") await boardBlock(f.issueId);
+    const claims: string[] = [];
+    const selected: string[] = [];
+    const worker = heartbeatService(db, {
+      beforeRunAttempt: async id => {
+        claims.push(id);
+        if (when === "after") await boardBlock(f.issueId);
+      },
+      beforeNativeRuntimeSelection: async id => {
+        selected.push(id);
+        await f.heartbeat.cancelRun(id, "Stop before provider launch");
+      },
+    });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(claims).toEqual(when === "before" ? [] : [f.otherRunId]);
+    expect(selected).toEqual([]);
+    expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
+    expect((await nextRuns(f.issueId, f.runId))).toMatchObject([{ id: f.otherRunId, status: "queued" }]);
+    expect((await waitingInput(f.issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).sort()).toEqual([f.a.id, f.b.id].sort());
+    await issueService(db).update(f.issueId, { status: "in_progress", actorUserId: userId });
+    const reopened = heartbeatService(db, { beforeRunAttempt: async id => {
+      claims.push(id);
+      await f.heartbeat.cancelRun(id, "Stop after observing the reopened claim");
+    } });
+    await reopened.resumeQueuedRunsForAgent(companyId, agentId);
+    await reopened.drainActiveRunExecutions();
+    expect(claims).toEqual(when === "before" ? [f.otherRunId] : [f.otherRunId, f.otherRunId]);
   }, 30_000);
 
   it("a re-block just after the worker claim still prevents conversation preparation from reopening the task", async () => {
