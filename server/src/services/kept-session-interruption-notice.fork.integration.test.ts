@@ -70,7 +70,7 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
    * leaves it: its own sealed checkpoint, the task's saved session pointing at it), with the board recovery action that restores it. `filed`: its
    * turn had finished (its reply is in the session) before the run failed. `receipt`: a Paperclip API call it made, recorded in its result.
    */
-  async function cutRun(input: { issueId: string; owed: string[]; filed?: boolean; receipt?: Record<string, unknown>; runId?: string; steered?: string[] }) {
+  async function cutRun(input: { issueId: string; owed: string[]; filed?: boolean; receipt?: Record<string, unknown>; runId?: string; steered?: string[]; events?: string[] }) {
     const runId = input.runId ?? randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const failed = { id: runId, companyId, agentId, invocationSource: "assignment", issueId: input.issueId, nativeIssueId: input.issueId, runtimeMode: "native",
@@ -89,9 +89,10 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
     const [{ statusVersion }] = await db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, input.issueId)) as [{ statusVersion: number }];
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: input.issueId, phase: "terminal_failure", recoveryState: "blocked",
       failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
-    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "turn.started", seq: 1 });
+    // By default the cut run's provider accepted its turn (turn.started). `events` replaces that with other recorded events only (a session opened and restored, no turn accepted).
+    for (const [index, eventType] of (input.events ?? ["turn.started"]).entries()) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType, seq: index + 1 });
     // A filed turn had finished: its provider turn completed (its reply is in the session), then the run failed before the reply was delivered.
-    if (input.filed) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "turn.completed", seq: 2 });
+    if (input.filed) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "turn.completed", seq: (input.events ?? [0]).length + 1 });
     await db.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.taskKey, input.issueId)));
     await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: input.issueId, sessionParamsJson: { sessionId }, lastRunId: runId });
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", status: "active", ownerType: "board",
@@ -197,6 +198,19 @@ suite("a kept session's cut turn: the interruption notice, never the prompt agai
   }, 60_000);
 
   // What the notice must NOT do: suppress input the kept conversation never received. Each case below ends with the person's message delivered in full.
+  it("RED: a cut run whose log holds only generic provider events (the session opened and restored, no turn accepted) gets no notice: the message may not be in the kept session", async () => {
+    const issueId = await task();
+    const message = `Please publish the March numbers ${randomUUID().slice(0, 8)}`;
+    const owed = await comment(issueId, alice, message);
+    const cut = await cutRun({ issueId, owed: [owed], events: ["provider.event", "provider.rpc_result", "item.started"] });
+    const next = await continuationOf(cut);
+    const turn = await resumedTurn(next, issueId, cut);
+    const observed = { notice: (next.contextSnapshot as Record<string, unknown>).interruptionNotice ?? null, sendsMessage: turn.sent.includes(message), sendsNotice: turn.sent.includes(NOTICE_TEXT),
+      markedDelivered: Object.keys(turn.delivered).includes(owed) };
+    console.log("OBS generic-only", JSON.stringify(observed));
+    expect(observed).toEqual({ notice: null, sendsMessage: true, sendsNotice: false, markedDelivered: true });
+  }, 60_000);
+
   it("RED: a message steered into the cut turn (acknowledged while queued, never part of its input) is still delivered: no notice", async () => {
     const issueId = await task();
     const first = `Please publish the March numbers ${randomUUID().slice(0, 8)}`, second = `And also the April ones ${randomUUID().slice(0, 8)}`;
