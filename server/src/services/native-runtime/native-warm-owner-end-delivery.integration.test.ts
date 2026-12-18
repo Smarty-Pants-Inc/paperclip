@@ -355,14 +355,25 @@ suite("a run whose wait on a warm owner ends at the bound", () => {
     return c;
   }
 
-  it.each([false, true])("a new comment after unblock with no earlier queued reply honors reset=%s", async reset => {
+  it.each([
+    { when: "before", reset: false }, { when: "before", reset: true },
+    { when: "after", reset: false }, { when: "after", reset: true },
+  ])("a first comment $when unblock waits for the board and honors reset=$reset", async ({ when, reset }) => {
     const f = await prepareWaiter("refusal");
     await recoverPerRun(f.heartbeat);
     await settleContinuation(f.heartbeat);
     await confirmStop(f.runId);
     await slot();
-    await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
+    if (when === "after") await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
     const c = await sendLaterMessage(f, reset);
+    if (when === "before") {
+      expect(await nextRuns(f.issueId, f.runId)).toHaveLength(0);
+      expect((await dumpState(f)).issue).toEqual({ status: "blocked", executionRunId: null });
+      expect((await waitingInput(f.issueId)).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).sort()).toEqual([f.a.id, c.id].sort());
+      await db.update(issues).set({ status: "in_progress" }).where(taskRow(f.issueId));
+      await promoteDeferredWorkIntentsAfterCommit(db, { companyId, issueId: f.issueId, trigger: "lock_released" });
+      await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    }
     const queued = await nextRuns(f.issueId, f.runId);
     expect(queued).toHaveLength(1);
     expect(queued[0]!.contextSnapshot).toMatchObject({ previousRunId: f.runId, wakeCommentId: c.id });
