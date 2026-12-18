@@ -22,7 +22,8 @@ async function latestBlock(tx: Db, companyId: string, issueId: string) {
   // A bare re-block can supersede a native decision without clearing its ID.
   // Read the latest block, not the latest block that happens to name dependencies.
   const [block] = await tx.select({ id: activityLog.id, actorType: activityLog.actorType, actorId: activityLog.actorId,
-    details: activityLog.details, createdAt: activityLog.createdAt }).from(activityLog).where(and(
+    details: activityLog.details, createdAt: activityLog.createdAt,
+    blockedAt: sql<string | null>`${activityLog.details}#>>'{changes,blockedTransitionAt,to}'` }).from(activityLog).where(and(
     eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
     inArray(activityLog.action, ["issue.created", "issue.updated"]), blockedStatusDetailsSql(activityLog.details),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
@@ -100,7 +101,10 @@ async function recordedDependencyBlock(tx: Db, issue: BlockedTask, block: NonNul
   // REST records the dependencies in the same activity as the transition.
   // A later relation edit alone does not turn a manual block into that decision.
   return (block.actorType === "user" || block.actorType === "agent") && decision.status === "blocked" &&
-    (!issue.blockedTransitionAt || block.createdAt >= issue.blockedTransitionAt) &&
+    // PostgreSQL defaults createdAt to transaction start, before the PATCH
+    // sets blockedTransitionAt. Prefer the exact locked transition receipt.
+    (!issue.blockedTransitionAt || (block.blockedAt ? block.blockedAt === issue.blockedTransitionAt.toISOString()
+      : block.createdAt >= issue.blockedTransitionAt)) &&
     !issue.unblockDescriptor && !decision.unblockDescriptor &&
     Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0 ? block.id : null;
 }

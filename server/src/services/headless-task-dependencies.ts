@@ -401,6 +401,7 @@ export async function mutateTaskDependencies(
       });
     }
 
+    const inserted = new Set<string>();
     if (addIds.length > 0) {
       const hasCycle = await wouldIntroduceDependencyCycle(
         tx,
@@ -414,7 +415,7 @@ export async function mutateTaskDependencies(
         });
       }
 
-      await tx
+      const added = await tx
         .insert(issueRelations)
         .values(
           Array.from(new Set(addIds)).map((blockerId) => ({
@@ -426,7 +427,9 @@ export async function mutateTaskDependencies(
             createdByUserId: actor.agentId ? null : (actor.userId ?? null),
           })),
         )
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning({ id: issueRelations.issueId });
+      for (const row of added) inserted.add(row.id);
     }
 
     let currentIssue = issue;
@@ -445,7 +448,10 @@ export async function mutateTaskDependencies(
           ),
         )
         .returning({ id: issueRelations.issueId });
-      const release = await releaseAfterLastBlockerRemoval(tx as unknown as Db, issue, removed.map(row => row.id));
+      // Under the task lock, an edge inserted by this edit cannot be a
+      // pre-existing wait. ON CONFLICT retains real overlapping removals.
+      const prior = removed.map(row => row.id).filter(id => !inserted.has(id));
+      const release = await releaseAfterLastBlockerRemoval(tx as unknown as Db, issue, prior);
       if (release) {
         const [updated] = await tx.update(issues).set({ ...release, statusVersion: issue.statusVersion + 1, updatedAt: new Date() })
           .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).returning();

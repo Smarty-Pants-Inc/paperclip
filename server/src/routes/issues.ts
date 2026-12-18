@@ -17412,8 +17412,11 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
-      const persistReviewActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId);
+      // A dependency block's issue.updated is its release authority. Make it
+      // visible with the block so a later board decision can retire it.
+      const persistTransitionActivityTransactionally =
+        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -17905,11 +17908,11 @@ export function issueRoutes(
         }
         return true;
       };
-      const persistReviewTransitionActivity = async (
+      const persistTransitionActivity = async (
         tx: Parameters<typeof svc.update>[2],
         updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>,
       ) => {
-        if (!persistReviewActivityTransactionally) return;
+        if (!persistTransitionActivityTransactionally) return;
         const changes = updated.changes ?? {};
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
@@ -18020,7 +18023,7 @@ export function issueRoutes(
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
-        persistReviewActivityTransactionally ||
+        persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
@@ -18103,7 +18106,7 @@ export function issueRoutes(
               );
             }
 
-            await persistReviewTransitionActivity(tx, updated);
+            await persistTransitionActivity(tx, updated);
 
             return updated;
           });
@@ -18377,7 +18380,7 @@ export function issueRoutes(
           activeRecoveryAction: null,
         };
       }
-      if (!persistReviewActivityTransactionally)
+      if (!persistTransitionActivityTransactionally)
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: actor.actorType,

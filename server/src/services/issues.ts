@@ -13443,7 +13443,7 @@ export function issueService(db: Db) {
         // before the update so both the response and the status hooks see todo.
         // Unlike an explicit status edit, keep the editing run's lease intact.
         const clearWait = !assigneeChanged && receiptExisting.status === "blocked" && blockedByIssueIds?.length === 0 &&
-          patch.status === undefined && patch.unblockDescriptor === undefined;
+          patch.status === undefined && patch.unblockDescriptor == null;
         if (clearWait) {
           await syncBlockedByIssueIds(id, receiptExisting.companyId, [], {}, tx);
           const release = await releaseAfterLastBlockerRemoval(tx, receiptExisting,
