@@ -4263,8 +4263,7 @@ async function readIssueBlockerAttentionBatch(
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
-  // Blocked by a hold the system is still working on (native-terminal-hold.ts): nobody is asked to act yet.
-  const systemHeldIssueIds = new Set<string>();
+  const coveredByHoldIssueIds = new Set<string>();
 
   const [
     activeRunRows,
@@ -4550,13 +4549,14 @@ async function readIssueBlockerAttentionBatch(
       }
     }
     for (const row of recoveryActionRows) {
-      const healthy =
-        (row.status === "escalated" && row.ownerType === "board") ||
-        row.systemHeld ||
-        Boolean(row.ownerUserId) ||
-        (Boolean(row.ownerAgentId) && liveRecoveryActionIds.has(row.id));
-      if (healthy) explicitWaitingIssueIds.add(row.sourceIssueId);
-      if (row.systemHeld) systemHeldIssueIds.add(row.sourceIssueId);
+      // A human-owned hold has its own recovery card. Don't raise the same
+      // blocker again through the held task or a task waiting on it.
+      const coveredByHold = row.systemHeld || row.ownerType === "board" ||
+        (row.ownerType === "user" && Boolean(row.ownerUserId));
+      if (coveredByHold) coveredByHoldIssueIds.add(row.sourceIssueId);
+      if (coveredByHold || row.ownerUserId || (row.ownerAgentId && liveRecoveryActionIds.has(row.id))) {
+        explicitWaitingIssueIds.add(row.sourceIssueId);
+      }
     }
   }
 
@@ -4789,8 +4789,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id) || systemHeldIssueIds.has(root.id)) {
+      if (rootCovered) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
@@ -4856,7 +4857,11 @@ async function readIssueBlockerAttentionBatch(
 
     let state: IssueBlockerAttention["state"];
     let reason: IssueBlockerAttention["reason"];
-    if (attentionBlockerCount > 0) {
+    // Keep the graph's counts, samples and reason when the blockers already cover the wait.
+    if (rootCovered && coveredBlockerCount < topLevelEdges.length) {
+      state = "covered";
+      reason = null;
+    } else if (attentionBlockerCount > 0) {
       state = "needs_attention";
       reason = "attention_required";
     } else if (stalledBlockerCount > 0) {
@@ -4892,7 +4897,7 @@ async function readIssueBlockerAttentionBatch(
           stalledEntry?.result.sampleStalledBlockerIdentifier ??
           sampleStalledFromChain ??
           null,
-        blockingTreeLive: observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
+        blockingTreeLive: rootCovered || observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
           pathHasLiveWork(edge.blockerIssueId, new Set([root.id]), traversal),
         ),
         directBlockerIssueId: sampleEntry?.edge.blockerIssueId ?? null,

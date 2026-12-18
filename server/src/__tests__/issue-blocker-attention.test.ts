@@ -262,10 +262,19 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       state: work === "neither" ? "needs_attention" : "covered",
       blockingTreeLive: work !== "neither",
       unresolvedBlockerCount: 1,
+      attentionBlockerCount: 1,
+      coveredBlockerCount: 0,
       directBlockerIssueId: childId,
       terminalBlockerIssueId: childId,
     });
     expect(blockers.map(item => item.subject.id)).toEqual(work === "neither" ? [childId] : []);
+
+    // Once the child is active, the graph still explains the wait, even with the parent's own work.
+    await activeRun({ companyId, agentId, issueId: childId });
+    const [waiting] = await svc.list(companyId, { status: "blocked" });
+    expect(waiting?.blockerAttention).toMatchObject({
+      state: "covered", reason: "active_child", coveredBlockerCount: 1, attentionBlockerCount: 0,
+    });
   });
 
   it.each(["board", "user"])("shows only the blocked task's own open %s recovery card until it resolves", async (ownerType) => {
