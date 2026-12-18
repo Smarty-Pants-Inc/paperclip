@@ -87,8 +87,8 @@ export type ToolAccessContext = {
    * The project the run started in (the project in its context snapshot), when the
    * call comes from a run. `projectId` is the task's project as it is now, which
    * differs after the task moves. After a move, the block, require_approval and
-   * rate_limit policies that the start project applies to a call are applied to it
-   * first (see runStartRestrictions).
+   * rate_limit policies that the start project applies to a call still restrict it,
+   * together with the current project's own policies (see runStartRestrictions).
    */
   runStartProjectId?: string | null;
   routineId: string | null;
@@ -801,11 +801,17 @@ export function matchEnabledToolPolicies(
  * decision there walks them, and every block, require_approval and rate_limit met
  * before a permission that ends that walk (an allow, or a trust rule that permits) is
  * kept. A restriction that a permission of the start project overrides first did not
- * hold there and is not kept. The decision applies the kept restrictions before any
- * other policy, so no permission of the task's current project lifts one of them, and
- * no permission of the start project follows the run. A rate limit's bucket does not
- * depend on the project (see rateBucket), so a kept limit counts in the bucket it
- * counted in at the start.
+ * hold there and is not kept. A trust rule never permits a call that a matching block
+ * refuses: a decision there refuses the call at that trust rule with the first
+ * matching block, so that block is kept and the walk ends.
+ *
+ * The decision applies the kept restrictions in that order, and the current
+ * project's policies as for a run that started there; the stricter answer wins (a
+ * refusal from either project, then a request for approval, then a rate limit). So no
+ * permission of the task's current project lifts a kept restriction, and a block of
+ * the current project still refuses the call. No permission of the start project
+ * follows the run. A rate limit's bucket does not depend on the project (see
+ * rateBucket), so a kept limit counts in the bucket it counted in at the start.
  */
 function runStartRestrictions(
   startMatching: readonly MatchedToolPolicy[],
@@ -814,7 +820,7 @@ function runStartRestrictions(
 ): MatchedToolPolicy[] {
   const kept: MatchedToolPolicy[] = [];
   // A trust rule never permits a call that a matching block refuses.
-  const startBlock = startMatching.some(({ policy }) => policy.policyType === "block");
+  const startBlock = startMatching.find(({ policy }) => policy.policyType === "block");
   for (const entry of startMatching) {
     const { policy } = entry;
     if (RUN_START_PROJECT_POLICY_TYPES.has(policy.policyType)) {
@@ -822,9 +828,15 @@ function runStartRestrictions(
       continue;
     }
     if (policy.policyType === "allow") break;
-    if (policy.policyType === "trust_rule" && !blockedByConnectionInstall && !startBlock) {
+    if (policy.policyType === "trust_rule" && !blockedByConnectionInstall) {
       const rule = trustRuleConfig(policy);
-      if (rule && trustRuleIsActive(policy) && argumentFiltersMatch(rule.argumentFilters, ctx) && !trustRuleNeedsReview(policy, ctx)) break;
+      if (!rule || !trustRuleIsActive(policy) || !argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
+      if (startBlock) {
+        // The start project refuses the call here, with its first block.
+        if (!kept.includes(startBlock)) kept.push(startBlock);
+        break;
+      }
+      if (!trustRuleNeedsReview(policy, ctx)) break;
     }
   }
   return kept;
@@ -1823,127 +1835,167 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    // After the run's task moved, the restrictions the start project applies to this
-    // call come first, in their priority order; then the policies of the current
-    // project, in theirs. An allow or trust rule ends the walk, so ordering them by
-    // priority alone would let a permission of the current project end it before a
-    // restriction kept from the start project was reached.
-    const retainedPolicies = policyMatch.startMatching
-      ? runStartRestrictions(policyMatch.startMatching, ctx, blockedByConnectionInstall)
-      : [];
-    const retainedPolicyIds = new Set(retainedPolicies.map(({ policy }) => policy.id));
-    const matchingPolicies: Array<MatchedToolPolicy & { retainedFromRunStartProjectId?: string }> = [
-      ...retainedPolicies.map((entry) => ({ ...entry, retainedFromRunStartProjectId: ctx.runStartProjectId ?? undefined })),
-      ...policyMatch.matching.filter(({ policy }) => !retainedPolicyIds.has(policy.id)),
-    ];
-    const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
-    for (const { policy, conditionEvaluation, retainedFromRunStartProjectId } of matchingPolicies) {
-      const policyExplanation = {
-        policyId: policy.id,
-        policyType: policy.policyType,
-        selectorMatched: true,
-        conditionsMatched: conditionEvaluation.matchedGroups,
-        ...(retainedFromRunStartProjectId ? { retainedFromRunStartProjectId } : {}),
-      };
-      if (unsupportedRuntimePolicyType(policy.policyType)) {
-        return decision(
-          "deny",
-          "deny_policy_block",
-          "Tool access denied because a matching policy uses unsupported runtime semantics.",
-          effectiveProfileIds,
-          [policy.id],
-          { redactionPlan: redaction.redactionPlan, policyExplanation },
-        );
-      }
-      if (policy.policyType === "block") {
-        return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
-      }
-      if (policy.policyType === "rate_limit") {
-        if (!rateLimitRule(policy)) {
+    type DecidingPolicy = MatchedToolPolicy & { retainedFromRunStartProjectId?: string };
+    /**
+     * Walks matching policies in the order given, as a decision walks them: the first
+     * policy that decides the call returns its decision, and null means none did.
+     * `consume` counts the call against rate limits and records a trust rule's hit, as
+     * a consuming decision does; without it the walk writes nothing.
+     */
+    const applyMatchingPolicies = async (
+      matchingPolicies: readonly DecidingPolicy[],
+      consume: boolean,
+    ): Promise<ToolAccessDecision | null> => {
+      const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
+      for (const { policy, conditionEvaluation, retainedFromRunStartProjectId } of matchingPolicies) {
+        const policyExplanation = {
+          policyId: policy.id,
+          policyType: policy.policyType,
+          selectorMatched: true,
+          conditionsMatched: conditionEvaluation.matchedGroups,
+          ...(retainedFromRunStartProjectId ? { retainedFromRunStartProjectId } : {}),
+        };
+        if (unsupportedRuntimePolicyType(policy.policyType)) {
           return decision(
             "deny",
             "deny_policy_block",
-            "Tool access denied because a matching rate-limit policy has invalid runtime config.",
+            "Tool access denied because a matching policy uses unsupported runtime semantics.",
             effectiveProfileIds,
             [policy.id],
             { redactionPlan: redaction.redactionPlan, policyExplanation },
           );
         }
-        const versionHash = ratePolicyVersionHash(policy);
-        if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
-        // Paired caller/target checks for one delegated test share a slot only
-        // when the exact policy version and counter bucket are identical.
-        const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
-        const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
-        if (input.consumeRateLimit === true && Array.isArray(shared) && shared.some(item => isRecord(item)
-          && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
-          consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
+        if (policy.policyType === "block") {
+          return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        }
+        if (policy.policyType === "rate_limit") {
+          if (!rateLimitRule(policy)) {
+            return decision(
+              "deny",
+              "deny_policy_block",
+              "Tool access denied because a matching rate-limit policy has invalid runtime config.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
+          const versionHash = ratePolicyVersionHash(policy);
+          if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
+          // Paired caller/target checks for one delegated test share a slot only
+          // when the exact policy version and counter bucket are identical.
+          const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
+          const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
+          if (consume && Array.isArray(shared) && shared.some(item => isRecord(item)
+            && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
+            consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
+            continue;
+          }
+          const state = await enforceRateLimit(policy, ctx, consume);
+          if (state?.limited) {
+            return decision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", effectiveProfileIds, [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
+          }
+          if (state && consume) consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey: state.bucketKey });
           continue;
         }
-        const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
-        if (state?.limited) {
-          return decision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", effectiveProfileIds, [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
-        }
-        if (state && input.consumeRateLimit === true) consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey: state.bucketKey });
-        continue;
-      }
-      if (policy.policyType === "trust_rule") {
-        if (blockedByConnectionInstall) continue;
-        const rule = trustRuleConfig(policy);
-        if (!rule || !trustRuleIsActive(policy)) continue;
-        if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
-        // Remembered permissions cannot override an explicit block. Preserve
-        // priority semantics for ordinary allow/require-approval policies.
-        if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+        if (policy.policyType === "trust_rule") {
+          if (blockedByConnectionInstall) continue;
+          const rule = trustRuleConfig(policy);
+          if (!rule || !trustRuleIsActive(policy)) continue;
+          if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
+          // Remembered permissions cannot override an explicit block. Preserve
+          // priority semantics for ordinary allow/require-approval policies.
+          if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
-        if (trustRuleNeedsReview(policy, ctx)) {
-          return requireApproval(
-            ctx,
-            "requires_review_changed_tool",
-            "Tool definition changed or was quarantined after this trust rule was created; review is required.",
-            effectiveProfileIds,
-            [policy.id],
-            { redactionPlan: redaction.redactionPlan, policyExplanation },
-          );
-        }
-        if (input.consumeRateLimit === true && !options.admittedInvocationId) {
-          await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
-        }
-        return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
-      }
-      if (policy.policyType === "require_approval") {
-        // The connection's Ask first control restricts an existing action grant;
-        // it must never grant access to agents outside that connection's profile.
-        const source = policy.config?.source;
-        if (source === "app_gallery_finish" && !permittedByProfile) continue;
-        if (source === "connection_intent") {
-          if (!permittedByProfile) continue;
-          const intentConnectionId = typeof policy.config?.connectionId === "string" ? policy.config.connectionId : null;
-          const intentAgentId = typeof policy.config?.agentId === "string" ? policy.config.agentId : null;
-          if (intentConnectionId && intentAgentId) {
-            const expectedProfileKey = `connection-intent:${intentConnectionId}:${intentAgentId}`;
-            const hasPermittingIntentProfile = permittingProfiles.some((profile) =>
-              profile.profileKey === expectedProfileKey
-              && isConnectionAccessProfile(profile, intentConnectionId),
+          if (trustRuleNeedsReview(policy, ctx)) {
+            return requireApproval(
+              ctx,
+              "requires_review_changed_tool",
+              "Tool definition changed or was quarantined after this trust rule was created; review is required.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
-            if (!hasPermittingIntentProfile) continue;
           }
+          if (consume && !options.admittedInvocationId) {
+            await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
+          }
+          return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        if (blockedByConnectionInstall) {
-          if (explicitBlock) {
+        if (policy.policyType === "require_approval") {
+          // The connection's Ask first control restricts an existing action grant;
+          // it must never grant access to agents outside that connection's profile.
+          const source = policy.config?.source;
+          if (source === "app_gallery_finish" && !permittedByProfile) continue;
+          if (source === "connection_intent") {
+            if (!permittedByProfile) continue;
+            const intentConnectionId = typeof policy.config?.connectionId === "string" ? policy.config.connectionId : null;
+            const intentAgentId = typeof policy.config?.agentId === "string" ? policy.config.agentId : null;
+            if (intentConnectionId && intentAgentId) {
+              const expectedProfileKey = `connection-intent:${intentConnectionId}:${intentAgentId}`;
+              const hasPermittingIntentProfile = permittingProfiles.some((profile) =>
+                profile.profileKey === expectedProfileKey
+                && isConnectionAccessProfile(profile, intentConnectionId),
+              );
+              if (!hasPermittingIntentProfile) continue;
+            }
+          }
+          if (blockedByConnectionInstall) {
+            if (explicitBlock) {
+              return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+            }
+            return decision("deny", "deny_connection_not_installed",
+              "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+          }
+          if (policy.config?.source === "connection_intent" && explicitBlock) {
             return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
-          return decision("deny", "deny_connection_not_installed",
-            "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+          return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        if (policy.config?.source === "connection_intent" && explicitBlock) {
-          return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+        if (policy.policyType === "allow") {
+          return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
-      if (policy.policyType === "allow") {
-        return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+      return null;
+    };
+
+    if (!policyMatch.startMatching) {
+      // Not a run whose task moved out of the project it started in: the policies
+      // that match the call decide it in priority order.
+      const decided = await applyMatchingPolicies(policyMatch.matching, input.consumeRateLimit === true);
+      if (decided) return decided;
+    } else {
+      // The run's task moved out of the project the run started in, so two projects
+      // restrict the call. The start project restricts it through the restrictions it
+      // applies to it (runStartRestrictions; no permission follows the run). The
+      // current project decides it with its own policies, as for a run that started
+      // there. Each applies its policies in its own priority order, and the stricter
+      // answer wins: a refusal from either project, then a request for approval from
+      // either, then a rate limit from either. The current project's answer stands
+      // only when the start project's restrictions let the call through.
+      const consume = input.consumeRateLimit === true;
+      const retained: DecidingPolicy[] = runStartRestrictions(policyMatch.startMatching, ctx, blockedByConnectionInstall)
+        .map((entry) => ({ ...entry, retainedFromRunStartProjectId: ctx.runStartProjectId ?? undefined }));
+      const fromStart = await applyMatchingPolicies(retained, consume);
+      if (fromStart?.decision === "deny") return fromStart;
+      if (fromStart) {
+        // The start project asks for approval or limits the call. The current
+        // project's answer is read without counting the call or recording anything:
+        // a refusal there wins, and so does its request for approval over the start
+        // project's rate limit.
+        const fromCurrent = await applyMatchingPolicies(policyMatch.matching, false);
+        if (fromCurrent?.decision === "deny") return fromCurrent;
+        if (fromStart.decision === "rate_limited" && fromCurrent?.decision === "require_approval") return fromCurrent;
+        return fromStart;
       }
+      // The start project's restrictions let the call through, and its rate limits
+      // counted it. A policy that matches in both projects has been applied once
+      // already; the current project's other policies decide the call.
+      const retainedPolicyIds = new Set(retained.map(({ policy }) => policy.id));
+      const decided = await applyMatchingPolicies(
+        policyMatch.matching.filter(({ policy }) => !retainedPolicyIds.has(policy.id)),
+        consume,
+      );
+      if (decided) return decided;
     }
     // A connection's profile decides which of its actions agents may call. An
     // unscoped tools:use grant, which every new standard agent receives, is

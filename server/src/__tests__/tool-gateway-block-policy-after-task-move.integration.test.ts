@@ -41,6 +41,12 @@ import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
  *   rule of the project the task moved to does not lift it. allow only permits, so it
  *   stays on the task's current project. A run whose task moves into a blocked project
  *   is blocked from its next call.
+ * - A block wins over a require_approval or rate_limit of the other project: a block of
+ *   the project the task moved to refuses the call, and tools/list hides the tool, as
+ *   for a run that started there, also when the start project asks approval for the
+ *   call or limits it; a block of the start project refuses it when the project the
+ *   task moved to asks approval for it, also when the start project's own trust rule
+ *   yields to that block ahead of the start project's require_approval.
  * - The run moves its own task the way a run does: PATCH /api/issues/:id with
  *   projectId, authenticated with the run's own agent token.
  * - A project-bound gateway serves a run only while the run's task is in the gateway's
@@ -952,5 +958,101 @@ describe("tool gateway after a run's task moves to another project", () => {
     expect(audits[0]).toMatchObject({ actorId: s.agent.id, outcome: "denied", reasonCode: "gateway_token_run_inactive" });
     expect(JSON.stringify(audits[0]!.details)).not.toContain(run.token);
     expect(JSON.stringify(activity[0]!.details)).not.toContain(run.token);
+  });
+
+  /**
+   * The moved run's task is now in project B, whose block covers C. The moved run's
+   * call to C is refused by that block, and tools/list hides C, the same as for a run
+   * that started in B; the control D still answers for both.
+   */
+  async function expectBlockedAsStartedInB(s: Seeded, moved: { rpc: Rpc }, names: { c: string; d: string }, blockId: string) {
+    const startedInB = await s.startRun(s.projectB);
+    const codes: unknown[] = [];
+    for (const [label, run] of [["task moved to project B", moved], ["run that started in project B", startedInB]] as const) {
+      // Arguments new to the task: the gateway decides this call, it does not replay one.
+      const called = await call(run.rpc, names.c, { note: `${label} ${randomUUID()}` });
+      expect(answered(called.body, "C"), `${label}: gateway answered C: ${JSON.stringify(called.body)}`).toBe(false);
+      expect(called.status, `${label}: ${JSON.stringify(called.body)}`).toBe(403);
+      expect(called.body.error?.data, `${label}: refusal is project B's block`).toMatchObject({
+        reasonCode: "deny_policy_block",
+        decision: "deny",
+        matchedPolicyIds: [blockId],
+      });
+      expect(await listedPing(run.rpc, "C"), `${label}: tools/list hides C`).toBeUndefined();
+      expect(answered((await call(run.rpc, names.d)).body, "D"), `${label}: control`).toBe(true);
+      expect(await listedPing(run.rpc, "D"), `${label}: tools/list lists D`).toBeDefined();
+      codes.push(called.body.error?.code);
+    }
+    expect(codes[0], "same error code as the run that started in B").toBe(codes[1]);
+  }
+
+  it("refuses C with the block of the project the task moved to, and tools/list hides C, when the start project asks approval for C", async () => {
+    const s = await seed();
+    const run = await s.startRun(s.projectA);
+    const names = await toolNames(run.rpc);
+    // Project A asks approval for C; project B blocks C, later in priority order.
+    const approval = await policyOnC(s, "require_approval", { projectId: s.projectA.id }, { priority: 10 });
+    const block = await policyOnC(s, "block", { projectId: s.projectB.id }, { priority: 200 });
+
+    await expectRestricted("task in project A", run, names.c, "require_approval", approval.id);
+    await run.moveTask(s.projectB.id);
+    await expectBlockedAsStartedInB(s, run, names, block.id);
+  });
+
+  it("refuses C with the start project's block, and tools/list hides C, when the project the task moved to asks approval for C", async () => {
+    const s = await seed();
+    const run = await s.startRun(s.projectA);
+    const names = await toolNames(run.rpc);
+    // Project A blocks C; project B asks approval for C, earlier in priority order.
+    const block = await policyOnC(s, "block", { projectId: s.projectA.id }, { priority: 200 });
+    const approval = await policyOnC(s, "require_approval", { projectId: s.projectB.id }, { priority: 10 });
+
+    await expectRestricted("task in project A", run, names.c, "block", block.id);
+    await run.moveTask(s.projectB.id);
+    await expectRestricted("task moved to project B, which asks approval for C", run, names.c, "block", block.id);
+    await expectRestricted("task in project B, next call", run, names.c, "block", block.id);
+    expect(answered((await call(run.rpc, names.d)).body, "D"), "control connection").toBe(true);
+
+    // Project B's require_approval is in force there: a run that started in B is asked.
+    const startedInB = await s.startRun(s.projectB);
+    await expectRestricted("run that started in project B", startedInB, names.c, "require_approval", approval.id);
+  });
+
+  it("refuses C with the block of the project the task moved to when the start project's rate limit on C is spent", async () => {
+    const s = await seed();
+    const run = await s.startRun(s.projectA);
+    const names = await toolNames(run.rpc);
+    // Project A limits C to one call; project B blocks C, later in priority order.
+    const limit = await policyOnC(s, "rate_limit", { projectId: s.projectA.id }, { priority: 10, config: windowAroundNow(1) });
+    const block = await policyOnC(s, "block", { projectId: s.projectB.id }, { priority: 200 });
+
+    expect(answered((await call(run.rpc, names.c)).body, "C"), "task in project A: the one call the limit allows").toBe(true);
+    await expectRestricted("task in project A, limit spent", run, names.c, "rate_limit", limit.id);
+    await run.moveTask(s.projectB.id);
+    await expectBlockedAsStartedInB(s, run, names, block.id);
+  });
+
+  it("keeps refusing C after the move when the start project's trust rule yields to its block, ahead of its require_approval", async () => {
+    const s = await seed();
+    const run = await s.startRun(s.projectA);
+    const names = await toolNames(run.rpc);
+    // Project A asked approval for C, a trust rule was promoted for C at the priority
+    // its writer gives it (40), and C was blocked in A afterwards.
+    await policyOnC(s, "require_approval", { projectId: s.projectA.id }, { priority: 100 });
+    await trustRuleOnC(s, s.projectA, 40);
+    const block = await policyOnC(s, "block", { projectId: s.projectA.id }, { priority: 100 });
+
+    // In A the trust rule comes first and yields to the block.
+    await expectRestricted("task in project A", run, names.c, "block", block.id);
+    await run.moveTask(s.projectB.id);
+    await expectRestricted("task moved to project B", run, names.c, "block", block.id);
+    await run.moveTask(null);
+    await expectRestricted("task moved to no project", run, names.c, "block", block.id);
+    expect(answered((await call(run.rpc, names.d)).body, "D"), "control connection").toBe(true);
+
+    // None of the three applies to a run that started in B.
+    const startedInB = await s.startRun(s.projectB);
+    const inB = await call(startedInB.rpc, names.c);
+    expect(answered(inB.body, "C"), `run that started in project B: ${JSON.stringify(inB.body)}`).toBe(true);
   });
 });
