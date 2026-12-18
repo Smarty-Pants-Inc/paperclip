@@ -8,7 +8,7 @@ import { and, eq } from "drizzle-orm";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { parseObject } from "@paperclipai/adapter-utils/server-utils";
-import { aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABILITIES, type AiConnectionBinding } from "@paperclipai/shared";
+import { aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABILITIES, isEnvironmentDriverSupportedForAdapter, type AiConnectionBinding } from "@paperclipai/shared";
 import { requireServerAdapter } from "../adapters/index.js";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -88,6 +88,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     companyId: string;
     adapterType: string;
     environmentId: string | null;
+    lifecycleVerification?: boolean;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -154,6 +155,12 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         }
         environment = managedSandboxEnvironment;
       }
+    }
+
+    // The hire route checks an explicit choice, but an inherited default or managed redirect can still be
+    // incompatible. Repeating verification cannot change that, and must not allocate a sandbox each time.
+    if (input.lifecycleVerification && !isEnvironmentDriverSupportedForAdapter(input.adapterType, environment.driver)) {
+      throw Object.assign(new Error("The environment does not support this adapter"), { code: "environment_target_unsupported" });
     }
 
     if (environment.driver === "local") {
