@@ -9,7 +9,7 @@ import request from "supertest";
 import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
-  documents, issueApprovals, issueComments, issueRelations, issueRequirementLinks, issues, nativeRunFinalizations,
+  documents, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issueRequirementLinks, issues, nativeRunFinalizations,
   nativeRunResults, recordDatabases, recordRequirements, records, requirements, workAssessments, type Db,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
@@ -566,8 +566,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await wakes()).toHaveLength(policy === "dismissed" ? 1 : 0);
   });
 
-  it.each(["rest", "native"] as const)("keeps a later board decision to block again after a %s dependency block", async origin => {
-    const { companyId, issueId, reviewerId, heartbeat, patch, wakes } = await fixture(origin);
+  async function boardHold({ companyId, issueId, reviewerId, heartbeat }: Awaited<ReturnType<typeof fixture>>) {
     const originIssueId = await h.insertIssue({ companyId, title: "Propose decision", status: "in_progress",
       identifier: "DEP-3", assigneeAgentId: reviewerId });
     const [run] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, status: "running",
@@ -579,11 +578,60 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         onBehalfOfUserId: userId, onBehalfOfMemberships: memberships },
       title: "Keep the release on hold?", body: "Wait for the review.", options: [{ id: "hold", label: "Hold",
         effects: [{ type: "update_issue_status", targetIssueId: issueId, status: "blocked", staleness: "lenient" }] }] });
+    return () => service.decide({ id: proposal.id, optionId: "hold", decidedByUserId: userId,
+      userActor: { type: "board", source: "session", userId, companyIds: [companyId], memberships } });
+  }
+
+  it("commits the original REST block and its authority together before a competing board decision", async () => {
+    const task = await fixture("manual");
+    const { issueId, blockerId, patch, wakes } = task;
+    const decide = await boardHold(task);
+    // Pause only the original REST activity INSERT. The board decision can
+    // overtake it only if the route already committed its status write.
+    await h.db.execute(sql`create function hold_block_activity() returns trigger language plpgsql as $$begin
+      perform pg_advisory_xact_lock(27465702); return new; end$$`);
+    await h.db.execute(sql`create trigger hold_block_activity before insert on activity_log for each row
+      when (new.action = 'issue.updated' and new.details->>'status' = 'blocked' and new.details ? 'blockedByIssueIds')
+      execute function hold_block_activity()`);
+    let edit: Promise<unknown> | undefined;
+    let decided = false;
+    try {
+      await h.db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(27465702)`);
+        edit = patch({ status: "blocked", blockedByIssueIds: [blockerId] });
+        const deadline = Date.now() + 5000;
+        do {
+          const [waiting] = await tx.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+            and objid = 27465702 and not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`);
+          if (!waiting) continue;
+          const [visible] = await tx.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+          expect.soft(visible?.status).toBe("todo");
+          if (visible?.status === "blocked") {
+            expect((await decide()).executions).toMatchObject([{ status: "executed" }]);
+            decided = true;
+          }
+          return;
+        } while (Date.now() < deadline);
+        throw new Error("REST block never reached its activity insert");
+      });
+    } finally {
+      await edit;
+      await h.db.execute(sql`drop trigger hold_block_activity on activity_log`);
+      await h.db.execute(sql`drop function hold_block_activity()`);
+    }
+    if (!decided) expect((await decide()).executions).toMatchObject([{ status: "executed" }]);
+    expect.soft((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
+    expect(await wakes()).toEqual([]);
+  });
+
+  it.each(["rest", "native"] as const)("keeps a later board decision to block again after a %s dependency block", async origin => {
+    const task = await fixture(origin);
+    const { issueId, patch, wakes } = task;
+    const decide = await boardHold(task);
     const blockedSince = async () => (await h.db.select({ at: issues.blockedTransitionAt }).from(issues)
       .where(eq(issues.id, issueId)))[0]!.at;
     const before = await blockedSince();
-    const result = await service.decide({ id: proposal.id, optionId: "hold", decidedByUserId: userId,
-      userActor: { type: "board", source: "session", userId, companyIds: [companyId], memberships } });
+    const result = await decide();
     expect(result.executions).toMatchObject([{ status: "executed" }]);
     expect(await blockedSince()).toEqual(before);
     const markers = await h.db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
@@ -653,6 +701,20 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, checkedOut!));
     expect.soft(run?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
     expect(run?.status).toBe("cancelled");
+    if (kind === "prerequisite") {
+      expect.soft(run?.resultJson?.cancellation).toMatchObject({ expected: true, initiator: { type: "system" } });
+      expect.soft(await issueService(h.db).getById(issueId)).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: null });
+      const sweep = await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+      expect.soft(sweep.escalated).toBe(0);
+      expect.soft(await h.db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
+      expect.soft(await h.db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, issueId))).toEqual([]);
+      await issueService(h.db).update(blockerId, { status: "done" });
+      await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId });
+      await heartbeat.drainActiveRunExecutions();
+      const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+      expect(runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready"))).toHaveLength(1);
+    }
   });
 
   it.each(["backlog", "replacement human block"])("does not restart work after a later %s", async change => {
@@ -863,6 +925,20 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await wakes()).toEqual([]);
   });
 
+  it.each([false, true])("counts overlapping headless add/remove only for a pre-existing edge: %s", async existed => {
+    const { companyId, issueId, blockerId, patch, wakes } = await fixture();
+    const actor = { companyId, companyName: "DEP Co", companyPrefix: "DEP", agentIdentityPolicy: "strict_agent_keys",
+      principalType: "user", userId, agentId: null, agentName: null, agentRole: null, actorProfile: null,
+      scopes: null, isInstanceAdmin: false, responsibleUserId: userId } as const;
+    const card = await confirmOnIssue(h.db, issueId, actor, { prompt: "Release?", humanOnly: true, continuationPolicy: "wake_assignee" });
+    if (!existed) expect((await patch({ blockedByIssueIds: [] })).status).toBe("blocked");
+    await issueThreadInteractionService(h.db).dismissInteraction({ id: issueId, companyId }, card.id, { userId });
+    const edited = await mutateTaskDependencies(h.db, issueId, actor, { add: [blockerId], remove: [blockerId] });
+    expect((await issueService(h.db).getRelationSummaries(issueId)).blockedBy).toEqual([]);
+    expect.soft(edited.status).toBe(existed ? "todo" : "blocked");
+    expect(await wakes()).toHaveLength(existed ? 1 : 0);
+  });
+
   it("queues on the headless dependency writer only when it really removes the final edge", async () => {
     const { companyId, issueId, blockerId, wakes } = await fixture();
     const remove = () => mutateTaskDependencies(h.db, issueId, {
@@ -873,6 +949,18 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect.soft((await remove()).status).toBe("todo");
     expect.soft((await remove()).status).toBe("todo");
     expect(await wakes()).toMatchObject([{ status: "queued", payload: { issueId } }]);
+  });
+
+  it.each(["rest", "native", "manual"] as const)("treats a null descriptor as a clear, not a new action: %s", async origin => {
+    const { issueId, companyId, patch, heartbeat, wakes } = await fixture(origin);
+    if (origin === "manual") await patch({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for sign-off." } });
+    const edited = await patch({ blockedByIssueIds: [], unblockDescriptor: null });
+    expect.soft(edited.status).toBe(origin === "manual" ? "blocked" : "todo");
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    if (origin === "manual") expect(await wakes()).toHaveLength(0);
+    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect(runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready"))).toHaveLength(origin === "manual" ? 0 : 1);
   });
 
   it("queues once on a board PATCH, not on a repeated empty edit or later completion", async () => {
