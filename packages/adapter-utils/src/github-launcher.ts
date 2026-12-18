@@ -221,13 +221,15 @@ ${options.brokerFile ? String.raw`
         // An owner the server can take as the hint; any other value chooses no account.
         const ownerName = value => /^[a-z0-9][a-z0-9-]*$/i.test(value) ? value.toLowerCase() : undefined;
         const contextRepository = () => env.GH_REPO ? normalizeRepo(env.GH_REPO) || refuseTarget() : remoteRepository();
-        // gh search and gh repo list are read once, the way gh 2.97.0 (cobra and pflag) reads them. Each
+        // gh search and gh repo list are read once, the way gh (cobra and pflag) reads them. The tables hold
+        // every flag of gh 2.97.0 and of gh 2.107.0, the version the Dockerfiles install; 2.107.0 adds only
+        // --search-type to gh search issues. Read them again from --help when the gh version changes. Each
         // command's flags: 'R/repo' has the letter R and the name repo; the first list takes a value.
         const searchFlags = ['L/limit q/jq t/template json owner', 'w/web help'];
         const ghFlags = {
           'search code': ['R/repo extension filename language match size', ''],
           'search commits': ['R/repo order sort author author-date author-email author-name committer committer-date committer-email committer-name hash parent tree visibility', 'merge'],
-          'search issues': ['R/repo order sort app assignee author closed commenter comments created interactions involves label language match mentions milestone project reactions state team-mentions updated visibility',
+          'search issues': ['R/repo order sort app assignee author closed commenter comments created interactions involves label language match mentions milestone project reactions search-type state team-mentions updated visibility',
             'archived include-prs locked no-assignee no-label no-milestone no-project'],
           'search prs': ['R/repo order sort app assignee author closed commenter comments created interactions involves label language match mentions milestone project reactions state team-mentions updated visibility B/base H/head merged-at review review-requested reviewed-by checks',
             'archived locked no-assignee no-label no-milestone no-project draft merged'],
@@ -254,10 +256,15 @@ ${options.brokerFile ? String.raw`
         const subAt = ['search', 'repo'].includes(top) ? subcommandAt(afterTop, ['help']) : -1, sub = afterTop[subAt];
         const ghCommand = top === 'search' ? (ghFlags['search ' + sub] ? 'search ' + sub : 'search') : top === 'repo' && ['list', 'ls'].includes(sub) ? 'repo list' : '';
         const words = ghCommand === 'search' ? afterTop : without(afterTop, subAt);
-        if (ghCommand) {
+        // What the tables do not know (a flag they do not hold, a flag that takes a value but has none, a gh
+        // search subcommand they do not hold) leaves this reading for the whole command: the command then
+        // chooses its account as every other gh command does below, as before this reading existed, with a
+        // note that names no argument.
+        let unread = false;
+        known: if (ghCommand) {
           const spec = ghFlags[ghCommand];
           // gh search with no subcommand, or only asking for help, shows help; another word there is not read.
-          if (!spec && words.some(arg => arg !== '--help' && arg !== '-h')) refuseTarget();
+          if (!spec && words.some(arg => arg !== '--help' && arg !== '-h')) unread = true;
           const long = new Map(), short = new Map();
           if (spec) [[spec[0] + (top === 'search' ? ' ' + searchFlags[0] : ''), true], [spec[1] + (top === 'search' ? ' ' + searchFlags[1] : ''), false]]
             .forEach(([list, takesValue]) => list.split(' ').filter(Boolean).forEach(flag => {
@@ -268,40 +275,42 @@ ${options.brokerFile ? String.raw`
           // pflag's rules. A flag that takes a value takes '=value', the rest of its short group, or else the
           // next argument, whatever it is ('--' too). '--' ends the flags only where no flag takes it. Short
           // flags join: the first letter that takes a value takes the rest of the group ('-wRx/y', '-R=x/y').
-          // An unknown -h asks for help and ends the reading; another unknown flag is gh's error, so it is
-          // refused here before any credential is asked.
+          // An unknown -h asks for help: gh reads no further, so nothing after it is used, but the rest is
+          // still looked through for what the tables do not know, the rest of its own short group too ('-hY',
+          // '-whY'); '=' after it starts its value. Another unknown flag, or a flag left without its value,
+          // ends the reading (see unread above).
           const values = new Map(), keywords = [];
-          let help = !spec;
-          const set = (flag, value) => values.set(flag.name, [...(values.get(flag.name) || []), value]);
-          const unknown = arg => {
-            process.stderr.write('Paperclip: GitHub repository_target_required; gh ' + ghCommand + ' takes no flag ' + arg + ', so the account cannot be chosen.\n');
-            process.exit(1);
-          };
-          reading: for (let index = 0; spec && index < words.length; index++) {
+          let help = !spec, afterHelp = false;
+          const set = (flag, value) => { if (!afterHelp) values.set(flag.name, [...(values.get(flag.name) || []), value]); };
+          reading: for (let index = 0; spec && !unread && index < words.length; index++) {
             const arg = words[index];
-            if (arg.length < 2 || arg[0] !== '-') { keywords.push(arg); continue; }
-            if (arg === '--') { keywords.push(...words.slice(index + 1)); break; }
+            if (arg.length < 2 || arg[0] !== '-') { if (!afterHelp) keywords.push(arg); continue; }
+            if (arg === '--') { if (!afterHelp) keywords.push(...words.slice(index + 1)); break; }
             if (arg[1] === '-') {
               const equal = arg.indexOf('='), flag = long.get(arg.slice(2, equal < 0 ? undefined : equal));
-              if (!flag || arg[2] === '-') unknown(arg);
+              if (!flag || arg[2] === '-') { unread = true; break; }
               if (equal >= 0) set(flag, arg.slice(equal + 1));
               else if (!flag.takesValue) set(flag, 'true');
               else if (index + 1 < words.length) set(flag, words[++index]);
-              else unknown(arg);
+              else unread = true;
               continue;
             }
             if (arg.startsWith('-test.')) continue;
             for (let at = 1; at < arg.length; at++) {
               const flag = short.get(arg[at]);
-              if (!flag && arg[at] === 'h') { help = true; break reading; }
-              if (!flag) unknown('-' + arg[at]);
+              if (!flag && arg[at] === 'h') { help = afterHelp = true; if (arg[at + 1] === '=') break; continue; }
+              if (!flag) { unread = true; break reading; }
               if (arg[at + 1] === '=' && at + 2 < arg.length) { set(flag, arg.slice(at + 2)); break; }
               if (!flag.takesValue) { set(flag, 'true'); continue; }
               if (at + 1 < arg.length) set(flag, arg.slice(at + 1));
               else if (index + 1 < words.length) set(flag, words[++index]);
-              else unknown('-' + arg[at]);
+              else unread = true;
               break;
             }
+          }
+          if (unread) {
+            process.stderr.write('Paperclip: this gh command has an argument that the launcher does not know, so its arguments were not read the way gh reads them to choose the GitHub account. To choose the account, set GH_REPO to a repository of the owner.\n');
+            break known;
           }
           // --help is a switch whose last value counts, read as Go's strconv.ParseBool reads it (--help=false
           // is a real search); another value is gh's error. An unknown -h, above, always asks for help.

@@ -281,4 +281,112 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     const result = await run(["search", "prs", "x", "--repo", "example-org/app", "--owner", "second-org"]);
     expect(result).toMatchObject({ code: 0, stdout: "token-example-org/app", hints: ["example-org/app"], stderr: "" });
   });
+
+  // gh 2.107.0, which the Dockerfiles install, adds --search-type (lexical, semantic or hybrid) to gh search
+  // issues. Each expected value follows from gh 2.107.0's own reading of the same arguments: the q of the
+  // search request it sends (it refuses --web with semantic and hybrid), shown in the row's name.
+  it.each<[string, string[], string]>([
+    ["--search-type semantic --owner (( crash ) type:issue user:<owner>)", ["search", "issues", "crash", "--search-type", "semantic", "--owner", "example-org"], "example-org"],
+    ["--owner --search-type=hybrid (( crash ) type:issue user:<owner>)", ["search", "issues", "crash", "--owner", "example-org", "--search-type=hybrid"], "example-org"],
+    ["--search-type lexical -R <repo> (( crash ) repo:<repo> type:issue)", ["search", "issues", "crash", "--search-type", "lexical", "-R", "second-org/app"], "second-org/app"],
+  ])("reads gh 2.107.0's --search-type: %s", async (_name, args, expected) => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
+  });
+
+  // What the launcher does not know (a flag gh's tables do not hold, a flag left without its value, a gh
+  // search subcommand the tables do not hold) is not read at all: the whole command chooses its account
+  // as every other gh command does, as the launcher did before it read gh search, and says so in a note
+  // that prints no argument. Each expected value is what the launcher at the merge base does with the
+  // same arguments. The made-up names and value occur nowhere else.
+  const notRead = "Paperclip: this gh command has an argument that the launcher does not know, so its arguments were not read the way gh reads them to choose the GitHub account. To choose the account, set GH_REPO to a repository of the owner.\n";
+  const madeUp = ["quux", "7kq", "-Y", "zx9QpTv4"];
+  it.each<[string, string[], string]>([
+    ["a made-up long flag before --owner", ["search", "issues", "crash", "--quux-7kq", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up long flag after --owner", ["search", "issues", "crash", "--owner", "example-org", "--quux-7kq"], "example-org/fetch"],
+    ["a made-up long flag before -R", ["search", "issues", "crash", "--quux-7kq", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up long flag after -R", ["search", "issues", "crash", "-R", "second-org/app", "--quux-7kq"], "second-org/app"],
+    ["a made-up long flag=value before --owner", ["search", "issues", "crash", "--quux-7kq=zx9QpTv4-probe", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up long flag=value after --owner", ["search", "issues", "crash", "--owner", "example-org", "--quux-7kq=zx9QpTv4-probe"], "example-org/fetch"],
+    ["a made-up long flag=value before -R", ["search", "issues", "crash", "--quux-7kq=zx9QpTv4-probe", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up long flag=value after -R", ["search", "issues", "crash", "-R", "second-org/app", "--quux-7kq=zx9QpTv4-probe"], "second-org/app"],
+    ["a made-up long flag and a value before --owner", ["search", "issues", "crash", "--quux-7kq", "zx9QpTv4-probe", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up long flag and a value after --owner", ["search", "issues", "crash", "--owner", "example-org", "--quux-7kq", "zx9QpTv4-probe"], "example-org/fetch"],
+    ["a made-up long flag and a value before -R", ["search", "issues", "crash", "--quux-7kq", "zx9QpTv4-probe", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up long flag and a value after -R", ["search", "issues", "crash", "-R", "second-org/app", "--quux-7kq", "zx9QpTv4-probe"], "second-org/app"],
+    ["a made-up short flag before --owner", ["search", "issues", "crash", "-Y", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up short flag after --owner", ["search", "issues", "crash", "--owner", "example-org", "-Y"], "example-org/fetch"],
+    ["a made-up short flag before -R", ["search", "issues", "crash", "-Y", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up short flag after -R", ["search", "issues", "crash", "-R", "second-org/app", "-Y"], "second-org/app"],
+    ["a made-up short flag with its value before --owner", ["search", "issues", "crash", "-Yzx9QpTv4-probe", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up short flag with its value after --owner", ["search", "issues", "crash", "--owner", "example-org", "-Yzx9QpTv4-probe"], "example-org/fetch"],
+    ["a made-up short flag with its value before -R", ["search", "issues", "crash", "-Yzx9QpTv4-probe", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up short flag with its value after -R", ["search", "issues", "crash", "-R", "second-org/app", "-Yzx9QpTv4-probe"], "second-org/app"],
+    ["a made-up short flag after -w before --owner", ["search", "issues", "crash", "-wY", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up short flag after -w after --owner", ["search", "issues", "crash", "--owner", "example-org", "-wY"], "example-org/fetch"],
+    ["a made-up short flag after -w before -R", ["search", "issues", "crash", "-wY", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up short flag after -w after -R", ["search", "issues", "crash", "-R", "second-org/app", "-wY"], "second-org/app"],
+    ["a made-up gh search subcommand with --owner", ["search", "quux7kq", "crash", "--owner", "example-org"], "example-org/fetch"],
+    ["a made-up gh search subcommand with -R", ["search", "quux7kq", "crash", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up flag after -h", ["search", "issues", "crash", "-h", "--quux-7kq", "-R", "second-org/app"], "second-org/app"],
+    ["a made-up flag in gh repo list", ["repo", "list", "example-org", "--quux-7kq=zx9QpTv4-probe"], "example-org/fetch"],
+    ["--label as the last argument, with --owner", ["search", "issues", "crash", "--owner", "example-org", "--label"], "example-org/fetch"],
+    ["--label as the last argument, with -R", ["search", "issues", "crash", "-R", "second-org/app", "--label"], "second-org/app"],
+    ["-L as the last argument in gh search repos", ["search", "repos", "crash", "--owner", "example-org", "-L"], "example-org/fetch"],
+  ])("does not read a command it does not know, as before: %s", async (_name, args, expected) => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: notRead });
+    for (const text of madeUp) expect(result.stderr).not.toContain(text);
+    expect(result.stderr).not.toMatch(/--(?:label|owner)|-L\b/);
+  });
+
+  it("exits as before for -R as the last argument, without printing it", async () => {
+    const result = await run(["search", "issues", "crash", "--owner", "example-org", "-R"], { cwd: checkout });
+    expect(result).toMatchObject({ code: 1, stdout: "", hints: [], stderr: notRead +
+      "Paperclip: GitHub repository_target_required; supply a supported repository target, not an implicit origin. GraphQL must use the connection tools.\n" });
+    expect(result.stderr).not.toMatch(/-R\b|--owner/);
+  });
+
+  // gh shows help at an unknown -h and reads nothing after it, but what the launcher does not know still
+  // sends the whole command down the old path wherever it stands, the rest of -h's own short group too:
+  // each grouped form does what the same flags split after -h do, which is what the merge base does.
+  it.each<[string, string[], string]>([
+    ["-hY after two owners", ["--owner", "example-org", "--owner", "second-org", "-hY"], "example-org/fetch"],
+    ["-h -Y after two owners", ["--owner", "example-org", "--owner", "second-org", "-h", "-Y"], "example-org/fetch"],
+    ["-hY after --owner", ["--owner", "second-org", "-hY"], "example-org/fetch"],
+    ["-h -Y after --owner", ["--owner", "second-org", "-h", "-Y"], "example-org/fetch"],
+    ["-whY after --owner", ["--owner", "second-org", "-whY"], "example-org/fetch"],
+    ["-wh -Y after --owner", ["--owner", "second-org", "-wh", "-Y"], "example-org/fetch"],
+    ["-hY=value after --owner", ["--owner", "second-org", "-hY=zx9QpTv4-probe"], "example-org/fetch"],
+    ["-h -Y=value after --owner", ["--owner", "second-org", "-h", "-Y=zx9QpTv4-probe"], "example-org/fetch"],
+    ["-hY before -R", ["-hY", "-R", "second-org/app"], "second-org/app"],
+    ["-h -Y before -R", ["-h", "-Y", "-R", "second-org/app"], "second-org/app"],
+    ["-hL as the last argument, after --owner", ["--owner", "second-org", "-hL"], "example-org/fetch"],
+    ["-h -L as the last arguments, after --owner", ["--owner", "second-org", "-h", "-L"], "example-org/fetch"],
+    ["-whL as the last argument, after two owners", ["--owner", "example-org", "--owner", "second-org", "-whL"], "example-org/fetch"],
+    ["-wh -L as the last arguments, after two owners", ["--owner", "example-org", "--owner", "second-org", "-wh", "-L"], "example-org/fetch"],
+  ])("does not read a command with what it does not know in -h's group, as before: %s", async (_name, args, expected) => {
+    const result = await run(["search", "issues", "crash", ...args], { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: notRead });
+    for (const text of madeUp) expect(result.stderr).not.toContain(text);
+    expect(result.stderr).not.toMatch(/--owner|-L\b|-w?hL?\b/);
+  });
+
+  // With nothing unknown, -h's group is help as before: values before -h choose the account, a value a flag
+  // in the group takes is not used (the next argument, as for the same flags split after -h), and two
+  // owners before -h are still refused.
+  it.each<[string, string[], string]>([
+    ["-hL and its value", ["--owner", "second-org", "-hL", "5"], "second-org"],
+    ["-hL taking -Y as its value", ["--owner", "second-org", "-hL", "-Y"], "second-org"],
+    ["-h -L taking -Y as its value", ["--owner", "second-org", "-h", "-L", "-Y"], "second-org"],
+    ["-hR and a value that is not used", ["--owner", "second-org", "-hR", "third-org/lib"], "second-org"],
+  ])("reads -h's group of known flags as help: %s", async (_name, args, expected) => {
+    const result = await run(["search", "issues", "crash", ...args], { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
+  });
+
+  it.each([[["-h"]], [["-wh"]], [["-hw"]]])("still refuses two owners before a help group of known flags: %j", async help => {
+    const result = await run(["search", "issues", "crash", "--owner", "example-org", "--owner", "second-org", ...help], { cwd: checkout });
+    expect(result).toMatchObject({ code: 1, stdout: "", hints: [], stderr: "Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (example-org, second-org), and each owner can need a different GitHub account. Run one search per owner.\n" });
+  });
 });
