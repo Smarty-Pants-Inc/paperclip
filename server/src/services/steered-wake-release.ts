@@ -41,6 +41,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
     if (!run) return [];
     const result = record(run.resultJson);
+    if (steeredWakeReleaseGaveUp(result)) return [];
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
@@ -146,7 +147,8 @@ export function steeredWakeReleaseFailureCode(error: unknown): string {
 /** Whether the run's open failure record says the work gave up on it (a person or a repair takes it from there). */
 export function steeredWakeReleaseGaveUp(resultJson: unknown): boolean {
   const failure = record(record(resultJson).steeredWakeReleaseFailure);
-  return typeof failure.gaveUpAt === "string" && failure.settledAt == null;
+  return (typeof failure.gaveUpAt === "string" && failure.settledAt == null)
+    || typeof record(record(resultJson).steeredWakeReleaseBudget).stoppedAt === "string";
 }
 
 /** Under the run lock, in the same commit that stops retries. Like a card-wait notice this is a system
@@ -172,6 +174,23 @@ async function notifyReleaseStopped(db: Db, tx: Parameters<Parameters<Db["transa
   }, tx);
 }
 
+/** A failed diagnostic write cannot refund a release. At the limit (including a restart after
+ * the last reservation), finish only the notice, independently of the failed diagnostic field. */
+export async function stopExhaustedSteeredWakeRelease(db: Db, scope: { companyId: string; runId: string }) {
+  await db.transaction(async tx => {
+    const where = and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId));
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(where).for("update");
+    if (!run || run.resultJson?.steeredWakeReviewed || steeredWakeReleaseGaveUp(run.resultJson)) return;
+    const budget = record(run.resultJson?.steeredWakeReleaseBudget);
+    if (budget.count !== STEERED_WAKE_RELEASE_MAX_FAILURES) return;
+    await notifyReleaseStopped(db, tx, run);
+    const now = new Date();
+    await tx.update(heartbeatRuns).set({ updatedAt: now, resultJson: { ...run.resultJson,
+      steeredWakeReleaseBudget: { ...budget, stoppedAt: now.toISOString() } } }).where(where);
+  });
+}
+
 /** Keep an append-only history alongside the summary. A failed notice rolls back the stop, never silently retiring the work. */
 export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId: string; runId: string; error: unknown; now?: Date; notify?: boolean }): Promise<boolean> {
   const now = input.now ?? new Date();
@@ -185,7 +204,8 @@ export async function recordSteeredWakeReleaseFailure(db: Db, input: { companyId
     // A settled record starts a new episode; its history is kept under the new one.
     const open = Object.keys(previous).length > 0 && previous.settledAt == null;
     const count = (open && typeof previous.count === "number" ? previous.count : 0) + 1;
-    const gaveUp = count >= STEERED_WAKE_RELEASE_MAX_FAILURES;
+    const gaveUp = count >= STEERED_WAKE_RELEASE_MAX_FAILURES
+      || record(run.resultJson?.steeredWakeReleaseBudget).count === STEERED_WAKE_RELEASE_MAX_FAILURES;
     const failure = {
       firstAt: open && typeof previous.firstAt === "string" ? previous.firstAt : now.toISOString(),
       firstCode: open && typeof previous.firstCode === "string" ? previous.firstCode : code,
