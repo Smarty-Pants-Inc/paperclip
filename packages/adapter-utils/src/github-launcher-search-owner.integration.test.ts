@@ -92,6 +92,7 @@ describe("gh launcher: the owner a search or repo list names chooses the account
     [["search", "code", "repo:example-org/app", "repo:second-org/app"]],
     [["search", "issues", "https://github.com/third-org/app", "--owner", "example-org", "--owner", "second-org"]],
     [["search", "issues", "(org:example-org", "OR", "org:second-org)"]],
+    [["search", "issues", "needle", "--owner", "example-org,second-org\r"]],
   ])("refuses a search across two owners before any credential is asked: %j", async args => {
     const result = await run(args);
     expect(result).toMatchObject({ code: 1, stdout: "", hints: [] });
@@ -160,6 +161,100 @@ describe("gh launcher: the owner a search or repo list names chooses the account
   ])("a flag's value is never -R or --repo: %s", async (_name, args, expected) => {
     const result = await run(args, { cwd: checkout });
     expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
+  });
+
+  // gh search and gh repo list are read once, by gh's own (pflag) rules: a flag that takes a value takes
+  // the next argument whatever it is, '--' included; short flags join, and the first that takes a value
+  // takes the rest of the group or else the next argument; -R=x/y is x/y. Each expected value follows
+  // from gh 2.97.0's own reading of the same arguments (its --web query, or gh repo list's GraphQL
+  // variables), shown in the row's name.
+  it.each<[string, string[], string]>([
+    ["--label -- -R <repo> (label:-- repo:<repo>)", ["search", "issues", "crash", "--label", "--", "-R", "second-org/app"], "second-org/app"],
+    ["--label -- -R <repo> --owner (label:-- repo:<repo> user:)", ["search", "issues", "crash", "--label", "--", "-R", "second-org/app", "--owner", "example-org"], "second-org/app"],
+    ["-wR <repo> (repo:<repo>)", ["search", "issues", "crash", "-wR", "second-org/app"], "second-org/app"],
+    ["-wR<repo> (repo:<repo>)", ["search", "issues", "crash", "-wRsecond-org/app"], "second-org/app"],
+    ["--owner then -wR <repo> (repo:<repo> user:)", ["search", "issues", "crash", "--owner", "example-org", "-wR", "second-org/app"], "second-org/app"],
+    ["-R=<repo> (repo:<repo>)", ["search", "issues", "crash", "-R=second-org/app"], "second-org/app"],
+    ["-wB -R<repo> --owner (base:-R<repo> user:)", ["search", "prs", "crash", "-wB", "-Rsecond-org/app", "--owner", "example-org"], "example-org"],
+    ["-wB -R --owner (base:-R user:)", ["search", "prs", "crash", "-wB", "-R", "--owner", "example-org"], "example-org"],
+    ["-wB -- --owner (base:-- user:)", ["search", "prs", "crash", "-wB", "--", "--owner", "example-org"], "example-org"],
+    ["-wB -R -- -R <repo> (base:-R, -R <repo> as words)", ["search", "prs", "crash", "-wB", "-R", "--", "-R", "second-org/app"], "example-org/fetch"],
+    ["-wB -R<repo> -- -R <repo> (base:-R<repo>, -R <repo> as words)", ["search", "prs", "crash", "-wB", "-Rsecond-org/app", "--", "-R", "second-org/app"], "example-org/fetch"],
+    ["--size -- -R <repo> in gh search code (repo:<repo> size:--)", ["search", "code", "crash", "--size", "--", "-R", "second-org/app"], "second-org/app"],
+    ["--owner --hash -- -R <repo> in gh search commits (hash:-- repo:<repo> user:)", ["search", "commits", "crash", "--owner", "third-org", "--hash", "--", "-R", "second-org/app"], "second-org/app"],
+    ["-w -R=<repo> -R <repo> (repo:<repo> twice)", ["search", "issues", "crash", "-w", "-R=second-org/app", "-R", "second-org/app"], "second-org/app"],
+    ["-R <repo>,<repo of the same owner> (repo:<repo> repo:<repo>)", ["search", "prs", "crash", "-R", "second-org/app,second-org/lib"], "second-org"],
+    ["--repo <repo>,<repo of the same owner> in gh search code (repo:<repo> repo:<repo>)", ["search", "code", "crash", "--repo", "second-org/app,second-org/lib"], "second-org"],
+    ["-wR=<repo>,<repo of the same owner> (repo:<repo> repo:<repo>)", ["search", "issues", "crash", "-wR=second-org/app,second-org/lib"], "second-org"],
+    ["-R ,<repo> (repo:<repo>; gh drops the empty field)", ["search", "issues", "crash", "-R", ",second-org/app"], "second-org/app"],
+    ["-R \"<repo>\" (repo:<repo>; a quoted field)", ["search", "issues", "crash", "-R", '"second-org/app"'], "second-org/app"],
+    ["--owner \"<owner>\" (user:<owner>; a quoted field)", ["search", "issues", "crash", "--owner", '"example-org"'], "example-org"],
+    ["--repo= in gh search code (no repo:)", ["search", "code", "crash", "--repo="], "example-org/fetch"],
+    ["-R <empty> (no repo:)", ["search", "issues", "crash", "-R", ""], "example-org/fetch"],
+    ["-wR <empty> (no repo:)", ["search", "issues", "crash", "-wR", ""], "example-org/fetch"],
+    ["--owner <owner>CR (user:<owner>; one CR at the end is dropped)", ["search", "code", "needle", "--owner", "second-org\r"], "second-org"],
+    ["-R <repo>CR (repo:<repo>)", ["search", "code", "needle", "-R", "second-org/app\r"], "second-org/app"],
+    ["--owner <owner>CR,<other> (user:\"<owner>CR\" user:<other>)", ["search", "code", "needle", "--owner", "second-org\r,third-org"], "third-org"],
+    ["--owner <owner>LF<other> (user:<owner>; the first line only)", ["search", "code", "needle", "--owner", "second-org\nthird-org"], "second-org"],
+    ["--owner LF<owner> (user:<owner>; an empty first line is skipped)", ["search", "code", "needle", "--owner", "\nsecond-org"], "second-org"],
+    ["gh search -R <repo> issues (repo:<repo>)", ["search", "-R", "second-org/app", "issues", "needle"], "second-org/app"],
+    ["gh search --owner <owner> code (user:<owner>)", ["search", "--owner", "second-org", "code", "needle"], "second-org"],
+    ["gh search --label issues prs (label:issues type:pr)", ["search", "--label", "issues", "prs", "needle"], "example-org/fetch"],
+    ["gh repo --topic -R<repo> list <owner> (topic:-R<repo> user:<owner>)", ["repo", "--topic", "-Rsecond-org/app", "list", "third-org"], "third-org"],
+    ["gh repo --limit=2 list <owner> (owner: <owner>)", ["repo", "--limit=2", "list", "third-org"], "third-org"],
+    ["gh repo --limit 2 ls <owner> (owner: <owner>)", ["repo", "--limit", "2", "ls", "third-org"], "third-org"],
+    ["-R <repo> with repo:<repo of the same owner> (repo:<a> repo:<b>)", ["search", "code", "ledger", "-R", "second-org/lib", "repo:second-org/app"], "second-org"],
+    ["-R <repo> with repo:<the same repo> (repo:<repo> twice)", ["search", "issues", "notebook", "-R", "second-org/app", "repo:second-org/app"], "second-org/app"],
+    ["-R <repo> with NOT repo:<other> (NOT repo:<other> repo:<repo>)", ["search", "issues", "notebook", "-R", "second-org/app", "NOT", "repo:third-org/notes"], "second-org/app"],
+    ["-R <repo>, repo:<same owner> and --owner <other> (repo:<a> repo:<b> user:<other>)", ["search", "issues", "notebook", "-R", "second-org/app", "repo:second-org/lib", "--owner", "third-org"], "second-org"],
+    ["gh repo ls <owner> (owner: <owner>)", ["repo", "ls", "example-org"], "example-org"],
+    ["gh repo list --topic <repo> (topic:<repo> user:@me)", ["repo", "list", "--topic", "second-org/app"], "example-org/fetch"],
+  ])("reads the arguments as gh does: %s", async (_name, args, expected) => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 0, stdout: `token-${expected}`, hints: [expected], stderr: "" });
+  });
+
+  // A repository that gh reads from -R but that is not a repository (repo:-R, repo:--) is refused,
+  // as any other -R value that is not a repository, before any credential is asked.
+  it.each([
+    [["search", "issues", "crash", "-wR-R", "--owner", "example-org"]],
+    [["search", "issues", "crash", "-wR", "--", "-R", "second-org/app"]],
+  ])("refuses an -R value that gh reads but that names no repository: %j", async args => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 1, stdout: "", hints: [] });
+    expect(result.stderr).toContain("repository_target_required");
+  });
+
+  // -R and --repo are lists, and gh reads every repository in them; repositories of two owners cannot
+  // share one account, so the search is refused before any credential is asked.
+  it.each([
+    [["search", "issues", "crash", "-R", "second-org/app,example-org/lib"]],
+    [["search", "issues", "crash", "-R", "second-org/app", "-R", "example-org/lib"]],
+    [["search", "code", "crash", "--repo=example-org/lib", "-wRsecond-org/app"]],
+    [["search", "code", "ledger", "-R", "example-org/notes", "repo:second-org/app"]],
+    [["search", "issues", "notebook", "-wRsecond-org/app", "repo:example-org/notes"]],
+  ])("refuses -R repositories of two owners: %j", async args => {
+    const result = await run(args, { cwd: checkout });
+    expect(result).toMatchObject({ code: 1, stdout: "", hints: [] });
+    expect(result.stderr).toContain("owner_target_ambiguous");
+    expect(result.stderr).toContain("example-org, second-org");
+  });
+
+  // --help is a switch whose last value counts: with --help=false gh runs the search (notebook type:issue),
+  // so a search naming no owner still gets the note; a final true value shows help and needs none.
+  it.each([
+    [["search", "issues", "notebook", "--help=false"]],
+    [["search", "issues", "notebook", "--help=0"]],
+    [["search", "issues", "notebook", "--help", "--help=false"]],
+  ])("reads --help's last value, so a real search still gets the note: %j", async args => {
+    const result = await run(args);
+    expect(result).toMatchObject({ code: 0, stdout: "token-default", hints: [undefined] });
+    expect(result.stderr).toContain("names no owner or repository");
+  });
+
+  it("gives no note when --help's last value asks for help", async () => {
+    const result = await run(["search", "issues", "notebook", "--help=false", "--help"]);
+    expect(result).toMatchObject({ code: 0, stdout: "token-default", hints: [undefined], stderr: "" });
   });
 
   it("runs a search whose owner the server cannot take on the default account, with the note", async () => {

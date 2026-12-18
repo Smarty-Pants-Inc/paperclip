@@ -218,57 +218,155 @@ ${options.brokerFile ? String.raw`
         return result.status === 0 ? normalizeRepo(result.stdout.trim()) : undefined;
       };
       if (program === 'gh') {
-        let explicitRepository, urlRepository;
-        // gh search and gh repo list: every flag takes a value except these switches. An argument
-        // that gh reads as another flag's value (--label --repo=x) is never read as -R or --repo.
-        const switches = args[0] === 'search' ? ['--archived', '--draft', '--include-prs', '--locked', '--merge', '--merged',
-          '--no-assignee', '--no-label', '--no-milestone', '--no-project', '-w', '--web', '-h', '--help']
-          : args[0] === 'repo' && args[1] === 'list' ? ['--archived', '--fork', '--no-archived', '--source', '-h', '--help'] : null;
-        const flagValues = new Set();
-        if (switches) for (let index = 2; index < args.length && args[index] !== '--'; index++) {
-          const arg = args[index];
-          if (arg.startsWith('-') && arg !== '-' && !arg.includes('=') && !switches.includes(arg) && (arg.startsWith('--') || arg.length === 2)) flagValues.add(++index);
-        }
-        for (let index = 0; index < args.length && args[index] !== '--'; index++) {
-          const arg = args[index];
-          if (flagValues.has(index)) continue;
-          if (arg === '-R' || arg === '--repo' || arg.startsWith('--repo=') || /^-R./.test(arg)) {
-            const value = arg === '-R' || arg === '--repo' ? args[++index] : arg.slice(arg.startsWith('--') ? 7 : 2);
-            explicitRepository = normalizeRepo(value) || refuseTarget();
-          }
-        }
-        if (explicitRepository) return explicitRepository;
-        // URLs are targets regardless of command-specific option arity. In gh search a URL is
-        // text to search for, not a target: the owner it names comes from the search below.
-        if (args[0] !== 'search') for (const value of args) if (/^https?:\/\/(?:www\.)?github\.com(?::\d+)?(?:\/|$)/i.test(value)) {
-          let url;
-          try { url = new URL(value); } catch { refuseTarget(); }
-          const segments = url.pathname.split('/').slice(1), owner = segments[0].toLowerCase();
-          if (!/^[a-z0-9][a-z0-9-]*$/.test(owner) || (urlRepository && urlRepository.split('/')[0] !== owner)) refuseTarget();
-          urlRepository = normalizeRepo(segments.slice(0, 2).join('/')) || urlRepository || owner;
-        }
-        if (urlRepository) return urlRepository;
-        const contextRepository = () => env.GH_REPO ? normalizeRepo(env.GH_REPO) || refuseTarget() : remoteRepository();
         // An owner the server can take as the hint; any other value chooses no account.
         const ownerName = value => /^[a-z0-9][a-z0-9-]*$/i.test(value) ? value.toLowerCase() : undefined;
-        // gh search filters by owner (--owner, or org:, user: and repo: in the query), not by
-        // repository. Each owner can be served by a different GitHub account, so the owner it
-        // names is the target, before GH_REPO or the checkout. One search cannot use two accounts.
-        if (args[0] === 'search') {
-          // A flag's value (--label org:x is a label) is never read as the query; the switches are above.
-          const owners = new Set(), repositories = new Set(), keywords = [];
-          let ownerNamed = false;
-          for (let index = 2, positional = false; index < args.length; index++) {
-            const arg = args[index];
-            if (positional || !arg.startsWith('-') || arg === '-') { keywords.push(arg); continue; }
-            if (arg === '--') { positional = true; continue; }
-            if (arg === '--owner' || arg.startsWith('--owner=')) {
-              const value = arg === '--owner' ? args[++index] || '' : arg.slice(8);
-              for (const owner of value.split(',').map(owner => ownerName(owner.trim())).filter(Boolean)) { owners.add(owner); ownerNamed = true; }
+        const contextRepository = () => env.GH_REPO ? normalizeRepo(env.GH_REPO) || refuseTarget() : remoteRepository();
+        // gh search and gh repo list are read once, the way gh 2.97.0 (cobra and pflag) reads them. Each
+        // command's flags: 'R/repo' has the letter R and the name repo; the first list takes a value.
+        const searchFlags = ['L/limit q/jq t/template json owner', 'w/web help'];
+        const ghFlags = {
+          'search code': ['R/repo extension filename language match size', ''],
+          'search commits': ['R/repo order sort author author-date author-email author-name committer committer-date committer-email committer-name hash parent tree visibility', 'merge'],
+          'search issues': ['R/repo order sort app assignee author closed commenter comments created interactions involves label language match mentions milestone project reactions state team-mentions updated visibility',
+            'archived include-prs locked no-assignee no-label no-milestone no-project'],
+          'search prs': ['R/repo order sort app assignee author closed commenter comments created interactions involves label language match mentions milestone project reactions state team-mentions updated visibility B/base H/head merged-at review review-requested reviewed-by checks',
+            'archived locked no-assignee no-label no-milestone no-project draft merged'],
+          'search repos': ['order sort created followers include-forks forks good-first-issues help-wanted-issues language license match number-topics size stars topic updated visibility', 'archived'],
+          'repo list': ['L/limit l/language q/jq t/template json topic visibility', 'archived fork help no-archived private public source'],
+        };
+        // cobra finds a subcommand as the first word that is not a flag or a flag's value: a flag the
+        // command does not know as a switch (gh, search and repo know --help, gh also --version) is taken
+        // to have the next argument as its value, unless it has '='; '--' ends the search, and so does a
+        // flag whose value would be the last argument. The subcommand's own flags read what is left.
+        const subcommandAt = (words, switches) => {
+          for (let index = 0; index < words.length; index++) {
+            const arg = words[index];
+            if (arg === '--') return -1;
+            if (arg.startsWith('-') && !arg.includes('=') && (arg.startsWith('--') ? !switches.includes(arg.slice(2)) : arg.length === 2)) {
+              if (index + 2 >= words.length) return -1;
+              index++;
+            } else if (arg !== '' && !arg.startsWith('-')) return index;
+          }
+          return -1;
+        };
+        const without = (words, at) => words.filter((_, index) => index !== at);
+        const topAt = subcommandAt(args, ['help', 'version']), top = args[topAt], afterTop = without(args, topAt);
+        const subAt = ['search', 'repo'].includes(top) ? subcommandAt(afterTop, ['help']) : -1, sub = afterTop[subAt];
+        const ghCommand = top === 'search' ? (ghFlags['search ' + sub] ? 'search ' + sub : 'search') : top === 'repo' && ['list', 'ls'].includes(sub) ? 'repo list' : '';
+        const words = ghCommand === 'search' ? afterTop : without(afterTop, subAt);
+        if (ghCommand) {
+          const spec = ghFlags[ghCommand];
+          // gh search with no subcommand, or only asking for help, shows help; another word there is not read.
+          if (!spec && words.some(arg => arg !== '--help' && arg !== '-h')) refuseTarget();
+          const long = new Map(), short = new Map();
+          if (spec) [[spec[0] + (top === 'search' ? ' ' + searchFlags[0] : ''), true], [spec[1] + (top === 'search' ? ' ' + searchFlags[1] : ''), false]]
+            .forEach(([list, takesValue]) => list.split(' ').filter(Boolean).forEach(flag => {
+              const [letter, name] = flag.includes('/') ? flag.split('/') : ['', flag];
+              long.set(name, { name, takesValue });
+              if (letter) short.set(letter, { name, takesValue });
+            }));
+          // pflag's rules. A flag that takes a value takes '=value', the rest of its short group, or else the
+          // next argument, whatever it is ('--' too). '--' ends the flags only where no flag takes it. Short
+          // flags join: the first letter that takes a value takes the rest of the group ('-wRx/y', '-R=x/y').
+          // An unknown -h asks for help and ends the reading; another unknown flag is gh's error, so it is
+          // refused here before any credential is asked.
+          const values = new Map(), keywords = [];
+          let help = !spec;
+          const set = (flag, value) => values.set(flag.name, [...(values.get(flag.name) || []), value]);
+          const unknown = arg => {
+            process.stderr.write('Paperclip: GitHub repository_target_required; gh ' + ghCommand + ' takes no flag ' + arg + ', so the account cannot be chosen.\n');
+            process.exit(1);
+          };
+          reading: for (let index = 0; spec && index < words.length; index++) {
+            const arg = words[index];
+            if (arg.length < 2 || arg[0] !== '-') { keywords.push(arg); continue; }
+            if (arg === '--') { keywords.push(...words.slice(index + 1)); break; }
+            if (arg[1] === '-') {
+              const equal = arg.indexOf('='), flag = long.get(arg.slice(2, equal < 0 ? undefined : equal));
+              if (!flag || arg[2] === '-') unknown(arg);
+              if (equal >= 0) set(flag, arg.slice(equal + 1));
+              else if (!flag.takesValue) set(flag, 'true');
+              else if (index + 1 < words.length) set(flag, words[++index]);
+              else unknown(arg);
               continue;
             }
-            if (!arg.includes('=') && !switches.includes(arg) && (arg.startsWith('--') || arg.length === 2)) index++;
+            if (arg.startsWith('-test.')) continue;
+            for (let at = 1; at < arg.length; at++) {
+              const flag = short.get(arg[at]);
+              if (!flag && arg[at] === 'h') { help = true; break reading; }
+              if (!flag) unknown('-' + arg[at]);
+              if (arg[at + 1] === '=' && at + 2 < arg.length) { set(flag, arg.slice(at + 2)); break; }
+              if (!flag.takesValue) { set(flag, 'true'); continue; }
+              if (at + 1 < arg.length) set(flag, arg.slice(at + 1));
+              else if (index + 1 < words.length) set(flag, words[++index]);
+              else unknown('-' + arg[at]);
+              break;
+            }
           }
+          // --help is a switch whose last value counts, read as Go's strconv.ParseBool reads it (--help=false
+          // is a real search); another value is gh's error. An unknown -h, above, always asks for help.
+          if (!help) for (const value of values.get('help') || []) {
+            if (/^(?:1|t|T|TRUE|true|True)$/.test(value)) help = true;
+            else if (/^(?:0|f|F|FALSE|false|False)$/.test(value)) help = false;
+            else refuseTarget();
+          }
+          // pflag reads each value of a list flag (-R, --owner) as the first record of Go's encoding/csv. It
+          // drops one carriage return at the end of the value, reads CR LF as LF, skips empty lines before the
+          // record, and ends the record at a line break outside quotes. Fields split at ','; a quoted field may
+          // hold ',', '""' and line breaks. A stray quote, an unclosed quote or no record at all is gh's error,
+          // so it is refused here. An empty value is an empty list, and gh drops empty fields.
+          const listValues = name => (values.get(name) || []).flatMap(value => {
+            if (value === '') return [];
+            const lines = value.split(/(?<=\n)/).filter(Boolean).map((line, index, all) => {
+              if (index === all.length - 1 && line.endsWith('\r')) line = line.slice(0, -1);
+              return line.endsWith('\r\n') ? line.slice(0, -2) + '\n' : line;
+            });
+            let next = 0;
+            while (next < lines.length && (lines[next] === '' || lines[next] === '\n')) next++;
+            if (next >= lines.length) refuseTarget();
+            const fields = [];
+            for (let line = lines[next++]; line !== null;) {
+              if (line[0] !== '"') {
+                const comma = line.indexOf(','), field = comma < 0 ? line.replace(/\n$/, '') : line.slice(0, comma);
+                if (field.includes('"')) refuseTarget();
+                fields.push(field);
+                line = comma < 0 ? null : line.slice(comma + 1);
+                continue;
+              }
+              let field = '';
+              for (line = line.slice(1); ;) {
+                const quote = line.indexOf('"');
+                if (quote < 0) {
+                  if (!line || next >= lines.length) refuseTarget();
+                  field += line; line = lines[next++];
+                  continue;
+                }
+                field += line.slice(0, quote); line = line.slice(quote + 1);
+                if (line[0] === '"') { field += '"'; line = line.slice(1); continue; }
+                if (line[0] === ',') { line = line.slice(1); break; }
+                if (line !== '' && line !== '\n') refuseTarget();
+                line = null;
+                break;
+              }
+              fields.push(field);
+            }
+            return fields.filter(Boolean);
+          });
+          const ambiguous = names => {
+            process.stderr.write('Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (' + names.sort().join(', ') +
+              '), and each owner can need a different GitHub account. Run one search per owner.\n');
+            process.exit(1);
+          };
+          const explicit = new Set(listValues('repo').map(value => normalizeRepo(value) || refuseTarget()));
+          // gh repo list <owner> lists that owner's repositories.
+          if (ghCommand === 'repo list') return ownerName(keywords[0] || '') || contextRepository();
+          // gh search filters by owner (--owner, or org:, user: and repo: in the query), not by
+          // repository. Each owner can be served by a different GitHub account, so the owner it
+          // names is the target, before GH_REPO or the checkout. One search cannot use two accounts.
+          // A GitHub URL in the search words is text to search for, not a target.
+          const owners = new Set(), repositories = new Set();
+          let ownerNamed = false;
+          for (const owner of listValues('owner').map(ownerName).filter(Boolean)) { owners.add(owner); ownerNamed = true; }
           // Read the query as gh builds it (after a keyword's first colon, text with a space or a quote
           // is quoted) and as GitHub reads it: a qualifier counts outside quotes, and not when negated.
           const quote = text => /[\s"]/.test(text) ? JSON.stringify(text) : text;
@@ -312,26 +410,39 @@ ${options.brokerFile ? String.raw`
             }
             for (; closes > 0 && groups.length; closes--) groups.pop();
           }
-          if (owners.size > 1) {
-            process.stderr.write('Paperclip: GitHub owner_target_ambiguous; this gh search names more than one owner (' + [...owners].sort().join(', ') +
-              '), and each owner can need a different GitHub account. Run one search per owner.\n');
-            process.exit(1);
+          // A repository that -R or --repo names is the target, before every owner that --owner, org: or user:
+          // names. gh adds -R's repositories to the repo: qualifiers of the query, so the search covers all of
+          // them: repositories of one owner are served by that owner's account, and repositories of two owners
+          // cannot share one.
+          if (explicit.size) {
+            const all = new Set([...explicit, ...repositories]), allOwners = new Set([...all].map(repository => repository.split('/')[0]));
+            if (allOwners.size > 1) ambiguous([...allOwners]);
+            return all.size === 1 ? [...all][0] : [...allOwners][0];
           }
+          if (owners.size > 1) ambiguous([...owners]);
           if (owners.size === 1) return repositories.size === 1 && !ownerNamed ? [...repositories][0] : [...owners][0];
           const context = contextRepository();
-          if (!context && !args.includes('--help') && !args.includes('-h')) process.stderr.write("Paperclip: this gh search names no owner or repository that can choose a GitHub account, so it runs on the default GitHub account and can miss another owner's private results. Name the owner with --owner or org:, or set GH_REPO, to choose.\n");
+          if (!context && !help) process.stderr.write("Paperclip: this gh search names no owner or repository that can choose a GitHub account, so it runs on the default GitHub account and can miss another owner's private results. Name the owner with --owner or org:, or set GH_REPO, to choose.\n");
           return context;
         }
-        // gh repo list <owner> lists that owner's repositories.
-        if (args[0] === 'repo' && args[1] === 'list') {
-          for (let index = 2; index < args.length; index++) {
-            const arg = args[index];
-            if (['-L', '--limit', '-l', '--language', '--topic', '--visibility', '--json', '-q', '--jq', '-t', '--template'].includes(arg)) { index++; continue; }
-            if (arg.startsWith('-')) continue;
-            if (ownerName(arg)) return ownerName(arg);
-            break;
+        let explicitRepository, urlRepository;
+        for (let index = 0; index < args.length && args[index] !== '--'; index++) {
+          const arg = args[index];
+          if (arg === '-R' || arg === '--repo' || arg.startsWith('--repo=') || /^-R./.test(arg)) {
+            const value = arg === '-R' || arg === '--repo' ? args[++index] : arg.slice(arg.startsWith('--') ? 7 : 2);
+            explicitRepository = normalizeRepo(value) || refuseTarget();
           }
         }
+        if (explicitRepository) return explicitRepository;
+        // URLs are targets regardless of command-specific option arity.
+        for (const value of args) if (/^https?:\/\/(?:www\.)?github\.com(?::\d+)?(?:\/|$)/i.test(value)) {
+          let url;
+          try { url = new URL(value); } catch { refuseTarget(); }
+          const segments = url.pathname.split('/').slice(1), owner = segments[0].toLowerCase();
+          if (!/^[a-z0-9][a-z0-9-]*$/.test(owner) || (urlRepository && urlRepository.split('/')[0] !== owner)) refuseTarget();
+          urlRepository = normalizeRepo(segments.slice(0, 2).join('/')) || urlRepository || owner;
+        }
+        if (urlRepository) return urlRepository;
         if (args[0] === 'api') {
           const endpoints = args.slice(1).map(value => {
             try { return decodeURIComponent((/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? new URL(value).pathname : value.split(/[?#]/)[0])).replace(/\/+/g, '/'); }
