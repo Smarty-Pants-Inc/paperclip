@@ -293,4 +293,27 @@ describe.skipIf(!support.supported)("a superseded review's settlement, through t
     expect({ evidence: after.evidence, status: after.status, updatedAt: after.updatedAt.toISOString() })
       .toEqual({ evidence: settled.evidence, status: settled.status, updatedAt: settled.updatedAt.toISOString() });
   }, 90_000);
+
+  // The same for a hold the dispatch gate settled (its receipt is 'supersededReview'), which the worker never adopted: neither
+  // of the backfill's lanes (holds with no recovery yet, runs never marked adopted) adopts it, so it never starts reading
+  // "Recovering saved work…". Its run is still marked, so the backfill does not select it again.
+  it("the backfill never adopts a hold the gate settled", async () => {
+    const f = await seed("superseded_review", { retired: true, adopted: false });
+    await db.update(issueRecoveryActions).set({ outcome: "cancelled", nextAction: "A newer review replaced this one.",
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "superseded", actionOutcome: "unknown" },
+        supersededReview: { runId: f.runId, outcome: "nothing_to_recover" } })}::jsonb` })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    const settled = await hold(f);
+    expect(settled.evidence.systemRecovery, "never adopted").toBeUndefined();
+    await adoptHistoricalWorkspaceRecoveries(db);
+    const after = await hold(f);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const ledger = (await executionProjectionsForRuns(db, f.companyId, [f.runId], new Date())).get(f.runId);
+    expect({ evidence: after.evidence, ownerType: after.ownerType, updatedAt: after.updatedAt.toISOString(),
+      recovering: JSON.stringify(ledger ?? null).includes("Recovering saved work"),
+      runMarked: (run!.resultJson as Record<string, unknown>).systemRecoveryAdoption !== undefined })
+      .toEqual({ evidence: settled.evidence, ownerType: settled.ownerType, updatedAt: settled.updatedAt.toISOString(),
+        recovering: false, runMarked: true });
+  }, 90_000);
 });
