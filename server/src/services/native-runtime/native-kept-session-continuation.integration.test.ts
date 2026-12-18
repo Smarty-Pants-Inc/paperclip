@@ -431,4 +431,20 @@ describe("the opening of a kept native session's next turn", () => {
       caseSection(issue, "verification") + brief, {}, brief, true);
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
+
+  // A case's document list can become incomplete without any fact changing (a 21st document sorts after the 20 the
+  // case shows): the compact turn still tells the session that the list is now incomplete.
+  it("tells a kept case session that its document list became incomplete with unchanged facts", async () => {
+    const issue = await task();
+    const facts = { summary: "Bridge case", fields: {}, documents: [], relatedTasks: [], workProducts: [] };
+    const caseContext = (omitted: boolean): CaseExecutionContext => ({ id: "case", identifier: "KPT-C1", title: issue.title,
+      phase: "triage", handoffVersion: 1, taskId: issue.id, issueStatusVersion: 1, factsSha256: caseFactsFingerprint(facts),
+      data: JSON.stringify(facts), incomingHandoff: null, omitted, readPath: "/api/cases/case" } as unknown as CaseExecutionContext);
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
+      body: "Short follow-up." }).returning();
+    const { input } = await nextTurn(issue, { wakeReason: "issue_commented", wakeCommentIds: [comment!.id] },
+      [{ id: comment!.id, body: "Short follow-up." }], {}, { previous: caseContext(false), current: caseContext(true) });
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(JSON.parse(input.continuationPrompt!).workflowCase).toMatchObject({ omitted: true });
+  }, 60_000);
 });
