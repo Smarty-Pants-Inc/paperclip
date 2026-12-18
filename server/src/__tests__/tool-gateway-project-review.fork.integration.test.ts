@@ -157,6 +157,9 @@ describeEmbeddedPostgres("connector access after a project move", () => {
         .find(row => row.policyDecision === "allow");
       expect.soft(charged?.policyExplanation?.consumedRateAdmissions).toHaveLength(2);
       await expect(call()).rejects.toMatchObject({ reasonCode: "rate_limited" });
+      const refused = (await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId)))
+        .find(row => row.policyDecision === "rate_limited");
+      expect(refused?.matchedPolicyIds).toEqual([specific!.id]);
       return;
     }
     // The legacy worker cannot execute outside the originating run: never offer a dead confirmation.
