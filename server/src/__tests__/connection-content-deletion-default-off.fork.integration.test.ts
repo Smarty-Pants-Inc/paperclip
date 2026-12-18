@@ -1,18 +1,19 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync, randomBytes, randomUUID, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, companies, companyMemberships, connectionGrants, createDb, heartbeatRunEvents,
-  heartbeatRuns, issues, toolApplications, toolConnectionContentDeletions, toolConnections, toolInvocations,
+  activityLog, agents, agentWakeupRequests, assets, companies, companyMemberships, connectionGrants, createDb, heartbeatRunEvents,
+  heartbeatRuns, issues, runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnectionContentDeletions,
+  toolConnections, toolInvocations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -27,6 +28,11 @@ const STAYS = "What was read through this connection stays in the run transcript
 const SAME_HOUR = "This case goes to the product owner the same hour.";
 const RAISED_LOG = "Connection content deletion case raised";
 const FAILED_LOG = "Could not write the connection content deletion case; it stays owed and is retried";
+const REPEATED = "tool_connection.content_deletion_case_repeated";
+const OWED = "tool_connection.content_deletion_case_owed";
+// Every connection the tests make has this display name. A task is visible to the whole company; a connection's name
+// and full id are not, so neither is in a task.
+const CONNECTION_NAME = "Board drive (draft)";
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const DEADLINE_MS = 60_000;
 
@@ -272,7 +278,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     const applicationId = randomUUID();
     await db.insert(toolApplications).values({ id: applicationId, companyId, name: `Google Workspace ${applicationId}`, type: "mcp_http" });
     const connectionId = randomUUID();
-    const name = "Google Workspace";
+    const name = CONNECTION_NAME;
     await db.insert(toolConnections).values({
       id: connectionId, companyId, applicationId, name, uid: randomUUID(), transport: "mcp_remote", status: "active",
       ...(options.oauth ? { authKind: "oauth" as const } : {}),
@@ -300,22 +306,30 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
   }
 
   const tasksOf = (companyId: string) => db.select().from(issues).where(eq(issues.companyId, companyId)).orderBy(issues.createdAt);
+  const recordedOn = (connectionId: string, action: string) => db.select().from(activityLog)
+    .where(and(eq(activityLog.entityType, "tool_connection"), eq(activityLog.entityId, connectionId), eq(activityLog.action, action)));
+  /** Closes a raised task, as its assignee would once the case is decided. */
+  const closeTask = (issueId: string) => db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
   const raisedFor = (connectionId: string) => (line: LogLine) => line.msg === RAISED_LOG && line.connectionId === connectionId;
 
   /** Waits for the running server to raise `count` cases for the connection, then checks one task per event. */
   async function expectCases(f: { companyId: string; connectionId: string; name: string; caseAgent: { id: string } }, start: string, count: number) {
     const logged = await server.waitForLines(raisedFor(f.connectionId), count);
     expect(logged).toHaveLength(count);
-    const raised = (await tasksOf(f.companyId)).filter((task) => task.description?.includes(f.connectionId));
+    const raised = (await tasksOf(f.companyId)).filter((task) => task.title.includes(f.connectionId.slice(0, 8)));
     expect(raised).toHaveLength(count);
     expect(new Set(logged.map((line) => line.issueId))).toEqual(new Set(raised.map((task) => task.id)));
     for (const task of raised) {
       expect(task).toMatchObject({ assigneeAgentId: f.caseAgent.id, priority: "high" });
-      // Raised as todo; the woken assignee may already have started on it.
-      expect(["todo", "in_progress"]).toContain(task.status);
-      expect(task.title).toContain(f.name);
-      expect(task.title).toContain(f.connectionId.slice(0, 8));
-      expect(task.description).toContain(f.connectionId);
+      // Raised as todo; the woken assignee may already have started on it, or the test closed it.
+      expect(["todo", "in_progress", "cancelled"]).toContain(task.status);
+      expect(task.title).toContain(`connection ${f.connectionId.slice(0, 8)}`);
+      expect(task.description).toContain(`\`${f.connectionId.slice(0, 8)}\``);
+      // Named by its id prefix only: neither its name nor its full id is in the task.
+      for (const text of [task.title, task.description ?? ""]) {
+        expect(text).not.toContain(f.name);
+        expect(text).not.toContain(f.connectionId);
+      }
       expect(task.description).toContain(`Start: \`${start}\``);
       expect(task.description).toContain(STAYS);
       expect(task.description).toContain(SAME_HOUR);
@@ -329,16 +343,28 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     return raised;
   }
 
-  it("refuses Delete data each time, deletes nothing, and raises one task per request, also for two connections of one name", async () => {
+  it("refuses Delete data each time, deletes nothing, and raises one task per connection while it is open, also for two connections of one name", async () => {
     const f = await fixture();
     const twin = { ...f, ...(await googleConnection(f.companyId, f.reader.id)) };
-    for (const target of [f, f, twin]) {
+    const refuse = async (target: typeof f) => {
       const response = await server.api("POST", `${target.url}/stored-content/deletion`);
       expect(response.status).toBe(403);
       expect(response.body.error).toBe("Deletion is switched off on this server; nothing was removed. The request was raised for a decision.");
-    }
-    await expectCases(f, "requested", 2);
+    };
+    for (const target of [f, f, twin]) await refuse(target);
+    // One case for the connection, though Delete data was asked twice.
+    expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+    const [first] = await expectCases(f, "requested", 1);
     await expectCases(twin, "requested", 1);
+    expect(await tasksOf(f.companyId)).toHaveLength(2);
+    // The second request is recorded on the connection as repeated, with the open case's task.
+    const repeated = await recordedOn(f.connectionId, REPEATED);
+    expect(repeated).toHaveLength(1);
+    expect(repeated[0]!.details).toMatchObject({ reason: "requested" });
+    // Once the task is closed, a new request raises a new task.
+    await closeTask(first!.id);
+    await refuse(f);
+    await expectCases(f, "requested", 2);
     expect(await tasksOf(f.companyId)).toHaveLength(3);
     await expectNothingDeleted(f);
     await expectNothingDeleted(twin);
@@ -364,16 +390,22 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     expect(JSON.stringify(listed.body)).toContain('"contentDeletionDisabled":true');
   });
 
-  it("revokes two Google grants without deleting what was read, and raises access_revoked once for each", async () => {
+  it("revokes two Google grants without deleting what was read, raises access_revoked once while it is open, and starts nothing for a grant already revoked", async () => {
     const f = await fixture();
-    for (let grant = 0; grant < 2; grant++) {
-      const grantId = randomUUID();
+    const grantIds = [randomUUID(), randomUUID()];
+    for (const grantId of grantIds) {
       await db.insert(connectionGrants).values({ id: grantId, companyId: f.companyId, connectionId: f.connectionId, kind: "organization", status: "active" });
       expect((await server.api("DELETE", `${f.url}/grants/${grantId}`)).status).toBe(200);
       const [revoked] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grantId));
       expect(revoked?.status).toBe("revoked");
     }
-    await expectCases(f, "access_revoked", 2);
+    // Revoking the first grant again ends no access.
+    expect((await server.api("DELETE", `${f.url}/grants/${grantIds[0]}`)).status).toBe(200);
+    expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+    await expectCases(f, "access_revoked", 1);
+    // The second grant's revocation is recorded as repeated; the repeat of the first is not recorded at all.
+    expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(1);
+    expect(await tasksOf(f.companyId)).toHaveLength(1);
     await expectNothingDeleted(f);
   }, 120_000);
 
@@ -456,7 +488,17 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       expect(enrollment.status, JSON.stringify(enrollment.body)).toBe(200);
       expect(connectorOperations).toContain("status");
       await expectNothingDeleted(f);
-      await expectCases(f, "instance_removed", 1);
+      // The connections page reads the enrollment on each load. The instance was removed once: reading it again,
+      // also after the task is closed, raises no other task.
+      expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
+      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+      const [task] = await expectCases(f, "instance_removed", 1);
+      await closeTask(task!.id);
+      expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
+      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(1);
+      expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(2);
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      expect(await tasksOf(f.companyId)).toHaveLength(1);
       await expectNothingDeleted(f);
     } finally {
       instanceRemoved = false;
@@ -488,8 +530,11 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     }
   });
 
-  it("raises a later case while earlier ones cannot be written, and writes those once each after a restart", async () => {
+  it("raises a later case while earlier ones cannot be written, logs no task text for them, and writes those once each after a restart", async () => {
     const blocked = await fixture();
+    // 26 connections of one company, each with one case.
+    const blockedConnections = [blocked, ...await Promise.all(Array.from({ length: 25 }, async () => ({
+      ...blocked, ...(await googleConnection(blocked.companyId, blocked.reader.id)) })))];
     const healthy = await fixture();
     // The tasks of the first company cannot be written, by a refusal in the database itself.
     await db.execute(sql.raw(`
@@ -500,13 +545,21 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     let dropped = false;
     try {
       // More cases than the worker reads at once, all older than the healthy one.
-      for (let request = 0; request < 26; request++) {
-        expect((await server.api("POST", `${blocked.url}/stored-content/deletion`)).status).toBe(403);
+      for (const target of blockedConnections) {
+        expect((await server.api("POST", `${target.url}/stored-content/deletion`)).status).toBe(403);
       }
       expect((await server.api("POST", `${healthy.url}/stored-content/deletion`)).status).toBe(403);
-      await expectCases(healthy, "requested", 1);
-      const failed = await server.waitForLines((line) => line.msg === FAILED_LOG && line.connectionId === blocked.connectionId, 26);
+      const blockedIds = new Set<string>(blockedConnections.map((target) => target.connectionId));
+      const failed = await server.waitForLines((line) => line.msg === FAILED_LOG && blockedIds.has(line.connectionId ?? ""), 26);
       expect(new Set(failed.map((line) => line.caseKey)).size).toBe(26);
+      // A failure is logged by bounded fields: no query, no parameters, no task text.
+      for (const line of failed) {
+        const logged = JSON.stringify(line);
+        expect(logged).not.toContain("Delete data is off");
+        expect(logged).not.toContain(SAME_HOUR);
+        expect(logged).not.toContain("params");
+      }
+      await expectCases(healthy, "requested", 1);
       expect(await tasksOf(blocked.companyId)).toEqual([]);
 
       // The server stops with the 26 cases owed. The refusal is lifted while it is down.
@@ -514,8 +567,10 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       await db.execute(sql.raw("drop trigger refuse_case_task on issues; drop function refuse_case_task();"));
       dropped = true;
       server = await startServerProcess(database.connectionString, home, serverEnv());
-      const raised = await expectCases(blocked, "requested", 26);
+      const raised = [];
+      for (const target of blockedConnections) raised.push(...await expectCases(target, "requested", 1));
       expect(new Set(raised.map((task) => task.id)).size).toBe(26);
+      expect(await tasksOf(blocked.companyId)).toHaveLength(26);
       // Nothing is raised twice, and the healthy case is not raised again.
       expect(await tasksOf(healthy.companyId)).toHaveLength(1);
       await expectNothingDeleted(blocked);
@@ -524,4 +579,40 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       if (!dropped) await db.execute(sql.raw("drop trigger refuse_case_task on issues; drop function refuse_case_task();"));
     }
   }, 300_000);
+
+  it("keeps ordinary storage cleanup running, and deletes no run log or saved response, when a company is deleted", async () => {
+    const { companyId, reader } = await company();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "local-board", status: "active", membershipRole: "owner" });
+    const storageRoot = join(home, "storage");
+    const put = async (objectKey: string) => {
+      await mkdir(dirname(join(storageRoot, objectKey)), { recursive: true });
+      await writeFile(join(storageRoot, objectKey), READ);
+      return objectKey;
+    };
+    const exists = (objectKey: string) => stat(join(storageRoot, objectKey)).then(() => true, () => false);
+    // A file a member uploaded, and a runner API response a run saved.
+    const uploaded = await put(`${companyId}/uploads/notes.txt`);
+    const savedResponse = await put(`${companyId}/runner-api-responses/response.json`);
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: reader.id, status: "succeeded", finishedAt: new Date(), logStore: "local_file", logRef: `${companyId}/run.ndjson`, logBytes: 64,
+    }).returning();
+    const [, saved] = await db.insert(assets).values([
+      { companyId, provider: "local_disk", objectKey: uploaded, contentType: "text/plain", byteSize: READ.length, sha256: "uploaded" },
+      { companyId, provider: "local_disk", objectKey: savedResponse, contentType: "application/json", byteSize: READ.length, sha256: "saved" },
+    ]).returning();
+    await db.insert(runnerApiResponseReservations).values({ companyId, runId: run!.id, assetId: saved!.id, reservedBytes: READ.length });
+
+    const removed = await server.api("DELETE", `/companies/${companyId}`);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    const queued = () => db.select().from(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, companyId));
+    // The uploaded file is deleted by the server's own worker, with its queue row.
+    const deadline = Date.now() + DEADLINE_MS;
+    while (await exists(uploaded) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(await exists(uploaded)).toBe(false);
+    const left = await queued();
+    expect(left.map((row) => row.objectKey)).not.toContain(uploaded);
+    // The run log and the saved response stay queued, and the saved response's file stays.
+    expect(left.map((row) => row.objectKey).sort()).toEqual([`${companyId}/run.ndjson`, savedResponse].sort());
+    expect(await exists(savedResponse)).toBe(true);
+  }, 120_000);
 });
