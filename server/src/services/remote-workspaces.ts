@@ -481,20 +481,18 @@ export async function prepareRemoteWorkspace(input: {
     // This preparation's own view of the authority, as the workspace row now holds it.
     if (adopted) { initial.snapshotId = adopted; adoptedBase = true; }
   }
-  // A base adopted by an earlier attempt whose provision command has not yet succeeded (its restore failed, say) runs it
-  // now: the adopted version records that until it does. Its files have not reached any run yet, and THIS run may be another
-  // (a retry, the task's next run): before anything is restored or a warm root is used, this run must hold its own grant
-  // for every repository of the base and of the workspace's source, as adoption required of the run that adopted it. When
-  // it does not, the preparation is refused and the adopted version is kept as it is.
-  if (!adoptedBase && initial.snapshotId
-    && input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY] === initial.snapshotId) {
-    const repoUrls = await pendingAdoptionRepositories(input.db, input.workspace, initial.snapshotId, input.source ?? initial.source);
-    if (!repoUrls || !await runMayReceiveRepositories(input.db, { companyId: input.workspace.companyId, runId: input.runId, target, repoUrls })) {
-      throw conflict("This workspace starts from a project's base that this run has no access of its own to. Connect a GitHub "
-        + "identity that covers the base's repositories, or set the task's Workspace to \"New isolated workspace\".",
-      { code: "remote_workspace_base_grant_required" });
-    }
-    adoptedBase = true;
+  // An unfinished adoption: a base adopted by an earlier attempt whose provision command has not yet succeeded (its restore
+  // failed, its provision failed). The workspace keeps that record, and the base's repositories, through every later save
+  // (a recovery save publishes a newer version but keeps the record), until a provision succeeds. Its files may not have
+  // reached any run yet, and THIS run may be another (a retry, the task's next run): whatever the latest version is, before
+  // anything is restored or a warm root is used, this run must hold its own grant for every one of those repositories and
+  // of the workspace's source, as adoption required of the run that adopted it; otherwise the preparation is refused and
+  // every version is kept as it is. Then the provision command runs again, and only its success settles the record.
+  const pendingBase = input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
+  if (!adoptedBase && pendingBase !== undefined && pendingBase !== null) {
+    await assertRunMayReceivePendingBase(input.db, { workspace: input.workspace, runId: input.runId, target,
+      source: input.source ?? initial.source });
+    if (initial.snapshotId) adoptedBase = true;
   }
   const hasRetainedRecoveredFiles = Array.isArray(input.workspace.metadata?.remoteWorkspaceRecoveredFiles)
     && input.workspace.metadata.remoteWorkspaceRecoveredFiles.length > 0;
@@ -634,7 +632,17 @@ export async function prepareRemoteWorkspace(input: {
             cwd: scratch, storage: input.storage, retiredOperationIds };
           const [preservedHostResult, preservedRemoteResult] = await Promise.allSettled([
             attachPreservedWorkspaceSnapshots(scope),
-            attachPreservedRemoteWorkspaceSnapshots({ ...scope, runId: input.runId, workspaceId: input.workspace.id }),
+            attachPreservedRemoteWorkspaceSnapshots({ ...scope, runId: input.runId, workspaceId: input.workspace.id,
+              // A recovered copy of a workspace with an unfinished adoption carries the base's files: this run must hold
+              // its own grant for the base's repositories before anything is copied.
+              authorizeSourceWorkspace: async sourceWorkspaceId => {
+                const [sourceWorkspace] = await input.db.select().from(executionWorkspaces).where(and(
+                  eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, sourceWorkspaceId)));
+                const sourceAuthority = readRemoteWorkspaceAuthority(sourceWorkspace?.metadata);
+                if (!sourceWorkspace || !sourceAuthority) throw new Error("remote_workspace_recovery_source_missing");
+                await assertRunMayReceivePendingBase(input.db, { workspace: sourceWorkspace, runId: input.runId, target,
+                  source: sourceAuthority.source });
+              } }),
           ]);
           if (preservedHostResult.status === "rejected") throw preservedHostResult.reason;
           if (preservedRemoteResult.status === "rejected") throw preservedRemoteResult.reason;
@@ -726,7 +734,8 @@ export async function prepareRemoteWorkspace(input: {
       // An adopted base runs the provision command again: the saved archive leaves out what it installs (dependencies
       // beside package.json, Python environments), so its outputs are made here, as on any first preparation.
       commands: [!initial.snapshotId || adoptedBase ? input.provisionCommand : null, input.runtimeProvisionCommand] }));
-    if (adoptedBase && initial.snapshotId) await settleBaseProvision(input.db, input.workspace.companyId, input.workspace.id, initial.snapshotId);
+    if (adoptedBase && initial.snapshotId) await settleBaseProvision(input.db, input.workspace.companyId, input.workspace.id,
+      typeof pendingBase === "string" ? pendingBase : initial.snapshotId);
     if (!initial.snapshotId) {
       // Nothing has written to the folder since this call made it: no repository, import, recovered file or provision command.
       const effective = input.source ?? initial.source, metadata = prepared.workspace.metadata ?? {};
@@ -758,10 +767,13 @@ export async function prepareRemoteWorkspace(input: {
  * warm preparation reads nothing more. Set in the adoption's transaction, cleared once the provision command succeeds.
  */
 export const REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY = "remoteWorkspaceBaseProvisionPending";
+/** Ours: the repositories of that unfinished adoption's base, recorded with it and settled with it. */
+export const REMOTE_WORKSPACE_BASE_REPOSITORIES_KEY = "remoteWorkspaceBaseRepositories";
 
 /** The adopted version's provision command succeeded in this preparation: later preparations restore it as saved. */
 async function settleBaseProvision(db: Db, companyId: string, workspaceId: string, snapshotId: string) {
-  await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} - ${REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY}::text` })
+  await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} - ${REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY}::text
+    - ${REMOTE_WORKSPACE_BASE_REPOSITORIES_KEY}::text` })
     .where(and(eq(executionWorkspaces.id, workspaceId), eq(executionWorkspaces.companyId, companyId),
       sql`${executionWorkspaces.metadata} ->> ${REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY}::text = ${snapshotId}`));
 }
@@ -782,20 +794,46 @@ async function runMayReceiveRepositories(db: Db, input: { companyId: string; run
   return true;
 }
 
-/** The repositories an unfinished adoption would deliver: the base's source's (its marker) and the workspace's source's. */
-async function pendingAdoptionRepositories(db: Db, workspace: Workspace, snapshotId: string, source: RemoteWorkspaceSource) {
+const sourceRepositoryUrls = (value: RemoteWorkspaceSource) => [...(value.kind === "git" ? [value.repoUrl] : []),
+  ...(value.repositories ?? []).map(repository => repository.repoUrl)];
+
+/**
+ * The repositories an unfinished adoption would deliver, or null when they cannot be known: those recorded with the
+ * adoption, those of the adopted base's source (its marker, read from the adopted version the record names, whatever
+ * the workspace's latest version is), and the workspace's source's. Any unreadable part is null.
+ */
+async function pendingAdoptionRepositories(db: Db, workspace: Pick<Workspace, "id" | "companyId" | "metadata">, source: RemoteWorkspaceSource) {
+  const pending = workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
+  const recorded = workspace.metadata?.[REMOTE_WORKSPACE_BASE_REPOSITORIES_KEY];
+  if (typeof pending !== "string" || (recorded !== undefined && (!Array.isArray(recorded) || recorded.some(url => typeof url !== "string")))) return null;
   const [adopted] = await db.select({ metadata: executionWorkspaceSnapshots.metadata }).from(executionWorkspaceSnapshots).where(and(
     eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
-    eq(executionWorkspaceSnapshots.id, snapshotId)));
+    eq(executionWorkspaceSnapshots.id, pending)));
   const baseId = adopted?.metadata?.adoptedFrom;
   if (typeof baseId !== "string") return null;
   const [base] = await db.select({ metadata: executionWorkspaceSnapshots.metadata }).from(executionWorkspaceSnapshots).where(and(
     eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.id, baseId)));
   const marked = remoteWorkspaceSourceSchema.safeParse((base?.metadata?.remoteWorkspaceBase as { source?: unknown } | undefined)?.source);
   if (!marked.success) return null;
-  const urls = (value: RemoteWorkspaceSource) => [...(value.kind === "git" ? [value.repoUrl] : []),
-    ...(value.repositories ?? []).map(repository => repository.repoUrl)];
-  return [...new Set([...urls(marked.data), ...urls(source)])];
+  return [...new Set([...((recorded as string[] | undefined) ?? []), ...sourceRepositoryUrls(marked.data), ...sourceRepositoryUrls(source)])];
+}
+
+/**
+ * Refuses (409, remote_workspace_base_grant_required) unless this run may receive the repositories of a workspace's
+ * unfinished adoption: before its files are restored, reused warm, or copied into another workspace as recovered files.
+ * A workspace with no unfinished adoption passes.
+ */
+export async function assertRunMayReceivePendingBase(db: Db, input: { workspace: Pick<Workspace, "id" | "companyId" | "metadata">;
+  runId: string; target: ReturnType<typeof requireRemoteWorkspaceTarget>; source: RemoteWorkspaceSource }) {
+  const pending = input.workspace.metadata?.[REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY];
+  if (pending === undefined || pending === null) return;
+  const repoUrls = await pendingAdoptionRepositories(db, input.workspace, input.source);
+  if (!repoUrls || !await runMayReceiveRepositories(db, { companyId: input.workspace.companyId, runId: input.runId,
+    target: input.target, repoUrls })) {
+    throw conflict("This workspace starts from a project's base that this run has no access of its own to. Connect a GitHub "
+      + "identity that covers the base's repositories, or set the task's Workspace to \"New isolated workspace\".",
+    { code: "remote_workspace_base_grant_required" });
+  }
 }
 
 /**
@@ -866,7 +904,7 @@ async function adoptRemoteWorkspaceBase(input: { db: Db; workspace: Workspace; r
       metadata: { adoptedFrom: base.id, sealedAs: { workspaceId: base.executionWorkspaceId, id: base.id, generation: base.generation } },
     }).returning();
     await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: { ...current, snapshotId: adopted!.id },
-      [REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY]: adopted!.id },
+      [REMOTE_WORKSPACE_BASE_PROVISION_PENDING_KEY]: adopted!.id, [REMOTE_WORKSPACE_BASE_REPOSITORIES_KEY]: repositoryUrls },
       updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
     await tx.update(workspaceOperations).set({ metadata: { ...operation!.metadata, snapshotId: adopted!.id } })
       .where(eq(workspaceOperations.id, operation!.id));
