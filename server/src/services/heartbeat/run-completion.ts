@@ -909,6 +909,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ) {
         const terminalRun = persistedRunWrite.run;
         const lateUsage = { ...parseObject(terminalRun.usageJson), ...parseObject(finalRunPatch.usageJson) };
+        // A presenter can commit while this UPDATE waits for the run. Merge
+        // against the row at write time, never replay its earlier reply state.
+        const lateResult = cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage);
+        const nativePatch = adapterResult.nativeFinalization ? { ...lateResult } : null;
+        if (nativePatch) {
+          delete nativePatch.presentationDecision;
+          delete nativePatch.responsePublication;
+          delete nativePatch.nativeCommittedChatResponse;
+          delete nativePatch.continuousReplies;
+        }
         const sameTerminalRun = and(
           eq(heartbeatRuns.id, run.id),
           eq(heartbeatRuns.status, status),
@@ -919,9 +929,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
-              cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            ),
+            resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(nativePatch ?? lateResult ?? null, nativePatch !== null),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
