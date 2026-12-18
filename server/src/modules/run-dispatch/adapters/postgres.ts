@@ -56,6 +56,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-
 import { connectionContinuationPendingResponse } from "../../../services/satisfied-connection-intents.js";
 import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
+import { isProcessRunAdmissionClosed } from "../../../services/heartbeat/run-admission.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
@@ -1684,6 +1685,11 @@ export function createPostgresRunDispatchAdapter(
       await tx.update(heartbeatRuns).set({ usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb)
         || ${JSON.stringify({ budgetDispatch: { ...claim, handedOffAt: new Date().toISOString() } })}::jsonb` })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+      // Shutdown can cross any of the awaits above. Roll back handedOffAt before
+      // entering the adapter, but never prevent an owned recovery or Stop.
+      if (run.runtimeMode === "native" && !input.recoveryLeaseOwner && isProcessRunAdmissionClosed()) {
+        throw new RunDispatchApplicationError("native_start_during_shutdown", "Controller stopped admitting native starts");
+      }
       let resultPromise: Promise<T>;
       try { resultPromise = Promise.resolve(input.dispatch(() => {})); }
       catch (error) { resultPromise = Promise.reject(error); }

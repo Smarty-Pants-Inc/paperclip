@@ -20,7 +20,9 @@ import { dotRunnerBroker } from "../dot-runner-broker.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { isConversation } from "../agent-conversations.js";
-import { renewLegacyControllerLease } from "../legacy-controller-lease.js";
+import { handoffLegacyControllerPreparation, renewLegacyControllerLease } from "../legacy-controller-lease.js";
+import { isProcessRunAdmissionClosed } from "./run-admission.js";
+import { markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
 import { resolveWarmProviderSelection } from "../native-runtime/native-warm-capability.js";
@@ -1442,6 +1444,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       if (lockedRun.runtimeMode === "legacy" && lockedRun.controllerBootId &&
           !(await renewLegacyControllerLease(tx as unknown as Db, lockedRun))) {
         onNativeOwnershipHeld();
+        return false;
+      }
+      // A long workspace realization can outlive the signal. The early native
+      // handoff could not see this still-legacy preparation. Leave it to the
+      // same restart lane as the final drain, under the promotion lock.
+      if (lockedRun.runtimeMode === "legacy" && agent.adapterType === "paperclip_runner" && isProcessRunAdmissionClosed()) {
+        const released = await handoffLegacyControllerPreparation(tx as unknown as Db, lockedRun,
+          sql<string>`'setup_before_provider_work'`, () => markRunHandedOffForShutdown(lockedRun.id));
+        if (released) stopControllerLease();
+        else onNativeOwnershipHeld();
         return false;
       }
       if (

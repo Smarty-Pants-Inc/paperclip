@@ -566,6 +566,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { recoveryService } from "./recovery/service.js";
 import {
   createRunDispatch,
+  RunDispatchApplicationError,
   type PostCommitEffect,
   MAX_TURN_CONTINUATION_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
@@ -2200,6 +2201,16 @@ export function heartbeatService(
       run = claimed;
     }
 
+    // Shutdown can close admission after the queue commits but before this attempt
+    // enters preparation. Return only that claim, not a recovery or a peer's run.
+    if (isProcessRunAdmissionClosed() && !runOptions.portablePreparationLeaseId) {
+      const claim = runOptions.claim ?? (!crossProcessWorkEnabled() ? run : null);
+      if (claim?.runtimeMode === "legacy" && claim.controllerBootId === legacyControllerBootId && claim.executionStage === "preparing") {
+        await releaseRunClaimedJustBeforeSuppression(runId, claim);
+        return;
+      }
+    }
+
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
 
     if (
@@ -3690,6 +3701,12 @@ export function heartbeatService(
           }, reservation);
         } catch (error) {
           superseded = error instanceof ConfigurationSupersededFailure;
+          // Native promotion committed. The shutdown handoff owns this run and
+          // the next controller needs its reservation, not a terminal charge.
+          if (!entered && error instanceof RunDispatchApplicationError && error.code === "native_start_during_shutdown") {
+            handedOff = true;
+            throw new NativeControllerDetachedForRestartError();
+          }
           if (!entered && await relinquished()) {
             handedOff = true;
             throw new NativeControllerDetachedForRestartError();

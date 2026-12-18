@@ -56,7 +56,7 @@ export type CancelStaleQueuedRunOutcome =
       postCommitEffects: PostCommitEffect[];
     };
 
-export type RunDispatchApplicationErrorCode = "run_not_found";
+export type RunDispatchApplicationErrorCode = "run_not_found" | "native_start_during_shutdown";
 
 export class RunDispatchApplicationError extends Error {
   constructor(
