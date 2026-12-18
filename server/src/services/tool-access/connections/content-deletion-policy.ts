@@ -6,9 +6,9 @@
 // and no deletion is queued: Delete data is refused and its button is hidden, and no run log, run record, run event or
 // saved response is touched. If a Google Workspace connection's access ends, or a user asks for a deletion, a task is
 // raised at once for the agent named in PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS (content-deletion-case.ts),
-// and that agent takes the case to the product owner the same hour: one task per connection and start while it is
-// open. Ordinary storage cleanup of stored files that are not traces keeps running (stored-object-deletion.ts);
-// run logs and saved responses queued for deletion wait.
+// and that agent takes the case to the product owner the same hour: one task per connection while it is open, with
+// any other start added to it. Ordinary storage cleanup of stored files queued as files keeps running
+// (stored-object-deletion.ts); run logs, saved responses and objects queued before that kind existed wait.
 //
 // Not covered by this switch: Google technical information retention (google-technical-information.ts) keeps
 // running. After 30 days it clears the error text of Google tool calls, of their tool-call events and of the task

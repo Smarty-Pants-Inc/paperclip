@@ -618,9 +618,8 @@ replaceConnectionGrantMembers: async (
           .returning();
         if (!updated) throw notFound("Connection grant not found");
         // Revoking a grant that was already revoked ends no access: nothing is started again.
-        if (lockedGrant.status !== "revoked") {
-          await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "access_revoked", contentDeletionActor(actor));
-        }
+        if (lockedGrant.status !== "revoked")
+        await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "access_revoked", contentDeletionActor(actor));
         if (removedDelegations.length > 0) {
           await tx.insert(toolAccessAuditEvents).values(
             removedDelegations.map((delegation) => ({

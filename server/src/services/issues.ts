@@ -16478,7 +16478,7 @@ export function issueService(db: Db) {
         // storage worker a durable cleanup record, or rolls back both the removal and that record.
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
         const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
-          kind: "asset", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
+          kind: "file", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
         return { ...existing, cleanupId: cleanup!.id };
       }),
 
