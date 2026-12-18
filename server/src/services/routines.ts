@@ -2074,7 +2074,9 @@ export function routineService(
             assertCanCreateIssue: (createTx) => checkInteraction(createTx, true),
             workspaceSelectionActor: input.actor?.workspaceSelectionActor,
             projectId,
-            projectWorkspaceId,
+            // A run that names no workspace leaves it unset, so a parent in the
+            // same project passes on its repository; else the project default.
+            projectWorkspaceId: projectWorkspaceId ?? undefined,
             goalId: input.routine.goalId,
             parentId: input.routine.parentIssueId,
             // A routine's parent is configured, not chosen per run. Human-configured
