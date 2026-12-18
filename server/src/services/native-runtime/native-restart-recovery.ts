@@ -1368,7 +1368,7 @@ async function settleLockMovedFailedObservedRun(tx: Db, row: {
     recoveryHistory: appendBoundedRecoveryHistory(historyEntry({ now, restartKind: input.restartKind, controller: input.controller,
       generation: coordinator.controllerGeneration, disposition: "blocked", reason, requestId: input.requestId,
       providerAttempt: coordinator.attempt, processPid: null, processStartedAt: null, hasCheckpoint: false,
-      hasProviderEvidence: false, stderrTail: run.stderrExcerpt })),
+      hasProviderEvidence: false, stderrTail: null })),
   }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
     eq(nativeRunFinalizations.attempt, coordinator.attempt), eq(nativeRunFinalizations.phase, "observed"),
     isNull(nativeRunFinalizations.resultId))).returning({ runId: nativeRunFinalizations.runId });

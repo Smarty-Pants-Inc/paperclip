@@ -148,13 +148,13 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
-  if (!listed || listed.exitCode !== 0 || listed.timedOut) return { listed, holders: null };
+  if (!listed || listed.exitCode !== 0 || listed.timedOut) return { listed, holders: null, listedCount: null as number | null };
   const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
   const rows = listed.stdout.slice(0, endIndex);
   const end = /^END\t(0|[1-9][0-9]*)\t([0-9a-f]{64})\n$/.exec(listed.stdout.slice(endIndex));
   const complete = end !== null && Number(end[1]) === (rows.match(/\n/g)?.length ?? 0)
     && createHash("sha256").update(rows).digest("hex") === end[2];
-  return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null };
+  return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null, listedCount: complete ? Number(end![1]) : null };
 }
 
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {
@@ -168,8 +168,10 @@ function holderSessionDirectory(holder: SandboxRunnerHolder): string {
  * answer false. Nothing is signalled.
  */
 export async function sandboxRunnerHoldersGone(input: { runner: CommandManagedRuntimeRunner; runtimeRoot: string }): Promise<boolean> {
-  const { holders } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, "");
-  if (!holders) return false;
+  const { holders, listedCount } = await listSandboxRunnerHolders(input.runner, input.runtimeRoot, "");
+  // A listed identity that could not be read or parsed is dropped by the parser: it is an unverifiable holder, not an
+  // absent one, so every listed row must be a parsed holder.
+  if (!holders || holders.length !== listedCount) return false;
   const probes = await probeHolders(input.runner, holders);
   return probes !== null && probes.every(probe => probe === "gone");
 }
