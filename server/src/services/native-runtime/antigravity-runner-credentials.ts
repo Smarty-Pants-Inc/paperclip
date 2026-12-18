@@ -8,6 +8,7 @@ import {
   readGeneratedAntigravitySwarmCredentialFacts, sanitizeAntigravityCredential, verifyAntigravityCredential,
   type GeneratedAntigravitySwarmChannel,
 } from "../../vendor/paperclip-runner/index.js";
+import type { AgySignIn } from "../agy-sign-in.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { reconcileRetainedGoogleCleanupForHome, retainGoogleCredentialCleanupForHome, retainGoogleCredentialCleanup, type RetainedGoogleCleanupScope } from "../retained-google-credential-cleanup.js";
 import { withDirectoryMergeLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -74,11 +75,15 @@ export async function prepareAntigravityRunnerCredentials(input: {
   environment: NodeJS.ProcessEnv;
   remote: boolean;
   managedHome?: string;
+  agySignIn?: AgySignIn;
   lifecycleMode?: "per_turn" | "warm";
   /** The connection's Google account; only its digest reaches the Runner. */
   accountEmail?: string;
 }): Promise<{ environment: NodeJS.ProcessEnv; home: string | null; credential?: string }> {
   const environment = { ...input.environment };
+  // Only grant selection below may opt into a persistent login, never an env override.
+  delete environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER;
+  delete environment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH;
   const apiKey = Boolean(environment.GEMINI_API_KEY?.trim());
   for (const key of Object.keys(environment)) {
     if (key === AUTH_SECRET || key.startsWith("GOOGLE_") || (key.startsWith("GEMINI_") && !(apiKey && key === "GEMINI_API_KEY"))) {
@@ -97,6 +102,14 @@ export async function prepareAntigravityRunnerCredentials(input: {
     remoteCandidateAdmitted: releasePending && input.remote,
   });
   if (refusal) throw new AntigravityConnectionConfigurationError(refusal);
+  if (input.agySignIn) {
+    if (apiKey || input.managedHome || input.environment[AUTH_SECRET] || input.environment.PAPERCLIP_ACPX_AUTH_JSON_FILE) {
+      throw new Error("An agy-managed sign-in cannot be combined with a managed credential.");
+    }
+    environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER = input.agySignIn.agyOsUser;
+    if (input.agySignIn.agyPath) environment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH = input.agySignIn.agyPath;
+    return { environment, home: null };
+  }
   if (apiKey) return { environment, home: null };
   const home = input.managedHome?.trim();
   if (!home) throw new Error("Google Antigravity requires a selected managed Google account or Google API key.");
