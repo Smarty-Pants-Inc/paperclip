@@ -17,22 +17,20 @@ type TraceSearch = typeof TraceSearchPackage;
 export const SEARCH_TRACES = "search_traces";
 
 /**
- * Each search round asks the index for up to this many times the requested
- * results (at most the index's own maximum), so hits from runs the caller
- * cannot read can be dropped and the caller still gets up to its limit.
+ * One ranked query asks the index for up to this many candidates, the most one
+ * QueryVectors query can rank (the package's LIMITS.maxCandidates, 10,000), and
+ * reads them page by page with nextToken until the caller's limit of eligible
+ * hits is met or the index has no more. The candidate budget is therefore
+ * separate from the requested count: withheld or unreadable hits never end a
+ * search early. At most this many pages are read, a guard against a
+ * continuation that never ends; reaching it counts as incomplete coverage.
  */
-const OVERFETCH = 5;
+const MAX_PAGES = 200;
 /**
- * The index has no offset, so a later round reaches further candidates by
- * excluding the runs found unreadable so far, and by asking for a bigger page
- * (twice the last one, at most the index's maximum) when hits of a full page
- * were withheld. Rounds stop at the limit of readable hits, when the index
- * runs dry (a page shorter than asked, counting the package's withheld hits),
- * when no further candidate can be reached, or after this many.
+ * Told to the agent when a search stopped at a bound (the candidate budget or
+ * MAX_PAGES) before its limit was met. It says nothing of what was withheld.
  */
-const ROUNDS = 3;
-/** At most this many unreadable runs are excluded in one round. */
-const MAX_EXCLUDED_RUNS = 100;
+const INCOMPLETE_NOTE = "Not every match could be checked, so more results may exist. Narrow the search (a time range, a run or an agent) to see them.";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -196,8 +194,9 @@ function holdsRegisteredValue(hit: { text: string; role: string | null; ts: stri
  * own actor (its agent and the person it acts for). The agent's arguments
  * cannot name a company. Hits from runs the actor cannot read are dropped
  * before the agent sees anything; only the count can be smaller. Ranking and
- * the limit apply to the readable hits: up to ROUNDS searches, each excluding
- * the runs found unreadable so far, fill the limit in the index's order.
+ * the limit apply to the readable hits: ONE ranked query is read page by page
+ * (MAX_PAGES) until the limit is met or the index runs out; if a bound stopped
+ * it first, the result carries INCOMPLETE_NOTE.
  * Each kept hit's text is redacted as that run's events are, and a hit whose
  * final fields (redacted text, run link, agent name) carry a credential is
  * withheld whole. So is a hit whose stored fields hold a secret value
@@ -213,42 +212,41 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   try {
     const args = search.parseSearchTracesArgs(input);
     const deps = search.defaultSearchTracesDeps();
-    let topK = Math.min(args.limit * OVERFETCH, search.LIMITS.maxTopK);
+    const budget = search.LIMITS.maxCandidates;
     const runs = new Map<string, { link: string | null; agent: string }>();
     const denied = new Set<string>();
     const seen = new Set<string>();
-    let withheld = 0, packageWithheld = 0;
+    let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
     let registered: string[] | null = null;
+    let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
-    for (let round = 0; round < ROUNDS && results.length < args.limit; round++) {
-      let page: Awaited<ReturnType<TraceSearch["searchTracesCounted"]>>;
+    do {
+      let page: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>;
       try {
-        page = await search.searchTracesCounted({
-          companyId: binding.companyId, query: args.query, mode: args.mode, topK,
+        page = await search.searchTracesPage({
+          companyId: binding.companyId, query: args.query, mode: args.mode, topK: budget,
           since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
-          ...(denied.size ? { excludeRunIds: [...denied].slice(0, MAX_EXCLUDED_RUNS) } : {}),
-        }, deps);
+        }, deps, next ?? undefined);
       } catch (error) {
-        if (round === 0 && (error as { name?: string } | null)?.name === "NotFoundException") {
+        if (pages === 0 && (error as { name?: string } | null)?.name === "NotFoundException") {
           return { mode: args.mode, results: [], note: "This company's traces are not indexed yet." };
         }
         throw error;
       }
-      const hits = page.hits;
+      pages++;
+      returned += page.returned;
       packageWithheld += page.withheld;
-      let roundWithheld = page.withheld;
-      const fresh = hits.filter(hit => !seen.has(hit.key));
+      next = page.next;
+      const fresh = page.hits.filter(hit => !seen.has(hit.key));
       for (const hit of fresh) seen.add(hit.key);
       const unclassified = [...new Set(fresh.map(hit => hit.run_id).filter((id): id is string =>
         id !== null && !runs.has(id) && !denied.has(id)))];
       const readable = await readableRuns(db, actor, binding.companyId, unclassified);
-      let newlyDenied = 0;
       for (const id of unclassified) {
         const run = readable.get(id);
         if (run) runs.set(id, run);
-        else if (UUID.test(id)) { denied.add(id); newlyDenied++; }
+        else if (UUID.test(id)) denied.add(id);
       }
-      // Later rounds exclude denied runs, so their new hits rank below the ones already kept.
       const kept = fresh.filter(hit => hit.run_id !== null && runs.has(hit.run_id));
       if (kept.length && registered === null) registered = await companyScreenValues(db, binding.companyId);
       const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
@@ -260,24 +258,17 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         if (results.length >= args.limit) return;
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
-        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; roundWithheld++; return; }
+        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }
         results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
           role: hit.role, ts: hit.ts, entry_id: hit.key });
       });
-      // The index answered a FULL page when its returned hits plus the ones the package withheld fill topK, so there
-      // may be more candidates behind them. A short page means the index has no more. A full page whose hits were
-      // withheld (by the package or by the screens above) or already seen is followed by a bigger page; denied runs
-      // are also excluded. A short or empty result is therefore never taken from a full page.
-      const full = hits.length + page.withheld >= topK;
-      if (!full || results.length >= args.limit || denied.size > MAX_EXCLUDED_RUNS) break;
-      if (roundWithheld > 0 || fresh.length < hits.length) {
-        if (topK >= search.LIMITS.maxTopK && newlyDenied === 0) break;
-        topK = Math.min(topK * 2, search.LIMITS.maxTopK);
-      } else if (newlyDenied === 0) break;
-    }
+    } while (next && results.length < args.limit && pages < MAX_PAGES);
+    // Short of the limit, the search covered every candidate only if the index ran out before the budget (or the
+    // page guard) did: a ranked list that filled the budget may go on beyond it.
+    const incomplete = results.length < args.limit && (next !== null || returned >= budget);
     // The counts go to the server log only; the agent's result never mentions them.
     if (withheld || packageWithheld) logger.warn({ runId: binding.runId, withheld, packageWithheld }, "search_traces withheld hits whose resolved fields carry a credential");
-    return { mode: args.mode, results };
+    return { mode: args.mode, results, ...(incomplete ? { note: INCOMPLETE_NOTE } : {}) };
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;
     if (Object.hasOwn(AGENT_REFUSALS, code)) return { outcome: "failed", code, message: AGENT_REFUSALS[code] };

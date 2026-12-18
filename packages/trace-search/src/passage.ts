@@ -1,40 +1,40 @@
 import { createHash } from "node:crypto";
 import { credentialMatches } from "./credential-check.js";
-import { secretToolMatches } from "./secret-tools.js";
+import { secretToolMatches, type SecretToolCatalog } from "./secret-tools.js";
 import { LIMITS } from "./spec.js";
 
-/** One passage line from the trace reader (the shared NDJSON contract). */
+/** One passage line of the ingest's NDJSON input. */
 export type Passage = {
-  /** The reader's vector key, used verbatim: <run_id>#<seq> or <run_id>#<seq>.<k> for a split piece. */
+  /** The vector key, used verbatim: <run_id>#<seq> or <run_id>#<seq>.<k> for a split piece. */
   id: string;
   run_id: string;
   session_id?: string | null;
   company_id: string;
   agent_id?: string | null;
   agent_name?: string | null;
-  /** The first entry of the passage (the reader packs short entries of one turn). */
+  /** The first entry of the passage. */
   seq: number;
-  /** The last entry packed into this passage, when the reader packed several. */
+  /** The last entry of the passage (optional). */
   seq_end?: number | null;
   part_index?: number | null;
   entry_type?: string | null;
   ts?: string | null;
-  /** First and last entry times of a packed passage (ISO-8601); ts when absent. */
+  /** First and last entry times of the passage (ISO-8601, optional); ts when absent. */
   ts_start?: string | null;
   ts_end?: string | null;
   role?: string | null;
   tool?: string | null;
   text: string;
-  /** The reader's own bge token count (special tokens included). */
+  /** The input's own bge token count (special tokens included). */
   tokens?: number | null;
-  /** The packed entries: [{seq, ts, part, bytes}], from the reader. */
+  /** The passage's entries (optional): [{seq, ts, part, bytes}]. */
   entries?: unknown;
   link?: string | null;
   source?: unknown;
   part?: unknown;
   sealed?: boolean | null;
   client?: unknown;
-  /** The reader marks every passage false; anything else is refused (secret-tools.ts). */
+  /** Every passage is marked false; anything else is refused (secret-tools.ts). */
   secret_tool?: unknown;
 };
 
@@ -46,7 +46,7 @@ export type PassageParse =
 
 const str = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** The reader's id: <run_id>#<seq> or <run_id>#<seq>.<k> for a split piece, nothing else. */
+/** The id: <run_id>#<seq> or <run_id>#<seq>.<k> for a split piece, nothing else. */
 const KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}#\d{1,9}(?:\.\d{1,6})?$/;
 
 /** Parse one NDJSON line. Client lines are dropped by contract; blank text has nothing to search. */
@@ -60,17 +60,17 @@ export function parsePassageLine(line: string): PassageParse {
   const row = value as Record<string, unknown>;
   if (row.client !== undefined && row.client !== null && row.client !== false) return { kind: "client" };
   if (typeof row.run_id !== "string" || !UUID.test(row.run_id)) return { kind: "invalid", reason: "run_id" };
-  // The key is the reader's full id, split suffix included; never derived here (pieces would overwrite each other).
+  // The key is the passage's full id, split suffix included; never derived here (pieces would overwrite each other).
   if (typeof row.id !== "string" || !KEY.test(row.id) || !row.id.startsWith(`${row.run_id}#`)) return { kind: "invalid", reason: "id" };
   if (typeof row.company_id !== "string" || !UUID.test(row.company_id)) return { kind: "invalid", reason: "company_id" };
   if (typeof row.seq !== "number" || !Number.isInteger(row.seq) || row.seq < 0) return { kind: "invalid", reason: "seq" };
   if (typeof row.text !== "string") return { kind: "invalid", reason: "text" };
-  // A passage with nothing to search is malformed reader output, refused like any other (a blank LINE is "empty").
+  // A passage with nothing to search is malformed input, refused like any other (a blank LINE is "empty").
   if (!row.text.trim()) return { kind: "invalid", reason: "text_blank" };
   return { kind: "passage", passage: row as unknown as Passage };
 }
 
-/** Idempotent key: the reader's id, verbatim. A re-ingest of the same passage replaces it. */
+/** Idempotent key: the passage's id, verbatim. A re-ingest of the same passage replaces it. */
 export function passageKey(passage: Pick<Passage, "id">): string {
   return passage.id;
 }
@@ -85,7 +85,7 @@ export function lineHash(line: string): string {
   return createHash("sha256").update(line).digest("hex").slice(0, 16);
 }
 
-/** The reader's roles and entry types (the searchable blocks it emits). */
+/** The roles and entry types a passage may have (the searchable blocks of a trace). */
 export const ROLES = ["user", "assistant", "tool_call", "tool_result"] as const;
 export const ENTRY_TYPES = ["message", "compaction", "branch_summary", "custom_message"] as const;
 const TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -95,13 +95,13 @@ export const isRole = (value: unknown): value is string => typeof value === "str
 export const isToolName = (value: unknown): value is string => typeof value === "string" && TOOL.test(value);
 export const isPassageKey = (value: unknown): value is string => typeof value === "string" && KEY.test(value);
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-/** A relative path inside the run's own folder, with an optional byte range: receipt.json#11783-58334. */
+/** A relative path inside the run's own folder, with an optional byte range: part.json#0-1024. */
 const COMPACT_SOURCE = /^[A-Za-z0-9._-]{1,128}(?:\/[A-Za-z0-9._-]{1,128}){0,7}(?:#\d{1,15}-\d{1,15})?$/;
 const COMPACT_SOURCE_MAX_BYTES = 256;
 
 /**
  * Compact source for citation only: the part after the run's own path segment
- * (for example receipt.json#261762-301835). Company, agent and run are already in
+ * (for example part.json#0-1024). Company, agent and run are already in
  * the metadata, so the shared prefix is not stored on every vector.
  */
 export function compactSource(passage: Pick<Passage, "source" | "run_id">): string | undefined {
@@ -131,17 +131,18 @@ export type StoredRecordResult =
 
 /**
  * The only fields a vector stores, each with a fixed shape: the key, run_id,
- * session_id and agent_id (UUIDs), role and entry_type (the reader's values), tool (a
+ * session_id and agent_id (UUIDs), role and entry_type (the values above), tool (a
  * tool name), ts_start and ts_end (epoch ms from ISO times), source (a compact relative
  * path) and text. Every other field of the line is never stored. Every input to a
- * stored field is checked first with credentialMatches (the reader's patterns and the
- * product's redaction rules, credential-check.ts): one match anywhere refuses the passage,
+ * stored field is checked first with credentialMatches (the product's redaction rules and
+ * the scanner rules, credential-check.ts): one match anywhere refuses the passage,
  * and so does a value outside its shape.
  */
-export function storedRecord(passage: Passage): StoredRecordResult {
-  // The result of a 1Password tool is never stored, whatever its text looks like (secret-tools.ts).
-  const secretTools = secretToolMatches(passage);
-  if (secretTools.length) return { ok: false, secret: true, reason: `secret_tool:${secretTools.join("+")}` };
+export function storedRecord(passage: Passage, secretTools: SecretToolCatalog): StoredRecordResult {
+  // A passage about a secret-store tool of the product's catalog is never stored, whatever its text looks like
+  // (secret-tools.ts).
+  const toolNames = secretToolMatches(passage, secretTools);
+  if (toolNames.length) return { ok: false, secret: true, reason: `secret_tool:${toolNames.join("+")}` };
   const inputs: Record<string, unknown> = {
     key: passage.id, run_id: passage.run_id, session_id: passage.session_id, agent_id: passage.agent_id,
     role: passage.role, tool: passage.tool, entry_type: passage.entry_type,

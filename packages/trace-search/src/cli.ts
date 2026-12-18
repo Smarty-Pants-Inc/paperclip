@@ -29,6 +29,7 @@ import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassagesAllOrNothing, type IngestReport } from "./ingest.js";
 import { isPassageKey, isUuid, metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
+import { loadProductSecretToolCatalog } from "./secret-tools.js";
 import { provisionTraceSearch } from "./provision.js";
 import { parseRegisteredExport, type RegisteredExport } from "./registered-values.js";
 import { credentialMatches } from "./credential-check.js";
@@ -149,10 +150,10 @@ async function main() {
     } finally {
       await rm(spoolDir, { recursive: true, force: true });
     }
-    // Binds this report to the reader's output: the reader's manifest holds the sha256 of what it wrote.
+    // Binds this report to its input: the sha256 of exactly the bytes read from stdin.
     report.inputSha256 = inputSha256;
     print(report);
-    // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
+    // Loud: a passage that does not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
     // A passage with a credential in, or a malformed, stored field is never written, and fails the batch.
     if (report.refusedSecret > 0 || report.refusedMetadata > 0 || report.refusedInvalid > 0 || report.refusedRegistered > 0) process.exitCode = 5;
@@ -217,9 +218,10 @@ async function main() {
     const passagesFile = f.one("passages");
     if (passagesFile) {
       // Only this company's passages that the ingest would store may become a query.
+      const secretTools = await loadProductSecretToolCatalog();
       const passages = (await readFile(passagesFile, "utf8")).split("\n").flatMap(line => {
         const parsed = parsePassageLine(line);
-        return parsed.kind === "passage" && parsed.passage.company_id === company && storedRecord(parsed.passage).ok ? [parsed.passage] : [];
+        return parsed.kind === "passage" && parsed.passage.company_id === company && storedRecord(parsed.passage, secretTools).ok ? [parsed.passage] : [];
       });
       // Two adjacent entries of one run, more than a second apart; cut halfway between them.
       const pair = passages.flatMap((p, i) => {
@@ -248,9 +250,10 @@ async function main() {
     return;
   }
   if (command === "measure") {
-    // Local only: how the reader's passages tokenize and what each vector weighs, before any PUT.
+    // Local only: how the input's passages tokenize and what each vector weighs, before any PUT.
     // --session-prefix <p> (repeatable) adds a subtotal for sessions whose id starts with any prefix.
     const embedder = createLocalEmbedder({ threads, cacheDir });
+    const secretTools = await loadProductSecretToolCatalog();
     const prefixes = f.all("session-prefix");
     const nonFilterable = new Set<string>(NON_FILTERABLE_KEYS);
     const empty = () => ({ passages: 0, over: 0, mismatch: 0, textBytes: 0, filterableBytes: 0, nonFilterableBytes: 0, keyBytes: 0, tokens: [] as number[], sessions: new Set<string>() });
@@ -258,7 +261,7 @@ async function main() {
     for await (const line of stdinLines()) {
       const parsed = parsePassageLine(line);
       if (parsed.kind !== "passage") continue;
-      const built = storedRecord(parsed.passage);
+      const built = storedRecord(parsed.passage, secretTools);
       if (!built.ok) continue;
       const { metadata } = built.record;
       const count = await embedder.countTokens(String(metadata.text));
@@ -285,16 +288,16 @@ async function main() {
       const n = t.passages || 1;
       const vectorBytes = EMBEDDING_DIMENSION * 4;
       const perVector = Math.round(vectorBytes + (t.keyBytes + t.filterableBytes + t.nonFilterableBytes) / n);
-      return { sessions: t.sessions.size, passages: t.passages, overTokenLimit: t.over, readerTokenCountMismatch: t.mismatch,
+      return { sessions: t.sessions.size, passages: t.passages, overTokenLimit: t.over, tokenCountMismatch: t.mismatch,
         tokens: { p50: at(0.5), p90: at(0.9), p99: at(0.99), max: tokens.at(-1) ?? 0 },
         totals: { textBytes: t.textBytes, keyBytes: t.keyBytes, filterableBytes: t.filterableBytes, nonFilterableBytes: t.nonFilterableBytes,
           vectorDataBytes: t.passages * vectorBytes },
         perVector: { logicalBytes: t.passages ? perVector : 0, keyBytes: Math.round(t.keyBytes / n),
           filterableBytes: Math.round(t.filterableBytes / n), nonFilterableBytes: Math.round(t.nonFilterableBytes / n),
           searchableTextBytes: Math.round(t.textBytes / n) },
-        // The challenger's pricing inputs (mean bytes per vector): K = key + filterable; U = other
+        // Pricing inputs (mean bytes per vector): K = key + filterable; U = other
         // non-filterable metadata, excluding the searchable text value and its 4-byte "text" key name.
-        challenger: { K: +((t.keyBytes + t.filterableBytes) / n).toFixed(2),
+        pricingInputs: { K: +((t.keyBytes + t.filterableBytes) / n).toFixed(2),
           U: +((t.nonFilterableBytes - t.textBytes - Buffer.byteLength(TEXT_FIELD) * t.passages) / n).toFixed(2),
           textKeyNameBytesPerVector: Buffer.byteLength(TEXT_FIELD), searchableTextBytes: +(t.textBytes / n).toFixed(2),
           note: "metadata bytes are key-name + value UTF-8 bytes; numbers counted as their decimal digits" },

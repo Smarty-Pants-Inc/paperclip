@@ -9,8 +9,8 @@ import { buildRegisteredExport, parseRegisteredExport } from "./registered-value
 import { credentialMatches } from "./credential-check.js";
 import { MIRRORED_PRODUCT_SOURCES, PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
 import { searchFilter } from "./search.js";
-import { SECRET_PATTERN_NAMES } from "./secret-patterns.js";
-import { SECRET_TOOLS_SHA256 } from "./secret-tools.js";
+import { SCANNER_PATTERN_NAMES } from "./scanner-patterns.js";
+import { loadProductSecretToolCatalog, secretToolCatalogFrom } from "./secret-tools.js";
 import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
 
 const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
@@ -22,7 +22,7 @@ const passage = (seq: number, text: string, extra: Record<string, unknown> = {})
   id: `${RUN}#${seq}`, run_id: RUN, session_id: "5d0f8a52-7c1e-4b6a-9e2d-3f4a5b6c7d8e", company_id: COMPANY,
   agent_id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", agent_name: "A1", seq, entry_type: "message",
   ts: new Date(Date.UTC(2026, 11, 14, 21, 29, seq % 60)).toISOString(), role: "assistant", tool: null, text,
-  link: `/TST/agents/a1/runs/${RUN}`, source: `s3://bucket/prefix/${RUN}/receipt.json#${seq * 100}-${seq * 100 + 99}`,
+  link: `/TST/agents/a1/runs/${RUN}`, source: `s3://bucket/prefix/${RUN}/part.json#${seq * 100}-${seq * 100 + 99}`,
   sealed: true, secret_tool: false, ...extra,
 } as Passage);
 const line = (value: unknown) => JSON.stringify(value);
@@ -56,36 +56,17 @@ describe("ingest guards", () => {
     // Planted values are assembled at run time, so no literal credential sits in this file.
     const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
     const token = (i: number) => "gh" + "p_" + alnum(34) + String(i).padStart(2, "0");
+    // Varied characters, for the scanner rules that need a secret's entropy above a threshold.
+    const varied = (n: number) => "aZ3kQ9xW2mP7vL5nR8tY4bC6hJ1gF0dS".repeat(Math.ceil(n / 32)).slice(0, n);
     const inText: Array<[string, string]> = [
-      ["pem", ["-----BEGIN", "CERTIFICATE-----"].join(" ") + "\nMIIB" + alnum(20)],
-      ["aws_access_key", "key " + "AK" + "IA" + "ABCDEFGHIJKLMNOP"],
-      ["private_key_header", ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ")],
-      ["github_token", "gh" + "p_" + alnum(36)],
-      ["github_pat", "github" + "_pat_" + alnum(40)],
-      ["gitlab_pat", "gl" + "pat-" + alnum(24)],
-      ["sk_key", "s" + "k-" + alnum(24)],
-      ["slack_token", "xo" + "xb-" + "1234567890-abcdef"],
-      ["google_api_key", "AI" + "za" + alnum(35)],
-      ["npm_token", "np" + "m_" + alnum(36)],
-      ["jwt", ["ey" + "J" + alnum(12), "ey" + "J" + alnum(12), alnum(12)].join(".")],
-      ["bearer", "Authorization: BEARER " + alnum(24)],
-      ["assignment", "api" + "_key = '" + alnum(20) + "'"],
-      // Credentials named by their key, header or flag, whatever the value looks like.
-      ["credential_header", "Coo" + "kie: sid=" + alnum(6)],
-      ["sensitive_value", "pass" + "word: " + alnum(7)],
-      ["sensitive_flag", "deploy --api" + "-key " + alnum(6)],
-      ["bearer_any", "Bea" + "rer " + alnum(5)],
-      ["url_userinfo", "https://user" + ":" + alnum(6) + "@example.com/x"],
-      ["user_flag", "curl -u user" + ":" + alnum(6) + " https://example.com"],
-      // The reader drops any line still carrying its "[redacted]" marker, so one that arrives is refused.
-      ["redacted_marker", 'argv: ["--api_key", "[redacted]"]'],
-      // A complete credential header goes whole at any length, even with its values redacted.
-      ["credential_header_line", "Coo" + "kie: [redacted]; " + "y".repeat(400)],
-      // A short value behind double-escaped JSON quotes (any depth of backslashes before a quote).
-      ["sensitive_value", "{" + "\\".repeat(3) + '"pass' + "word" + "\\".repeat(3) + '": ' + "\\".repeat(3) + '"' + alnum(7) + "\\".repeat(3) + '"}'],
-      // Case as the reader: "assignment" misses an upper-case plural, the case-insensitive credential line takes it.
-      ["sensitive_value", "TOKENS: " + alnum(20)],
-      // The product's own redaction rules, where they reach further than the reader's.
+      // The open-source scanner's rules (scanner-patterns.ts), for shapes the product's rules do not cover.
+      ["scanner_private_key", ["-----BEGIN", "EC", "PRIVATE", "KEY-----"].join(" ") + "\n" + varied(70) + "\n" + ["-----END", "EC", "PRIVATE", "KEY-----"].join(" ")],
+      ["scanner_npm_access_token", "registry np" + "m_" + varied(36) + " saved"],
+      ["scanner_curl_auth_user", "cu" + "rl -u admin:" + varied(12) + " https://example.test/x"],
+      ["scanner_generic_api_key", "client_cr" + "eds: " + varied(20)],
+      ["scanner_1password_secret_key", "A3-" + ["Q7ZP3L", "M9XC2VB8NK4", "RT6YW", "1HS5J", "D0GF2"].join("-")],
+      ["scanner_1password_service_account_token", "op" + "s_eyJ" + varied(260)],
+      // The product's own redaction rules.
       ["product_cli_secret_option", "run --jwt " + alnum(8)],
       ["product_env_secret_assignment", "JWT=" + alnum(8)],
       ["product_authorization_bearer", "Authori" + "zation: Bearer " + alnum(12)],
@@ -96,6 +77,7 @@ describe("ingest guards", () => {
       ["product_aws_key_id", "AK" + "IA" + "ABCDEFGHIJKLMNOP"],
       ["product_google_api_key", "AI" + "za" + alnum(22)],
       ["product_gitlab_pat", "gl" + "pat-" + alnum(17)],
+      ["product_private_key_header", ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ")],
       ["product_json_secret_field", '{"apiKey' + 'Production": "' + alnum(10) + '"}'],
       ["product_escaped_json_secret_field", '{\\"apiKey' + 'Production\\": \\"' + alnum(10) + '\\"}'],
       ["product_authorization_scheme", "authorization" + "Header: Basic " + alnum(12)],
@@ -120,7 +102,7 @@ describe("ingest guards", () => {
       ["product_redact_command_text", "tool --jwt " + alnum(9)],
     ];
     expect(new Set(inText.map(([name]) => name)))
-      .toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES, "product_redact_diagnostic_text", "product_redact_command_text"]));
+      .toEqual(new Set([...PRODUCT_PATTERN_NAMES, ...SCANNER_PATTERN_NAMES, "product_redact_diagnostic_text", "product_redact_command_text"]));
     // One planted credential per stored field, with clean text; and in fields that are never stored.
     const inField: Array<[string, Record<string, unknown>]> = [
       ["session_id", { session_id: token(1) }], ["agent_id", { agent_id: token(2) }], ["role", { role: token(3) }],
@@ -132,15 +114,12 @@ describe("ingest guards", () => {
     const invalidLines = [line(passage(300, "clean", { id: `${RUN}#300 ${token(11)}` })), line(passage(301, "clean", { run_id: token(12) })),
       line(passage(302, "   ")), ""];
     const unstored = [line(passage(50, "clean words", { agent_name: token(13), link: token(14), entries: [{ note: token(15) }] }))];
-    // Every credential line goes whole at any length now, so a redacted one, long or short, is refused.
-    const longRedacted = `{"pass${"word"}": [redacted], "count": 2, "note": "${"x".repeat(400)}"}`;
-    const redacted = [line(passage(51, longRedacted)), line(passage(52, `{"pass${"word"}": [redacted], "count": 2}`))];
     const lines = [
       line(passage(1, "a clean passage")),
       line({ ...passage(2, `typing ${token(16)}`), client: { kind: "browser" } }),
       ...inText.map(([, value], i) => line(passage(100 + i, `before\n${value}\nafter`))),
       ...inField.map(([, extra], i) => line(passage(200 + i, "clean words", extra))),
-      ...invalidLines, ...unstored, ...redacted,
+      ...invalidLines, ...unstored,
     ];
     const puts: PutRecord[] = [];
     const notices: Notice[] = [];
@@ -150,7 +129,7 @@ describe("ingest guards", () => {
     const report = await ingestPassagesAllOrNothing(() => lines, { embedder, bucket: "example-trace-search", dryRun: true,
       onPut: put => puts.push(put), onRefused: notice => notices.push(notice), onWarning: notice => notices.push(notice) });
     expect(puts).toEqual([]);
-    expect(report).toMatchObject({ stoppedBeforeWrite: true, vectors: 0, refusedSecret: inText.length + inField.length + 2,
+    expect(report).toMatchObject({ stoppedBeforeWrite: true, vectors: 0, refusedSecret: inText.length + inField.length,
       refusedMetadata: 0, refusedInvalid: 3, droppedClientLines: 1, emptyLines: 1 });
     // Its clean lines alone are stored, and a passage's unstored fields never reach a vector.
     const cleanPuts: PutRecord[] = [];
@@ -172,7 +151,7 @@ describe("ingest guards", () => {
     }
     for (const [i, [field]] of inField.entries()) {
       const notice = notices.find(item => item.idHash === passageIdHash({ id: `${RUN}#${200 + i}` }))!;
-      expect(notice.reason).toContain(`secret_pattern:${field}:github_token`);
+      expect(notice.reason).toContain(`secret_pattern:${field}:product_github_token`);
     }
     expect(JSON.stringify(notices)).not.toContain(RUN);
     // The company's registered secret values (no credential shape, so the credential check cannot see them) are refused
@@ -217,36 +196,37 @@ describe("ingest guards", () => {
       { embedder, bucket: "example-trace-search", client: { send: async () => ({}) } })).rejects.toThrow(/^trace_search_registered_forms_required$/);
   });
 
-  it("never stores the result of a 1Password tool, called directly or from a script or shell, and logs no value", async () => {
+  it("never stores a passage about a secret-store tool of the product's catalog, and logs no value", async () => {
+    // The catalog is read from the product's own sources: its 1Password tools, the app, and the reference scheme.
+    const catalog = await loadProductSecretToolCatalog();
+    expect(catalog.toolNames).toEqual(expect.arrayContaining(["onepassword_get_item", "onepassword_list_vaults", "onepassword_resolve_secret"]));
+    expect(catalog.appTerms).toContain("1password");
+    expect(catalog.referencePrefixes).toEqual(["op://"]);
+    // A catalog that yields no tool names fails closed.
+    expect(() => secretToolCatalogFrom([], { slug: "1password" })).toThrow(/^trace_search_secret_tool_catalog_invalid$/);
     const notices: Notice[] = [];
     const puts: PutRecord[] = [];
     const vault = "Vault" + "Item" + "Name";
     const report = await ingestPassagesAllOrNothing(() => [
       line(passage(1, "a clean passage")),
-      line(passage(2, `items: ${vault}`, { role: "tool_result", tool: "mcp__one" + "password__list_items" })),
-      line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__paperclip__app_mcp_app_gallery_1pas_list_vaults_ab12cd34" })),
-      line(passage(4, `await tools.mcp__paperclip__app_mcp_app_gallery_onep_get_item_ab12({ item: "${vault}" })`, { role: "tool_call", tool: "codemode" })),
-      line(passage(5, `$ op item get ${vault} --fields notes`, { role: "tool_result", tool: "bash" })),
-      line(passage(11, `$ op user list\n${vault}`, { role: "tool_result", tool: "bash" })),
-      // The reader's terms on a tool call's text: here a delegated call's arguments.
-      line(passage(7, `{"tool": "vault_reveal", "item": "${vault}"}`, { role: "tool_call", tool: "paperclip_call_assigned_tool" })),
-      // Prose that only mentions the product, or a term outside a tool call, is not a 1Password tool.
+      line(passage(2, `items: ${vault}`, { role: "tool_result", tool: "mcp__paperclip__onepassword_list_vaults" })),
+      line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "1password_helper" })),
+      line(passage(4, `await tools.onepassword_get_item({ item: "${vault}" })`, { role: "tool_call", tool: "codemode" })),
+      line(passage(5, `$ cat config\nkey = op://${vault}/credential`, { role: "tool_result", tool: "bash" })),
+      // Prose that only mentions the product, or a word that is not a catalog tool, is not a secret-store tool.
       line(passage(6, "Connect 1Password with a service account", { role: "assistant" })),
       line(passage(8, "the list_items helper returned three rows", { role: "assistant" })),
-      // Every reader passage carries "secret_tool": false; missing or anything else is refused.
+      // Every passage carries "secret_tool": false; missing or anything else is refused.
       line(passage(9, "clean", { secret_tool: true })),
       line({ ...passage(10, "clean"), secret_tool: undefined }),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
     expect(puts).toEqual([]);
-    expect(report).toMatchObject({ stoppedBeforeWrite: true, refusedSecret: 8, vectors: 0, mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256,
-      secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
+    expect(report).toMatchObject({ stoppedBeforeWrite: true, refusedSecret: 6, vectors: 0, rules: { secretToolCatalogSha256: catalog.sha256 } });
     expect(notices.map(notice => notice.reason)).toEqual([
-      "secret_tool:secret_tool_name", "secret_tool:secret_tool_name",
-      "secret_tool:secret_tool_call+onepassword_tool_in_text+secret_tool_text", "secret_tool:secret_tool_text", "secret_tool:secret_tool_text",
-      "secret_tool:secret_tool_call",
+      "secret_tool:secret_tool_name", "secret_tool:secret_tool_name", "secret_tool:secret_tool_in_text", "secret_tool:secret_reference_in_text",
       "secret_tool:secret_tool_field", "secret_tool:secret_tool_field"]);
     expect(JSON.stringify({ notices, report })).not.toContain(vault);
-    // Prose that only mentions the product, or a term outside a tool call, is stored when the input is clean.
+    // Prose that only mentions the product, or a word that is not a catalog tool, is stored when the input is clean.
     const written: PutRecord[] = [];
     await ingestPassagesAllOrNothing(() => [line(passage(1, "a clean passage")),
       line(passage(6, "Connect 1Password with a service account", { role: "assistant" })),
@@ -324,7 +304,7 @@ describe("search tool", () => {
     expect(changed.filter(text => !productWouldRedact(text))).toEqual([]);
     expect(literals.filter(text => productWouldRedact(text) !== (real(text) !== text))).toEqual([]);
     const tool = readFileSync(new URL("../../../server/src/services/native-runtime/trace-search-tool.ts", import.meta.url), "utf8");
-    expect(tool).toContain("if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; roundWithheld++; return; }");
+    expect(tool).toContain("if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }");
     // At least one case per mirrored rule, each changed by the real function and named by the mirror.
     const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
     const perRule: Array<[string, string]> = [
@@ -353,7 +333,8 @@ describe("search tool", () => {
       ["product_nested_secret_value", '{"apiKey": {"value": "' + alnum(10) + '"}}'],
     ];
     const ruleNames = new Set([...perRule, ...shapes].map(([name]) => name));
-    expect(ruleNames).toEqual(new Set(PRODUCT_PATTERN_NAMES.filter(name => name !== "product_argv_secret_flag")));
+    // Not text redaction: the argv rule (structured argv) and the private-key header (the product's secret-value rule).
+    expect(ruleNames).toEqual(new Set(PRODUCT_PATTERN_NAMES.filter(name => name !== "product_argv_secret_flag" && name !== "product_private_key_header")));
     for (const [name, text] of perRule) {
       expect(real(text), name).not.toBe(text);
       expect(credentialMatches(text), name).toContain(name);
@@ -376,7 +357,7 @@ describe("search tool", () => {
         { key: `${RUN}#1`, distance: 0.1, metadata: { run_id: RUN, text: "shown text", ts_start: 0 } },
         { key: `${OTHER_RUN}#2`, distance: 0.2, metadata: { run_id: OTHER_RUN, text: "withheld text", ts_start: 0 } },
         // A returned hit is checked again before output: a credential in it, or a field out of shape, withholds it.
-        { key: `${RUN}#3`, distance: 0.3, metadata: { run_id: RUN, text: "returned pass" + "word: hunter22", ts_start: 0 } },
+        { key: `${RUN}#3`, distance: 0.3, metadata: { run_id: RUN, text: "returned pass" + "word=hunter22", ts_start: 0 } },
         { key: `${RUN}#4 extra`, distance: 0.4, metadata: { run_id: RUN, text: "bad key", ts_start: 0 } },
         // The RESOLVED link and agent name are checked too: a credential in either withholds the hit.
         { key: `${RUN}#5`, distance: 0.5, metadata: { run_id: RUN, agent_id: AGENT, text: "named text", ts_start: 0 } },
@@ -386,14 +367,14 @@ describe("search tool", () => {
     const result = await executeSearchTraces({ companyId: COMPANY }, { query: "build", mode: "bm25" },
       { client, bucket: "example-trace-search",
         resolveLink: async hit => hit.run_id === RUN ? `/TST/runs/${RUN}` : hit.run_id === THIRD_RUN ? "https://app.example.test/in" + "vite/Ab1Ab1Ab1A" : null,
-        resolveAgentName: async id => id === AGENT ? "pass" + "word: hunter33" : null });
+        resolveAgentName: async id => id === AGENT ? "pass" + "word=hunter33" : null });
     expect(result.results.map(hit => hit.text)).toEqual(["shown text"]);
     expect(JSON.stringify(result)).not.toMatch(/hunter33|Ab1Ab1Ab1A|named text|linked text/);
     expect(JSON.stringify(result)).not.toContain("withheld text");
     // The agent is not told that hits were withheld.
     expect(result.note).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain("hunter22");
-    const refused = await executeSearchTraces({ companyId: COMPANY }, { query: "pass" + "word: hunter22", mode: "bm25" },
+    const refused = await executeSearchTraces({ companyId: COMPANY }, { query: "pass" + "word=hunter22", mode: "bm25" },
       { client, bucket: "example-trace-search", resolveLink: async () => "/x" });
     expect(refused).toMatchObject({ results: [], note: expect.stringMatching(/credential/) });
     expect(JSON.stringify(refused)).not.toContain("hunter22");

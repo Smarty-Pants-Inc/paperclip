@@ -2,9 +2,9 @@ import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
 import { fitsTextField, lineHash, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
 import { MIRRORED_PRODUCT_SOURCES_SHA256, PRODUCT_PATTERNS_SHA256 } from "./product-patterns.js";
-import { READER_PATTERNS_SHA256, SECRET_PATTERNS_SHA256 } from "./secret-patterns.js";
-import { SECRET_TOOLS_SHA256 } from "./secret-tools.js";
 import { registeredValueRefusal, type RegisteredExport } from "./registered-values.js";
+import { SCANNER_PATTERNS_SHA256 } from "./scanner-patterns.js";
+import { loadProductSecretToolCatalog, type SecretToolCatalog } from "./secret-tools.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
 
 /** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
@@ -26,12 +26,14 @@ export type IngestOptions = {
    * a hash of its id (passageIdHash), and the reason only by field and pattern names.
    */
   onRefused?: (refusal: Notice) => void;
-  /** Called for a passage that is written but differs from the reader (its token count). */
+  /** Called for a passage that is written but differs from its input (its token count). */
   onWarning?: (warning: Notice) => void;
   /** The company's registered secret values, as a verified export (registered-values.ts): a passage holding one is
    * refused, and so is a passage of another company or of a run the export does not list. REQUIRED for a write: an
    * ingest that would write without it throws before reading its input. */
   registered?: RegisteredExport;
+  /** The product's secret-store tool catalog (secret-tools.ts); read from the product's own sources when absent. */
+  secretTools?: SecretToolCatalog;
 };
 
 /** idHash is a hash of the passage id, or of the whole line when the line is not a valid passage. */
@@ -44,9 +46,9 @@ export type IngestReport = {
   lines: number;
   passages: number;
   vectors: number;
-  /** Passages over the model's 512-token limit. The reader must split them; they are never truncated here. */
+  /** Passages over the model's 512-token limit. The input must split them; they are never truncated here. */
   overTokenLimit: number;
-  /** Passages whose reader-side token count differs from this tokenizer's count (indexed, but reported). */
+  /** Passages whose input token count differs from this tokenizer's count (indexed, but reported). */
   tokenCountMismatch: number;
   /** Passages with a credential or PEM pattern in any stored field (text, key or metadata): never written. */
   refusedSecret: number;
@@ -54,15 +56,14 @@ export type IngestReport = {
   refusedMetadata: number;
   /** Lines that are not a valid passage (bad JSON, id, run_id, company_id, seq or text): never written. */
   refusedInvalid: number;
-  /** Passages holding a secret value registered for their run, or of a run the registered-forms export does not list
+  /** Passages holding a secret value registered for their company, or of a run the registered-forms export does not list
    * (registered-values.ts): never written. */
   refusedRegistered: number;
   /** Whether the registered-values check ran: the export's company and how many runs it lists. */
   registeredForms: { companyId: string; runs: number } | null;
-  /** Parity receipt: each list's sha and the sha of what it mirrors (secret-patterns.ts, product-patterns.ts). */
-  secretPatterns: { sha256: string; mirrorsReaderSha256: string; productSha256: string; mirrorsProductSourcesSha256: string;
-    /** The reader's 1Password tool terms this ingest mirrors (secret-tools.ts). */
-    mirrorsSecretToolsSha256: string };
+  /** Which rules checked this input: the product's mirrored rules and their pinned sources (product-patterns.ts), the
+   * scanner rules (scanner-patterns.ts) and the product's secret-store tool catalog (secret-tools.ts), by sha256. */
+  rules: { productSha256: string; productSourcesSha256: string; scannerSha256: string; secretToolCatalogSha256: string };
   droppedClientLines: number;
   emptyLines: number;
   invalid: Record<string, number>;
@@ -83,8 +84,6 @@ export type IngestReport = {
   dryRun: boolean;
   /** The CLI's sha256 of exactly the bytes it read from stdin (set after the whole input is read). */
   inputSha256?: string;
-  /** The same digest as secretPatterns.mirrorsSecretToolsSha256, at the top level for the reader's commit check. */
-  mirrorsSecretToolsSha256: string;
   /** Set when a check of the whole input found a refusal, so nothing of it was embedded or written. */
   stoppedBeforeWrite?: boolean;
 };
@@ -97,24 +96,23 @@ function logicalBytes(item: Pending): number {
 }
 
 /**
- * One pass over the reader's passage NDJSON into one S3 Vectors index per company (private: every
+ * One pass over the passage NDJSON into one S3 Vectors index per company (private: every
  * write goes through ingestPassagesAllOrNothing, which checks the whole input first). The
- * reader packs and splits: each passage must fit
+ * input is split before it arrives: each passage must fit
  * the model's 512 tokens, special tokens included. This verifies that with the
  * same tokenizer and refuses, counts and reports any passage that does not; it
- * never truncates, packs or splits. Same keys overwrite, so a re-ingest is idempotent.
+ * never truncates or splits. Same keys overwrite, so a re-ingest is idempotent.
  */
-async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, options: IngestOptions): Promise<IngestReport> {
+async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, options: IngestOptions & { secretTools: SecretToolCatalog }): Promise<IngestReport> {
   const bucket = options.bucket ?? traceSearchBucket();
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
   if (!options.dryRun && !options.checkOnly && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
     lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
     refusedRegistered: 0, registeredForms: options.registered ? { companyId: options.registered.companyId, runs: options.registered.runs.size } : null,
-    secretPatterns: { sha256: SECRET_PATTERNS_SHA256, mirrorsReaderSha256: READER_PATTERNS_SHA256,
-      productSha256: PRODUCT_PATTERNS_SHA256, mirrorsProductSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256,
-      mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 },
-    mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256, droppedClientLines: 0, emptyLines: 0, invalid: {},
+    rules: { productSha256: PRODUCT_PATTERNS_SHA256, productSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256,
+      scannerSha256: SCANNER_PATTERNS_SHA256, secretToolCatalogSha256: options.secretTools.sha256 },
+    droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
     embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
     wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,
@@ -153,9 +151,9 @@ async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, optio
     const indexName = traceIndexName(passage.company_id);
     const idHash = passageIdHash(passage);
     report.passages += 1;
-    // Masked-only and strict: the reader masks credentials; a passage with a credential in any
+    // Masked-only and strict: credentials are masked before the input arrives; a passage with a credential in any
     // stored field, or a stored field outside its shape, is never written.
-    const built = storedRecord(passage);
+    const built = storedRecord(passage, options.secretTools);
     if (!built.ok) {
       if (built.secret) report.refusedSecret += 1; else report.refusedMetadata += 1;
       options.onRefused?.({ idHash, reason: built.reason });
@@ -245,10 +243,11 @@ export async function ingestPassagesAllOrNothing(
   // A write needs the verified export of the company's registered secret values (registered-values.ts): without it,
   // nothing is read or written.
   if (!options.dryRun && !options.checkOnly && !options.registered) throw new Error("trace_search_registered_forms_required");
-  const check = await ingestPass(open(), { ...options, checkOnly: true, onPut: undefined, onWarning: undefined });
+  const secretTools = options.secretTools ?? await loadProductSecretToolCatalog();
+  const check = await ingestPass(open(), { ...options, secretTools, checkOnly: true, onPut: undefined, onWarning: undefined });
   if (check.refusedSecret > 0 || check.refusedMetadata > 0 || check.refusedInvalid > 0 || check.overTokenLimit > 0
       || check.refusedRegistered > 0) {
     return { ...check, dryRun: options.dryRun === true, stoppedBeforeWrite: true };
   }
-  return ingestPass(open(), options);
+  return ingestPass(open(), { ...options, secretTools });
 }

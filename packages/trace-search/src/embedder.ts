@@ -47,7 +47,7 @@ export function createLocalEmbedder(options: LocalEmbedderOptions = {}): Embedde
         ...(threads ? { session_options: { intraOpNumThreads: threads, interOpNumThreads: 1 } } : {}),
       }),
     ]);
-    // The reader counts tokens with this exact tokenizer.json, and the vectors in the index come
+    // Passage token counts are made with this exact tokenizer.json, and the vectors in the index come
     // from this exact model file; a different file would disagree silently.
     const sha256 = async (relative: string) => createHash("sha256")
       // A pinned revision is cached under <model>/<revision>/.

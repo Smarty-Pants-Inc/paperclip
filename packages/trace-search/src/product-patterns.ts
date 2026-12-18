@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
  * redactCommandText from packages/adapter-utils/src/command-redaction.ts, then the run log's
  * redactInvitationTokens from server/src/middleware/invitation-token-redaction.ts) would change
  * something, so the index never stores text less masked than the product shows. The
- * product's regular expressions below are copied verbatim from those two files; the
+ * product's regular expressions below are copied verbatim from those files; the
  * product's authorization and standalone bearer parsers are written as patterns that
  * match wherever those parsers would redact (they may match more, never less). The
  * product's command-text redaction (redactCommandText) and diagnostic redaction run for
@@ -60,6 +60,8 @@ const PRODUCT_ALTERNATIVES: Array<[string, string, string]> = [
   ["product_aws_key_id", String.raw`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, ""],
   ["product_google_api_key", String.raw`\bAIza[0-9A-Za-z\-_]{20,}\b`, ""],
   ["product_gitlab_pat", String.raw`\bglpat-[A-Za-z0-9_-]{16,}\b`, ""],
+  // command-redaction.ts collectDiagnosticEnvironmentSecrets: a value holding a private key's header is a secret.
+  ["product_private_key_header", String.raw`-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----`, ""],
   // redaction.ts: JSON_SECRET_FIELD_TEXT_RE and ESCAPED_JSON_SECRET_FIELD_TEXT_RE.
   ["product_json_secret_field", String.raw`((?:"|')?${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?:"|')?\s*:\s*(?:"|'))[^"'`
     + "`" + String.raw`\r\n]+((?:"|'))`, "i"],
@@ -69,8 +71,8 @@ const PRODUCT_ALTERNATIVES: Array<[string, string, string]> = [
   ["product_authorization_scheme", String.raw`(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b(?:\\?["'][ \t]*(?=:))?[ \t]*[:=]?[ \t]*(?:\\?["']\s*)?(?:Bearer|Basic)\b`, "i"],
   // redaction.ts sanitizeCommandArgs with CLI_SECRET_FLAG_RE: in an argv list the element after a secret flag is
   // redacted. Serialized as text (a JSON or escaped-JSON list), that is a quoted secret flag followed by a comma and a
-  // next element that is not already a redaction marker (the reader's "[redacted]" or the product's own).
-  ["product_argv_secret_flag", String.raw`\\*["']\s*-{1,2}${SECRET_FIELD_NAME_PATTERN}\s*\\*["']\s*,\s*(?!\\*["'](?:\[redacted\]|\*\*\*REDACTED\*\*\*)\\*["'])`, "i"],
+  // next element that is not already the product's own redaction marker.
+  ["product_argv_secret_flag", String.raw`\\*["']\s*-{1,2}${SECRET_FIELD_NAME_PATTERN}\s*\\*["']\s*,\s*(?!\\*["']\*\*\*REDACTED\*\*\*\\*["'])`, "i"],
   // invitation-token-redaction.ts (run after redactSensitiveText for run logs): an invitation join link's token
   // segment and any raw invitation token.
   ["product_invitation_link", String.raw`(\/invite\/)[A-Za-z0-9_.~%-]+`, "i"],
@@ -111,7 +113,7 @@ function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
-export const PRODUCT_PATTERNS_SHA256 = "6e7f58caf5dc7112c910b0b71a69f4ffff125ccf970712f0aee122f4d860ce20";
+export const PRODUCT_PATTERNS_SHA256 = "bdd727a6e02236c7c3ee91df66cc3b725bebd7cdf1c865f670f94160e5cdec66";
 const productSources = [...PRODUCT_ALTERNATIVES.map(([, source, flags]) => `${flags}:${source}`), JWT_CANDIDATE.source].join("\n");
 if (createHash("sha256").update(productSources).digest("hex") !== PRODUCT_PATTERNS_SHA256) {
   throw new Error("trace_search_product_patterns_changed: update PRODUCT_PATTERNS_SHA256 with the list");
