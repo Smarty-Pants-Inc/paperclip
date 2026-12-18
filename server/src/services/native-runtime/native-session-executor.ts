@@ -456,7 +456,7 @@ import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNat
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
-import { tryWarmHandoverCapture } from "./warm-handover-capture.js";
+import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -1313,7 +1313,7 @@ type WarmNativeSession = {
   checkpointWarm?: (runId: string, isIdle: () => boolean) => Promise<boolean>;
   checkpointInFlight?: Promise<void>;
   /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
-  handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: string };
+  handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number } };
   warmAttachState?: WarmAttachReusableState;
   pluginTaskId?: string;
   /** The sandbox that holds this owner's Runner, when it runs in one. */
@@ -11479,7 +11479,7 @@ function armWarmNativeSessionIdleTimer(
         });
       })
       .finally(async () => {
-        const staging = current.handoverCapture?.staging;
+        const staging = current.handoverCapture?.staging?.root;
         delete current.handoverCapture;
         if (staging) await removeNativeHarnessBackup(staging).catch(() => {
           logger.warn({ runId: current.runId }, "warm hand-over staging cleanup failed");
@@ -20144,6 +20144,8 @@ export async function retryTransientRemoteCheckpointRead<T>(
  */
 export async function syncRemoteRunnerDirectoryOut(input: {
   onArchiveFailure?: (error: Error) => void;
+  /** Defer a provider's file-mode mapping only for a private warm snapshot. */
+  onDeferredMode?: (mode: number) => void;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
   targetPath: string;
@@ -20188,7 +20190,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
             `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
-            `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
+            // Preserve child modes for comparison, but never widen the 0700 staging root.
+            `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
         timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
@@ -20235,7 +20238,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
                 sourcePath: syncSourcePath,
                 targetPath: input.targetPath,
                 kind: "directory",
-                mode: input.mode,
+                ...(snapshotPath && input.onDeferredMode ? {} : { mode: input.mode }),
                 ...(providerExclude ? { exclude: providerExclude } : {}),
                 ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
               },
@@ -20250,6 +20253,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         }
         throw error;
       });
+      if (snapshotPath) input.onDeferredMode?.(input.mode);
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
@@ -24552,6 +24556,8 @@ async function createRunnerdBackendWithinSessionClaim(
               let completedAt: string | undefined;
               let handedOver = false;
               const captureSettledState = async () => {
+                let publishMode: number | undefined;
+                const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
@@ -24575,10 +24581,14 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (handover?.staging && handover.epoch === currentAuthority && verified.runnerState.runId === handover.runId
                     && verified.runnerBytes && await tryWarmHandoverCapture({
                       runner: remoteCommandRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
-                      staging: handover.staging, target: targetPath, suspendedJournal: verified.runnerBytes,
+                      staging: handover.staging.root, publishMode: handover.staging.publishMode,
+                      target: targetPath, suspendedJournal: verified.runnerBytes,
                       current: () => currentHandoverCapture(sessionScopeId) === handover,
                     })) continue;
                   await syncRemoteRunnerDirectoryOut({
+                    // Boat maps every regular file to 0700. Preserve the original modes until we
+                    // know whether this private transfer must match the suspended source.
+                    onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
                     onArchiveFailure: error => {
                       if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
@@ -24605,15 +24615,17 @@ async function createRunnerdBackendWithinSessionClaim(
                   // is not a new turn. It can take the staging, but never bypass either journal check.
                   const waiting = warm.custody ? currentHandoverCapture(sessionScopeId) : undefined;
                   const handover = waiting && waiting.runId === warm.runId && waiting.ownerToken === captureToken
-                    && waiting.epoch === currentAuthority ? waiting : undefined;
+                    && waiting.epoch === currentAuthority && (!mapsFileModes || publishMode !== undefined) ? waiting : undefined;
                   if ((!warm.isIdle() && !handover) || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") !== verified.runnerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", runnerProviderStateFilename(input.execution)), REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== verified.providerBytes) {
                     throw new Error("runner_warm_checkpoint_state_changed");
                   }
                   if (handover) {
-                    handover.staging = pendingRoot;
+                    handover.staging = { root: pendingRoot, publishMode };
                     handedOver = true;
+                  } else if (publishMode !== undefined) {
+                    await applyWarmSnapshotMode(resolve(pendingRoot, "runner"), publishMode);
                   }
                 }
                 return verified.providerSessionIdentity;

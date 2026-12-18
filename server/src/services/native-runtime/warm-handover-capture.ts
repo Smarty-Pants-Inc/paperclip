@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, readdir, rename, writeFile } from "node:fs/promises";
+import { chmod, lstat, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -15,12 +15,32 @@ cd -- "$1"
 shift
 tar --format=gnu --sort=name --numeric-owner --owner=0 --group=0 --mtime=@0 --hard-dereference "$@" -cf - . | sha256sum`;
 
+/** Boat normally installs a private snapshot (umask 077) with the requested mode on its
+ * root and each regular file. Defer that mapping until the source-mode comparison is done.
+ * Only walk the unpublished directory. Never chmod a link or its target through the link. */
+export async function applyWarmSnapshotMode(root: string, mode: number): Promise<void> {
+  const visit = async (dir: string) => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const file = join(dir, entry.name);
+      if (entry.isFile()) await chmod(file, mode);
+      if (entry.isDirectory()) {
+        await visit(file);
+        await chmod(file, (await lstat(file)).mode & 0o700);
+      }
+    }
+  };
+  if (!(await lstat(root)).isDirectory()) throw new Error("runner_harness_backup_unsupported_entry");
+  await visit(root);
+  await chmod(root, mode);
+}
+
 /** Consume an unpublished idle transfer. Only the normal suspended checkpoint can publish it. */
 export async function tryWarmHandoverCapture(input: {
   runner: CommandManagedRuntimeRunner;
   remote: string;
   excludeArgs: string[];
   staging: string;
+  publishMode?: number;
   target: string;
   suspendedJournal: string;
   current: () => boolean;
@@ -52,6 +72,8 @@ export async function tryWarmHandoverCapture(input: {
       || local.value.stderr || live.value.stderr) return false;
     const digest = local.value.stdout.trim();
     if (!/^[0-9a-f]{64}  -$/.test(digest) || live.value.stdout.trim() !== digest || !current()) return false;
+    if (input.publishMode !== undefined) await applyWarmSnapshotMode(source, input.publishMode);
+    if (!current()) return false;
     await rename(source, target);
     return true;
   } catch {
