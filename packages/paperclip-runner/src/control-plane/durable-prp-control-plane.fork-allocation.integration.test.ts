@@ -513,3 +513,34 @@ describe("control plane outputs", () => {
     }
   });
 });
+
+describe("control plane memory", () => {
+  const collect = async (): Promise<number> => {
+    const { setFlagsFromString } = await import("node:v8");
+    const { runInNewContext } = await import("node:vm");
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    for (let round = 0; round < 3; round += 1) { gc(); await new Promise(resolveTick => setTimeout(resolveTick, 10)); }
+    return process.memoryUsage().heapUsed;
+  };
+  it("keeps no checkpoint record text for the commands of a plane nothing persists a checkpoint for", async () => {
+    // A local runner target has no checkpoint persistence: the journal is its state file. Nothing ever writes a checkpoint, so nothing would
+    // ever drop a record's text; the plane must not build it. Each command's own copy of its payload is what the journal holds.
+    const COMMANDS = 400, SIZE = 20_000;
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-no-persistence-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    try {
+      await core.start();
+      const before = await collect();
+      for (let index = 1; index <= COMMANDS; index += 1) core.queueCommand("semantic_tool.result", commandPayload(index, SIZE));
+      expect(core.store.state.commands).toHaveLength(COMMANDS);
+      const retained = (await collect()) - before;
+      // The payloads alone are COMMANDS x SIZE; the command's serialized text would be a second copy of each.
+      expect(retained / (COMMANDS * SIZE)).toBeLessThan(1.5);
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
