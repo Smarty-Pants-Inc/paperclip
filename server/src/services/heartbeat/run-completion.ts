@@ -1377,7 +1377,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         agent,
         resolvedPresentationDecision,
       );
-      const conversationSettled = await settleConversationTurn(db, livenessRun);
+      const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: conversationSettled ||
           readNonEmptyString(
