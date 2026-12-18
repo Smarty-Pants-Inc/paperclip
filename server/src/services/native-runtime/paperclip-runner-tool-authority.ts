@@ -947,13 +947,15 @@ export class PaperclipRunnerToolAuthority {
     }
     if (this.binding.assignedMcpTools?.has(call.tool)) {
       const current = await this.#boundContext({ tool: call.tool });
-      let result: unknown;
+      const capture = this.#responseCaptureIo("runner.assigned_tool");
+      await capture.reserveForAction();
       try {
-        result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
-      } catch (error) {
-        throw formatAssignedToolGatewayError(error);
+        const result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask")
+          .catch(error => { throw formatAssignedToolGatewayError(error); });
+        return await captureRunnerToolResult(result, capture, this.binding.assignedToolResultPresentation);
+      } finally {
+        await capture.releaseUnused();
       }
-      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation);
     }
     if (isConnectorTool(call.tool)) {
       if (!(this.binding.connectorAssignments ?? []).some((assignment) => assignment.tools.some((tool) => tool.name === call.tool))) throw forbidden("Connector tool is not available to this run");
@@ -1615,6 +1617,8 @@ export class PaperclipRunnerToolAuthority {
     const execute = async (callKey?: string) => {
       const current = await this.#boundContext();
       assertAvailable();
+      const capture = this.#responseCaptureIo("runner.call_api");
+      if (callKey && !sensitiveResponse) await capture.reserveForAction();
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
         beforeDispatch: async () => {
@@ -1624,8 +1628,8 @@ export class PaperclipRunnerToolAuthority {
           await this.#assertDotApiFileAccess(operation.path, input);
         },
         readFile: (file) => this.#readApiFile(file),
-        ...this.#responseCaptureIo("runner.call_api"),
-      });
+        ...capture,
+      }).finally(capture.releaseUnused);
       await this.#assertDotApiFileAccess(operation.path, input);
       return result;
     };
@@ -1924,17 +1928,37 @@ export class PaperclipRunnerToolAuthority {
     return fitRunnerToolResultPage({ ...response, apiOperationId: operationId }, maxBytes);
   }
 
-  #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
-    let reservationId: string | undefined;
+  #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> & {
+    reserveForAction(): Promise<void>;
+    releaseUnused(): Promise<void>;
+  } {
+    const reserve = (wait?: RunnerApiCaptureWait, action = false) => this.#reserveApiResponseCapture(wait, action);
+    let allocation: Awaited<ReturnType<typeof reserve>> | undefined;
+    let unavailable: RunnerApiResponseLimitError | undefined;
     let storageAttempted = false;
     return {
+      // Claim space before the action, but do not refuse the action for lack of
+      // storage. Only a result that actually needs to spill sees the limit.
+      reserveForAction: async () => {
+        try { allocation = await reserve(undefined, true); }
+        catch (error) {
+          if (!(error instanceof RunnerApiResponseLimitError)) throw error;
+          unavailable = error;
+        }
+      },
+      // Inline results never ask to spill. Settle is idempotent for saved results.
+      releaseUnused: async () => { await allocation?.settle(0, true, storageAttempted); },
       reserveResponseCapture: async (wait) => {
-        const reservation = await this.#reserveApiResponseCapture(wait);
-        reservationId = reservation.id;
+        if (unavailable) throw unavailable;
+        const reservation = allocation ??= await reserve(wait);
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
       saveResponse: async (bytes, contentType, options) => {
-        if (!reservationId) throw new Error("API response storage reservation is missing");
+        if (!allocation) throw new Error("API response storage reservation is missing");
+        const reservationId = allocation.id;
+        if ((Buffer.isBuffer(bytes) ? bytes.length : bytes.byteSize) > allocation.bytes) {
+          throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "The response exceeds the remaining company capture space.");
+        }
         const storage = this.binding.storage ?? getStorageService();
         storageAttempted = true;
         const saved = await storage.putFile({ companyId: this.binding.companyId, namespace: runnerApiCaptureNamespace({ retain: runnerApiCaptureRetained(source, options) }), originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
@@ -1980,11 +2004,12 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, action = false) {
     const release = wait
       ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal)
       : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
+    let reservedBytes = RUNNER_API_RESPONSE_MAX_BYTES;
     let cleanupFailing = false;
     try {
       if (wait) {
@@ -2003,7 +2028,11 @@ export class PaperclipRunnerToolAuthority {
             throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
           }
           const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
-          const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
+          const available = runnerApiCompanyCaptureMaxBytes() - companyBytes;
+          // Retained results count toward the cap. A single small result must not
+          // exclude all future writes at the minimum (one response) company limit.
+          if (action && available > 0) reservedBytes = Math.min(available, RUNNER_API_RESPONSE_MAX_BYTES);
+          const overBy = reservedBytes - available;
           if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
             const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
             if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
@@ -2015,7 +2044,7 @@ export class PaperclipRunnerToolAuthority {
           if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
             throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
           }
-          return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+          return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used, reservedBytes);
         });
         if (id === undefined) {
           const cleanup = await finishPendingRunnerApiCaptureDeletes(this.db, this.binding.storage ?? getStorageService(), this.binding.companyId);
@@ -2025,7 +2054,7 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) { release(); throw error; }
     const reservationId = id;
     let settled = false;
-    return { id: reservationId, settle: async (completedBytes?: number, cleaned?: boolean, storageAttempted?: boolean) => {
+    return { id: reservationId, bytes: reservedBytes, settle: async (completedBytes?: number, cleaned?: boolean, storageAttempted?: boolean) => {
       if (settled) return;
       settled = true;
       try {
@@ -2040,16 +2069,16 @@ export class PaperclipRunnerToolAuthority {
           if (!run) return;
           const resultJson = record(run.resultJson);
           const used = resultJson.apiResponseCaptureBytes;
-          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < RUNNER_API_RESPONSE_MAX_BYTES) return;
-          await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } }).where(eq(heartbeatRuns.id, run.id));
+          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < reservedBytes) return;
+          await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - reservedBytes + completedBytes } }).where(eq(heartbeatRuns.id, run.id));
         });
       } finally { release(); }
     } };
   }
 
-  async #insertApiCaptureReservation(tx: Db, resultJson: Record<string, unknown>, used: number): Promise<string> {
-    await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + RUNNER_API_RESPONSE_MAX_BYTES } }).where(eq(heartbeatRuns.id, this.binding.runId));
-    const [reservation] = await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: this.binding.runId, reservedBytes: RUNNER_API_RESPONSE_MAX_BYTES }).returning({ id: runnerApiResponseReservations.id });
+  async #insertApiCaptureReservation(tx: Db, resultJson: Record<string, unknown>, used: number, reservedBytes = RUNNER_API_RESPONSE_MAX_BYTES): Promise<string> {
+    await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + reservedBytes } }).where(eq(heartbeatRuns.id, this.binding.runId));
+    const [reservation] = await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: this.binding.runId, reservedBytes }).returning({ id: runnerApiResponseReservations.id });
     return reservation.id;
   }
 

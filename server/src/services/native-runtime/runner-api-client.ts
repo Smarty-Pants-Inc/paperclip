@@ -340,6 +340,17 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const controller = new AbortController();
   const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response?.ok === true
     ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
+  // Capture admission is separate from the HTTP action. Keep the actual
+  // response status in the receipt whether admission failed before a spill
+  // or the completed body was larger than the space reserved for it.
+  const unsavedMutation = (reply: Response, error: RunnerApiResponseLimitError) => {
+    if (!mutation || ![RUNNER_API_CAPTURE_BUSY, "api_response_company_storage_limit", "api_response_capture_limit"].includes(error.code)) return;
+    const uncertain = reply.status >= 500 || reply.status === 408 || (reply.status >= 300 && reply.status < 400);
+    const reason = error.code === "api_response_company_storage_limit"
+      ? "response not saved: company capture limit full" : "The response body was not captured";
+    return { ok: reply.ok, status: reply.status, operationId: operation.operationId, responseCaptureError: error.code,
+      ...(uncertain ? { outcome: "unknown" } : {}), guidance: `${reason}. Do not repeat the mutation to retrieve it; inspect current state if the outcome is unclear.` };
+  };
   const failure = (error: unknown) => {
     if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
     if (error instanceof RunnerApiResponseLimitError && error.code === RUNNER_API_CAPTURE_BUSY) {
@@ -381,10 +392,9 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     }
   } catch (error) {
     await disposeCapture(!(error instanceof RunnerApiResponseCleanupError));
-    if (response && error instanceof RunnerApiResponseLimitError && error.code === "api_response_capture_busy" && !["GET", "HEAD", "OPTIONS"].includes(operation.method)) {
-      const uncertain = response.status >= 500 || response.status === 408 || (response.status >= 300 && response.status < 400);
-      return { ok: response.ok, status: response.status, operationId: operation.operationId, responseCaptureError: error.code,
-        ...(uncertain ? { outcome: "unknown" } : {}), guidance: "The response body was not captured. Do not repeat the mutation to retrieve it; inspect current state if the outcome is unclear." };
+    if (response && error instanceof RunnerApiResponseLimitError) {
+      const receipt = unsavedMutation(response, error);
+      if (receipt) return receipt;
     }
     return { ok: false, status: null, operationId: operation.operationId,
       error: error instanceof RunnerApiResponseLimitError ? error.code : "api_transport_failure",
@@ -479,7 +489,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     return { ...base, data: text };
   } catch (error) {
     if (!(error instanceof RunnerApiResponseLimitError)) throw error;
-    return { ok: false, status: response.status, operationId: operation.operationId, error: error.code, message: error.message,
+    return unsavedMutation(response, error) ?? { ok: false, status: response.status, operationId: operation.operationId, error: error.code, message: error.message,
       ...failure(error) };
   } finally { await disposeCapture(); }
 }
