@@ -142,6 +142,8 @@ suite("a failed native run whose finalization is still observed while the task's
     providerWorkStarted?: boolean; activeTurn?: boolean;
     /** How long ago the run failed (the workspace-busy cutoff is an hour). */
     endedAgoMs?: number;
+    /** What the run's own record says it failed on. The live row failed on its predecessor's unproven retirement. */
+    cause?: "native_predecessor_retirement_unproven" | "adapter_failed";
   } = {}) {
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
@@ -199,7 +201,7 @@ suite("a failed native run whose finalization is still observed while the task's
       ...(options.sessionIdAfter ? { sessionIdAfter: options.sessionIdAfter } : {}),
       ...(options.startedProcess ? { processPid: 4242, processStartedAt: new Date() } : {}),
       // The live row shape: the setup failure's cause is kept in the result.
-      resultJson: { failureCause: "native_predecessor_retirement_unproven", stopReason: "adapter_failed",
+      resultJson: { failureCause: options.cause ?? "adapter_failed", stopReason: "adapter_failed",
         ...(options.providerWorkStarted ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } : {}) },
       runnerProfileJson: profile,
     }).where(eq(heartbeatRuns.id, runId)).returning();
@@ -275,7 +277,7 @@ suite("a failed native run whose finalization is still observed while the task's
   // and the task's next run waits for that save instead of failing setup.
   it.each(["other_run", "none"] as const)("settles it and records the system-owned save of its files when the lock names %s (the live shape)", async lockHeldBy => {
     const f = await failedObservedRun({ lockHeldBy, owner: "stopped_boot_expired", configRefresh: true,
-      endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000 });
+      cause: "native_predecessor_retirement_unproven", endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000 });
     expect(await nextRunRefused(f.workspaceId)).toBe(true);
     await recover(f.runId);
     expect(await finalization(f.runId)).toMatchObject({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, resultId: null });
@@ -295,6 +297,21 @@ suite("a failed native run whose finalization is still observed while the task's
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue))).toHaveLength(1);
     await recover(f.runId);
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue))).toHaveLength(1);
+  }, 90_000);
+
+  // The clean-baseline shortcut hands the workspace on at the saved version. When the run failed on an unproven
+  // predecessor retirement, that Runner may still write: nothing is handed on as unchanged. The system-owned save is
+  // recorded (and its capture waits for the allocation fence), the writer keeps its dirty hold.
+  it("does not hand the workspace on as unchanged when the run failed on an unproven predecessor retirement", async () => {
+    const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
+    await recover(f.runId);
+    expect(await finalization(f.runId)).toMatchObject({ phase: "terminal_failure", leaseOwner: null });
+    expect(await writer(f.workspaceId)).toMatchObject({ dirty: true, writerRunId: f.runId });
+    expect(await run(f.runId)).toMatchObject({ resultJson: expect.objectContaining({ workspaceRestoreFailure: "restore_failed" }) });
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue));
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ ownerType: "system", fingerprint: `native-workspace:${f.runId}` });
+    expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
   }, 90_000);
 
   // NEVER OK: files that may have changed are never handed on as unchanged and never deleted: the run settles, its
@@ -319,6 +336,8 @@ suite("a failed native run whose finalization is still observed while the task's
     ["the run recorded a process", { startedProcess: true }],
     ["a warm attachment and an accepted turn were recorded, with no turn.started", { events: ["run.attached", "turn.accepted"] }],
     ["a tool event was recorded", { events: ["tool.execution.completed"] }],
+    ["a semantic tool event was recorded", { events: ["semantic_tool.requested"] }],
+    ["a session reconciliation was recorded", { events: ["session.reconciled"] }],
     ["the run's own record says provider work started", { providerWorkStarted: true }],
     ["its checkpoint holds an active turn", { activeTurn: true }],
     ["the controller that ran it is alive and its lease expired", { owner: "live_expired" }],

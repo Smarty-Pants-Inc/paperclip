@@ -9,7 +9,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { heartbeatRuns, workspaceOperations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, workspaceOperations } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { recoverRetainedWorkspace } from "./workspace-recovery.js";
@@ -53,7 +53,7 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
     await writeFile(path.join(session, "runner", "runner-process.identity"),
       [nonce, String(pid), new Date().toISOString(), runnerInstanceId, `linux:${bootId}:${ticks}`].join("\n") + "\n");
     await writeFile(path.join(session, "runner", "runner-state.json"), JSON.stringify({
-      runId: f.priorRunId, runnerInstanceId, outbox: [], pendingTerminalDelivery: null }));
+      runId: "priorRunId" in f ? f.priorRunId : f.runId, runnerInstanceId, outbox: [], pendingTerminalDelivery: null }));
     return { pid };
   }
 
@@ -72,6 +72,17 @@ describe("workspace recovery after an unproven predecessor retirement (fork)", (
     expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, f.runId))).toEqual([]);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.resultJson)
       .toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+  }, 60_000);
+
+  it("gates on the lease's replace-before-reuse marker when the run's own record lacks the cause", async () => {
+    const f = await failedFollowUp("adapter_failed");
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ replaceBeforeReuse: {
+      schema: "paperclip.replace-before-reuse.v1", runId: f.runId, predecessorRunId: "priorRunId" in f ? f.priorRunId : null,
+      recordedAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, f.lease.id));
+    await earlierRunner(f, { alive: true });
+    await recoverRetainedWorkspace(f.input);
+    expect(readSystemRecovery((await action(f.actionId)).evidence)?.failure?.code).toBe("agent_stop_unconfirmed");
+    expect(await captured(f)).toBe(false);
   }, 60_000);
 
   it("captures when no earlier Runner is left, or its process is gone", async () => {
