@@ -340,8 +340,11 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const controller = new AbortController();
   const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response?.ok === true
     ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
+  // The transport's own error code (ECONNREFUSED, UND_ERR_SOCKET) tells a refused connection from a cut one.
   const failure = (error: unknown) => {
-    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
+    const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded.",
+      ...(typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? { transportError: code } : {}) };
     if (error instanceof RunnerApiResponseLimitError && error.code === RUNNER_API_CAPTURE_BUSY) {
       return { outcome: "read_failed", retryAfter: RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, guidance: "Retry this read after the indicated delay or narrow the request." };
     }
