@@ -220,7 +220,7 @@ export type ToolAccessDecisionOptions = {
   admittedPreviewHash?: string;
   sharedRateDecision?: ToolAccessDecision;
   /** The name-side decision for the same legacy call. Only the connector can restrict it further. */
-  legacyNameDecision?: ToolAccessDecision;
+  legacyName?: { decision: ToolAccessDecision; request: ToolAccessDecisionInput["request"] };
 };
 
 type DecisionCacheState = {
@@ -2688,7 +2688,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const dispatched = !input.consumeRateLimit ? options.dispatchedInvocationId : undefined;
     const receiptId = options.admittedInvocationId ?? dispatched ?? options.retryDispatchId;
     // Both views of a legacy action share the invocation recorded under its public name, without connector IDs.
-    const nameScope = options.legacyNameDecision ? { ...ctx, applicationId: null, connectionId: null, catalogEntryId: null } : null;
+    const name = options.legacyName?.request;
+    const nameScope = name ? { ...loaded.ctx, applicationId: name.applicationId ?? null, connectionId: name.connectionId ?? null,
+      catalogEntryId: name.catalogEntryId ?? null, applicationKey: name.applicationKey ?? null } : null;
     const receipt = receiptId ? await boundInvocationReceipt(nameScope ?? loaded.ctx, { id: receiptId },
       input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!(dispatched || options.retryDispatchId)) : null;
     const admittedRates = receipt?.rates ?? [];
@@ -2764,9 +2766,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
     const permittedByProfile = permittingProfiles.length > 0;
     // Legacy name grants and approval policies cannot turn an action on in its implicit connector.
-    if (options.legacyNameDecision && !permittingProfiles.some(profile => isConnectionAccessProfile(profile, ctx.connectionId))) {
-      return decision("deny", "deny_default", "This connector action is not enabled.", effectiveProfileIds, [],
-        { redactionPlan: redaction.redactionPlan });
+    if (options.legacyName) {
+      // A gateway-only assignment is a ceiling, not evidence that the gallery action is still On.
+      const live = ctx.gatewayId ? { ...ctx, gatewayId: null } : ctx;
+      const current = live === ctx ? profileState : await effectiveProfiles(live);
+      if (!permittedByProfile || !current.profiles.some(profile => isConnectionAccessProfile(profile, ctx.connectionId)
+        && profilePermitsTool(profile, current.entriesByProfile.get(profile.id), live))) {
+        return decision("deny", "deny_default", "This connector action is not enabled.", effectiveProfileIds, [],
+          { redactionPlan: redaction.redactionPlan });
+      }
     }
     let enabledPolicies: PolicySelectorIndex<EnabledToolPolicy>;
     if (cacheState && cacheState.lastCompanyId === ctx.companyId && cacheState.lastEnabledPolicies !== undefined) {
@@ -2831,10 +2839,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       matchingPolicies = [...rates.values(), ...matchingPolicies.filter(({ policy }) => !rates.has(policy.id))];
       // An approval is not itself a grant: only replace an otherwise allowed
       // decision. In particular a default denial stays invisible in discovery.
-      const approval = current.matching.find(({ policy }) => policy.policyType === "require_approval");
-      if (approval) movedApproval = requireApproval(ctx, "requires_approval_policy", "Tool access requires approval.",
-        effectiveProfileIds, [approval.policy.id], { redactionPlan: redaction.redactionPlan,
-          policyExplanation: { policyId: approval.policy.id, policyType: "require_approval", selectorMatched: true,
+      const approval = current.matching.find(({ policy }) => policy.policyType === "require_approval"
+        || (policy.policyType === "trust_rule" && trustRuleIsActive(policy) && trustRuleNeedsReview(policy, moved)
+          && argumentFiltersMatch(trustRuleConfig(policy)?.argumentFilters, moved)));
+      if (approval) movedApproval = requireApproval(ctx,
+        approval.policy.policyType === "trust_rule" ? "requires_review_changed_tool" : "requires_approval_policy",
+        "Tool access requires approval.", effectiveProfileIds, [approval.policy.id], { redactionPlan: redaction.redactionPlan,
+          policyExplanation: { policyId: approval.policy.id, policyType: approval.policy.policyType, selectorMatched: true,
             conditionsMatched: approval.conditionEvaluation.matchedGroups } });
       const movedProfiles = await effectiveProfiles(moved, cache, cacheState);
       if (movedProfiles.entries.some(entry => entry.effect === "exclude" && profileEntryMatches(entry, moved))) {
@@ -2880,7 +2891,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           // Retain the original bucket for overlapping name rules. Different issuer/target buckets still pay separately.
           if (nameScope) {
             const nameKey = `${policy.id}:${rateBucket(rule, nameScope)}`;
-            const first = options.legacyNameDecision?.policyExplanation;
+            const first = options.legacyName?.decision.policyExplanation;
             if ([first?.consumedRateAdmissions, first?.delegatedCallerConsumedRateAdmissions, admittedRates]
               .some(receipts => hasRateReceipt(receipts, policy.id, versionHash, nameKey))) continue;
           }

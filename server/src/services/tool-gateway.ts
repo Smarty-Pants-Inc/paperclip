@@ -1943,7 +1943,7 @@ export function createToolGatewayService(
     if (!binding) return decision;
     const restricted = await decideGatewayPolicy({
       ...input, request: { ...input.request, ...binding },
-    }, { ...decisionOptions, cache: undefined, legacyNameDecision: decision });
+    }, { ...decisionOptions, cache: undefined, legacyName: { decision, request: input.request } });
     const result = restricted.decision === "allow" ? decision : restricted;
     if (!input.consumeRateLimit) return result;
     const policyExplanation = { ...result.policyExplanation };
