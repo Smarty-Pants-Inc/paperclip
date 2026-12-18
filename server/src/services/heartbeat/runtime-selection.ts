@@ -108,20 +108,57 @@ type Agent = typeof agents.$inferSelect;
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & Parameters<typeof buildNativeExecutionInput>[0]["issue"];
 
+/** The digest of a task's assignment as a run renders it, everything but the wake: the brief a kept session holds. */
+export function nativeAssignmentDigest(assignment: string) {
+  return createHash("sha256").update(assignment).digest("hex");
+}
+
+/**
+ * The assignment digest a run records as the brief its session now holds: its own when it submits the task's opening
+ * (whole, or compact only when the digest is unchanged); a session control run's predecessor's, which it only carries,
+ * and only when that predecessor submitted a turn.
+ */
+export function nativeAssignmentDigestToRecord(input: {
+  context: unknown;
+  assignmentDigest: string;
+  previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null;
+}) {
+  if (!submitsNoTaskOpening(input.context)) return input.assignmentDigest;
+  return input.previous?.submitted
+    ? readNonEmptyString(parseObject(input.previous.run.runnerProfileJson).nativeDeliveredAssignmentDigest) : null;
+}
+
+/** Whether a run submitted a turn to its session (its turn started or was accepted). */
+export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyId: string }) {
+  const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, ["turn.started", "turn.accepted"]))).limit(1);
+  return !!turn;
+}
+
 /**
  * The previous turn a kept native session's next opening is measured against: its run, the task brief it carries
  * (the saved canonical brief for external chat, whose native inputs use a neutral title), and whether that run
  * delivered no brief at all (a session control run prepares the task but submits only the control).
+ * Only an unchanged assignment keeps it: the compact turn carries events, not the brief, so a run whose recorded
+ * assignment digest differs from the current one, or that recorded none or submitted no turn, gets none (the full
+ * framing).
  */
 export function previousNativeTurn(
   previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
-  input: { issueId: string; currentExternalChat: boolean },
+  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean; caseGoverned?: boolean },
 ) {
+  // A workflow case's run renders the case as its brief and its compact turn carries the case's own projection
+  // (changed facts, hand-overs, phase; native-continuation.ts refuses the compact turn without it), so the case
+  // projection, not the assignment digest, governs it.
+  const recordedDigest = readNonEmptyString(parseObject(previousNativeRun.runnerProfileJson).nativeDeliveredAssignmentDigest);
+  if (!input.caseGoverned && (!input.previousSubmitted || !recordedDigest || recordedDigest !== input.assignmentDigest)) return null;
   try {
     const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
     const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
-    const githubReviewConfigurationKeys = previousWake?.githubReviewConfigurations.map((config) => config.key);
     const deliveredNoBrief = submitsNoTaskOpening(previousNativeRun.contextSnapshot);
+    // A session control run submitted none of its wake's review configurations either.
+    const githubReviewConfigurationKeys = deliveredNoBrief ? undefined : previousWake?.githubReviewConfigurations.map((config) => config.key);
     if (input.currentExternalChat || previousWake?.externalChatProvider) {
       // External native inputs use a neutral task title. Compare the saved canonical brief so old provider text is
       // not repeated as a change, while genuine edits still arrive.
@@ -446,6 +483,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let nativeExecution: NativeExecutionInput | null = null;
   // Delivered continuation messages per built task prompt, reported by the builder.
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
+  const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
@@ -974,15 +1013,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
           context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
         });
-      const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
-            buildNativeExecutionInput({
-              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
-              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
-              agentKeyId: agentIdentity?.keyId,
-              companyId: agent.companyId,
-              runId: run.id,
-              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
-              taskPrompt: [
+      const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
+      const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+            const assignment = [
                 nativeReviewRequest ?? readNonEmptyString(maskForProvider(
                   selectPaperclipTaskMarkdown(context, {
                     resumedSession: false,
@@ -994,7 +1027,16 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
-              ].filter(Boolean).join("\n\n"),
+              ].filter(Boolean).join("\n\n");
+            const assignmentDigest = nativeAssignmentDigest(assignment);
+            const built = buildNativeExecutionInput({
+              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
+              agentKeyId: agentIdentity?.keyId,
+              companyId: agent.companyId,
+              runId: run.id,
+              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
+              taskPrompt: assignment,
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
               // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
               wakePayload: maskForProvider(context.paperclipWake),
@@ -1004,6 +1046,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               resumedSession,
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
+                assignmentDigest, previousSubmitted: previousTurnSubmitted,
+                caseGoverned: !!context.paperclipCase,
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,
@@ -1052,6 +1096,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               },
               runtimeContext: nativeRuntimeContext,
             });
+            deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
+              previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
+            return built;
+      };
       const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({
         normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
       })));
@@ -1298,6 +1346,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
               : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
+            nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
+              ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
+              : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
             nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeOpeningHumanResponses ?? null
               : openingWitness,
