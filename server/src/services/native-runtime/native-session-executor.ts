@@ -15222,6 +15222,9 @@ async function executePaperclipNativeSessionAttempt(
       );
   };
   let nativeSessionExecuteStartedAtMs = Date.now();
+  // Runner quarantines a failed session (onSession(null)) before throwing. Retain the exact attempt for
+  // the owner-checked terminal drain only; never republish it or look up a later owner by run id.
+  const attemptSession: { current?: ActiveNativeSession } = {};
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
@@ -17201,6 +17204,7 @@ async function executePaperclipNativeSessionAttempt(
                   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                   active.taskClaimed = claim?.eventType === "run.result.proposed";
                 }
+                attemptSession.current = active;
                 activeNativeSessions.set(input.execution.binding.runId, active);
                 if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true) {
                   // Cache selector resolution per hold, but never use hint
@@ -18476,9 +18480,10 @@ async function executePaperclipNativeSessionAttempt(
         // Drain only this failed owner's authenticated runner, never a replacement registered under the same run.
         // A cleanup acknowledgement is not a durable history receipt. Even a clean return needs frozen comparison.
         try {
-          if (activeAtFailure?.session.cancel && !activeAtFailure.cancelRequested) {
+          const owner = attemptSession.current;
+          if (owner?.session.cancel && !owner.cancelRequested) {
             const signal = AbortSignal.timeout(NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS);
-            const cleanup = activeAtFailure.session.cancel({ reason: "runner_process_termination_unconfirmed", signal }).cleanup;
+            const cleanup = owner.session.cancel({ reason: "runner_process_termination_unconfirmed", signal }).cleanup;
             await Promise.race([cleanup, new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]);
           }
         } catch { /* Lost supervision is why the durable stop-only fallback exists. */ }
