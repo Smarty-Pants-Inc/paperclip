@@ -1,13 +1,24 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, piCustodyDebts,
+  agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  heartbeatRunEvents, heartbeatRuns, issueComments, issues, piCustodyDebts,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { releasableRetainedOrphanCondition, settleRetainedOrphanSandbox } from "../services/environment-retained-orphan-settlement.js";
 import { environmentService } from "../services/environments.js";
-import { ORPHANED_SANDBOX_RECOVERY_KEY } from "../services/sandbox-stop-and-retain.js";
+import { ORPHANED_SANDBOX_RECOVERY_KEY, settleStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { containUnsupervisedPi } from "../services/pi-custody-containment.js";
+import { assertPiCommandOwner, fencePiCandidate, holdPiCustody, pendingPiEpoch, piCustodyBlocksCleanupSql,
+  reservePiResume, waivePiCustody } from "../services/pi-custody-debts.js";
+import { recoveredCleanupFirstAttemptSql } from "../services/environment-cleanup-state.js";
+import { sweepPiCustody } from "../services/pi-custody-worker.js";
 
 // The stopped orphan and its retention deadline are real DB rows, as in environment-retained-orphan-sandbox.test.ts.
 // Only history knows the bytes. A separate debt survives stale lease metadata and retirement of an older generation.
@@ -105,6 +116,124 @@ describe.skipIf(!support.supported)("a stopped box keeps the only copy of Pi his
     const f = await stoppedBox(state);
     expect((await f.settle()).settled).toBe(true);
     expect(await f.read()).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
+  });
+
+  it("never-OK: a failed owner keeps a stop-only intent through its drain and no late attempt can attach a stop", async () => {
+    const f = await stoppedBox("unknown", true);
+    await db.update(environmentLeases).set({ status: "active", cleanupStatus: null, releasedAt: null,
+      metadata: { pluginId: randomUUID(), agentId: f.agentId, sandboxProviderPlugin: true } }).where(eq(environmentLeases.id, f.leaseId));
+    expect(await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, { ...f, runId: randomUUID() }, 60_000))).toBeNull();
+    expect(await f.debt()).toBeUndefined();
+    const drain = await db.transaction(tx => containUnsupervisedPi(tx as unknown as typeof db, f, 60_000));
+    const stop = await f.read(), attemptId = String(stop.metadata?.pendingCleanupAttemptId);
+    expect(stop).toMatchObject({ status: "pending_cleanup", metadata: { sandboxStopAndRetain: { runId: f.runId, providerLeaseId: f.box } } });
+    const eligible = () => db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, f.leaseId),
+      recoveredCleanupFirstAttemptSql(), sql`not ${piCustodyBlocksCleanupSql()}`));
+    expect(await eligible()).toHaveLength(0);
+    await drain!(db);
+    expect(await eligible()).toHaveLength(1);
+    const receipt = { providerLeaseId: f.box, state: "stopped", dispatchedAt: new Date().toISOString(), stopOperationId: `stop_${randomUUID()}` };
+    await settleStopOnlyCleanup(db, stop, { attemptId: randomUUID(), receipt });
+    expect((await f.debt())?.evidence.stopOperationId).toBeUndefined();
+    await settleStopOnlyCleanup(db, stop, { attemptId, receipt });
+    expect(await f.debt()).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true, stopOperationId: receipt.stopOperationId } });
+    const stopped = await f.read();
+    expect(stopped.metadata?.remoteExecutionTermination).not.toHaveProperty("stopOperationId");
+    await expect(assertPiCommandOwner(db, stopped)).rejects.toMatchObject({ status: 409 });
+    // A receipt never proves the previous process exited. Even verified bytes do not allow a same-machine restart.
+    await db.update(piCustodyDebts).set({ status: "covered" }).where(eq(piCustodyDebts.leaseId, f.leaseId));
+    await expect(reservePiResume(db, stopped)).rejects.toMatchObject({ status: 409 });
+    expect(await environmentService(db).listLeases(f.environmentId, { reusableForRunId: randomUUID() })).toHaveLength(0);
+  });
+
+  it("never-OK: an absent dispatch stays local; a History 400 cannot clear a real debt or expose the key", async () => {
+    const f = await stoppedBox("unknown"), serviceKey = randomUUID();
+    await f.settle();
+    let calls = 0;
+    // The private service's refusal at the HTTP boundary. The worker, stop binding, lease and claims are real.
+    const endpoint = createServer((request, response) => {
+      calls++;
+      request.resume();
+      response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ covered: true, invalid: serviceKey }));
+    });
+    endpoint.listen(0, "127.0.0.1"); await once(endpoint, "listening");
+    const oldUrl = process.env.PAPERCLIP_PI_CUSTODY_URL, oldKeys = process.env.PAPERCLIP_PI_CUSTODY_KEYS;
+    process.env.PAPERCLIP_PI_CUSTODY_URL = `http://127.0.0.1:${(endpoint.address() as { port: number }).port}/v1/pi-custody`;
+    process.env.PAPERCLIP_PI_CUSTODY_KEYS = JSON.stringify({ [f.companyId]: { kid: "fixture", key: serviceKey } });
+    try {
+      await sweepPiCustody(db);
+      expect(calls).toBe(0);
+      expect(await f.debt()).toMatchObject({ status: "open", evidence: { reason: "custody_missing_stop" } });
+      await db.transaction(async tx => {
+        const [lease] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, f.leaseId)).for("update");
+        await holdPiCustody(tx as unknown as typeof db, lease!, { receipt: { providerLeaseId: f.box, state: "stopped",
+          dispatchedAt: new Date().toISOString(), stopOperationId: `stop_${randomUUID()}` } });
+      });
+      await sweepPiCustody(db);
+      expect(calls).toBe(1);
+      const row = await f.debt();
+      expect(row).toMatchObject({ status: "open", evidence: { reason: "custody_enqueue_failed" } });
+      expect(JSON.stringify(row)).not.toContain(serviceKey);
+      expect((await f.settle()).settled).toBe(false);
+    } finally {
+      if (oldUrl === undefined) delete process.env.PAPERCLIP_PI_CUSTODY_URL; else process.env.PAPERCLIP_PI_CUSTODY_URL = oldUrl;
+      if (oldKeys === undefined) delete process.env.PAPERCLIP_PI_CUSTODY_KEYS; else process.env.PAPERCLIP_PI_CUSTODY_KEYS = oldKeys;
+      endpoint.close();
+    }
+  });
+
+  it("never-OK: a blocked message remains visible on its queued wake across restart, then is claimed once", async () => {
+    const f = await stoppedBox("reservation", true), { companyId, issueId, agentId } = f;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "sender", body: "Continue here." }).returning();
+    const payload = withQueuedCommentIdsInWakePayload({ issueId }, [comment!.id]);
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", reason: "issue_commented",
+      status: "claimed", requestedByActorType: "user", requestedByActorId: "sender", payload }).returning();
+    const [owned] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "running", executionStage: "preparing",
+      startedAt: new Date(), wakeupRequestId: wake!.id, invocationSource: "assignment", responsibleUserId: "sender",
+      contextSnapshot: withQueuedCommentIdsInRunContext({ issueId, wakeReason: "issue_commented" }, [comment!.id]) }).returning();
+    await db.update(issues).set({ status: "todo", assigneeAgentId: agentId, executionRunId: owned!.id }).where(eq(issues.id, issueId));
+    await db.update(agentWakeupRequests).set({ runId: owned!.id }).where(eq(agentWakeupRequests.id, wake!.id));
+    const queue = () => createHeartbeatQueue(db, { ...createHeartbeatQueueTestDependencies(db),
+      getAgent: async id => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null });
+    const epoch = await fencePiCandidate(db, { ...f, executionWorkspaceId: null }).then(() => null, pendingPiEpoch);
+    expect(epoch).toBe(f.generation);
+    const waiting = await queue().releaseRunClaimedJustBeforeSuppression(owned!.id, owned!, undefined, epoch!);
+    expect(waiting).toMatchObject({ id: owned!.id, status: "queued", errorCode: "pi_custody_pending", contextSnapshot: owned!.contextSnapshot });
+    expect(await queue().claimQueuedRun(waiting!)).toBeNull();
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect(saved).toMatchObject({ status: "queued", error: "pi_custody_pending", payload, runId: owned!.id });
+    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval")).toBe(true);
+    expect(await waivePiCustody(db, f.generation, "test-admin", "fixture-approval")).toBe(false);
+    expect(await queue().claimQueuedRun(waiting!)).toMatchObject({ id: owned!.id, status: "running", errorCode: null });
+    expect(await queue().claimQueuedRun(waiting!)).toBeNull();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake!.id))).toHaveLength(1);
+    const [resumed] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect(resumed).toMatchObject({ status: "claimed", error: null, runId: owned!.id });
+  });
+
+  it("never-OK: a resume reserves the box before dispatch, and reusing a lease id cannot reuse its proof", async () => {
+    const f = await stoppedBox("equal", true), stopped = await f.read();
+    const reservation = await reservePiResume(db, stopped);
+    expect(reservation?.epoch).toBe(f.generation);
+    await expect(reservePiResume(db, stopped)).rejects.toMatchObject({ status: 409 });
+    expect((await f.settle()).settled).toBe(false);
+    const acquire = (token: string) => environmentService(db).acquireLease({ companyId: f.companyId, issueId: f.issueId,
+      environmentId: f.environmentId, heartbeatRunId: f.runId, reusesReusableLeaseId: f.leaseId, provider: "boat",
+      providerLeaseId: f.box, leasePolicy: "reuse_by_environment", metadata: { agentId: f.agentId }, piResumeReservation: token });
+    await expect(acquire(randomUUID())).rejects.toMatchObject({ status: 409 });
+    expect(await acquire(reservation!.token)).toMatchObject({ id: f.leaseId, status: "active" });
+    await expect(acquire(reservation!.token)).rejects.toMatchObject({ status: 409 });
+    const active = await f.read();
+    await assertPiCommandOwner(db, active);
+    await db.transaction(async tx => {
+      const [again] = await tx.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+        .where(eq(environmentLeases.id, f.leaseId)).returning();
+      expect(await holdPiCustody(tx as unknown as typeof db, again!)).toBe(true);
+    });
+    const rows = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, f.leaseId));
+    expect(rows).toHaveLength(2);
+    expect(rows.find(row => row.status === "open")?.epoch).not.toBe(f.generation);
+    await expect(assertPiCommandOwner(db, active)).rejects.toMatchObject({ status: 409 });
   });
 
   it("never-OK: a handoff cannot retire a generation with uncovered bytes", async () => {

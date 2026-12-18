@@ -1,0 +1,164 @@
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { and, asc, eq, lte, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
+import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
+import { lockPiBox, piBoxFacts, type CustodyDebt } from "./pi-custody-debts.js";
+import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
+
+type Fields = Record<string, unknown>;
+const object = (value: unknown): Fields => value && typeof value === "object" && !Array.isArray(value) ? value as Fields : {};
+const token = (v: unknown): v is string => typeof v === "string" && /^[\x21-\x7e]{1,1024}$/.test(v);
+const sha = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const uuid = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
+const size = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const minute = 60_000;
+const invalid = (): never => { throw new Error("custody_evidence_invalid"); };
+const bindings = (row: CustodyDebt) => ({ companyId: row.companyId, box: row.providerLeaseId, leaseId: row.leaseId, generation: row.epoch });
+const jobId = (row: CustodyDebt) => createHash("sha256").update(JSON.stringify(Object.values(bindings(row)))).digest("hex");
+
+// Only allow-listed evidence crosses the boundary. Do not persist response bodies, names, URLs, headers or thrown text.
+function pinOf(row: CustodyDebt, value: unknown) {
+  const { sandboxId, snapshotId, generation, completedAt, stoppedAt, stopOperationId, requestedAt } = object(value);
+  if (sandboxId !== row.providerLeaseId || stopOperationId !== row.evidence.stopOperationId || !token(snapshotId) ||
+      !size(generation) || typeof requestedAt !== "string" || typeof completedAt !== "string" || typeof stoppedAt !== "string" ||
+      !(Date.parse(String(row.evidence.acquiredAt)) <= Date.parse(requestedAt) && Date.parse(requestedAt) <= Date.parse(completedAt)
+        && Date.parse(completedAt) <= Date.parse(stoppedAt))) return invalid();
+  return { sandboxId, snapshotId, generation, completedAt, stoppedAt, stopOperationId, requestedAt };
+}
+
+function sessionsOf(row: CustodyDebt, value: unknown) {
+  if (!Array.isArray(value) || !value.length || value.length > 256) return invalid();
+  const runs = row.evidence.runs as Array<{ agentId: string; sessionIds: string[]; runId: string }>;
+  const ids = new Set<string>();
+  const sessions = value.map(raw => {
+    const { sessionId, agentId, end, bytes, throughSha256, sha256, archiveVersionId, payloadVersionId, receiptVersionId,
+      conflict, reservations, unreferenced } = object(raw);
+    if (!uuid(sessionId) || ids.has(sessionId) || !runs.some(r => r.agentId === agentId) || !size(end) || !size(bytes) ||
+        !bytes || bytes < end || !sha(throughSha256) || !sha(sha256) || conflict || end > 0 && !token(archiveVersionId) ||
+        bytes === end && throughSha256 !== sha256 || !Array.isArray(reservations)) return invalid();
+    ids.add(sessionId);
+    const imported = bytes > end || unreferenced === true;
+    if (imported && (!token(receiptVersionId) || !token(payloadVersionId))) return invalid();
+    return { sessionId, agentId, bytes, end, throughSha256, sha256, ...(end ? { archiveVersionId } : {}),
+      ...(imported ? { receiptVersionId, payloadVersionId } : {}), ...(unreferenced === true ? { unreferenced: true } : {}),
+      reservations: reservations.map(item => {
+        const cut = object(item);
+        if (!runs.some(r => r.runId === cut.runId && r.agentId === agentId) || !size(cut.part) || !cut.part ||
+          !size(cut.end) || cut.end > bytes || !sha(cut.throughSha256) || cut.end === bytes && cut.throughSha256 !== sha256) return invalid();
+        return { runId: cut.runId, part: cut.part, end: cut.end, throughSha256: cut.throughSha256 };
+      }) };
+  });
+  for (const run of runs) if (!sessions.some(s => s.agentId === run.agentId) ||
+    run.sessionIds.some(id => !sessions.some(s => s.sessionId === id && s.agentId === run.agentId))) return invalid();
+  return sessions;
+}
+
+type Outcome = { patch: Fields; covered?: boolean; waitMs?: number };
+const held = (reason: string): Outcome => ({ patch: { reason, submitted: false }, waitMs: 5 * minute });
+
+async function askHistory(row: CustodyDebt): Promise<Outcome> {
+  const { runs, runIds, acquiredAt, stopOperationId, dispatchedAt, pin, submitted, unknown, unquiesced_at_stop } = row.evidence;
+  if (row.evidence.reservation) return held("custody_resume_unconfirmed");
+  if (!stopOperationId || !dispatchedAt) return held("custody_missing_stop");
+  if (unknown || !Array.isArray(runs) || !runs.length) return held("custody_unknown_binding");
+  const configured = process.env.PAPERCLIP_PI_CUSTODY_URL;
+  const { kid, key } = object(object(JSON.parse(process.env.PAPERCLIP_PI_CUSTODY_KEYS ?? "{}"))[row.companyId]);
+  if (!configured || !token(kid) || !token(key)) return held("custody_not_configured");
+  const url = new URL(configured);
+  if (url.pathname !== "/v1/pi-custody" || url.search || url.hash || url.username || url.password ||
+    !(url.protocol === "https:" || url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname))) return held("custody_not_configured");
+  const debtId = jobId(row), headers = { authorization: `Bearer ${kid}.${key}`, "content-type": "application/json" };
+  const scope = bindings(row);
+  const signal = AbortSignal.timeout(10_000);
+  if (!submitted) {
+    const body = JSON.stringify({ ...scope, acquiredAt, runIds, stopOperationId, dispatchedAt, pin,
+      runs: runs.map(run => ({ ...run, supervisionUnconfirmed: unquiesced_at_stop === true })) });
+    const res = await fetch(url, { method: "POST", signal, headers, redirect: "error", body });
+    if (res.status !== 202) { await res.body?.cancel(); return held("custody_enqueue_failed"); }
+    const job = object(await res.json());
+    if (job.debtId !== debtId || job.generation !== row.epoch) return invalid();
+  }
+  const res = await fetch(`${url}/${debtId}`, { headers, signal, redirect: "error", cache: "no-store" });
+  if (res.status !== 200) { await res.body?.cancel(); return held("custody_poll_failed"); }
+  const result = object(await res.json());
+  if (result.debtId !== debtId || Object.entries(scope).some(([k, v]) => result[k] !== v) || !isDeepStrictEqual(runIds, result.runIds)) return invalid();
+  if (result.state === "held") return held(typeof result.reason === "string" && /^[a-z0-9_]{2,64}$/.test(result.reason) ? result.reason : "custody_held");
+  if (result.state === "queued") return { patch: { submitted: true, reason: "custody_queued" } };
+  const observed = pinOf(row, result.pin);
+  if (pin && !isDeepStrictEqual(pin, observed)) return invalid();
+  // A first response never carries release authority: persist the pin first, then echo it from a later claim.
+  if (result.state === "pinned") return { patch: { pin: observed, submitted: false, reason: "custody_pinned" }, waitMs: 0 };
+  if (!pin || result.state !== "covered" || result.covered !== true) return invalid();
+  return { covered: true, patch: { sessions: sessionsOf(row, result.sessions), covered: true, reason: "snapshot-covered" } };
+}
+
+/** No network under a lease lock. The deadline on a claim can expire; the debt cannot. A worker that lost the
+ * epoch, lease, run set, owner, or dispatch while waiting may not publish even a valid History response. */
+async function processDebt(db: Db, row: CustodyDebt) {
+  const attempt = randomUUID();
+  const [claimed] = await db.update(piCustodyDebts).set({ dueAt: new Date(Date.now() + minute), updatedAt: new Date(),
+    evidence: sql`(${piCustodyDebts.evidence} - 'draining') || ${JSON.stringify({ attempt })}::jsonb` })
+    .where(and(eq(piCustodyDebts.epoch, row.epoch), eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date()))).returning();
+  if (!claimed) return;
+  const outcome = await askHistory(claimed).catch(() => held("custody_verification_failed"));
+  await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, claimed.leaseId),
+      eq(environmentLeases.companyId, claimed.companyId), eq(environmentLeases.provider, claimed.provider),
+      eq(environmentLeases.providerLeaseId, claimed.providerLeaseId))).for("update");
+    const debts = await lockPiBox(tx, claimed), current = debts.find(d => d.epoch === claimed.epoch);
+    if (!current || current.status !== "open" || !isDeepStrictEqual(current.evidence, claimed.evidence)) return;
+    let next = outcome;
+    if (!lease || debts[0]?.epoch !== current.epoch) next = held("custody_owner_changed");
+    else if (outcome.covered || outcome.patch.pin) {
+      const facts = await piBoxFacts(tx, lease);
+      if (facts.unknown || facts.acquiredAt !== claimed.evidence.acquiredAt || !isDeepStrictEqual(facts.runs, claimed.evidence.runs) ||
+          !["released", "pending_cleanup", "failed", "expired"].includes(lease.status)) next = held("custody_owner_changed");
+    } else if (outcome.patch.reason === "custody_missing_stop" && lease.heartbeatRunId &&
+        !lease.metadata?.remoteExecutionTermination && !lease.metadata?.workspaceRecoveryCleanup && !lease.metadata?.sandboxStopAndRetain) {
+      const [owner] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)));
+      if (owner && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(owner.status)) {
+        await prepareUnconfirmedSourceSandboxStop(tx, lease);
+      }
+    }
+    const { attempt: _done, ...evidence } = claimed.evidence;
+    const now = new Date(), age = now.getTime() - current.createdAt.getTime();
+    const overdue = age >= 7 * 24 * 60 * minute;
+    if (!next.covered && (overdue || next.waitMs) && (next.patch.reason !== evidence.reason || overdue && !evidence.paged)) {
+      logger.warn({ epoch: current.epoch, reason: next.patch.reason, overdue }, "Pi custody remains open; do not retire the sandbox");
+    }
+    await tx.update(piCustodyDebts).set({ status: next.covered ? "covered" : "open", updatedAt: now,
+      dueAt: next.covered ? null : new Date(now.getTime() + (next.waitMs ?? 30_000)),
+      evidence: { ...evidence, ...next.patch, ...(overdue ? { paged: true } : {}) } }).where(eq(piCustodyDebts.epoch, claimed.epoch));
+    if (next.covered && lease) {
+      const unreferenced = (next.patch.sessions as Fields[]).filter(s => s.unreferenced).length;
+      if (lease.heartbeatRunId && (evidence.unquiesced_at_stop || unreferenced)) {
+        const message = ["snapshot-covered", ...(evidence.unquiesced_at_stop ? ["possible gap after the snapshot point, size unknown"] : []),
+          ...(unreferenced ? [`unreferenced child streams saved: ${unreferenced}`] : [])].join("; ");
+        const [run] = await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ piCustody: { status: "snapshot-covered", unquiesced_at_stop: !!evidence.unquiesced_at_stop, unreferenced, message } })}::jsonb` })
+          .where(and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId)))
+          .returning({ agentId: heartbeatRuns.agentId });
+        if (run) await appendHeartbeatRunEvent(tx, { companyId: lease.companyId, agentId: run.agentId, runId: lease.heartbeatRunId,
+          eventType: "lifecycle", level: "warn", stream: "system", message });
+      }
+      await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId ?? undefined });
+      // A queued successor can belong to a different agent than the stopped predecessor.
+      const queued = await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.status, "queued"),
+        sql`${heartbeatRuns.resultJson}->>'piCustodyWait' = ${current.epoch}`));
+      for (const wake of queued) await notifyQueuedRunDispatch(tx, { companyId: lease.companyId, runId: wake.runId });
+    }
+  });
+}
+
+export async function sweepPiCustody(db: Db) {
+  const rows = await db.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.status, "open"), lte(piCustodyDebts.dueAt, new Date())))
+    .orderBy(asc(piCustodyDebts.dueAt), asc(piCustodyDebts.epoch)).limit(16);
+  for (const row of rows) await processDebt(db, row);
+}

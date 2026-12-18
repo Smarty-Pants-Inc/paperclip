@@ -1,5 +1,6 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { holdPiCustody } from "./pi-custody-debts.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
@@ -288,6 +289,8 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
         pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
       })}::jsonb`,
     }).where(stopOnlyAttempt(lease, options.attemptId)).returning();
+    // Only the winning stop attempt can attach the provider operation to this physical generation.
+    if (updated[0] && (stopped || gone)) await holdPiCustody(tx, updated[0], { receipt: options.receipt });
     const creationOperationId = updated[0]?.metadata?.creationOperationId;
     if ((stopped || gone) && typeof creationOperationId === "string") await tx.update(sandboxCreationOperations)
       .set({ state: "resolved", updatedAt: now }).where(and(eq(sandboxCreationOperations.id, creationOperationId),

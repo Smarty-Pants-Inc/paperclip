@@ -2,6 +2,7 @@ import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
+import { holdPiCustody, piCustodyHeldSql } from "./pi-custody-debts.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql } from "./remote-workspace-abandoned-files-hold.js";
 import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
@@ -114,6 +115,7 @@ function alwaysHeldSql() {
   return sql`(${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
       'workspaceRestoreRecovery', 'workspaceRecoveryCleanup', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}]
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
+    or (${environmentLeases.status} <> 'retained' and ${piCustodyHeldSql()})
     or coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false)
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
@@ -272,6 +274,8 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   // A pending native export is an active preservation operation; the cleanup
   // sweep would defer the destroy anyway, so it always holds the sandbox.
   if (await nativeWorkspaceExportPendingForLease(tx, lease)) return "workspace_preservation_pending";
+  // Retained (running) orphans still need their non-destructive stop first. Expiry cannot release a stopped disk.
+  if (lease.status !== "retained" && await holdPiCustody(tx, lease)) return "pi_custody_pending";
   // Held only while the stopped sandbox is still a usable workspace source.
   if (lease.expiresAt && lease.expiresAt <= now) return null;
   const issueId = run?.nativeIssueId ?? run?.issueId ?? lease.issueId;

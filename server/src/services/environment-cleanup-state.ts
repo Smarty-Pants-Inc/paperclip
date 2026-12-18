@@ -1,5 +1,6 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, piCustodyDebts, sandboxCreationOperations, type Db } from "@paperclipai/db";
+import { piCustodyBlocksCleanupSql, piCustodyHeldSql } from "./pi-custody-debts.js";
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
@@ -61,6 +62,7 @@ export function recoveredCleanupFirstAttemptSql() {
   return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
+    or (${environmentLeases.metadata} ? 'sandboxStopAndRetain' and ${piCustodyHeldSql()})
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`;
@@ -82,12 +84,14 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const [row] = await db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
     then ${pendingCleanupDeadlineSql()} else greatest(
     extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs},
-    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
+    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup' and not ${piCustodyBlocksCleanupSql()}`);
+  const [custody] = await db.select({ next: sql<string | null>`extract(epoch from min(${piCustodyDebts.dueAt})) * 1000` })
+    .from(piCustodyDebts).where(eq(piCustodyDebts.status, "open"));
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
   const warmStop = await nextWarmSandboxStopAt(db);
-  const deadlines = [row?.next, creation?.next, expiry, warmStop].filter((value): value is string | number => value != null).map(Number);
+  const deadlines = [row?.next, creation?.next, custody?.next, expiry, warmStop].filter((value): value is string | number => value != null).map(Number);
   const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);

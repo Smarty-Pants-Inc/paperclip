@@ -62,7 +62,8 @@ import {
 } from "../services/plugin-environment-driver.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { listPluginLoginTargets } from "../services/login-environment.js";
-import { assertBoard, assertBoardOrgAccess, boardAccessRequired, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrgAccess, assertInstanceAdmin, boardAccessRequired, getActorInfo } from "./authz.js";
+import { waivePiCustody } from "../services/pi-custody-debts.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
 import { sandboxProviderForAssignee } from "../services/agent-runner-selection.js";
@@ -1271,6 +1272,14 @@ export function environmentRoutes(
     // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
     res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId))
       .map((lease) => withoutLeaseErrorForSupportSession(req.actor, presentLeaseForRead(req, lease))));
+  });
+
+  router.post("/environment-custody/:epoch/waive", async (req, res) => {
+    assertInstanceAdmin(req);
+    const actor = getActorInfo(req), approval = parseObject(req.body).approval;
+    if (typeof approval !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(approval)) throw unprocessable("An approval reference is required");
+    if (!await waivePiCustody(db, req.params.epoch as string, actor.actorId, approval)) throw conflict("No open custody debt for this generation");
+    res.json({ status: "waived" });
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {

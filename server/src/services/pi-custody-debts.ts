@@ -1,0 +1,261 @@
+import { randomUUID } from "node:crypto";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
+import { HttpError } from "../errors.js";
+import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
+
+// A stop receipt proves that execution ended. Only History can prove that the stopped disk was saved.
+// Keep this separately from caller-replaceable lease metadata, including after company/lease deletion.
+export type CustodyLease = typeof environmentLeases.$inferSelect;
+export type CustodyDebt = typeof piCustodyDebts.$inferSelect;
+type Resource = Pick<CustodyLease, "companyId" | "provider" | "providerLeaseId">;
+type Identity = Resource & Pick<CustodyLease, "id" | "heartbeatRunId">;
+export const PI_CUSTODY_PENDING = "pi_custody_pending";
+class PiCustodyPending extends HttpError {
+  constructor(readonly epoch?: string) {
+    super(409, "Pi session history is awaiting verification on the stopped sandbox.", { code: PI_CUSTODY_PENDING });
+  }
+}
+export const piCustodyPending = (epoch?: string) => new PiCustodyPending(epoch);
+export function pendingPiEpoch(error: unknown) {
+  for (let depth = 0; depth < 6 && error instanceof Error; depth++, error = error.cause) {
+    if (error instanceof PiCustodyPending) return error.epoch;
+  }
+  return undefined;
+}
+const uuid = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(s);
+export const isBoatBox = (lease: Resource) => lease.provider === "boat" && !!lease.providerLeaseId;
+
+/** A sibling, even a released or failed lease, can hold the same disk. Deliberately no expiry/discard exception. */
+export function piCustodyHeldSql() {
+  return sql`exists (select 1 from pi_custody_debts custody
+    where custody.company_id = ${environmentLeases.companyId} and custody.provider = ${environmentLeases.provider}
+      and custody.provider_lease_id = ${environmentLeases.providerLeaseId}
+      and (custody.status = 'open' or custody.evidence ? 'reservation'))`;
+}
+
+export function piCustodyBlocksCleanupSql() {
+  return sql`(case when coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['sandboxStopAndRetain', 'nativeWorkspaceExportResume']
+    then exists (select 1 from pi_custody_debts custody where custody.company_id = ${environmentLeases.companyId}
+      and custody.provider = ${environmentLeases.provider} and custody.provider_lease_id = ${environmentLeases.providerLeaseId}
+      and custody.status = 'open' and custody.evidence ? 'draining' and custody.due_at > clock_timestamp())
+    else ${piCustodyHeldSql()} end)`;
+}
+
+// All owners take their lease row first, then the physical lock. No transaction spans a provider or History call.
+export async function lockPiBox(tx: Db, box: Resource) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify([box.companyId, box.provider, box.providerLeaseId])}, 0))`);
+  return tx.select().from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, box.companyId),
+    eq(piCustodyDebts.provider, box.provider!), eq(piCustodyDebts.providerLeaseId, box.providerLeaseId!)))
+    .orderBy(desc(piCustodyDebts.createdAt), desc(piCustodyDebts.epoch)).for("update");
+}
+
+/** The run binding comes only from server rows, not from a plugin's last-run hint. Include predecessors: a
+ * replacement can leave a runless lease pointing to a box that already has Pi files. Unknown bindings fail closed. */
+export async function piBoxFacts(tx: Db, lease: CustodyLease) {
+  const rows = await tx.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId,
+    agentId: heartbeatRuns.agentId, driver: heartbeatRuns.driverKind, mode: heartbeatRuns.runtimeMode,
+    provider: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}'`,
+    session: heartbeatRuns.nativeSessionId, after: heartbeatRuns.sessionIdAfter, before: heartbeatRuns.sessionIdBefore,
+    workspace: sql<string | null>`${environmentLeases.metadata}->>'remoteCwd'`,
+    failedCreate: sql<boolean>`exists (select 1 from sandbox_creation_operations op where op.lease_id = ${environmentLeases.id}
+      and op.company_id = ${environmentLeases.companyId} and op.state = 'cleanup_pending')`,
+    lastTurn: sql<string | null>`(select max(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${environmentLeases.companyId} and ${heartbeatRunEvents.runId} = ${environmentLeases.heartbeatRunId}
+        and ${heartbeatRunEvents.eventType} in ('turn.accepted', 'turn.started'))`,
+  }).from(environmentLeases).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, environmentLeases.companyId),
+    eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))).where(and(eq(environmentLeases.companyId, lease.companyId),
+    eq(environmentLeases.provider, lease.provider!), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!)))
+    .orderBy(asc(environmentLeases.acquiredAt), asc(environmentLeases.id));
+  let unknown = !rows.length;
+  const runs = new Map<string, { runId: string; agentId: string; normalizedSessionId: string; sessionIds: string[];
+    workspace?: string; lastTurnAt?: string; supervisionUnconfirmed: boolean }>();
+  for (const row of rows) {
+    if (row.failedCreate) continue; // creation cleanup, never attached to a runner
+    if (row.driver !== "pi_rpc" && row.provider !== "pi_rpc") {
+      if (row.mode === "legacy" && !row.driver || row.driver && ["codex", "codex_app_server", "cursor_cloud_api", "claude_code"].includes(row.driver)) continue;
+      unknown = true;
+      continue;
+    }
+    if (!row.runId || !row.agentId || !row.session) { unknown = true; continue; }
+    const prior = runs.get(row.runId);
+    if (prior && prior.workspace !== (row.workspace ?? undefined)) unknown = true;
+    runs.set(row.runId, { runId: row.runId, agentId: row.agentId, normalizedSessionId: row.session,
+      sessionIds: [...new Set([row.after, row.before].filter(uuid))], supervisionUnconfirmed: false,
+      ...(row.workspace !== null ? { workspace: row.workspace } : {}),
+      ...(row.lastTurn ? { lastTurnAt: new Date(row.lastTurn).toISOString() } : {}) });
+  }
+  return { runIds: [...runs.keys()], runs: [...runs.values()], acquiredAt: lease.acquiredAt.toISOString(), unknown };
+}
+
+export function stoppedProof(value: unknown, lease: Identity) {
+  const v = value as Record<string, unknown> | undefined;
+  return v?.state === "stopped" && v.providerLeaseId === lease.providerLeaseId && typeof v.stopOperationId === "string" &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(v.stopOperationId) && typeof v.dispatchedAt === "string" && Number.isFinite(Date.parse(v.dispatchedAt))
+    ? { stopOperationId: v.stopOperationId, dispatchedAt: v.dispatchedAt } : null;
+}
+
+/** Caller owns the exact lease FOR UPDATE. A missing receipt (including an already stopped box) is never authority.
+ * Opening the hold commits even when the requested retirement or handoff is refused. */
+export async function holdPiCustody(tx: Db, lease: CustodyLease, options: {
+  receipt?: unknown; supervisionUnconfirmed?: boolean; resume?: boolean; reserve?: string;
+} = {}): Promise<boolean> {
+  if (!isBoatBox(lease)) return false;
+  const debts = await lockPiBox(tx, lease);
+  if (debts.some(d => d.evidence.reservation)) return true;
+  const existing = debts.find(d => d.status === "open");
+  const proof = stoppedProof(options.receipt, lease);
+  if (existing) {
+    if (existing.leaseId === lease.id && (proof || options.supervisionUnconfirmed)) {
+      const evidence = existing.evidence;
+      // Never rebind a queued proof to a different stop, even if a late callback reports success.
+      if (proof && evidence.stopOperationId && evidence.stopOperationId !== proof.stopOperationId) return true;
+      await tx.update(piCustodyDebts).set({ evidence: { ...evidence, ...proof,
+        ...(options.supervisionUnconfirmed ? { unquiesced_at_stop: true } : {}) }, dueAt: new Date(), updatedAt: new Date() })
+        .where(eq(piCustodyDebts.epoch, existing.epoch));
+      await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id });
+    }
+    return true;
+  }
+  const latest = debts[0];
+  if (options.resume && (latest?.evidence.unquiesced_at_stop || lease.metadata?.pendingCleanupInFlight === true &&
+      !lease.metadata?.nativeWorkspaceExportResume && !lease.metadata?.sandboxStopAndRetain)) return true;
+  const facts = await piBoxFacts(tx, lease);
+  if (!facts.unknown && !facts.runs.length && !options.supervisionUnconfirmed) return false;
+  const same = latest && latest.leaseId === lease.id && !latest.evidence.consumed &&
+    (!latest.evidence.acquiredAt || latest.evidence.acquiredAt === facts.acquiredAt) &&
+    JSON.stringify(latest.evidence.runIds) === JSON.stringify(facts.runIds);
+  if (same && !proof && !options.supervisionUnconfirmed && (latest.status === "waived" || latest.status === "covered")) {
+    if (options.reserve) {
+      // A controller can die after sending the RPC. Make the reservation an open, scheduled hold, never a
+      // timeout that restores the old proof. The caller's ownership CAS is the only normal way to consume it.
+      await tx.update(piCustodyDebts).set({ status: "open", dueAt: new Date(Date.now() + 5 * 60_000),
+        evidence: { ...latest.evidence, reservation: options.reserve, priorStatus: latest.status }, updatedAt: new Date() })
+        .where(eq(piCustodyDebts.epoch, latest.epoch));
+      await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id });
+    }
+    return false;
+  }
+  if (options.resume && !facts.unknown && !proof && (lease.status === "active" || lease.status === "retained") &&
+    !lease.metadata?.remoteExecutionTermination && !lease.metadata?.sandboxStopAndRetain) return false; // the same live generation
+  const epoch = randomUUID();
+  await tx.insert(piCustodyDebts).values({ companyId: lease.companyId, provider: lease.provider!, providerLeaseId: lease.providerLeaseId!,
+    leaseId: lease.id, epoch, evidence: { ...facts, ...proof, ...(options.supervisionUnconfirmed ? { unquiesced_at_stop: true } : {}) } });
+  await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, leaseId: lease.id, runId: lease.heartbeatRunId ?? undefined });
+  return true;
+}
+
+/** Never use the caller's stale lease metadata for classification or to open a debt. */
+export async function checkPiCustody(db: Db, selected: Identity, options: Parameters<typeof holdPiCustody>[2] = {}) {
+  if (!isBoatBox(selected)) return false;
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, selected.id),
+      eq(environmentLeases.companyId, selected.companyId), eq(environmentLeases.provider, selected.provider!),
+      eq(environmentLeases.providerLeaseId, selected.providerLeaseId!))).for("update");
+    if (!lease || lease.heartbeatRunId !== selected.heartbeatRunId) return true;
+    return holdPiCustody(tx, lease, options);
+  });
+}
+
+/** A pending stop is already absent from ordinary candidate lists. Do not mistake that absence for permission to
+ * allocate a replacement. Restrict the wait to the same company, environment, workspace/task and assigned agent. */
+export async function fencePiCandidate(db: Db, input: { companyId: string; environmentId: string; executionWorkspaceId: string | null;
+  issueId: string | null; agentId: string | null }) {
+  const [debt] = await db.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts)
+    .innerJoin(environmentLeases, eq(piCustodyDebts.leaseId, environmentLeases.id))
+    .where(and(eq(piCustodyDebts.companyId, input.companyId), eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.environmentId, input.environmentId), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      eq(piCustodyDebts.provider, "boat"), sql`(${piCustodyDebts.status} = 'open' or ${piCustodyDebts.evidence} ? 'reservation')`,
+      sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
+      input.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId) :
+        sql`${environmentLeases.executionWorkspaceId} is null and ${environmentLeases.issueId} = ${input.issueId}`)).limit(1);
+  if (debt) throw piCustodyPending(debt.epoch);
+}
+
+export async function piWaitStillOpen(db: Db, companyId: string, epoch: unknown) {
+  if (!uuid(epoch)) return true;
+  const [row] = await db.select({ status: piCustodyDebts.status, reserved: sql<boolean>`${piCustodyDebts.evidence} ? 'reservation'` })
+    .from(piCustodyDebts).where(and(eq(piCustodyDebts.companyId, companyId), eq(piCustodyDebts.epoch, epoch)));
+  return !row || row.status === "open" || row.reserved;
+}
+
+/** Reserve before the resume RPC. Only its matching handoff may consume the proof, even for same-id reacquisition. */
+export async function reservePiResume(db: Db, lease: Identity) {
+  if (!isBoatBox(lease)) return undefined;
+  const reserve = randomUUID();
+  if (await checkPiCustody(db, lease, { resume: true, reserve })) {
+    const [block] = await db.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts).where(and(
+      eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.provider, lease.provider!),
+      eq(piCustodyDebts.providerLeaseId, lease.providerLeaseId!))).orderBy(desc(piCustodyDebts.createdAt)).limit(1);
+    throw piCustodyPending(block?.epoch);
+  }
+  const [debt] = await db.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts).where(and(
+    eq(piCustodyDebts.companyId, lease.companyId), eq(piCustodyDebts.leaseId, lease.id),
+    sql`${piCustodyDebts.evidence}->>'reservation' = ${reserve}`));
+  return debt ? { token: reserve, epoch: debt.epoch } : undefined;
+}
+
+// A lifecycle resume has no handoff CAS. Mark its old proof spent before the RPC. The existing export/repair
+// marker continues to own the sandbox and the next verified stop must open an independent epoch.
+export async function consumeLifecyclePin(db: Db, lease: Identity, reservation?: string) {
+  if (!reservation) return;
+  await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [row] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
+      eq(environmentLeases.companyId, lease.companyId))).for("update");
+    if (!row || row.heartbeatRunId !== lease.heartbeatRunId || row.providerLeaseId !== lease.providerLeaseId) throw piCustodyPending();
+    await checkPiAcquisition(tx, row, row.id, reservation);
+  });
+}
+
+export async function checkPiAcquisition(tx: Db, box: Resource, predecessor?: string | null, reservation?: string) {
+  if (!isBoatBox(box)) return;
+  const rows = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, box.companyId),
+    eq(environmentLeases.provider, box.provider!), eq(environmentLeases.providerLeaseId, box.providerLeaseId!)))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.id)).limit(1).for("update");
+  const debts = await lockPiBox(tx, box), latest = debts[0];
+  const open = debts.find(d => d.status === "open" && (!reservation || d !== latest || d.leaseId !== predecessor ||
+    d.evidence.reservation !== reservation));
+  if (open) throw piCustodyPending(open.epoch);
+  if (latest?.evidence.unquiesced_at_stop || (predecessor && predecessor !== rows[0]?.id) ||
+      (reservation && latest?.evidence.reservation !== reservation)) throw piCustodyPending();
+  if (reservation && latest?.evidence.reservation === reservation) {
+    const { reservation: _used, priorStatus, ...history } = latest.evidence;
+    await tx.update(piCustodyDebts).set({ status: priorStatus === "waived" ? "waived" : "covered", dueAt: null,
+      evidence: { ...history, consumed: true }, updatedAt: new Date() }).where(eq(piCustodyDebts.epoch, latest.epoch));
+    await notifyQueuedRunDispatch(tx, { companyId: box.companyId });
+  } else if (rows[0] && (!predecessor || rows[0].status !== "active" && rows[0].status !== "retained")) {
+    const facts = await piBoxFacts(tx, rows[0]);
+    if (facts.unknown || facts.runs.length) throw piCustodyPending();
+  }
+}
+
+/** Boat commands can start an archived machine. Never issue one for a predecessor or stopped generation. */
+export async function assertPiCommandOwner(db: Db, selected: Identity) {
+  if (!isBoatBox(selected)) return;
+  const [owner] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.id, selected.id), eq(environmentLeases.companyId, selected.companyId),
+    eq(environmentLeases.provider, selected.provider!), eq(environmentLeases.providerLeaseId, selected.providerLeaseId!),
+    sql`${environmentLeases.heartbeatRunId} is not distinct from ${selected.heartbeatRunId}`,
+    sql`not ${piCustodyHeldSql()}`,
+    sql`(${environmentLeases.status} in ('active', 'retained') or ${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain'])`,
+    sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}', '') <> 'stopped'`));
+  if (!owner) throw piCustodyPending();
+}
+
+/** The route checks instance administration. A waiver names one epoch, not a lease or future generations. */
+export async function waivePiCustody(db: Db, epoch: string, actorId: string, approval: string) {
+  if (!uuid(epoch) || !actorId || !/^[A-Za-z0-9._:-]{1,128}$/.test(approval)) return false;
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const now = new Date();
+    const [row] = await tx.update(piCustodyDebts).set({ status: "waived", dueAt: null, updatedAt: now,
+      evidence: sql`(${piCustodyDebts.evidence} - 'reservation') || ${JSON.stringify({ waiver: { actorId, approval, at: now.toISOString() } })}::jsonb` })
+      .where(and(eq(piCustodyDebts.epoch, epoch), eq(piCustodyDebts.status, "open"))).returning();
+    if (!row) return false;
+    await notifyEnvironmentCleanup(tx, { companyId: row.companyId, leaseId: row.leaseId });
+    return true;
+  });
+}

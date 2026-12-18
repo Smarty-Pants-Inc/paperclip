@@ -5,6 +5,7 @@ import { notifyNativeEnvironmentSettlement } from "./native-environment-settleme
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { checkPiAcquisition } from "./pi-custody-debts.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
@@ -1514,6 +1515,10 @@ export function environmentService(db: Db) {
         conditions.push(reusableSandboxNotKeptAfterReplacementSql());
       }
       if (filters.reusableForRunId) {
+        // A provider can resume the same machine, including its old processes. A covered disk is not proof they exited.
+        conditions.push(sql`not exists (select 1 from pi_custody_debts custody where custody.company_id = ${environmentLeases.companyId}
+          and custody.provider = ${environmentLeases.provider} and custody.provider_lease_id = ${environmentLeases.providerLeaseId}
+          and custody.status <> 'open' and custody.evidence->>'unquiesced_at_stop' = 'true')`);
         conditions.push(
           or(
             inArray(environmentLeases.status, ["released", "retained"]),
@@ -1572,6 +1577,7 @@ export function environmentService(db: Db) {
        * database owner for the same run and provider resource.
        */
       reusesReusableLeaseId?: string | null;
+      piResumeReservation?: string;
       /**
        * Re-check the environment company binding inside the lease insert
        * transaction. The login routes set this to close the check-to-lease
@@ -1642,6 +1648,8 @@ export function environmentService(db: Db) {
               if (input.assertCompanyBinding) {
                 await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
               }
+              await checkPiAcquisition(tx as unknown as Db, values, input.replacesReusableLeaseId ?? input.reusesReusableLeaseId,
+                input.piResumeReservation);
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
@@ -1757,6 +1765,7 @@ export function environmentService(db: Db) {
               if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
                 companyId: input.companyId, runId: input.heartbeatRunId,
               });
+              await checkPiAcquisition(tx as unknown as Db, values);
               return tx.insert(environmentLeases).values(values).returning().then(rows => rows[0] ?? null);
             });
       if (!row) {

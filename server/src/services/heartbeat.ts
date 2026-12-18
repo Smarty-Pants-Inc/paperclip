@@ -605,6 +605,7 @@ import {
   environmentRuntimeService,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
+import { pendingPiEpoch } from "./pi-custody-debts.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
@@ -2454,6 +2455,7 @@ export function heartbeatService(
         }
       | undefined;
     let pluginWorkerWait: { pending: Promise<boolean> } | null = null;
+    let piCustodyWait: string | undefined;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
     let providerTraceCapture: Awaited<
@@ -4710,6 +4712,12 @@ export function heartbeatService(
         if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
       }
     } catch (outerErr) {
+      // The same pre-dispatch run, its wake and all unread inputs stay durable. Do not manufacture a replacement.
+      if (!legacyAdapterEntered && !nativeDispatchStarted && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery &&
+          run.runtimeMode === "legacy" && !run.nativeSessionId && !run.runnerInstanceId) {
+        piCustodyWait = pendingPiEpoch(outerErr);
+        if (piCustodyWait) return;
+      }
       if (outerErr instanceof ConfigurationSupersededFailure) {
         // Refused at the gate, or after it just before a fresh Runner was spawned: no provider work started.
         const beforeRunnerLaunch = outerErr.beforeRunnerLaunch;
@@ -4906,7 +4914,7 @@ export function heartbeatService(
         // running or queued, force a terminal status before the lease is
         // released, so the UI never shows a finished task as "Live".
         if (
-          latestRun && !pluginWorkerWait &&
+          latestRun && !pluginWorkerWait && !piCustodyWait &&
           !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
@@ -4933,7 +4941,7 @@ export function heartbeatService(
             latestRun?.status,
           );
         if (
-          !pluginWorkerWait && !nativeSessionResumeScheduled &&
+          !pluginWorkerWait && !piCustodyWait && !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
         ) {
@@ -5175,6 +5183,7 @@ export function heartbeatService(
             .catch(err => logger.error({ err, runId: run.id }, "failed to finish native retirement Retry settlement"));
         }
       }
+      if (piCustodyWait) await releaseRunClaimedJustBeforeSuppression(run.id, run, undefined, piCustodyWait);
       if (pluginWorkerWait) await heartbeatQueue.releaseRunForPluginWorker(run, pluginWorkerWait.pending);
       if (configurationSuperseded && legacyCleanupSettled && await requeueConfigurationSupersession(db, run)) {
         // Use the ordinary serialized queue claim, not a second direct executor

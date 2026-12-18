@@ -208,6 +208,7 @@ import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerm
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { containUnsupervisedPi } from "../pi-custody-containment.js";
 import {
   boundedExecutionCleanup,
   EXECUTION_CONTROL_DEADLINE_MS,
@@ -17887,6 +17888,7 @@ async function executePaperclipNativeSessionAttempt(
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
       let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
+      const containment: { release?: Awaited<ReturnType<typeof containUnsupervisedPi>> } = {};
       // Activity saved in the transaction below, published once it has committed (never for a rolled-back attempt).
       const failurePublications: ActivityPublication[] = [];
       // A lock timeout rolls this write back whole, so a fresh attempt is safe.
@@ -17894,6 +17896,7 @@ async function executePaperclipNativeSessionAttempt(
       // the task needs reconciliation instead of its recorded recovery.
       await retryTransientLockContention(() => input.db.transaction(async (tx) => {
         terminalRunToReport = null;
+        containment.release = null;
         failurePublications.length = 0;
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
@@ -18217,6 +18220,15 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (exhausted && !ownershipUnverified && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
+          const target = input.runnerExecutionTarget;
+          if (phase === "terminal_failure" && input.execution.provider.kind === "pi_rpc" && target?.kind === "remote" &&
+            target.transport === "sandbox" && target.leaseId && (!durableRunnerBinding?.environmentLeaseId ||
+              durableRunnerBinding.environmentLeaseId === target.leaseId) && error instanceof NativeProviderTerminalFailure &&
+            error.providerCode === "notification_transport_failed" &&
+            /^Notification transport failed closed: runner_process_termination_unconfirmed:/.test(error.message)) {
+            containment.release = await containUnsupervisedPi(tx as unknown as Db, { companyId, runId, leaseId: target.leaseId },
+              NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS);
+          }
         }
         if (
           updatedRun &&
@@ -18460,6 +18472,18 @@ async function executePaperclipNativeSessionAttempt(
         }
         throw failure;
       });
+      if (containment.release) {
+        // Drain only this failed owner's authenticated runner, never a replacement registered under the same run.
+        // A cleanup acknowledgement is not a durable history receipt. Even a clean return needs frozen comparison.
+        try {
+          if (activeAtFailure?.session.cancel && !activeAtFailure.cancelRequested) {
+            const signal = AbortSignal.timeout(NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS);
+            const cleanup = activeAtFailure.session.cancel({ reason: "runner_process_termination_unconfirmed", signal }).cleanup;
+            await Promise.race([cleanup, new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]);
+          }
+        } catch { /* Lost supervision is why the durable stop-only fallback exists. */ }
+        await containment.release(input.db).catch(() => undefined); // a crash or failed wake leaves the bounded drain deadline
+      }
       for (const publication of failurePublications) publishActivity(publication);
       if (providerRefusal) logger.warn({ runId, failureCode: sourceFailureCode,
         ...providerRefusal.attributes }, "native run failed on a typed provider failure");
