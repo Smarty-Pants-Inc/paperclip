@@ -404,6 +404,8 @@ export async function resolveManagedGitHubIdentitySelection(
     excludeGrantId?: string;
     explicitGrantId?: string;
     repository?: string;
+    /** Ours: decide from saved records only, asking no provider anything (no App installation lookup, no key read). */
+    recordsOnly?: boolean;
   },
   // Separate from run context: only the gateway supplies this after matching an operator binding.
   gatewayIssueReadConnectionId?: string,
@@ -544,6 +546,7 @@ export async function resolveManagedGitHubIdentitySelection(
         const config = connection.config.methodConfig as Record<string, unknown> | undefined;
         const listed = typeof config?.repositories === "string"
           && config.repositories.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === repository);
+        if (context.recordsOnly) return { grant, listed, eligible: listed };
         const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
         return { grant, listed, eligible: installation?.account?.login?.toLowerCase() === owner
           && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
