@@ -37,6 +37,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { isSystemHeldProviderCrash } from "./native-runtime/native-terminal-hold.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -410,6 +411,7 @@ const blocksExecution = (hold: typeof issueRecoveryActions.$inferSelect) =>
 function isOwnedReconciliationHold(hold: typeof issueRecoveryActions.$inferSelect, run: { error?: string | null }) {
   if (hold.kind === "stranded_assigned_issue") return false;
   const interruption = hold.kind === "active_run_watchdog" && ((RESTART_CLASS_FAILURE_CODES as readonly string[]).includes(hold.cause)
+    || isSystemHeldProviderCrash(hold)
     // An older release held this controller launch gap as a pack incompatibility.
     || isLegacyLaunchUnpreparedFailure(hold.cause, run));
   if ((!(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause) && !interruption) || !blocksExecution(hold)) return false;

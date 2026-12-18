@@ -74,8 +74,6 @@ export const RESTART_CLASS_FAILURE_CODES = [
   "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing",
   // A controller held the session warm and did not hand it over: nothing ran in the session.
   NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
-  // The provider crashed at start; the saved session is kept and the next run on it resumes it (native-session-resume.ts).
-  "native_provider_process_crashed",
 ] as const;
 
 /**
