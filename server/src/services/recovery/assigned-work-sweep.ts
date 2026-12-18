@@ -130,7 +130,7 @@ export type AssignedWorkDeps = {
     source: "automation" | "assignment"; triggerDetail: "system"; reason: string;
     payload: Record<string, unknown>; requestedByActorType: "system"; requestedByActorId: null;
     contextSnapshot: Record<string, unknown>;
-    issueStateGuard?: WakeupOptions["issueStateGuard"];
+    issueStateGuard?: NonNullable<WakeupOptions["issueStateGuard"]> & { companyId: string };
   }) => Promise<{ id: string } | null>;
   /** Runs this process executes now. */
   liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
@@ -865,7 +865,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       payload: { issueId: issue.id, mutation: "assigned_work_invariant" },
       // A scheduled retry may win between the claim and wake admission.
       ...(facts.latestRun?.workspaceWait ? { issueStateGuard: {
-        statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
+        companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
         withoutSuccessorOfRunId: facts.latestRun.id,
       } } : {}),
       requestedByActorType: "system", requestedByActorId: null,

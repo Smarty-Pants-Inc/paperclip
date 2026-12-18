@@ -7647,9 +7647,11 @@ export function recoveryService(
       if (!guard?.withoutSuccessorOfRunId) return deps.enqueueWakeup(agentId, opts);
       const issueId = readNonEmptyString(opts.payload.issueId);
       if (!issueId) return null;
-      const [issue] = await db.select(recoveryIssueFields).from(issues).where(eq(issues.id, issueId));
+      const [issue] = await db.select(recoveryIssueFields).from(issues).where(and(
+        eq(issues.companyId, guard.companyId), eq(issues.id, issueId),
+      ));
       if (!issue || issue.assigneeAgentId !== agentId) return null;
-      const waiter = await getLatestIssueRun(issue.companyId, issue.id);
+      const waiter = await getLatestIssueRun(guard.companyId, issue.id);
       if (waiter?.id !== guard.withoutSuccessorOfRunId) return null;
       const { workspaceWait } = await strandedWorkspaceRun(issue, waiter);
       if (!workspaceWait) return null;
