@@ -482,7 +482,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   else logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
   if (paperclipWakePayload) {
-    context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
+    // Carry the current server read through normal wake masking. Only a successful empty read clears prior advice.
+    context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhereResult.status === "fulfilled"
+      ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere }
+      : paperclipWakePayload;
   } else {
     delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
   }
@@ -662,18 +665,18 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
   const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }
-    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions">>) =>
+    & Partial<Pick<Parameters<typeof buildPaperclipTaskMarkdown>[0], "wakeComment" | "wakeComments" | "attachmentOmissions">>,
+    otherTasks = heldElsewhere) =>
     assignmentPrefix
-      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), heldElsewhere, standingChecks].filter(Boolean).join("\n\n")
+      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), otherTasks, standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
-  // The task's brief as a kept native session holds it: the assignment without this wake's comments (their ids, bodies
-  // and files belong to the wake). Runtime selection compares its digest with the last delivered one.
+  // Comments and other live runs are per-wake events, not changes to the assignment. Keep both in the full opening.
   const taskBriefSha256 = taskMarkdownAssignment
-    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] })).digest("hex")
+    ? createHash("sha256").update(markdown({ includeWakeComments: false, wakeComment: null, wakeComments: [], attachmentOmissions: [] }, null)).digest("hex")
     : null;
   if (issueRef) {
     context.paperclipIssue = {
