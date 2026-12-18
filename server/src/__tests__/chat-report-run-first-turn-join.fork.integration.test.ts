@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { prepareConversationTurn } from "../services/agent-conversations.js";
+import { prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
+import { issueService } from "../services/issues.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { claimFirstTurnQueuedInput, readFirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
@@ -46,12 +49,16 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await db.insert(issues).values({ id: issueId, companyId, identifier: `CH${companyId.slice(0, 6).toUpperCase()}-1`, title: "Chat", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: OWNER, conversationState: "active",
       executionRunId: reportRunId });
-    return { companyId, agentId, issueId, reportRunId };
+    const [task] = await db.insert(issues).values({ companyId, title: "Export", status: "done", statusVersion: 2 }).returning();
+    await db.insert(chatTaskHandoffs).values({ companyId, taskId: task.id, conversationId: issueId, agentId, sessionGeneration: 0 });
+    await db.insert(chatCompletionDeliveries).values({ id: deliveryId, companyId, taskId: task.id,
+      statusVersion: task.statusVersion, status: "queued", targetRunId: reportRunId, nextAttemptAt: new Date(0) });
+    return { companyId, agentId, issueId, reportRunId, taskId: task.id };
   }
 
-  const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string) => {
+  const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string, mode?: "queue" | "steer") => {
     const response = await request(h.app(f.companyId, OWNER)).post(`/api/issues/${f.issueId}/comments`)
-      .send({ body, clientRequestId: randomUUID() });
+      .send({ body, clientRequestId: randomUUID(), ...(mode ? { chatDelivery: { mode, runId: f.reportRunId } } : {}) });
     expect(response.status, JSON.stringify(response.body)).toBe(201);
     return response.body.id as string;
   };
@@ -206,6 +213,78 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
       expect((await deferredWakes(f)).some(wake => JSON.stringify(wake.payload).includes(second))).toBe(true);
       if (taken.length === 1) expect(taken).toEqual([first]);
     }
+  }, 120_000);
+
+  it("/new then a prompt before the report starts delivers the prompt in the new session", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    await db.update(heartbeatRuns).set({ status: "queued", startedAt: null }).where(eq(heartbeatRuns.id, f.reportRunId));
+    const reset = await send(f, "/new");
+    const prompt = await send(f, "Which files are ready?");
+    const [report] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.reportRunId)).returning();
+    await prepareConversationTurn(db, await prepareChatCompletionTurn(db, report));
+    await seal(f);
+    expect(await sealed(f)).toEqual([]);
+    await accept(f);
+    await reply(f);
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [prompt])).toEqual([]);
+    const [command] = await runsTaking(f, reset);
+    expect(await prepareConversationTurn(db, command)).toMatchObject({ reset: true, context: { conversationSessionGeneration: 1 } });
+    await endReport({ ...f, reportRunId: command.id }, "succeeded");
+    await releaseReportRun({ ...f, reportRunId: command.id });
+    const next = await runsTaking(f, prompt);
+    expect(next).toHaveLength(1);
+    expect(await prepareConversationTurn(db, next[0])).toMatchObject({ reset: false, context: { conversationSessionGeneration: 1, wakeCommentId: prompt } });
+  }, 120_000);
+
+  it.each(["queue", "steer"] as const)("a person chooses %s during report preparation", async mode => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    const message = await send(f, "Which files are ready?", mode);
+    const view = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`);
+    expect(view.status).toBe(200);
+    await seal(f);
+    const expected = mode === "queue" ? [] : [message];
+    expect(await sealed(f)).toEqual(expected);
+    expect(view.body.firstTurnCommentIds ?? []).toEqual(expected);
+    await accept(f);
+    await reply(f);
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [message])).toEqual(expected);
+    expect(await runsTaking(f, message)).toHaveLength(mode === "queue" ? 1 : 0);
+  }, 120_000);
+
+  it.each(["before", "after"] as const)("a task reopened %s the seal leaves the message to a run that can publish", async when => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    const svc = issueService(db);
+    await prepareConversationTurn(db, await prepareChatCompletionTurn(db, (await runsOf(f))[0]));
+    const message = await send(f, "Which files are ready?");
+    if (when === "before") await svc.update(f.taskId, { status: "todo" });
+    const view = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`);
+    expect(view.status).toBe(200);
+    await seal(f);
+    await accept(f);
+    if (when === "after") await svc.update(f.taskId, { status: "todo" });
+    await expect(svc.addComment(f.issueId, "The export is done.", { agentId: f.agentId, runId: f.reportRunId },
+      { completionReply: true })).rejects.toThrow("chat_completion_superseded");
+    await endReport(f, "succeeded");
+    await releaseReportRun(f);
+    expect(await delivered(f, [message])).toEqual([]);
+    const next = await runsTaking(f, message);
+    expect(next).toHaveLength(1);
+    const [successor] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() })
+      .where(eq(heartbeatRuns.id, next[0].id)).returning();
+    await prepareConversationTurn(db, successor);
+    const answer = await svc.addComment(f.issueId, "The export is still running.", { agentId: f.agentId, runId: next[0].id });
+    expect(answer.createdByRunId).toBe(next[0].id);
+    const expected = when === "before" ? [] : [message];
+    expect(await sealed(f)).toEqual(expected);
+    expect(view.body.firstTurnCommentIds ?? []).toEqual(expected);
   }, 120_000);
 
   it("a message sent while an ordinary (non-report) chat run prepares keeps its own run, as today", async () => {
