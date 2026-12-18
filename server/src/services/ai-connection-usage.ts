@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/shared";
 import { parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
 import type { Db } from "@paperclipai/db";
+import { assertAgySignInAllowed } from "./agy-sign-in.js";
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
@@ -332,11 +333,14 @@ export function parseAgyUsage(stdout: string): Observation {
   for (const rawGroup of groups) {
     const group = object(rawGroup);
     const scope = string(group.name);
-    if (!scope || !Array.isArray(group.buckets)) continue;
+    if (!scope || !/^[A-Za-z0-9][A-Za-z0-9 .&()+_-]{0,79}$/.test(scope) || !Array.isArray(group.buckets)) {
+      throw new ProbeFailure("invalid_response");
+    }
     for (const rawBucket of group.buckets) {
       const bucket = object(rawBucket);
       const id = string(bucket.id);
-      if (!id || (bucket.window !== "5h" && bucket.window !== "weekly")) continue;
+      if (bucket.window !== "5h" && bucket.window !== "weekly") continue;
+      if (!id || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) throw new ProbeFailure("invalid_response");
       const weekly = bucket.window === "weekly";
       const fraction = number(bucket.remaining_fraction);
       const remaining = number(bucket.remaining_amount);
@@ -371,15 +375,33 @@ const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   invalid_response: "The provider did not return usable limit data. Try again later.",
 };
 
+/** Keep the existing usage response fields, never the execution account or path. */
+export function usageMetadata({ agyOsUser, agyEnvironmentId, agyPath, ...metadata }: AiConnectionMetadata) {
+  return metadata;
+}
+
+export function accountUsageSupported(metadata: AiConnectionMetadata, companyId?: string): boolean {
+  const { provider, method, agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  if (!supportsAiConnectionUsage(provider, method, agyOsUser)) return false;
+  if (provider !== "google") return true;
+  if (!companyId || !agyOsUser || agyEnvironmentId === undefined || metadata.routing || metadata.usePaidCredits !== false) return false;
+  try {
+    assertAgySignInAllowed(companyId, { agyOsUser, agyEnvironmentId, agyPath });
+    return true;
+  } catch {
+    // Stale assignments must not advertise usage after the operator disables them.
+    return false;
+  }
+}
+
 export async function probeAiConnectionUsage(
   metadata: AiConnectionMetadata,
   credential: string,
   options: { request?: typeof fetch; db?: Db; companyId?: string } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
-  const { provider, method, agyOsUser, agyEnvironmentId, agyPath } = metadata;
-  const base = { provider, method, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
-  if (provider === "github" || !supportsAiConnectionUsage(provider, method, agyOsUser)
-    || (provider === "google" && (metadata.routing || metadata.usePaidCredits !== false))) {
+  const { provider, agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  const base = { ...usageMetadata(metadata), checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
+  if (provider === "github" || !accountUsageSupported(metadata, options.companyId)) {
     return { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported };
   }
   try {

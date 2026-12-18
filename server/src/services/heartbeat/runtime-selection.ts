@@ -103,6 +103,7 @@ import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-w
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { providerInputRedactor } from "../provider-input-redaction.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -141,6 +142,11 @@ export interface HeartbeatRuntimeSelectionInput {
     instructionsReplayed?: boolean;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
     connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
+    authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
+      connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
+      skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+    }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -1188,7 +1194,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // The native skill-version exception needs the fingerprint's own authorization:
       // replayed skills for exactly the saved task session. A legacy retry source or a
       // preassigned native id never receives it.
-      const replayed = input.session.skillVersionsReplayed ?? [];
+      // A run live across an install can leave a row the fingerprint accepts and a checkpoint it does not account for: when the saved
+      // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
+      const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
+      const replayed = authorized.skillVersionsReplayed;
+      const noticeReplayed = authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
@@ -1200,8 +1210,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
       // The same authority for a session saved while this run's availability notice was in its connection instructions.
-      allowPiConnectionNotice = (input.session.connectionNoticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
-        && requestedNativeSessionId === taskResumeSessionId ? input.session.connectionNoticeReplayed : undefined;
+      allowPiConnectionNotice = (noticeReplayed?.length ?? 0) > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId ? noticeReplayed : undefined;
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
