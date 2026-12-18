@@ -70,10 +70,9 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-/** Tasks that another live run of the same agent holds while this run starts.
- * That run may change them meanwhile, so this run re-reads before reporting. */
+/** Name the tasks to re-read, not the internal runs holding them. */
 async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId: string; runId: string; issueId: string | null }) {
-  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id, runId: heartbeatRunsTable.id })
+  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id })
     .from(issuesTable)
     .innerJoin(heartbeatRunsTable, or(eq(heartbeatRunsTable.id, issuesTable.executionRunId), eq(heartbeatRunsTable.id, issuesTable.checkoutRunId)))
     .where(and(eq(issuesTable.companyId, input.companyId), eq(heartbeatRunsTable.companyId, input.companyId),
@@ -84,7 +83,7 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
   if (!rows.length) return null;
   return [
     "Tasks another run of yours holds (server-generated):",
-    ...rows.map(row => `- ${row.identifier ?? row.id}: run ${row.runId} holds it and may change it while you work.`),
+    ...rows.map(row => `- ${row.identifier ?? row.id}: another run may change it while you work.`),
     "Your own change to such a task can be refused, and that run may take the same step itself. Before you tell anyone what was or was not done on one of these tasks, read the task again and report what it shows now.",
   ].join("\n");
 }
@@ -475,20 +474,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
-  // Ours: the tasks another run of this agent holds are advice, read in the same wave. A failed read leaves the advice
-  // out of this run's prompt (and out of its prompt sections) rather than failing the run's preparation.
-  let heldElsewhere: string | null = null;
-  if (heldElsewhereResult.status === "fulfilled") heldElsewhere = heldElsewhereResult.value;
-  else logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
+  // Only a successful empty read (null) clears prior advice. Omit a failed read from both openings.
+  const heldElsewhere = heldElsewhereResult.status === "fulfilled" ? heldElsewhereResult.value : undefined;
+  if (heldElsewhereResult.status === "rejected") logger.warn({ runId: run.id, err: heldElsewhereResult.reason }, "The tasks other runs hold could not be read; the prompt leaves them out");
   const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
-  if (paperclipWakePayload) {
-    // Carry the current server read through normal wake masking. Only a successful empty read clears prior advice.
-    context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhereResult.status === "fulfilled"
-      ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere }
-      : paperclipWakePayload;
-  } else {
-    delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
-  }
+  if (!paperclipWakePayload) delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
+  else context[PAPERCLIP_WAKE_PAYLOAD_KEY] = agent.adapterType === "paperclip_runner" && heldElsewhere !== undefined
+    ? { ...paperclipWakePayload, tasksHeldByOtherRuns: heldElsewhere } : paperclipWakePayload;
   const safeWakeComments = (paperclipWakePayload?.comments ?? []).flatMap(
     (comment) =>
       typeof comment.id === "string" && typeof comment.body === "string"
@@ -655,9 +647,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
-  // Ours (a shared AI connection): the task prompt's sections beyond the run's own task, named as the prompt is assembled
-  // (managed-ai-session-personal-use.ts TASK_OWN_PROMPT_SECTIONS, default-deny: a section added later counts too). Runtime selection marks the
-  // run with them before the prompt is built (recordPromptSourcesBeyondTask).
+  // Keep other tasks in the shared-connection read record even when their notice travels in compact events.
   const sectionsBeyondTask = promptSectionsBeyondTask({ ...taskMarkdownInput, taskPlan, tasksHeldByOtherRuns: heldElsewhere, standingChecks,
     liveVoiceGuidance });
   if (sectionsBeyondTask.length > 0) context[PROMPT_SECTIONS_BEYOND_TASK_KEY] = sectionsBeyondTask;
