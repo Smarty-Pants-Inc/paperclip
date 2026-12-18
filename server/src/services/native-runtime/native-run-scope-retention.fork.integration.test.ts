@@ -96,3 +96,46 @@ describe("the database pool's sockets", () => {
     }
   }, 120_000);
 });
+
+// A write made in a finished run's scope (a warm session's idle close, a transport's late acknowledgement: callbacks created while the run's
+// scope was active run in it) must not depend on whether the garbage collector has taken the trace yet.
+describe("a timing measured in a run's scope after the run finished", () => {
+  async function lateMeasurement(dropTrace: boolean) {
+    const { runAsCallingRun, callingRun } = await import("./native-runner-execution-driver.js");
+    const { measureCallingRunOperation } = await import("./runner-operation-timing.js");
+    const runId = "00000000-0000-4000-8000-0000000005a3";
+    const rows: string[] = [];
+    const sink = async (event: { message?: string | null }) => { rows.push(String(event.message)); };
+    let keep: ReturnType<typeof createNativeRunTrace> | undefined = createNativeRunTrace({ runId, onEvent: sink, onSpanEvent: sink,
+      onEventBatch: async events => { rows.push(...events.map(event => String(event.message))); } });
+    let rowsAtFinish = 0;
+    const late = new Promise<{ routed: boolean; value: string; rowsAfter: number }>(resolveLate => {
+      // Created inside the run's scope; it fires after the run finished.
+      runAsCallingRun(runId, keep!, () => {
+        setTimeout(() => {
+          const routed = callingRun() !== undefined;
+          void measureCallingRunOperation("runner.transport.command_ack", async () => "done")
+            .then(value => new Promise<void>(settle => setTimeout(settle, 30)).then(() => resolveLate({ routed, value, rowsAfter: rows.length })));
+        }, 400).unref();
+      });
+    });
+    await keep.finish("ok");
+    rowsAtFinish = rows.length;
+    if (dropTrace) { keep = undefined; await collect(); }
+    const out = await late;
+    void keep;
+    return { ...out, rowsAtFinish };
+  }
+
+  it("is not routed to the finished run while its trace is alive, and writes no row; the work is unchanged", async () => {
+    const out = await lateMeasurement(false);
+    expect(out).toMatchObject({ routed: false, value: "done" });
+    expect(out.rowsAfter).toBe(out.rowsAtFinish);
+  }, 60_000);
+
+  it("behaves the same when the trace has been collected", async () => {
+    const out = await lateMeasurement(true);
+    expect(out).toMatchObject({ routed: false, value: "done" });
+    expect(out.rowsAfter).toBe(out.rowsAtFinish);
+  }, 60_000);
+});
