@@ -381,6 +381,26 @@ suite("a failed native run whose finalization is still observed while the task's
     expect((await workspace(f.workspaceId)).metadata?.remoteWorkspaceAbandonedEpochs ?? []).toEqual([]);
   }, 90_000);
 
+  // After a successful recovery (the files saved, the writer released) nothing is left to protect: the continuation restores
+  // from that save and runs. The wait for a predecessor Runner stop applies only while the epoch is dirty and unsaved.
+  it("a fresh continuation proceeds once workspace recovery has saved the files", async () => {
+    const f = await failedObservedRun({ lockHeldBy: "none", owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
+    await recover(f.runId);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, ids.issue));
+    await fs.writeFile(path.join(f.remoteRoot, "notes.txt"), "step 1\nedit saved by the recovery\n");
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(f.workspaceId), runId: f.runId,
+      lease: (await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.leaseId)))[0]! as EnvironmentLease,
+      target: { ...f.box, leaseId: f.leaseId }, assertOwned: async () => undefined, allowUnchangedRelease: false } as Parameters<typeof saveRemoteWorkspace>[0]);
+    expect(await writer(f.workspaceId)).toMatchObject({ dirty: false, writerRunId: null });
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue));
+    const state = readSystemRecovery(hold!.evidence) ?? createSystemRecovery(f.runId);
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, systemRecovery: { ...state, state: "complete" } }, createdAt: new Date(Date.now() - 3 * 3_600_000) })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    const result = await ensureFreshContinuation(db, { companyId: ids.company, runId: f.runId, trigger: "held_recovery", now: new Date(Date.now() + 3 * 3_600_000) });
+    expect(result).not.toMatchObject({ reason: "predecessor_runner_unproven" });
+    expect(result.kind).toBe("continued");
+  }, 90_000);
+
   it("does not hand the workspace on as unchanged when the run failed on an unproven predecessor retirement", async () => {
     const f = await failedObservedRun({ owner: "stopped_boot_expired", cause: "native_predecessor_retirement_unproven" });
     await recover(f.runId);
