@@ -278,7 +278,9 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   const context = parseObject(run.contextSnapshot);
   const wakeContext = parseObject(wake.payload?._paperclipWakeContext);
   const result = parseObject(run.resultJson);
-  if (crossProcessWorkEnabled() || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" ||
+  // An Agent Chat's card answer is not steered into a working reply: its receipt is the card, not a stored comment, so a final that names it after the opening's own final loses the opening's reply
+  // (native-steered-chat-replies.ts). It goes as the chat's next turn; the person's messages saved behind it are still steered (the search goes on past it).
+  if (crossProcessWorkEnabled() || issue.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" ||
       run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || issue.executionRunId !== run.id ||
       issue.status === "done" || issue.status === "cancelled" || agentRunWritesRevoked(run) || result.personStop ||
       parseObject(parseObject(result.queuedSteeringAcknowledgements)[id]).status === "acknowledged" ||
