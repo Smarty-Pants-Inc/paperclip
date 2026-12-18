@@ -31,17 +31,18 @@ describe.skipIf(!support.supported)("a full server and the runs of a member's ow
   let db: Db;
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-fork-member-agent-reserve");
-    db = createDb(database.connectionString, { maxConnections: 8 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
     registerRunStartHandover(null);
-    await db?.$client.end();
     await database?.cleanup();
   });
   beforeEach(async () => {
+    // processRunDispatch caches the process cap by Db. Each scenario must read its own limit.
+    db = createDb(database!.connectionString, { maxConnections: 8 });
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await db?.$client.end();
     registerRunStartHandover(null);
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
