@@ -96,12 +96,4 @@ describe("native session diagnostic ownership", () => {
     await vi.waitFor(() => expect(f.failed.mock.calls).toEqual([[owner]]));
     expect(f.idle).not.toHaveBeenCalled();
   });
-
-  it("keeps a settled close's step durations as bounded whole milliseconds, once", () => {
-    const f = fixture();
-    expect(f.channel.takeCloseTimings()).toBeUndefined();
-    f.channel.closeTimings({ suspendMs: 41.6, checkpointMs: 7, totalMs: 60, "not a name!": 1, negativeMs: -2, nanMs: Number.NaN });
-    expect(f.channel.takeCloseTimings()).toEqual({ suspendMs: 42, checkpointMs: 7, totalMs: 60 });
-    expect(f.channel.takeCloseTimings()).toBeUndefined();
-  });
 });

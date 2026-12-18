@@ -334,13 +334,14 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   try {
     const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
     const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
+    const reason = reasonAttributes(counts)?.reason;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
-        ...(reasonAttributes(counts) ? { [EXECUTION_PREPARATION_SPAN_ATTRS.reason]: reasonAttributes(counts)!.reason } : {}),
+        ...(reason ? { "paperclip.execution.reason": reason } : {}),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
     }, parent ?? ROOT_CONTEXT, span => {
