@@ -503,7 +503,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await ended({ status: "succeeded", reply: "before_ack" });
     const scope = { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: [f.kiwiId] };
     expect((await steeredInputDeliveryRecords(db, scope)).length).toBe(1);
-    expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBeUndefined();
+    // The ACK records delivery, not an answer: KIWI is owed even before its wake is released.
+    expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(f.kiwiId);
     await f.end();
     expect(await steeredInputDeliveryRecords(db, scope)).toEqual([]);
     expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(f.kiwiId);
