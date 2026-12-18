@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { truncate } from "node:fs/promises";
+import { join } from "node:path";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { assets, heartbeatRuns, issues, projects, runnerApiResponseReservations } from "@paperclipai/db";
@@ -71,6 +73,31 @@ describe("saved action results under capture pressure", () => {
     expect(await read(foreign.authority, firstId)).toMatchObject({ status: 404 });
     await server.db.delete(runnerApiResponseReservations).where(eq(runnerApiResponseReservations.assetId, firstId));
     expect(await read(next, firstId)).toMatchObject({ status: 404 });
+  });
+
+  it("reports the committed write on a full store, replays its unsaved receipt and still returns inline data", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
+    const f = await project();
+    const firstId = artifactId(await f.authority.execute(patch(f.projectId, "Kept action")));
+    const saved = (await f.snapshot()).assets.find(row => row.id === firstId)!;
+    // Fill the test store with the real writer's retained object. A sparse tail
+    // avoids writing a GiB of padding to disk; the prefix remains readable.
+    await truncate(join(server.root, "storage", saved.objectKey), RUNNER_API_RESPONSE_MAX_BYTES);
+    await server.db.update(assets).set({ byteSize: RUNNER_API_RESPONSE_MAX_BYTES }).where(eq(assets.id, firstId));
+    await server.db.update(runnerApiResponseReservations).set({ reservedBytes: RUNNER_API_RESPONSE_MAX_BYTES })
+      .where(eq(runnerApiResponseReservations.assetId, firstId));
+    const next = await nextRun(f, [firstId]);
+    const change = patch(f.projectId, "Committed at capacity");
+    const result = await next.execute(change);
+    expect(await new PaperclipRunnerToolAuthority(server.db, next.binding).execute(change)).toEqual(result);
+    expect(result).toMatchObject({ ok: true, status: 200, responseCaptureError: "api_response_company_storage_limit",
+      guidance: expect.stringContaining("response not saved: company capture limit full") });
+    expect(result).not.toHaveProperty("outcome", "unknown");
+    expect(result).not.toHaveProperty("artifact");
+    expect((await f.snapshot()).activity.filter(row => row.action === "project.updated")).toHaveLength(2);
+    expect(await read(next, firstId)).toMatchObject({ status: 206, data: expect.stringContaining("Kept action") });
+    const inline = { ...change, callId: randomUUID(), arguments: { ...change.arguments, body: { description: "Small" } } };
+    expect(await next.execute(inline)).toMatchObject({ ok: true, status: 200, data: { name: "Committed at capacity", description: "Small" } });
   });
 
   it("evicts the finished GET from disk but keeps the PATCH and assigned tool result counted and readable", async () => {
