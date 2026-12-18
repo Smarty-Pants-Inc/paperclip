@@ -966,6 +966,28 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
   return results;
 }
 
+/** A principal's active membership in a company, read once per request or authorization check. The live-event
+ * socket's principal check uses it, so the company scope decision in the same check does not read it again. */
+export function readActiveCompanyMembership(
+  db: Db | DbTransaction,
+  companyId: string,
+  principalType: PrincipalType,
+  principalId: string,
+) {
+  return readOncePerRequest(`membership:${companyId}:${principalType}:${principalId}`, () => db
+    .select()
+    .from(companyMemberships)
+    .where(
+      and(
+        eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.principalType, principalType),
+        eq(companyMemberships.principalId, principalId),
+        eq(companyMemberships.status, "active"),
+      ),
+    )
+    .then((rows) => rows[0] ?? null));
+}
+
 export function authorizationService(db: Db | DbTransaction) {
   return createAuthorizationService(db);
 }
@@ -1139,21 +1161,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalType: PrincipalType,
     principalId: string,
   ) {
-    const key = `membership:${companyId}:${principalType}:${principalId}`;
-    return batchRead(key, () => readOncePerRequest(key, async () => {
-      return db
-        .select()
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, principalType),
-            eq(companyMemberships.principalId, principalId),
-            eq(companyMemberships.status, "active"),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-    }));
+    return batchRead(`membership:${companyId}:${principalType}:${principalId}`,
+      () => readActiveCompanyMembership(db, companyId, principalType, principalId));
   }
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {
@@ -1315,7 +1324,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   async function loadAgent(agentId: string): Promise<AgentAuthorizationRow | null> {
-    return batchRead(`agent:${agentId}`, async () => {
+    // One authorization check (a live event's decision) can load the same agent in two of its steps: read it once.
+    return batchRead(`agent:${agentId}`, () => readOncePerAuthorizationCheck(`agent-row:${agentId}`, async () => {
       return db
         .select({
           id: agents.id,
@@ -1328,7 +1338,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         .from(agents)
         .where(eq(agents.id, agentId))
         .then((rows) => rows[0] ?? null);
-    });
+    }));
   }
 
   async function loadProject(projectId: string): Promise<ProjectAuthorizationRow | null> {
