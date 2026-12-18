@@ -1184,6 +1184,9 @@ export async function resolveExternalChatResponseWaitAuthorizationInTransaction(
   // repeated lock as a no-op.
   const issueQuery = tx
     .select({
+      hasChannel: sql<boolean>`${issues.originKind} = 'chat_channel' or exists (
+        select 1 from ${chatConversations} where ${chatConversations.companyId} = ${binding.companyId}
+        and ${chatConversations.issueId} = ${binding.issueId})`,
       assigneeAgentId: issues.assigneeAgentId,
       executionRunId: issues.executionRunId,
       checkoutRunId: issues.checkoutRunId,
@@ -1235,7 +1238,9 @@ export async function resolveExternalChatResponseWaitAuthorizationInTransaction(
   )
     return "revoked";
   const directContext = answerContext?.authorizationContext ?? run?.contextSnapshot;
-  const inheritedReviewWait = run && !externalChatWaitCandidate(directContext, binding)
+  // A handoff can cross tasks or agents. Failing the GitHub provenance
+  // check on an ordinary task is not a revoked channel response wait.
+  const inheritedReviewWait = run && issue?.hasChannel && !externalChatWaitCandidate(directContext, binding)
     ? await readInheritedGitHubReviewWait(tx, run) : null;
   if (inheritedReviewWait?.kind === "revoked") return "revoked";
   const authorizationContext = inheritedReviewWait?.context ?? directContext;
