@@ -22,6 +22,7 @@ const reasons = {
   harness_probe_unexpected_output: "The execution test did not return the expected response. Run the agent test in Configuration to inspect the failed checks.",
   runner_revision_mismatch: "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
   environment_target_unsupported: "The selected environment does not support this adapter. Choose a compatible environment or change the adapter.",
+  environment_secret_company_mismatch: "The environment's secret belongs to another company. Choose an environment configured for this company or ask an administrator to set one up.",
   test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration. Paperclip will retry automatically.",
   required_plugin_unavailable: "A required plugin is unavailable. Check the plugin's status in Settings. Paperclip will retry automatically.",
   invalid_lifecycle_result: "A required plugin returned an invalid result. Check the plugin's status in Settings. Paperclip will retry automatically.",
@@ -44,7 +45,7 @@ const publicSetupCodes = {
   ai_connection_incompatible: "ai_connection_unavailable", ai_connection_unavailable: "ai_connection_unavailable",
   ai_connection_credential_not_shared: "ai_connection_unavailable", harness_auth_failed: "authentication_failed",
   harness_model_unavailable: "model_unavailable", test_environment_unavailable: "environment_unavailable",
-  environment_target_unsupported: "environment_unavailable",
+  environment_target_unsupported: "environment_unavailable", environment_secret_company_mismatch: "environment_unavailable",
   harness_command_unavailable: "command_unavailable", harness_cwd_invalid: "working_directory_unavailable",
   harness_test_failed: "verification_failed", harness_probe_unexpected_output: "verification_failed",
 } as const;
@@ -54,13 +55,15 @@ export function lifecycleSetupFailure(storedCode: unknown) {
   const code = typeof storedCode === "string" && Object.hasOwn(publicSetupCodes, storedCode)
     ? publicSetupCodes[storedCode as keyof typeof publicSetupCodes] : "setup_failed";
   const [title, nextAction] = setupFailures[code];
-  return { code, title, nextAction: storedCode === "ai_connection_required" ? reasons.ai_connection_required : nextAction };
+  return { code, title, nextAction: storedCode === "ai_connection_required" || storedCode === "environment_secret_company_mismatch"
+    ? reasons[storedCode] : nextAction };
 }
 
 const transientCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "40001", "40P01", "53300", "57P01"]);
 const configurationFailures = new Set([
   "ai_connection_required", "harness_auth_failed", "harness_model_unavailable",
   "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output", "environment_target_unsupported",
+  "environment_secret_company_mismatch",
 ]);
 
 export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error: unknown): boolean {
