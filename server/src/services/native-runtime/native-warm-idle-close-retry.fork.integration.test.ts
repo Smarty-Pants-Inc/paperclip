@@ -3,13 +3,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { completionContracts, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import { completionContracts, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { afterAll, expect, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, DurablePrpControlPlane }
   from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
+import { NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import {
   closeIdleWarmNativeSessionsForRestart, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
@@ -31,7 +34,13 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
   });
 
   realProcessIt.each(["first write commits", "first write refused", "late refusal", "late commit", "retained runner", "expiry then idle"])(
-    "one warning per close reason and a restorable journal after failed idle close: %s", async scenario => {
+    "one warning per close reason and a restorable journal after failed idle close: %s", exerciseOwner, 150_000);
+  const endings = ["failed turn", "failed close", "saved expiry", "forced sweep", "live owner", "stale generation"];
+  realProcessIt.each(endings)("the next controller checks the warm owner after finalization: %s", exerciseOwner, 90_000);
+
+  async function exerciseOwner(scenario: string) {
+    const checkWait = endings.includes(scenario);
+    const failTurn = scenario === "failed turn" || scenario === "failed close";
     // Keep the real schedule's shape, only shorter: fast retries, then a backoff.
     Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });
     const { companyId, agentId, runtimeRoot } = environment.current;
@@ -49,7 +58,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     runtimeContext.instructions.bundle = await materializeAsset([{ path: "AGENTS.md", mode: 0o444,
       content: Buffer.from("Complete only the controlled fixture task.\n") }]);
     runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
-    const lifecyclePolicy = { mode: "warm" as const, idleTimeoutMs: 2_000 };
+    const lifecyclePolicy = { mode: "warm" as const, idleTimeoutMs: checkWait ? 300_000 : 2_000 };
     const execution = buildNativeExecutionInput({
       companyId, agentId, runId: fixture.runId, provider: "codex",
       issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: issue!.description, workMode: "standard" },
@@ -72,7 +81,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
     const journalDirectory = join(root, "control-plane");
     const retained = scenario === "retained runner";
     const expiry = scenario === "expiry then idle";
-    const sandbox = retained || expiry;
+    const sandbox = retained || expiry || checkWait;
     const stateDirectory = join(workspace, ".paperclip-runtime", "paperclip-runner", "sessions",
       createHash("sha256").update(fixture.native.normalizedSessionId).digest("hex"), "runner");
     const children: ChildProcess[] = [];
@@ -147,11 +156,75 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         end $$;
         create trigger intercept_warm_close_event before insert on heartbeat_run_events
           for each row execute function intercept_warm_close_event();`));
+      // A missing instruction file fails the turn after result acceptance. In one case the stopped
+      // collection also fails until the file returns: the first close must leave a retryable owner.
+      const missing = join(workspace, "removed-instruction");
       const running = executePaperclipNativeSession({ db, execution, backend, useRunnerd: true,
         runnerExecutionTarget: sandbox ? target : undefined, runnerIngressAuthorized: sandbox,
-        instructionWorkingCopy: { hasChanges: async () => false, collectStopped: async () => {}, retirementFailed: async () => { attempts++; } },
+        instructionWorkingCopy: { hasChanges: async () => { if (failTurn) await readFile(missing); return false; },
+          collectStopped: async () => { if (scenario === "failed close") await readFile(missing); }, retirementFailed: async () => { attempts++; } },
         runnerInstanceId: fixture.native.runnerInstanceId, turnTimeoutMs: 30_000 });
-      await expect(running).resolves.toMatchObject({ exitCode: 0, timedOut: false });
+      if (failTurn) await expect(running).rejects.toMatchObject({ code: "ENOENT" });
+      else await expect(running).resolves.toMatchObject({ exitCode: 0, timedOut: false });
+      if (checkWait) {
+        const runId = fixture.runId;
+        const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
+        const held = () => warmNativeSessionHeldOnSandbox({ environmentId, providerLeaseId, ownerRunId: runId });
+        const before = await readOwner();
+        expect(before.resultId).toBeTruthy();
+        expect(held()).toBe(scenario !== "failed turn");
+        if (scenario === "failed close") {
+          expect(before.failureDetail?.warmSessionClosed).toBeUndefined();
+          expect(before.failureDetail?.warmSessionEnded).toBeUndefined();
+          await writeFile(missing, "restored");
+          await waitForCondition("a failed turn's close is retried", () => !held(), 8_000);
+        }
+        if (scenario === "stale generation") await db.update(nativeRunFinalizations)
+          .set({ controllerGeneration: before.controllerGeneration + 1 }).where(eq(nativeRunFinalizations.runId, runId));
+        if (!failTurn && scenario !== "live owner") {
+          expect(await closeWarmNativeSessionsForEnvironment({ db, environmentId, providerLeaseId, ownerRunId: runId,
+            reason: "warm window ended", forceStopUnsettled: scenario === "forced sweep" })).toMatchObject({ closed: 1, failed: 0 });
+        }
+        // Both the finalizer claim and the status commit normally clear the previous failure detail.
+        await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+        const finalized = await readOwner();
+        expect(finalized).toMatchObject({ phase: "committed", resultId: before.resultId });
+        const [ownerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        expect(ownerRun!.status).toBe("succeeded");
+        const checkpoint = ownerRun!.runnerProfileJson?.sessionCheckpoint as { providerSessionId: string };
+        expect(checkpoint.providerSessionId).toBeTruthy();
+        // As in the hand-over fixture, name the holder's live PID under a different boot to read
+        // the wait from its peer. Preserve the binding of any real receipts the close wrote.
+        const other = randomUUID(), leaseOwner = randomUUID(), next = randomUUID();
+        await db.update(nativeRunFinalizations).set({ controllerBootId: other,
+          failureDetail: sql`replace(${nativeRunFinalizations.failureDetail}::text, ${finalized.controllerBootId}, ${other})::jsonb` })
+          .where(eq(nativeRunFinalizations.runId, runId));
+        const followup = { ...execution, binding: { ...execution.binding, runId: next } };
+        await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+          nativeSessionId: ownerRun!.nativeSessionId, invocationSource: "automation", contextSnapshot: { issueId },
+          runnerProfileJson: { nativeExecutionInput: followup, sessionCheckpoint: { providerSessionId: checkpoint.providerSessionId } } });
+        await db.insert(nativeRunFinalizations).values({ runId: next, companyId, issueId, phase: "observed", leaseOwner,
+          controllerBootId: before.controllerBootId, recoveryHistory: [{ disposition: "same_run_resume", controllerBootId: before.controllerBootId,
+            evidence: { waitingForOwner: { runId, controllerBootId: other } } }] });
+        const check = () => waitForWarmPredecessorOfSameRunRetry({ db, execution: followup, leaseOwner });
+        if (scenario === "live owner" || scenario === "stale generation") {
+          expect(finalized.failureDetail?.warmSessionClosed).toBeUndefined();
+          expect(finalized.failureDetail?.warmSessionEnded).toBeUndefined();
+          await expect(check()).rejects.toBeInstanceOf(NativeControllerRecoveryWaitingError);
+        } else {
+          await expect(check()).resolves.toBeUndefined();
+          if (scenario === "saved expiry") expect(finalized.failureDetail?.warmSessionClosed).toMatchObject({ controllerBootId: before.controllerBootId });
+          else {
+            expect(finalized.failureDetail?.warmSessionClosed).toBeUndefined();
+            expect(finalized.failureDetail?.warmSessionEnded).toMatchObject({ controllerBootId: before.controllerBootId,
+              controllerGeneration: before.controllerGeneration, disposition: "ended_not_saved" });
+          }
+          await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) })
+            .where(eq(nativeRunFinalizations.runId, runId));
+          await expect(check()).rejects.toBeInstanceOf(NativeControllerRecoveryWaitingError);
+        }
+        return;
+      }
       if (retained) {
         // An unreachable live Runner cannot complete suspension. Its real sandbox retirement scripts must
         // check the exact process identity again when the inventory becomes available.
@@ -233,6 +306,7 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
         await plane.stop();
       }
     } finally {
+      if (checkWait) await closeWarmNativeSessionsForEnvironment({ db, environmentId, providerLeaseId, reason: "fixture cleanup" });
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       if (intercept) await db.execute(sql.raw(`drop trigger if exists intercept_warm_close_event on heartbeat_run_events;
         drop function if exists intercept_warm_close_event(); drop sequence if exists warm_close_event_attempts;`));
@@ -241,5 +315,5 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       await rm(codexHome, { recursive: true, force: true });
       await rm(restartRoot, { recursive: true, force: true });
     }
-  }, 150_000);
+  }
 });
