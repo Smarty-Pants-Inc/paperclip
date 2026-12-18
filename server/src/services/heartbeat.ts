@@ -2368,12 +2368,22 @@ export function heartbeatService(
     let requiredWorkspaceRestoreEvidence: Record<string, unknown> | null = null;
     let providerResourceDispositionForRun:
       ProviderResourceDisposition | undefined;
-    const preserveNativeWorkspaceOnFailure = async () => {
+    const preserveNativeWorkspaceOnFailure = async (preparationFailure?: { error: unknown }) => {
       const failureRun = await getRun(run.id);
       if (failureRun?.runtimeMode === "native"
         && (parseObject(failureRun.runnerProfileJson?.nativeWorkspaceSync).state === "prepared"
           || parseObject(failureRun.runnerProfileJson?.remoteWorkspace).state === "prepared")) {
         if (!nativeRunHasNoWorkspaceAccess(failureRun)) providerResourceDispositionForRun = "stop_and_retain";
+        // Workspace preservation ends an owned retry. Give an unstarted session its bounded
+        // preparation retry first; checkpoint resumes still use the original failure path.
+        if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
+          && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
+          const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
+          if (outcome === "handed_back" || outcome === "not_owned") {
+            nativeOwnershipHeld = true;
+            return false;
+          }
+        }
         try {
           await preserveNativeFailedWorkspace(db, failureRun, {
             allowPreterminal: true,
@@ -2388,13 +2398,8 @@ export function heartbeatService(
       }
       return !nativeOwnershipHeld;
     };
-    // A same-run retry holds the run's own coordinator lease (its resume claim), and preserving the workspace reads
-    // that lease as another owner's hold. Nothing else would ever retry the run: hand it back to its same-run retry
-    // (bounded), or, past the bound or after a Stop, release only its lease so the ordinary failure settles it.
     let resumeHandedBack = false, awaitingPredecessorRetirement = false;
-    const handBackFailedResumeClaim = async (failureError: unknown): Promise<"handed_back" | "released" | "not_owned"> => {
-      const leaseOwner = runOptions.nativeRestartRecovery ? undefined : runOptions.nativeLeaseOwner;
-      if (!leaseOwner || run.runtimeMode !== "native" || legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return "not_owned";
+    const handBackFailedResumeClaim = async (failureError: unknown, claim: { leaseOwner: string; attempt: number }) => {
       const failure = describeReattachPreparationFailure(failureError,
         failedPreparation && failedPreparation.error === failureError ? failedPreparation.step : undefined);
       // The attempt may still hold its warm predecessor's agent directory, released (and the predecessor retired)
@@ -2403,10 +2408,11 @@ export function heartbeatService(
       const nextAttemptAt = new Date(Date.now()
         + (awaitingPredecessorRetirement ? RESUME_PREPARATION_RETIREMENT_BOUND_MS : RESUME_PREPARATION_RETRY_MS));
       const handBack = await handBackFailedResumePreparation({ db, companyId: run.companyId, runId: run.id,
-        leaseOwner, failure, nextAttemptAt }).catch(handBackError => {
+        ...claim, failure, nextAttemptAt }).catch(handBackError => {
         logger.warn({ err: handBackError, runId: run.id }, "a failed same-run retry could not be handed back");
         return null;
       });
+      if (handBack?.outcome === "preserve_workspace") return handBack.outcome;
       if (handBack?.outcome === "handed_back") {
         nativeSessionResumeScheduled = true;
         // Due when the hand-back made it due: never past the bound of an owner wait the retry carries.
@@ -4666,12 +4672,8 @@ export function heartbeatService(
           logger.warn({ err: error, runId: run.id }, "could not prepare a fresh sandbox for the next attempt; keeping the failed workspace");
           return null;
         });
-        let workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure();
-        if (!workspacePreserved) {
-          const handBack = await handBackFailedResumeClaim(err);
-          if (handBack === "handed_back") return;
-          if (handBack === "released") workspacePreserved = await preserveNativeWorkspaceOnFailure();
-        }
+        const workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure({ error: err });
+        if (resumeHandedBack) return;
         if (!predecessorRetirementFallback && !workspacePreserved) {
           const claim = runOptions.nativeRestartRecovery;
           let releaseFailed = false;
@@ -4811,13 +4813,8 @@ export function heartbeatService(
         if (cancelledBeforeDispatch) {
           logger.info({ runId: run.id }, "run preparation stopped after cancellation");
         } else {
-          let handedBack = false;
-          if (!await preserveNativeWorkspaceOnFailure()) {
-            const handBack = await handBackFailedResumeClaim(outerErr);
-            handedBack = handBack === "handed_back";
-            if (handBack === "released") await preserveNativeWorkspaceOnFailure();
-          }
-          if (!handedBack && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+          await preserveNativeWorkspaceOnFailure({ error: outerErr });
+          if (!resumeHandedBack && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
             await runCompletion.failRunSetup({
               run, runId, outerErr, signal: executionControl.controller.signal,
               // The claim was just given back: recovery may already own the run, so only a lapsed lease may be failed.

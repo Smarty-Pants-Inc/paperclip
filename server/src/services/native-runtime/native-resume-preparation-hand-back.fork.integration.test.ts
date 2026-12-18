@@ -205,7 +205,7 @@ describe("a same-run retry whose preparation fails before provider work", () => 
           waitingForOwner: { ...waitingForOwner, since: new Date(Date.now() - 30_000).toISOString() } } }] })
       .where(eq(nativeRunFinalizations.runId, runId));
     const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
-    expect(await handBackFailedResumePreparation({ db, companyId, runId, leaseOwner,
+    expect(await handBackFailedResumePreparation({ db, companyId, runId, leaseOwner, attempt: 0,
       failure: describeReattachPreparationFailure(new Error("agent_files_copy_insert_failed"), "instructions"),
       nextAttemptAt: new Date(Date.now() + RESUME_PREPARATION_RETIREMENT_BOUND_MS) })).toMatchObject({ outcome: "handed_back" });
     expect((await readOwner()).failureDetail).toMatchObject({ waitingForOwner: { runId: waitingForOwner.runId,
@@ -387,7 +387,7 @@ describe("a same-run retry whose preparation fails before provider work", () => 
 
   it("keeps the claim's owner wait and clock when a preparation fails after restart recovery appended its entry", async () => {
     const { companyId, runId, leaseOwner, waitingForOwner, readOwner, bound } = await claimedAfterOwnerWait(WARM_OWNER_HANDOVER_TIMEOUT_MS - 2_000);
-    expect(await handBackFailedResumePreparation({ db, companyId, runId, leaseOwner,
+    expect(await handBackFailedResumePreparation({ db, companyId, runId, leaseOwner, attempt: 0,
       failure: describeReattachPreparationFailure(new Error("agent_files_copy_insert_failed"), "instructions"),
       nextAttemptAt: new Date(Date.now() + 5_000) })).toMatchObject({ outcome: "handed_back" });
     const handedBack = await readOwner();
