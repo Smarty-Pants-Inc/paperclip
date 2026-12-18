@@ -14738,6 +14738,7 @@ async function executePaperclipNativeSessionAttempt(
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
   let keptCrash: KeptPiCrash | null = null;
+  let crashResumeOpened = false;
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -17132,6 +17133,7 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onSession: async (session) => {
+              if (session && requireSameSession) crashResumeOpened = true;
               // Publication proves that the successor Runner started successfully.
               // Persist before a held run can survive another server restart. A new
               // provider generation differs from this exact key and remains a loss.
@@ -17812,7 +17814,13 @@ async function executePaperclipNativeSessionAttempt(
       }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
         eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
         .catch(() => undefined);
-      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      // The Runner may refuse run.attach without a typed provider failure. This is the one
+      // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
+      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
+        startupFailure === "native_session_interrupted" || startupFailure === NATIVE_PROVIDER_STATE_INCOMPATIBLE
+        || startupFailure === "provider_session_open_rejected" || startupFailure === "provider_session_open_timeout"
+      ) ? NATIVE_CHECKPOINT_RESUME_REFUSED : startupFailure;
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
@@ -18334,7 +18342,7 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
-        const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+        const resumeRefusedSuccessor = !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
           && !findNativeCheckpointResumeRefusal(error)
@@ -25883,7 +25891,8 @@ async function createRunnerdBackendWithinSessionClaim(
             sql`${heartbeatRuns.id} <> ${input.execution.binding.runId}`,
           )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
           const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
-          const repeated = crashesBefore >= allowed;
+          // A kept session has no replacement budget, including on a host without a sandbox lease.
+          const repeated = crashesBefore >= allowed && snapshot.providerRecoveryPolicy !== "same_session_only";
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
             providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
             providerFailedStage: result.providerFailedStage ?? null,
@@ -25892,7 +25901,7 @@ async function createRunnerdBackendWithinSessionClaim(
             kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal"), crashesBefore, repeated },
             repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
               : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
-          if (repeated && snapshot.providerRecoveryPolicy !== "same_session_only") return { ...result, repeatedProviderCrash: true as const };
+          if (repeated) return { ...result, repeatedProviderCrash: true as const };
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
