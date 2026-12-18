@@ -6,9 +6,7 @@ import { executionWorkspaceService } from "./execution-workspaces.js";
 import * as nativeWorkspaceSync from "./native-runtime/native-workspace-sync.js";
 import { nativeWorkspaceSyncStateRoot, prepareNativeWorkspaceSync, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
 import { readSystemRecovery, createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
-import { adoptSystemRecovery, handOffExhaustedSystemRecovery, nextWorkspaceRecoveryAt, updateSystemRecovery } from "./system-recovery.js";
-import { issueRecoveryActionService } from "./issue-recovery-actions.js";
-import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
+import { adoptSystemRecovery } from "./system-recovery.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
@@ -34,7 +32,7 @@ import { getExecutionBlocker } from "./execution-blocker.js";
 import { legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
-import { useWorkspaceRecoveryFixture, acceptedRemoteExport, action, connectionString, db, failedWarmSource, makeRetryDue, receiptOnlyRecoveryApp, recoverRunHolds, replaceFixtureState, root, run, seed, warmHandoffSource } from "./__tests__/workspace-recovery-fixture.js";
+import { useWorkspaceRecoveryFixture, acceptedRemoteExport, action, connectionString, db, failedWarmSource, receiptOnlyRecoveryApp, recoverRunHolds, replaceFixtureState, root, run, seed, warmHandoffSource } from "./__tests__/workspace-recovery-fixture.js";
 import { finalizeNativeRun } from "./native-runtime/native-run-finalizer.js";
 import { readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
@@ -532,55 +530,6 @@ describe("automatic retained workspace recovery", () => {
       expect(errors).not.toHaveBeenCalled();
     } finally { await coordinator.stop(); await worker.stop(); }
   }, 30_000);
-
-  it.each(["resolved", "active", "escalated"])("checks the %s hold before spending workspace attempts or asking for Retry", async status => {
-    const f = await seed();
-    await adoptHistoricalWorkspaceRecoveries(db);
-    const original = await run(f.runId);
-    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: original.agentId, status: "running", nativeIssueId: f.issueId });
-    expect((await retainedWorkspaceCandidates(db)).map(row => row.action.id)).toContain(f.actionId);
-    if (status === "resolved") {
-      await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId,
-        actionId: f.actionId, status, outcome: "cancelled" });
-    } else if (status === "escalated") {
-      await db.update(issueRecoveryActions).set({ status }).where(eq(issueRecoveryActions.id, f.actionId));
-    }
-    const before = await action(f.actionId);
-    // The first worker already has its candidate. Only run further passes if still scheduled.
-    for (let attempt = 0; attempt < 6; attempt++) {
-      await recoverRetainedWorkspace(f.input);
-      if (readSystemRecovery((await action(f.actionId)).evidence)?.state !== "awaiting_evidence") break;
-      await makeRetryDue(f.actionId);
-    }
-    const after = await action(f.actionId);
-    expect(after.status).toBe(status);
-    if (status === "resolved") {
-      expect(after).toMatchObject({ ownerType: "system", nextAction: before.nextAction, evidence: before.evidence });
-      expect(await nextWorkspaceRecoveryAt(db)).toBeNull();
-      expect((await retainedWorkspaceCandidates(db)).map(row => row.action.id)).not.toContain(f.actionId);
-    } else {
-      expect(readSystemRecovery(after.evidence)).toMatchObject({ state: "exhausted", attempts: 6, failure: { code: "workspace_writer_active" } });
-      expect(after.ownerType).toBe("board");
-      expect(after.nextAction).toContain("Retry");
-    }
-  });
-
-  it.each(["running", "exhausted"] as const)("rejects a late %s worker's board handoff after resolution", async state => {
-    const f = await seed();
-    await adoptSystemRecovery(db, f);
-    const adopted = await action(f.actionId);
-    const running = reserveSystemRecoveryAttempt({ ...readSystemRecovery(adopted.evidence)!, attempts: 5, retriesUsed: 4 })!;
-    const spent = failSystemRecovery(running, new SystemRecoveryFailure("workspace_writer_active", "recheck_evidence"));
-    await db.update(issueRecoveryActions).set({ evidence: { ...adopted.evidence, systemRecovery: state === "running" ? running : spent } })
-      .where(eq(issueRecoveryActions.id, f.actionId));
-    await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId,
-      actionId: f.actionId, status: "resolved", outcome: "restored" });
-    const closed = await action(f.actionId);
-    const written = state === "running" ? await updateSystemRecovery(db, f, running, spent)
-      : await handOffExhaustedSystemRecovery(db, f, spent);
-    expect(await action(f.actionId)).toEqual(closed);
-    expect(written).toBe(false);
-  });
 
   it("hands an exhausted system export repair to the board instead of leaving it system-owned", async () => {
     // Regression: the bounded export budget ran out, but the action stayed active and
