@@ -13,6 +13,7 @@ let threadId = `fold-${randomUUID()}`;
 let turnId;
 let scripted = false;
 let hello = false;
+let steers = [];
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const tag = (text) => text.match(/FOLD-UNDER-READER ([A-Za-z0-9]+)/)?.[1] ?? 'x';
@@ -44,7 +45,15 @@ async function execute() {
     send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
     return;
   }
-  for (let stage = 1; stage <= STAGES; stage += 1) { await commentary(stage); await command(stage); }
+  for (let stage = 1; stage <= STAGES; stage += 1) {
+    await commentary(stage); await command(stage);
+    // A message steered into this turn gets its own short answer at the next step, as a real agent's would.
+    while (steers.length) {
+      const id = `steer-${turnId}-${steers.length}-${stage}`;
+      steers.shift();
+      send({ method: 'item/completed', params: { threadId, turnId, item: { id, type: 'agentMessage', phase: 'commentary', text: `Steered answer ${label}: two plus two is four, and the earlier work continues.` } } });
+    }
+  }
   const text = [1, 2, 3].map((index) => `Final answer paragraph ${index}: the work is done and the checks passed.`).join('\n\n');
   send({ method: 'item/completed', params: { threadId, turnId, item: { id: `answer-${turnId}`, type: 'agentMessage', phase: 'final_answer', text } } });
   await sleep(FINAL_MS);
@@ -71,6 +80,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       process.stderr.write(`fold fixture: ${error.message}\n`);
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: { message: error.message } } } });
     }), 50);
-  } else if (method === 'turn/steer') send({ id, result: { turnId } });
+  } else if (method === 'turn/steer') { steers.push(JSON.stringify(message.params ?? '')); send({ id, result: { turnId } }); }
   else if (id != null) send({ id, result: {} });
 });
