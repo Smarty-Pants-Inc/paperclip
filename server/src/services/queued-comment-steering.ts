@@ -173,6 +173,12 @@ export async function getSteerableSessionDisposition(
 export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string;
 }): Promise<string | null> {
+  return (await steeredOpeningInstruction(executor, input))?.text ?? null;
+}
+
+export async function steeredOpeningInstruction(executor: Pick<Db, "select">, input: {
+  companyId: string; runId: string; messageId: string;
+}) {
   const [run] = await executor.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
   const context = (run?.context ?? {}) as Record<string, unknown>;
@@ -203,7 +209,10 @@ export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
     isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
   if (!earlier.length) return null;
   const many = earlier.length > 1;
-  return `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`;
+  return {
+    text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
+    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+  };
 }
 
 /** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
@@ -238,7 +247,8 @@ export async function deliverSteeredMessage(db: Db, input: {
   onAcknowledged?: () => Promise<void>;
   peerIpc?: PeerIpcService;
   localBootId?: string;
-}) {
+  openingInstruction?: Awaited<ReturnType<typeof steeredOpeningInstruction>>;
+}): Promise<{ turnId: string; combinedOpeningId?: string; afterEventSeq?: number }> {
   const existing = await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
   }, input.expectedTurnId);
@@ -246,18 +256,21 @@ export async function deliverSteeredMessage(db: Db, input: {
 
   // Only the delivered copy changes. The stored comment, digests and receipts keep the person's words.
   const copy = await steerableCopy(input.executor ?? db, input);
-  const note = await steeredOpeningNote(input.executor ?? db, input).catch(() => null);
-  const message = note ? copy + note : copy;
+  const note = input.openingInstruction === undefined
+    ? await steeredOpeningInstruction(input.executor ?? db, input).catch(() => null) : input.openingInstruction;
+  const message = note ? copy + note.text : copy;
+  const attribution = note?.combinedOpeningId ? { combinedOpeningId: note.combinedOpeningId } : {};
 
   const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);
   try {
-    return await steerNativeSession({
+    const result = await steerNativeSession({
       runId: input.runId,
       correlationId: input.messageId,
       message,
       expectedTurnId: input.expectedTurnId,
       onAcknowledged,
     });
+    return { ...result, ...attribution };
   } catch (error) {
     const peerEnabled = input.peerIpc ? input.peerIpc.isConfigured() : peerIpcConfigured();
     if (
@@ -302,7 +315,7 @@ export async function deliverSteeredMessage(db: Db, input: {
     }
     if (sent.result?.delivered && sent.result.steeredTurnId) {
       if (onAcknowledged) void Promise.resolve().then(onAcknowledged).catch(() => undefined);
-      return { turnId: sent.result.steeredTurnId };
+      return { turnId: sent.result.steeredTurnId, ...attribution };
     }
     throw toPeerSteeringError(sent.result?.ignoredReason);
   }

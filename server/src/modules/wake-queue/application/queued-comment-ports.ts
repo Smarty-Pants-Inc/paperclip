@@ -201,11 +201,12 @@ export interface QueuedCommentSteeringTransaction<Identity> {
   readReplayQueue(): Promise<QueuedCommentQueueSnapshot>;
   readPendingQueue(): Promise<QueuedCommentQueueSnapshot>;
   assertDeliveryAllowed(): Promise<void>;
-  deliver(message: string, identity: Identity | null): Promise<{ turnId: string }>;
+  deliver(message: string, identity: Identity | null): Promise<{ turnId: string; combinedOpeningId?: string }>;
   /** Locks the run after provider acknowledgement and commits the receipt and queue change together. */
   acceptAcknowledgement(input: {
     identity: Identity | null;
     turnId: string;
+    combinedOpeningId?: string;
     remainingIds: string[];
   }): Promise<QueuedCommentQueueSnapshot | null>;
 }

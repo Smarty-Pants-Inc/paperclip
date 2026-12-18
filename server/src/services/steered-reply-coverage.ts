@@ -16,10 +16,35 @@ export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summa
  *  - the server's own summary of a run (a failure or stop notice) is never an answer.
  */
 export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; runId: SQL; agentId: SQL; commentId: SQL; ackAt: SQL;
-  /** The opening question can share the turn, but a final naming only the steer does not answer it. */
+  /** The input being checked, when checking the opening as well as the steer. */
   answerId?: SQL;
 }): SQL {
   const { companyId, issueId, runId, agentId, commentId, ackAt } = input;
+  // Pi lists the steers in its single final, not the opening. Only the opening of
+  // this very turn can share that reply. Continuous receipts are checked separately.
+  const combined = input.answerId ? sql`or (
+    rr.status = 'succeeded' and rr.context_snapshot->>'wakeCommentId' = ${input.answerId}
+    and ${input.answerId} <> ${commentId}
+    and rr.result_json->'queuedSteeringAcknowledgements'->(${commentId})->>'combinedOpeningId' = ${input.answerId}
+    and en.payload#>>'{prpEvent,turnId}' = (select first_turn.payload#>>'{prpEvent,turnId}' from heartbeat_run_events first_turn
+      where first_turn.company_id = rr.company_id and first_turn.run_id = rr.id and first_turn.event_type = 'turn.started'
+      order by first_turn.seq limit 1)
+    and coalesce(rr.context_snapshot->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
+    and coalesce(rr.context_snapshot->'carriedQuestionCommentIds', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
+    and coalesce(rr.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
+    and fe.payload#>'{prpEvent,payload,answers}' = jsonb_build_array(${commentId})
+    and en.payload#>>'{prpEvent,turnId}' = rr.result_json->'queuedSteeringAcknowledgements'->(${commentId})->>'turnId'
+    and en.payload#>>'{prpEvent,itemId}' = (en.payload#>>'{prpEvent,turnId}') || ':input:' || ${commentId}
+    and exists (select 1 from heartbeat_run_events opening
+      where opening.company_id = rr.company_id and opening.run_id = rr.id and opening.seq < en.seq
+        and opening.event_type = 'item.started' and opening.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
+        and opening.payload#>>'{prpEvent,turnId}' = en.payload#>>'{prpEvent,turnId}'
+        and opening.payload#>>'{prpEvent,itemId}' = (en.payload#>>'{prpEvent,turnId}') || ':input:opening')
+    and not exists (select 1 from heartbeat_run_events other
+      where other.company_id = rr.company_id and other.run_id = rr.id and other.seq <> fe.seq
+        and other.event_type = 'item.completed' and other.payload#>>'{prpEvent,payload,kind}' = 'agentMessage'
+        and other.payload#>>'{prpEvent,payload,channel}' = 'final')
+  )` : sql``;
   return sql`exists (select 1 from issue_comments rc join heartbeat_runs rr on rr.id = ${runId} and rr.company_id = ${companyId}
     where rc.company_id = ${companyId} and rc.issue_id = ${issueId} and rc.created_by_run_id = rr.id and rc.author_agent_id = ${agentId}
       and rc.deleted_at is null and btrim(rc.body) <> '' and rc.body <> ${NO_SUMMARY_PLACEHOLDER}
@@ -49,6 +74,6 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
               and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text
               and rr.result_json#>>'{presentationDecision,sourceEventId}' = fe.source_event_id
               and jsonb_typeof(fe.payload->'prpEvent'->'payload'->'answers') = 'array'
-              and fe.payload->'prpEvent'->'payload'->'answers' ? ${input.answerId ?? commentId})
+              and (fe.payload->'prpEvent'->'payload'->'answers' ? ${input.answerId ?? commentId} ${combined}))
       ))`;
 }

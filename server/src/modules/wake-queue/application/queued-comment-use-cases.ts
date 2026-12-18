@@ -115,9 +115,9 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
         const message = steeringTargetMessage(queue, input);
         await tx.assertDeliveryAllowed();
         attempted = true;
-        const { turnId } = await tx.deliver(message, identity);
+        const { turnId, combinedOpeningId } = await tx.deliver(message, identity);
         const remainingIds = queue.entries.map(({ comment }) => comment.id).filter((id) => id !== input.commentId);
-        const updatedQueue = await tx.acceptAcknowledgement({ identity, turnId, remainingIds });
+        const updatedQueue = await tx.acceptAcknowledgement({ identity, turnId, combinedOpeningId, remainingIds });
         if (!updatedQueue) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         }
