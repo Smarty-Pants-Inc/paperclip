@@ -5451,6 +5451,14 @@ export function recoveryService(
         issue.status === "in_review"
           ? participantLatestRunForRecovery
           : latestRun;
+      // A workspace successor cancelled by dispatch is waiting, not a new
+      // failure to retry or reconcile while its approval is unresolved.
+      if (executionRecoverySource?.errorCode === "issue_waiting_for_response" &&
+        executionRecoverySource.contextSnapshot?.workspaceWaitIssueId === issue.id &&
+        await hasPendingLinkedApproval(db, issue.companyId, issue.id)) {
+        result.skipped += 1;
+        continue;
+      }
       if (isInteractionDeliveryDeniedRun(executionRecoverySource)) {
         result.skipped += 1;
         continue;
