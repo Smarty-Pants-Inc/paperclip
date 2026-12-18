@@ -1,0 +1,83 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { UserRoundCheck } from "lucide-react";
+import type { Agent } from "@paperclipai/shared";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { NativeSelect } from "@/components/ui/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { accessApi } from "@/api/access";
+import { primaryAgentApi } from "@/api/primaryAgent";
+import { useToastActions } from "@/context/ToastContext";
+import { queryKeys } from "@/lib/queryKeys";
+
+const LABEL = "Make this someone's main agent";
+
+/**
+ * For instance admins only: make this agent a named person's main agent. A person can choose only an agent they
+ * created, and only while they have none; after that an admin sets it. The server decides and says why when it refuses.
+ */
+export function AssignPrimaryAgentControl({ agent }: { agent: Agent }) {
+  const [open, setOpen] = useState(false);
+  const [userId, setUserId] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
+  const { pushToast } = useToastActions();
+  const access = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
+  const mayAssign = access.data?.isInstanceAdmin === true || access.data?.source === "local_implicit";
+  const people = useQuery({
+    queryKey: ["primary-agent", agent.companyId, "assign-people"] as const,
+    queryFn: () => accessApi.listUserDirectory(agent.companyId),
+    enabled: mayAssign && open,
+  });
+  const assign = useMutation({
+    mutationFn: () => primaryAgentApi.setForPerson(agent.companyId, userId, { primaryAgentId: agent.id }),
+    onSuccess: () => {
+      const person = people.data?.users.find(entry => entry.principalId === userId)?.user;
+      pushToast({ title: "Main agent set", body: `${agent.name} is now ${person?.name ?? person?.email ?? "their"}'s main agent.`, tone: "success" });
+      void queryClient.invalidateQueries({ queryKey: ["primary-agent"] });
+      setOpen(false);
+      setUserId("");
+    },
+    onError: (failure) => setError(failure instanceof Error ? failure.message : "Could not set the main agent."),
+  });
+  if (!mayAssign || agent.status === "terminated" || agent.status === "pending_approval") return null;
+  const choices = (people.data?.users ?? []).filter(entry => entry.user);
+  return <>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button type="button" variant="ghost" size="icon-sm" aria-label={LABEL}
+          className="text-muted-foreground" onClick={() => { setError(null); setOpen(true); }}>
+          <UserRoundCheck aria-hidden="true" className="size-5" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{LABEL}</TooltipContent>
+    </Tooltip>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{LABEL}</DialogTitle>
+          <DialogDescription className="break-words">
+            Choose the person who will use {agent.name} as their main agent. It replaces the one they have now.
+          </DialogDescription>
+        </DialogHeader>
+        <label className="flex flex-col gap-1.5 text-sm font-medium">
+          Person
+          <NativeSelect value={userId} onChange={(event) => { setUserId(event.target.value); setError(null); }}
+            disabled={people.isPending} aria-label="Person">
+            <option value="">{people.isPending ? "Loading people…" : "Choose a person"}</option>
+            {choices.map(entry => (
+              <option key={entry.principalId} value={entry.principalId}>{entry.user?.name ?? entry.user?.email ?? entry.principalId}</option>
+            ))}
+          </NativeSelect>
+        </label>
+        {people.isError ? <p role="alert" className="text-sm text-destructive">Could not load the company's people.</p> : null}
+        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+        <DialogFooter className="flex-row justify-between sm:justify-between">
+          <Button type="button" variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
+          <Button type="button" disabled={!userId || assign.isPending} onClick={() => { setError(null); assign.mutate(); }}>Make main agent</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </>;
+}

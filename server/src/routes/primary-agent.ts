@@ -117,5 +117,17 @@ export function primaryAgentRoutes(db: Db) {
     // The choice was decided on `current`: a racing change in between is refused, not overwritten.
     res.json(await svc.set(companyId, req.actor.userId!, agentId, req.actor, { whileCurrent: current }));
   });
+  // An instance admin sets ANOTHER named person's primary agent. The route is not under /me: nobody else may use it.
+  router.put("/companies/:companyId/primary-agents/:userId", validate(updatePrimaryAgentSchema), async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    const userId = req.params.userId as string;
+    const refusal = await authorizationService(db).decidePrimaryAgentAssignment({ actor: req.actor });
+    if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
+    if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
+    const current = (await svc.get(companyId, userId)).primaryAgentId;
+    // The choice was decided on `current`: a racing change in between is refused, not overwritten.
+    res.json(await svc.setForPerson(companyId, userId, req.body.primaryAgentId as string, req.actor.userId ?? LOCAL_BOARD_USER_ID, { whileCurrent: current }));
+  });
   return router;
 }

@@ -180,6 +180,7 @@ export type AuthorizationDecision = {
     | "deny_project_private"
     | "deny_primary_agent_owner"
     | "deny_primary_agent_choice"
+    | "deny_primary_agent_assignment"
     | "deny_scope"
     | "deny_unsupported_action";
   grant?: {
@@ -237,6 +238,7 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_project_private: (subject) => `${subject} cannot see this private project.`,
   deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: only its owner or an instance admin can change, wake or assign work to another person's primary agent.`,
   deny_primary_agent_choice: (subject) => `${subject} cannot choose this primary agent: a person picks only an agent they created, and only while they have none; after that only an instance admin sets one.`,
+  deny_primary_agent_assignment: (subject) => `${subject} cannot set another person's primary agent: only an instance admin can.`,
   inbox_target_user_unresolved: () => "Paperclip could not tell whose inbox this is.",
   inbox_management_disabled: () => "This person has turned off agent management of their inbox.",
   inbox_agent_not_allowed: () => "This agent is not on the list of agents this person allows to manage their inbox.",
@@ -1107,6 +1109,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         ? "You can choose as your primary agent only an agent you created."
         : null;
     return explanation ? deny({ action: "agent_config:update", reason: "deny_primary_agent_choice", explanation }) : null;
+  }
+
+  /**
+   * Setting ANOTHER person's primary agent: only an instance admin (and the local board). Returns the denial, or null.
+   */
+  async function decidePrimaryAgentAssignment(input: { actor: AuthorizationActor }): Promise<AuthorizationDecision | null> {
+    if (await exemptFromPrimaryAgentRule(input.actor)) return null;
+    return deny({
+      action: "agent_config:update",
+      reason: "deny_primary_agent_assignment",
+      explanation: "Only an instance admin can set another person's primary agent. Ask an instance admin to set it.",
+    });
   }
 
   /**
@@ -3319,6 +3333,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     decidePrincipalGrant,
     decidePrimaryAgentControl,
     decidePrimaryAgentChoice,
+    decidePrimaryAgentAssignment,
     decidePrimaryConversationWrite,
   };
 }

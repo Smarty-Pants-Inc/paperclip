@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agents, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -50,6 +50,54 @@ export function primaryAgentService(db: Db) {
   }
   return {
     get,
+    /**
+     * An instance admin sets ANOTHER named person's primary agent. Under the agent's row lock and then the person's
+     * preference row lock (the order `set` takes): the person must be an active member, the agent live and not held
+     * in setup, no other active member may hold it as their primary, and a change made meanwhile is refused
+     * (`whileCurrent`). The activity names the admin and the person and carries no agent.
+     */
+    async setForPerson(companyId: string, userId: string, agentId: string, adminUserId: string, options: { whileCurrent?: string | null } = {}) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+        if (!member) throw unprocessable("That person is not an active member of this company.");
+        const [agent] = await tx.select().from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
+        if (!agent) throw notFound("Agent not found");
+        if (agent.status === "terminated" || agent.status === "pending_approval" || agent.lifecycleHolds.includes("setup")) {
+          throw unprocessable("Choose an active, approved agent that is not still being set up.");
+        }
+        if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId)) {
+          throw conflict("That agent is already another person's primary agent. One agent belongs to one person.");
+        }
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if (options.whileCurrent !== undefined && (locked?.primaryAgentId ?? null) !== options.whileCurrent) {
+          throw conflict("This person's primary agent changed meanwhile. Reload and choose again.");
+        }
+        // The person now follows the agent (as when they choose it themselves).
+        await tx.insert(agentMemberships).values({ companyId, agentId, userId, state: "joined", updatedAt: new Date() })
+          .onConflictDoUpdate({
+            target: [agentMemberships.companyId, agentMemberships.userId, agentMemberships.agentId],
+            set: { state: "joined", updatedAt: new Date() },
+          });
+        await tx.insert(userCompanyPreferences).values({
+          companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
+        }).onConflictDoUpdate({
+          target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
+          set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
+        });
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: adminUserId, action: "primary_agent.set_by_admin",
+          entityType: "user_preference", entityId: userId,
+        });
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+      });
+      publishActivity(result.publication);
+      return result.preference;
+    },
     /** `whileCurrent`: set only while the person's primary agent is still this one (the value a caller decided on). */
     async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"], options: { whileCurrent?: string | null } = {}) {
       const result = await db.transaction(async tx => {
