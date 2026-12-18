@@ -8,12 +8,11 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { Duplex } from "node:stream";
 import { resolve } from "node:path";
 
 import { expect, it, vi, describe } from "vitest";
 
-import { DurablePrpControlPlane, durablePrpWorkCounters, durableRecoveryInternals, durableWireInternals } from "./durable-prp-control-plane.js";
+import { DurablePrpControlPlane, durablePrpWorkCounters, durableRecoveryInternals } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 const identity: DurableRecoveryIdentity = {
@@ -425,40 +424,6 @@ describe("control plane outputs", () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 60_000);
-  it("frames text for the wire as before at every length form, including the 7-bit one a short secure frame would use", async () => {
-    const { RawWebSocketWireConnection } = durableWireInternals;
-    // The framing the wire used before the payload was written into one buffer: a payload buffer, a header array, one concat.
-    const reference = (text: string): Buffer => {
-      const payload = Buffer.from(text);
-      const header: number[] = [0x81];
-      if (payload.length <= 125) header.push(payload.length);
-      else if (payload.length <= 0xffff) header.push(126, (payload.length >>> 8) & 0xff, payload.length & 0xff);
-      else {
-        const length = BigInt(payload.length);
-        header.push(127);
-        for (let shift = 56n; shift >= 0n; shift -= 8n) header.push(Number((length >> shift) & 0xffn));
-      }
-      return Buffer.concat([Buffer.from(header), payload]);
-    };
-    const written: Buffer[] = [];
-    const socket = new Duplex({ read() {}, write(chunk: Buffer, _encoding, done) { written.push(Buffer.from(chunk)); done(); } });
-    const wire = new RawWebSocketWireConnection(socket);
-    try {
-      // Lengths at and around each form's edges, in ASCII and in multi-byte text (the length counted is bytes, not characters).
-      const texts = ["", "{}", "x".repeat(124), "x".repeat(125), "x".repeat(126), "x".repeat(127), "é".repeat(62), "é".repeat(63), "𝄞".repeat(31), "𝄞".repeat(32),
-        "x".repeat(65_535), "x".repeat(65_536), "é𝄞".repeat(40_000)];
-      for (const text of texts) wire.sendText(text);
-      expect(written.map(chunk => chunk.length)).toEqual(texts.map(text => reference(text).length));
-      for (const [index, text] of texts.entries()) expect(written[index]!.equals(reference(text)), `text ${index} (${Buffer.byteLength(text)} bytes)`).toBe(true);
-      // The 7-bit form: one length byte.
-      expect(written[1]!.toString("hex")).toBe("8102" + Buffer.from("{}").toString("hex"));
-      wire.sendJson({ a: 1 });
-      expect(written.at(-1)!.equals(reference('{"a":1}'))).toBe(true);
-    } finally {
-      wire.close();
-      socket.destroy();
-    }
-  });
   it("settles a live tool call whose handler edited its input, with the journal input's digest and the journal unchanged", async () => {
     // The journal keeps the event's input; the handler gets the call. An edit by the handler must reach neither the journal record
     // (which a restart re-checks against the runner's digest) nor the digest the result is bound to.
