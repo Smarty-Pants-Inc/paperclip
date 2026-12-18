@@ -6,7 +6,7 @@ import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
-import { getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
+import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
 import { authorizationsForSelectedSource } from "../services/heartbeat/saved-context-authorization.fork.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
@@ -66,7 +66,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
           projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
           requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null } as never,
         environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
-        getLatestAgentConfigRevision: async () => null,
+        getLatestAgentConfigRevision: createHeartbeatRunState(db).getLatestAgentConfigRevision,
       } as never);
     };
     /** The row as the NEW controller publishes it: this run's own fingerprint and the saved session's id, last run the saved one. */
@@ -226,7 +226,7 @@ describeToolGatewayEmbeddedPostgres("a run's authorizations stand when the saved
 
   // A(v1), a failed B that also resolved v1 and wrote the row, then only v2 of that skill is published and C arrives. The row's last run
   // is B, the selected source A; the row's compatibility gate (the replay candidate) matched, and A recorded the same version as B: A's
-  // conversation survives. If A had recorded another version than B, the replay B's record proves is not A's, and nothing is authorized.
+  // conversation survives. (If A had recorded another version than B, what is authorized is A's own complete change, proven against A's record: see the next cell.)
   it("keeps A's thread when a failed B recorded the same skill version and only a newer version is published (A v1, failed B v1, C v2)", async () => {
     const f = await straddleFixture("v1");
     const [failed] = await f.db.insert(heartbeatRuns).values({ companyId: f.run.company.id, agentId: f.run.agent.id, invocationSource: "on_demand",
