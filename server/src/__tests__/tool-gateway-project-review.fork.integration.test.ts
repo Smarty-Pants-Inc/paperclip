@@ -138,10 +138,11 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     expect(await gateway.browserUseSessionAuthorized(scope)).toBe(false);
   });
 
-  it.each(["tool", "project", "explicit grant", "quota", "replay"])("preserves legacy connector restrictions after a move: %s", async scope => {
+  it.each(["tool", "project", "explicit grant", "quota", "replay", "plugin route"])("preserves legacy connector restrictions after a move: %s", async scope => {
     const db = h.db;
     const { company, agent, issue, run } = await createRunFixture(db);
-    const companyId = company.id, toolName = "example.legacy:read-status";
+    const action = scope === "plugin route" ? "write-status" : "read-status";
+    const companyId = company.id, toolName = `example.legacy:${action}`;
     const [a, b] = await db.insert(projects).values([{ companyId, name: "First" }, { companyId, name: "Next" }]).returning();
     await db.update(issues).set({ projectId: a!.id }).where(eq(issues.id, issue.id));
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, projectId: a!.id, admittedProjectId: a!.id } })
@@ -150,11 +151,11 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     pluginToolDispatcher.registerPluginTools("example.legacy", {
       id: "example.legacy", apiVersion: 1, version: "1.0.0", displayName: "Legacy", description: "Legacy tools", author: "Tests",
       categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
-      tools: [{ name: "read-status", displayName: "Read status", description: "Read status", parametersSchema: { type: "object" } }],
+      tools: [{ name: action, displayName: "Status", description: "Status", parametersSchema: { type: "object" } }],
     }, randomUUID());
     const connection = await grantLegacyPluginTools(db, companyId, "example.legacy");
     const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId: connection.applicationId,
-      connectionId: connection.id, name: "read-status", toolName: "read-status", status: "active", riskLevel: "read",
+      connectionId: connection.id, name: action, toolName: action, status: "active", riskLevel: scope === "plugin route" ? "write" : "read",
       versionHash: randomUUID(), schemaHash: randomUUID() }).returning();
     if (scope === "explicit grant") {
       await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agent.id,
@@ -173,6 +174,23 @@ describeEmbeddedPostgres("connector access after a project move", () => {
     const setEnabled = (enabled: boolean) => toolAccessService(db).finishGalleryAppConnection(companyId, connection.id, {
       enabledCatalogEntryIds: enabled ? [entry!.id] : [], askFirstCatalogEntryIds: [], access: "all_agents",
     });
+    if (scope === "plugin route") {
+      await setEnabled(true);
+      const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Two plugin calls", policyType: "rate_limit",
+        selectors: { connectionId: connection.id }, config: { limit: 2, windowSeconds: 3600 } }).returning();
+      const runContext = { companyId, agentId: agent.id, runId: run.id, projectId: a!.id };
+      const invoke = (query: string) => gateway.executePluginTool({ actor: { type: "agent", ...runContext },
+        runContext, tool: toolName, parameters: { query } });
+      await expect(invoke("first")).rejects.toThrow(/no worker manager/i);
+      await invoke("first");
+      const charges = await db.select().from(toolRateLimitCounters).where(eq(toolRateLimitCounters.policyId, limit!.id));
+      expect.soft(charges.map(row => row.remaining)).toEqual([1]);
+      await expect(invoke("second")).rejects.toThrow(/no worker manager/i);
+      await db.insert(toolPolicies).values({ companyId, name: "Deny replay", policyType: "block", priority: 0,
+        selectors: { connectionId: connection.id } });
+      await expect(invoke("first")).rejects.toMatchObject({ status: 403 });
+      return;
+    }
     if (scope === "replay") {
       await setEnabled(true);
       const [limit] = await db.insert(toolPolicies).values({ companyId, name: "Two distinct calls", policyType: "rate_limit",
