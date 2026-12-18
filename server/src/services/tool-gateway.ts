@@ -15099,10 +15099,26 @@ export function createToolGatewayService(
           idempotencyKey: input.idempotencyKey,
           consumeRateLimit: true,
         });
-        let accessDecision = await policyService.decide(decisionInput, {
-          recheckDispatchedRequest: tool.providerType === "paperclip_github_chat"
-            && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? ""),
-        });
+        const durablePublication = tool.providerType === "paperclip_github_chat"
+          && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
+        const previousId = durablePublication || tool.providerType === "paperclip_plugin"
+          ? await policyService.findDispatchedRequest(decisionInput) : null;
+        const readPublication = async (id: string) => {
+          try {
+            return await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName!, effectiveParameters, id);
+          } catch (error) {
+            if (error instanceof HttpError && error.status === 409)
+              throw new ToolGatewayHttpError(409, error.message, "github_idempotency_conflict");
+            throw error;
+          }
+        };
+        // An exact legacy replay or an existing outbox result is a read, never a new dispatch.
+        // Still recheck current policy; a failed preflight with no durable result is not a read.
+        const previousReceipt = previousId && durablePublication ? await readPublication(previousId) : null;
+        const reading = previousId && (previousReceipt || tool.providerType === "paperclip_plugin");
+        if (reading) decisionInput.consumeRateLimit = false;
+        let accessDecision = await policyService.decide(decisionInput, reading
+          ? { dispatchedInvocationId: previousId! } : { retryDispatchId: previousId ?? undefined });
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -15134,6 +15150,12 @@ export function createToolGatewayService(
         const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
           : false;
+        if (reading && (!recorded.replayed || invocationId !== previousId)) {
+          throw new ToolGatewayHttpError(409, "The saved operation changed during replay", "replay_changed");
+        }
+        if (recorded.replayed && tool.providerType === "paperclip_plugin" && !accessDecision.allowed) {
+          throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+        }
         const gitHubPublicationReplay = recorded.replayed &&
           tool.providerType === "paperclip_github_chat" &&
           (tool.upstreamToolName === "begin_review" ||
@@ -15172,16 +15194,7 @@ export function createToolGatewayService(
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.
-          let receipt;
-          try {
-            receipt = await githubChatReviewService(db).readPublicationReceipt(
-              session, tool.upstreamToolName!, effectiveParameters, invocationId,
-            );
-          } catch (error) {
-            if (error instanceof HttpError && error.status === 409)
-              throw new ToolGatewayHttpError(409, error.message, "github_idempotency_conflict");
-            throw error;
-          }
+          const receipt = previousReceipt ?? await readPublication(invocationId);
           if (receipt) {
             recoveredGitHubPublication = { content: JSON.stringify(receipt), data: receipt };
           } else {

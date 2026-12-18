@@ -215,8 +215,8 @@ export type ToolAccessDecisionOptions = {
   admittedInvocationId?: string;
   /** Read-only checks of work already handed to an outbox or provider, including after its gateway call settled. */
   dispatchedInvocationId?: string;
-  /** A durable, idempotent publication can also return through its original gateway request. */
-  recheckDispatchedRequest?: boolean;
+  /** A prior admission without an outbox result still needs a real preflight for dispatch. */
+  retryDispatchId?: string;
   admittedPreviewHash?: string;
   sharedRateDecision?: ToolAccessDecision;
   /** The name-side decision for the same legacy call. Only the connector can restrict it further. */
@@ -2164,7 +2164,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         upstreamToolName,
         toolName: input.request.toolName,
         riskLevel,
-        argumentsHash: input.request.sideEffecting
+        argumentsHash: input.request.sideEffecting || (providerType === "paperclip_plugin" && input.request.idempotencyKey)
           ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
           : redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
         arguments: input.request.arguments ?? {},
@@ -2522,10 +2522,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     });
   }
 
-  async function admittedRateLimitAdmissions(ctx: ToolAccessContext, ref: { id: string } | { key: string }, previewHash?: string,
-    dispatched = false): Promise<ConsumedRateAdmission[] | null> {
+  async function boundInvocationReceipt(ctx: ToolAccessContext, ref: { id: string } | { key: string }, previewHash?: string,
+    dispatched = false) {
     if ("id" in ref && !CANONICAL_UUID_RE.test(ref.id)) return null;
     const [invocation] = await db.select({
+      id: toolInvocations.id,
       actorType: toolInvocations.actorType, actorId: toolInvocations.actorId, agentId: toolInvocations.agentId,
       runId: toolInvocations.runId, issueId: toolInvocations.issueId, gatewayId: toolInvocations.gatewayId,
       applicationId: toolInvocations.applicationId, connectionId: toolInvocations.connectionId,
@@ -2555,11 +2556,27 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       && invocation.providerType === ctx.providerType && invocation.applicationKey === ctx.applicationKey
       && invocation.upstreamToolName === ctx.upstreamToolName
       && (invocation.argumentsHash === ctx.argumentsHash || invocation.argumentsHash === previewHash);
-    if (!authorized) return null;
+    if (!authorized) {
+      if (invocation && "key" in ref && ctx.providerType === "paperclip_plugin") {
+        throw conflict("This key is already bound to a different or unavailable plugin invocation.");
+      }
+      return null;
+    }
     const stored = invocation.policyExplanation?.[isDelegatedCaller ? "delegatedCallerConsumedRateAdmissions" : "consumedRateAdmissions"];
-    return Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
+    const rates = Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
       && typeof item.policyId === "string" && CANONICAL_UUID_RE.test(item.policyId)
       && typeof item.versionHash === "string" && /^[a-f0-9]{64}$/.test(item.versionHash)) : [];
+    return { id: invocation.id, rates };
+  }
+
+  // A caller key alone never proves a replay. Resolve the exact operation before spending a new slot.
+  async function findDispatchedRequest(input: ToolAccessDecisionInput) {
+    if (!input.request.sideEffecting && !input.request.idempotencyKey) return null;
+    const loaded = await loadContext(input);
+    if (!loaded.ok) return null;
+    const { ctx } = loaded;
+    const key = scopedInvocationKey(input, ctx, ctx.argumentsHash).idempotencyKey;
+    return key ? (await boundInvocationReceipt(ctx, { key }, undefined, true))?.id ?? null : null;
   }
 
   /** Revalidate claimed work and persist new rate charges before provider dispatch. */
@@ -2665,18 +2682,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const { redaction } = loaded;
     const ctx = liveAuthority ? { ...loaded.ctx, gatewayId: null } : loaded.ctx;
     const dispatched = !input.consumeRateLimit ? options.dispatchedInvocationId : undefined;
-    const receiptId = options.admittedInvocationId ?? dispatched;
-    const replayKey = options.recheckDispatchedRequest && input.request.sideEffecting
-      ? scopedInvocationKey(input, ctx, ctx.argumentsHash).idempotencyKey : null;
+    const receiptId = options.admittedInvocationId ?? dispatched ?? options.retryDispatchId;
     // Both views of a legacy action share the invocation recorded under its public name, without connector IDs.
     const nameScope = options.legacyNameDecision ? { ...ctx, applicationId: null, connectionId: null, catalogEntryId: null } : null;
-    const admittedRates = receiptId
-      ? await admittedRateLimitAdmissions(nameScope ?? loaded.ctx, { id: receiptId }, input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!dispatched)
-      : replayKey ? await admittedRateLimitAdmissions(ctx, { key: replayKey }, undefined, true) : [];
-    if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
+    const receipt = receiptId ? await boundInvocationReceipt(nameScope ?? loaded.ctx, { id: receiptId },
+      input.consumeRateLimit ? undefined : options.admittedPreviewHash, !!(dispatched || options.retryDispatchId)) : null;
+    const admittedRates = receipt?.rates ?? [];
+    if (receiptId && input.consumeRateLimit === true && !receipt) {
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
-    if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
+    if (input.consumeRateLimit === true) consumedRateAdmissions.push(...admittedRates);
     let connectionBoundary: ConnectionAccessBoundary | null;
     if (ctx.actorType !== "agent" || !ctx.connectionId) {
       connectionBoundary = null;
@@ -3779,6 +3794,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     admitInvocation,
     writeAudit,
     recordInvocation,
+    findDispatchedRequest,
     summarizeAndRedact,
     listPolicies,
     reorderPolicies,
