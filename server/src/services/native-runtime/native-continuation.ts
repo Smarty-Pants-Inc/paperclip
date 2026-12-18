@@ -1,4 +1,5 @@
 import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import type { CaseExecutionContext, projectCaseContinuation } from "../case-context.js";
 import { caseInstructionAlreadyRepresented } from "../case-context.js";
 
@@ -139,7 +140,8 @@ export function buildNativeContinuationPrompt(input: {
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
-  const compact = JSON.stringify(events);
+  // Model-facing, as the full framing's history is: internal run ids are hidden (an agent comment's createdByRunId).
+  const compact = JSON.stringify(withoutModelHiddenRunIds(events));
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The
   // delta is serialized twice more (model envelope, then the PRP command), and
